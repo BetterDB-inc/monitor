@@ -39,15 +39,47 @@ const loadConnections = (registry: ConnectionRegistry) =>
 // An adapter whose connect() fails `failures` times, then succeeds.
 function adapterFailing(failures: number) {
   let calls = 0;
-  jest.mocked(UnifiedDatabaseAdapter).mockImplementation(
-    () =>
-      ({
-        connect: jest.fn(() => (calls++ < failures ? Promise.reject(new Error('refused')) : Promise.resolve())),
-        disconnect: jest.fn().mockResolvedValue(undefined),
-        isConnected: jest.fn().mockReturnValue(true),
-        getCapabilities: jest.fn().mockReturnValue({ dbType: 'valkey', version: '9.0.0' }),
-      }) as never,
-  );
+  jest.mocked(UnifiedDatabaseAdapter).mockImplementation(() => {
+    let connected = false;
+    return {
+      connect: jest.fn(() => {
+        if (calls++ < failures) return Promise.reject(new Error('refused'));
+        connected = true;
+        return Promise.resolve();
+      }),
+      disconnect: jest.fn().mockResolvedValue(undefined),
+      isConnected: jest.fn(() => connected),
+      getCapabilities: jest.fn().mockReturnValue({ dbType: 'valkey', version: '9.0.0' }),
+    } as never;
+  });
+}
+
+// Lets pending promises run until `count` connects are waiting.
+async function untilHeld(releases: unknown[], count: number) {
+  for (let i = 0; i < 50 && releases.length < count; i++) await jest.advanceTimersByTimeAsync(0);
+  expect(releases).toHaveLength(count);
+}
+
+// Adapters whose connect() resolves when the test says so, one per adapter created.
+function adaptersOnHold() {
+  const releases: Array<(error?: Error) => void> = [];
+  const adapters: Array<{ disconnect: jest.Mock }> = [];
+  jest.mocked(UnifiedDatabaseAdapter).mockImplementation(() => {
+    const adapter = {
+      connect: jest.fn(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            releases.push((error) => (error ? reject(error) : resolve()));
+          }),
+      ),
+      disconnect: jest.fn().mockResolvedValue(undefined),
+      isConnected: jest.fn().mockReturnValue(true),
+      getCapabilities: jest.fn().mockReturnValue({ dbType: 'valkey', version: '9.0.0' }),
+    };
+    adapters.push(adapter);
+    return adapter as never;
+  });
+  return { releases, adapters };
 }
 
 // Run the pending retry timer and let the async attempt settle.
@@ -157,6 +189,121 @@ describe('ConnectionRegistry env default connection', () => {
       await registry.onModuleDestroy();
     });
 
+    it('retries a default stored on an earlier boot', async () => {
+      adapterFailing(1);
+      const { registry, storage } = build();
+      storage.getConnections.mockResolvedValue([
+        {
+          id: 'env-default',
+          name: 'Default',
+          host: 'valkey.internal',
+          port: 6379,
+          username: 'default',
+          password: 'pw',
+          isDefault: true,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ]);
+      await loadConnections(registry);
+      expect(registry.getStartupConnectionErrors()).toHaveLength(1);
+
+      await runRetry(ENV_DEFAULT_RETRY_MIN_MS);
+      expect(registry.getConfig('env-default')).toEqual(expect.objectContaining({ credentialStatus: 'valid' }));
+      expect(registry.getStartupConnectionErrors()).toEqual([]);
+      await registry.onModuleDestroy();
+    });
+
+    it('stops retrying when the database refuses the credentials', async () => {
+      jest.mocked(UnifiedDatabaseAdapter).mockImplementation(
+        () =>
+          ({
+            connect: jest.fn().mockRejectedValue(new Error('WRONGPASS invalid username-password pair')),
+            disconnect: jest.fn().mockResolvedValue(undefined),
+          }) as never,
+      );
+      const { registry } = build();
+      await loadConnections(registry);
+      const attempts = jest.mocked(UnifiedDatabaseAdapter).mock.calls.length;
+      await runRetry(ENV_DEFAULT_RETRY_MAX_MS * 4);
+      expect(jest.mocked(UnifiedDatabaseAdapter).mock.calls.length).toBe(attempts);
+      await registry.onModuleDestroy();
+    });
+
+    it('does not retry settings that cannot work', async () => {
+      adapterFailing(0);
+      const { registry } = build({ authMode: 'certificate', tls: false });
+      await loadConnections(registry);
+      await runRetry(ENV_DEFAULT_RETRY_MAX_MS * 4);
+      expect(UnifiedDatabaseAdapter).not.toHaveBeenCalled();
+      expect(registry.getStartupConnectionErrors()).toHaveLength(1);
+      await registry.onModuleDestroy();
+    });
+
+    it('drops a retry that connects after shutdown started', async () => {
+      const { releases, adapters } = adaptersOnHold();
+      const { registry, storage } = build();
+      const booting = loadConnections(registry);
+      await untilHeld(releases, 1);
+      releases[0](new Error('refused'));
+      await booting;
+      await jest.advanceTimersByTimeAsync(ENV_DEFAULT_RETRY_MIN_MS);
+      await untilHeld(releases, 2);
+
+      await registry.onModuleDestroy();
+      releases[1]();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(adapters[1].disconnect).toHaveBeenCalled();
+      expect(registry.getConfig('env-default')).toBeNull();
+      expect(storage.saveConnection).not.toHaveBeenCalled();
+    });
+
+    it('drops a retry whose endpoint was added in the UI while it connected', async () => {
+      const { releases, adapters } = adaptersOnHold();
+      const { registry } = build();
+      const booting = loadConnections(registry);
+      await untilHeld(releases, 1);
+      releases[0](new Error('refused'));
+      await booting;
+      await jest.advanceTimersByTimeAsync(ENV_DEFAULT_RETRY_MIN_MS);
+      await untilHeld(releases, 2);
+
+      const adding = registry.addConnection({ name: 'From the UI', host: 'valkey.internal', port: 6379 });
+      await untilHeld(releases, 3);
+      releases[2]();
+      const id = await adding;
+      releases[1]();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(adapters[1].disconnect).toHaveBeenCalled();
+      expect(registry.getConfig('env-default')).toBeNull();
+      expect(registry.getConfig(id)).not.toBeNull();
+      await registry.onModuleDestroy();
+    });
+
+    it('keeps a default the user picks while the retry is being stored', async () => {
+      adapterFailing(1);
+      const { registry, storage } = build();
+      await loadConnections(registry);
+      let stored: () => void = () => undefined;
+      storage.saveConnection.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            stored = resolve;
+          }),
+      );
+      await jest.advanceTimersByTimeAsync(ENV_DEFAULT_RETRY_MIN_MS);
+      const id = await registry.addConnection({ name: 'Other', host: 'other.internal', port: 6379, setAsDefault: true });
+      stored();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(registry.getDefaultId()).toBe(id);
+      expect(registry.getConfig('env-default')).toEqual(expect.objectContaining({ isDefault: false }));
+      expect(storage.saveConnection).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: 'env-default', isDefault: false }),
+      );
+      await registry.onModuleDestroy();
+    });
+
     it('does not take over a default the user chose while it was retrying', async () => {
       // Boot fails; the UI connection and the retry both connect.
       adapterFailing(1);
@@ -222,6 +369,59 @@ describe('ConnectionRegistry env default connection', () => {
       expect(await sync(registry, child)).toEqual(
         expect.objectContaining({ username: 'monitor', password: 'node-pw' }),
       );
+    });
+
+    it('falls back to the seed credentials per field for node fan-out', async () => {
+      adapterFailing(0);
+      const { registry } = build({ port: 26379, username: 'app', password: 's3cret', nodePassword: 'node-pw' });
+      await loadConnections(registry);
+      expect(registry.sentinelDataNodeCredentials('env-default')).toEqual({ username: 'app', password: 'node-pw' });
+      await registry.onModuleDestroy();
+    });
+
+    it('keeps cluster children of the env default on the seed credentials', async () => {
+      const { registry, storage } = build({ port: 6379, nodeUsername: 'monitor', nodePassword: 'node-pw' });
+      const child = {
+        id: 'child-1',
+        name: 'Default · valkey-0:6379',
+        host: 'valkey-0',
+        port: 6379,
+        username: 'default',
+        password: 'pw',
+        membership: { seedId: 'env-default', origin: 'auto', nodeId: 'n1', source: 'cluster' },
+      };
+      expect(await sync(registry, child)).toBe(child);
+      expect(storage.saveConnection).not.toHaveBeenCalled();
+    });
+
+    it('does not store the node password in plaintext when the stored one cannot be decrypted', async () => {
+      const { registry, storage } = build({ port: 26379, password: '', nodePassword: 'node-pw' });
+      const synced = await sync(registry, {
+        id: 'env-default',
+        name: 'Default',
+        host: 'sentinel.internal',
+        port: 26379,
+        username: 'default',
+        password: '',
+        nodePassword: 'ciphertext',
+        nodePasswordEncrypted: true,
+      });
+      expect(synced).toEqual(expect.objectContaining({ nodePassword: 'node-pw' }));
+      expect(storage.saveConnection).not.toHaveBeenCalled();
+    });
+
+    it('does not rewrite a stored default over empty data-node credentials storage read back as unset', async () => {
+      const { registry, storage } = build({ port: 26379, nodeUsername: '', nodePassword: '' });
+      const synced = await sync(registry, {
+        id: 'env-default',
+        name: 'Default',
+        host: 'sentinel.internal',
+        port: 26379,
+        username: 'default',
+        password: 'pw',
+      });
+      expect(synced).toEqual(expect.objectContaining({ nodeUsername: '', nodePassword: '' }));
+      expect(storage.saveConnection).not.toHaveBeenCalled();
     });
 
     it('leaves children on the seed credentials when they are unset', async () => {

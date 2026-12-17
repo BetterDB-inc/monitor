@@ -151,9 +151,11 @@ This means:
 | `DB_NODE_USERNAME` | No  | -           | When `DB_HOST` is a Sentinel: the username the primaries and replicas it monitors log in with. An empty value means no username (the `default` user). Unset falls back to `DB_USERNAME` |
 | `DB_NODE_PASSWORD` | No  | -           | When `DB_HOST` is a Sentinel: the data nodes' password. Unset falls back to `DB_PASSWORD` |
 
-BetterDB does not need an admin user.
+BetterDB does not need an admin user. See [Minimum ACL](minimum-acl) for a read-only monitoring user and the features each command enables.
 
-If `DB_HOST` cannot be reached when BetterDB starts, BetterDB keeps retrying in the background (after 5 seconds, then doubling up to once a minute) until it connects. The retry stops if the same host and port are added as a connection in the UI first. See [Minimum ACL](minimum-acl) for a read-only monitoring user and the features each command enables.
+If `DB_HOST` cannot be reached when BetterDB starts, BetterDB keeps retrying in the background (after 5 seconds, then doubling up to once a minute) until it connects, also when the connection was stored on an earlier start. It stops retrying when the database refuses the credentials or the `DB_*` settings cannot work as set (such as certificate authentication without TLS); fix them and restart. A first connection also stops retrying if the same host and port are added as a connection in the UI first.
+
+`DB_NODE_USERNAME` and `DB_NODE_PASSWORD` apply only to the nodes a Sentinel monitors. When `DB_HOST` is a cluster, its nodes log in with `DB_USERNAME` and `DB_PASSWORD`.
 
 ### Storage Backend
 

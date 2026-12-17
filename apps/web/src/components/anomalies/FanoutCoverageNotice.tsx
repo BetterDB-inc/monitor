@@ -122,7 +122,9 @@ function CoverageNotice({ coverage }: { coverage: FanoutCoverage | null | undefi
             <code>nodeUsername</code> / <code>nodePassword</code>) when adding the Sentinel
             connection, or tick{' '}
             <span className="font-medium">Connect to data nodes without a username</span> and
-            leave the password empty when the data nodes need no AUTH. {READD}
+            leave the password empty when the data nodes need no AUTH. {READD} For the
+            connection set from the environment, set <code>DB_NODE_USERNAME</code> /{' '}
+            <code>DB_NODE_PASSWORD</code> and restart BetterDB instead.
           </p>
         </Notice>
       );
