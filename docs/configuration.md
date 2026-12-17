@@ -148,8 +148,14 @@ This means:
 | `DB_USERNAME` | No       | `default`   | Valkey/Redis ACL username                   |
 | `DB_PASSWORD` | No       | -           | Valkey/Redis password                       |
 | `DB_TYPE`     | No       | `auto`      | Database type: `auto`, `valkey`, or `redis` |
+| `DB_NODE_USERNAME` | No  | -           | The username the nodes BetterDB reaches from `DB_HOST` (a Sentinel's primaries and replicas, or a cluster's other nodes) log in with. An empty value means no username (the `default` user). Unset, with `DB_NODE_PASSWORD` set, falls back to `DB_USERNAME`; with both unset the nodes have no credentials of their own |
+| `DB_NODE_PASSWORD` | No  | -           | The password of those nodes. Never taken from `DB_PASSWORD` for node fan-out (see below) |
 
 BetterDB does not need an admin user. See [Minimum ACL](minimum-acl) for a read-only monitoring user and the features each command enables.
+
+If `DB_HOST` cannot be reached when BetterDB first starts with it, the connection is stored anyway and the health checks keep reconnecting it, every 10 seconds, like any other connection, so a database that starts after BetterDB is picked up without a restart. Refused credentials, and certificate authentication without TLS, are not stored; fix them and restart. Other errors, such as a TLS file that cannot be read, are stored and retried like an unreachable host. `DB_HOST` creates the connection only when no connection is stored yet. After that, while `DB_HOST` is set, each start updates that connection from the `DB_*` variables, and it cannot be removed; unset `DB_HOST` to remove it, for example after a mistyped host.
+
+`DB_NODE_USERNAME` and `DB_NODE_PASSWORD` work like **Data node credentials** in the connection form: the connections BetterDB adds for the nodes it finds from `DB_HOST`, a Sentinel's primaries and replicas or a cluster's other nodes, log in with them, and so does node fan-out for a Sentinel. Per-node reads that a cluster connection makes itself still use `DB_USERNAME` and `DB_PASSWORD`. When only `DB_NODE_PASSWORD` is set, the username is taken from `DB_USERNAME`. The password is never taken from `DB_PASSWORD` for node fan-out, so the Sentinel's own password is not sent to the addresses it reports; auto-registered nodes still fall back to it, as with the form. Leave both unset for a cluster whose nodes take the same credentials as `DB_HOST`.
 
 ### Storage Backend
 

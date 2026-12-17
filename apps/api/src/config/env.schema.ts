@@ -120,6 +120,12 @@ export const envSchema = z
     DB_PORT: z.coerce.number().int().min(1).max(65535).default(6379),
     DB_USERNAME: z.string().default('default'),
     DB_PASSWORD: z.string().default(''),
+    // Data-node credentials for a Sentinel DB_HOST: the primaries and replicas
+    // it monitors (auto-registered children and anomaly node fan-out) log in
+    // with these instead of DB_USERNAME/DB_PASSWORD. An empty DB_NODE_USERNAME
+    // means no username (the `default` user, password only).
+    DB_NODE_USERNAME: z.string().optional(),
+    DB_NODE_PASSWORD: z.string().optional(),
     DB_TYPE: z.enum(['valkey', 'redis', 'auto']).default('auto'),
     // Connect to the monitored database over TLS (managed providers such as
     // Aiven or ElastiCache Serverless). isTrueFlag trims whitespace.

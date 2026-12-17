@@ -8,6 +8,13 @@ export interface DatabaseConfig {
   port: number;
   username: string;
   password: string;
+  /**
+   * DB_NODE_USERNAME / DB_NODE_PASSWORD: data-node credentials when DB_HOST is
+   * a Sentinel. With both unset, auto-registered nodes log in like the seed,
+   * and Sentinel node fan-out has no credentials of its own, so it stays off.
+   */
+  nodeUsername?: string;
+  nodePassword?: string;
   type: 'valkey' | 'redis' | 'auto';
   tls: boolean;
   /** Custom CA / client certificate for the env-configured connection (DB_TLS_*_FILE). */
@@ -94,12 +101,23 @@ export interface AppConfig {
   anomaly: AnomalyConfig;
 }
 
+// DB_NODE_USERNAME / DB_NODE_PASSWORD. When only the password is set, the username is taken
+// from DB_USERNAME. A password is never taken from DB_PASSWORD: node fan-out sends exactly these
+// credentials to the addresses a Sentinel reports, and the Sentinel's password must not go there.
+function dataNodeCredentials(username: string): Pick<DatabaseConfig, 'nodeUsername' | 'nodePassword'> {
+  const nodeUsername = process.env.DB_NODE_USERNAME;
+  const nodePassword = process.env.DB_NODE_PASSWORD;
+  if (nodeUsername === undefined && nodePassword === undefined) return {};
+  return { nodeUsername: nodeUsername ?? username, nodePassword };
+}
+
 export default (): AppConfig => ({
   database: {
     host: process.env.DB_HOST || 'localhost',
     port: parseInt(process.env.DB_PORT || '6379', 10),
     username: process.env.DB_USERNAME || 'default',
     password: process.env.DB_PASSWORD || '',
+    ...dataNodeCredentials(process.env.DB_USERNAME || 'default'),
     type: (process.env.DB_TYPE as 'valkey' | 'redis' | 'auto') || 'auto',
     // Enable TLS for the env-configured default connection (e.g. Aiven,
     // ElastiCache Serverless, or any managed provider that requires
