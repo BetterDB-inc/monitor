@@ -165,10 +165,16 @@ describe('ConnectionRegistry env default connection', () => {
     it('keeps its row when other connections are added, so a restart still loads it', async () => {
       adapterFailing(1);
       const { registry, storage } = build();
+      const deleteConnection = jest.fn().mockResolvedValue(undefined);
+      (storage as unknown as { deleteConnection: jest.Mock }).deleteConnection = deleteConnection;
       await loadConnections(registry);
-      await registry.addConnection({ name: 'Other', host: 'other.internal', port: 6379 });
-      expect(storage.saveConnection).toHaveBeenCalledWith(expect.objectContaining({ id: 'env-default' }));
+      storage.saveConnection.mockClear();
+      const other = await registry.addConnection({ name: 'Other', host: 'other.internal', port: 6379 });
+      // Adding another connection stores only that one and leaves the environment's row alone.
+      expect(storage.saveConnection.mock.calls.map(([config]) => config.id)).toEqual([other]);
+      expect(deleteConnection).not.toHaveBeenCalled();
       expect(registry.getConfig('env-default')).not.toBeNull();
+      expect(registry.getDefaultId()).toBe('env-default');
       await registry.onModuleDestroy();
     });
   });

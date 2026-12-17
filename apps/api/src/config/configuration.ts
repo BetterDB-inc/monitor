@@ -10,7 +10,8 @@ export interface DatabaseConfig {
   password: string;
   /**
    * DB_NODE_USERNAME / DB_NODE_PASSWORD: data-node credentials when DB_HOST is
-   * a Sentinel. Unset means the data nodes log in like the seed.
+   * a Sentinel. With both unset, auto-registered nodes log in like the seed,
+   * and Sentinel node fan-out has no credentials of its own, so it stays off.
    */
   nodeUsername?: string;
   nodePassword?: string;
