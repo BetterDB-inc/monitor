@@ -56,7 +56,10 @@ function setup(
     views?: Record<string, string | null>;
     findings?: { replicaId: string; replicaAddress: string; slots: number[]; since: number }[];
     jobs?: { sourceNodeId: string; targetNodeId: string }[];
+    // A failed read of some node's slot migrations, and the nodes that were read.
+    jobsRead?: string[];
     nodes?: SlotMoveNode[];
+    servers?: PlacementPrimaryRead[];
     script?: (args: readonly string[], nodeId: string) => NodeCommandCall | undefined;
   } = {},
 ) {
@@ -74,13 +77,18 @@ function setup(
   const cluster: jest.Mocked<SlotStateResetClusterPort> = {
     replicaSlotFlags: jest.fn((_connectionId: string) => findings),
     isRaftCluster: jest.fn((_connectionId: string) => false),
-    readClusterMembers: jest.fn(async (_connectionId: string) => options.nodes ?? NODES),
     readSlotMoves: jest.fn(async (_connectionId: string) => ({
-      report: { jobViews: options.jobs ?? [], finishedJobs: [], failed: [] },
-      nodes: [],
+      report: {
+        jobViews: options.jobs ?? [],
+        finishedJobs: [],
+        failed: [],
+        ...(options.jobsRead ? { complete: false, jobsReadNodeIds: options.jobsRead } : {}),
+      },
+      nodes: options.nodes ?? NODES,
     })),
     readPlacementPrimaries: jest.fn(
-      async (_connectionId: string): Promise<PlacementPrimaryRead[] | null> => [],
+      async (_connectionId: string): Promise<PlacementPrimaryRead[] | null> =>
+        options.servers ?? [],
     ),
     callNode: jest.fn(async (_connectionId, target, args): Promise<NodeCommandCall> => {
       sent.push([target.id, args.join(' ')]);
@@ -93,8 +101,9 @@ function setup(
           : { status: 'replied', reply };
       }
       if (args[1] === 'SETSLOT') {
-        // Clearing every flagged slot leaves the replica's own line without markers.
-        if (target.id === REPLICA && args[2] === '105') {
+        // The primary passes SETSLOT on to its replica: after the last slot the replica's own
+        // line has no markers.
+        if (target.id === PRIMARY && args[2] === '105') {
           views[REPLICA] = view(REPLICA, { ...lines, replicaMarkers: '' });
         }
         return { status: 'replied', reply: 'OK' };
@@ -154,26 +163,34 @@ describe('SlotStateResetKind', () => {
   });
 
   describe('discover', () => {
-    it('proposes clearing each flagged slot on the replica only', async () => {
+    it('proposes clearing each flagged slot through the primary, which a replica needs', async () => {
       const { kind } = setup();
       const [draft] = await kind.discover('conn-1');
       expect(draft.title).toBe('Clear stale slot flags on 10.0.0.2:6379');
       expect(draft.reason).toContain('100-101, 105');
-      expect(draft.nodeIds).toEqual([REPLICA, PRIMARY]);
+      expect(draft.reason).toContain('so it is sent to the primary');
+      expect(draft.nodeIds).toEqual([PRIMARY, REPLICA]);
       expect(draft.commands.map((each) => [each.nodeId, each.command])).toEqual([
-        [REPLICA, 'CLUSTER SETSLOT 100 STABLE'],
-        [REPLICA, 'CLUSTER SETSLOT 101 STABLE'],
-        [REPLICA, 'CLUSTER SETSLOT 105 STABLE'],
+        [PRIMARY, 'CLUSTER SETSLOT 100 STABLE'],
+        [PRIMARY, 'CLUSTER SETSLOT 101 STABLE'],
+        [PRIMARY, 'CLUSTER SETSLOT 105 STABLE'],
       ]);
       expect(draft.payload).toEqual({
         replicaId: REPLICA,
         replicaAddress: '10.0.0.2:6379',
         primaryId: PRIMARY,
+        primaryAddress: '10.0.0.1:6379',
         slots: [100, 101, 105],
       });
       expect(draft.findingKey).toMatch(
-        new RegExp(`^slotreset:${REPLICA}:[0-9a-f]{12}:[0-9a-f]{12}$`),
+        new RegExp(`^slotreset:${REPLICA}:${PRIMARY}:[0-9a-f]{12}:[0-9a-f]{12}$`),
       );
+    });
+
+    it("proposes for a slot the primary gave away: the old owner's replica keeps its flag", async () => {
+      const { kind } = setup({ lines: { primarySlots: '0-99' } });
+      const [draft] = await kind.discover('conn-1');
+      expect((draft.payload as SlotStateResetPayload).slots).toEqual([100, 101, 105]);
     });
 
     it('gives a new key when the members change', async () => {
@@ -190,13 +207,24 @@ describe('SlotStateResetKind', () => {
         'a slot migration of the primary is running',
         { jobs: [{ sourceNodeId: PRIMARY, targetNodeId: OTHER }] },
       ],
-      ['the primary does not own a flagged slot', { lines: { primarySlots: '0-99' } }],
+      ['the slot migrations of the primary could not be read', { jobsRead: [OTHER] }],
       ['the node is a primary now', { lines: { replicaFlags: 'master', replicaMaster: '-' } }],
       ['the replica cannot be read', { views: { [REPLICA]: null } }],
       ['the replica answers as another node', { views: { [REPLICA]: view(OTHER) } }],
       [
         'the primary is marked failed',
         { nodes: [node(PRIMARY, 'master', '10.0.0.1:6379', 'failed'), NODES[1], NODES[2]] },
+      ],
+      [
+        'the replica reports its primary marked failed',
+        {
+          views: {
+            [REPLICA]: view(REPLICA, { replicaMarkers: STALE }).replace(
+              'master - 0',
+              'master,fail - 0',
+            ),
+          },
+        },
       ],
       ['no flags left', { lines: { replicaMarkers: '' } }],
       ['no finding', { findings: [] }],
@@ -207,7 +235,7 @@ describe('SlotStateResetKind', () => {
 
     it('lets a failed read reach the proposer', async () => {
       const { kind, cluster } = setup();
-      cluster.readClusterMembers.mockRejectedValue(new Error('no direct access'));
+      cluster.readSlotMoves.mockRejectedValue(new Error('no direct access'));
       await expect(kind.discover('conn-1')).rejects.toThrow('no direct access');
     });
 
@@ -223,6 +251,24 @@ describe('SlotStateResetKind', () => {
       });
       expect(await kind.discover('conn-1')).toEqual([]);
       expect((await kind.support('conn-1')).issues.map((issue) => issue.reason)).toEqual(['acl']);
+    });
+
+    it('stops at Observe where a primary does not pass SETSLOT on to its replicas', async () => {
+      const primary = (serverInfo: Record<string, string>) =>
+        ({ serverInfo }) as unknown as PlacementPrimaryRead;
+      const redis = setup({ servers: [primary({ redis_version: '7.2.4' })] });
+      expect(await redis.kind.support('conn-1')).toMatchObject({
+        maxMode: 'observe',
+        issues: [expect.objectContaining({ reason: 'server_version' })],
+      });
+      const old = setup({
+        servers: [primary({ redis_version: '7.2.4', valkey_version: '7.2.5' })],
+      });
+      expect((await old.kind.support('conn-1')).maxMode).toBe('observe');
+      const valkey = setup({
+        servers: [primary({ redis_version: '7.2.4', valkey_version: '8.0.1' })],
+      });
+      expect((await valkey.kind.support('conn-1')).issues).toEqual([]);
     });
   });
 
@@ -265,6 +311,15 @@ describe('SlotStateResetKind', () => {
       ]);
     });
 
+    it('goes stale when the replica follows another primary', async () => {
+      const { kind, views } = setup();
+      const action = await proposed(kind);
+      views[REPLICA] = view(REPLICA, { replicaMarkers: STALE, replicaMaster: OTHER });
+      expect(await kind.validate(action)).toEqual([
+        { kind: 'stale', detail: '10.0.0.2:6379 follows another primary now.' },
+      ]);
+    });
+
     it('holds while a migration of the shard is running', async () => {
       const { kind, cluster } = setup();
       const action = await proposed(kind);
@@ -274,7 +329,7 @@ describe('SlotStateResetKind', () => {
           finishedJobs: [],
           failed: [],
         },
-        nodes: [],
+        nodes: NODES,
       });
       expect(await kind.validate(action)).toEqual([
         {
@@ -287,7 +342,7 @@ describe('SlotStateResetKind', () => {
   });
 
   describe('execute', () => {
-    it('clears every flagged slot on the replica and checks it right after', async () => {
+    it('clears every flagged slot through the primary and checks the replica right after', async () => {
       const { kind, sent, context, notes } = setup();
       const action = await proposed(kind);
       const result = await kind.execute(action, context);
@@ -296,18 +351,26 @@ describe('SlotStateResetKind', () => {
         warnings: [],
         nodes: [
           expect.objectContaining({
-            nodeId: REPLICA,
+            nodeId: PRIMARY,
+            address: '10.0.0.1:6379',
             status: 'done',
-            message: 'Cleared slots 100-101, 105.',
+            message:
+              'Sent CLUSTER SETSLOT STABLE for slots 100-101, 105, passed on to 10.0.0.2:6379.',
           }),
         ],
       });
       expect(sets(sent)).toEqual([
-        [REPLICA, 'CLUSTER SETSLOT 100 STABLE'],
-        [REPLICA, 'CLUSTER SETSLOT 101 STABLE'],
-        [REPLICA, 'CLUSTER SETSLOT 105 STABLE'],
+        [PRIMARY, 'CLUSTER SETSLOT 100 STABLE'],
+        [PRIMARY, 'CLUSTER SETSLOT 101 STABLE'],
+        [PRIMARY, 'CLUSTER SETSLOT 105 STABLE'],
       ]);
-      expect(notes[0].status).toBe('maybe_sent');
+      // A note before the first slot and after each one, so a restart mid-run shows what went.
+      expect(notes.map((each) => each.message)).toEqual([
+        'The command was sent; its answer is not recorded yet.',
+        'Sent for slots 100; the run had not finished.',
+        'Sent for slots 100-101; the run had not finished.',
+        'Sent CLUSTER SETSLOT STABLE for slots 100-101, 105, passed on to 10.0.0.2:6379.',
+      ]);
       expect(await kind.inPlace(action)).toBe(true);
     });
 
@@ -324,8 +387,13 @@ describe('SlotStateResetKind', () => {
       const action = await proposed(kind);
       const result = await kind.execute(action, context);
       expect(result.verified).toBe(false);
-      expect(result.nodes[0]).toMatchObject({ status: 'failed' });
-      expect(result.nodes[0].message).toContain('Slots 100 were cleared before it.');
+      // The slots sent before it count as a change.
+      expect(result.nodes[0]).toMatchObject({
+        status: 'failed',
+        before: '100-101, 105',
+        after: '101, 105',
+      });
+      expect(result.nodes[0].message).toContain('It was sent for slots 100 before it.');
       expect(sets(sent)).toHaveLength(2);
       expect((await kind.support('conn-1')).issues.map((issue) => issue.reason)).toEqual(['acl']);
     });
@@ -365,6 +433,10 @@ describe('SlotStateResetKind', () => {
     const action = await proposed(kind);
     const [same] = await kind.discover('conn-1');
     expect(kind.replaces(action, same)).toBe(false);
+    const [otherPrimary] = await setup({
+      lines: { replicaMarkers: STALE, replicaMaster: OTHER },
+    }).kind.discover('conn-1');
+    expect(otherPrimary.findingKey).not.toBe(action.findingKey);
     const [other] = await setup({
       nodes: [...NODES, node('f'.repeat(40), 'replica', '10.0.0.4:6379')],
     }).kind.discover('conn-1');

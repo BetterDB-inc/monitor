@@ -3,6 +3,7 @@ import type {
   ActionBlocker,
   ActionKindSupport,
   ActionNodeResult,
+  ActionSupportIssue,
   ActionNodeStatus,
   ActionResult,
   SlotStateResetPayload,
@@ -12,6 +13,7 @@ import type { ClusterNode } from '@app/common/types/metrics.types';
 import type { NodeCommandCall } from '../../anomaly-detection/anomaly.service';
 import { canonicalEndpoint } from '../../anomaly-detection/ghost-membership-detector';
 import type { SlotMoveNode, SlotMoveRead } from '../../placement/placement-runner';
+import { maxModeOf } from '../action-support';
 import type { PlacementPrimaryRead } from '../../placement/placement-support';
 import type { ActionDraft, ActionKindHandler, ActionRunContext } from '../action-kind';
 import { ACTION_SENDING_NOTE } from '../action-kind';
@@ -26,7 +28,6 @@ export interface SlotStateResetClusterPort {
     connectionId: string,
   ): { replicaId: string; replicaAddress: string; slots: number[]; since: number }[];
   isRaftCluster(connectionId: string): boolean | null;
-  readClusterMembers(connectionId: string): Promise<SlotMoveNode[]>;
   readSlotMoves(connectionId: string): Promise<SlotMoveRead>;
   readPlacementPrimaries(connectionId: string): Promise<PlacementPrimaryRead[] | null>;
   callNode(
@@ -64,8 +65,17 @@ const flaggedSlotsOf = (line: ClusterNode): number[] =>
     .map((each) => each.slot)
     .sort((a, b) => a - b);
 
-const owns = (line: ClusterNode, slot: number) =>
-  line.slots.some(([start, end]) => slot >= start && slot <= (end ?? start));
+// A replica refuses CLUSTER SETSLOT from a client. A primary of Valkey 8.0 or later passes
+// every SETSLOT on to its replicas before it runs it, so STABLE sent to the primary clears the
+// replica's flag, and changes nothing on a primary that has no flag for that slot.
+const SETSLOT_REPLICATED_SINCE: readonly [number, number] = [8, 0];
+
+export function setSlotReachesReplicas(server: Record<string, string | undefined>): boolean {
+  const [major, minor] = (server.valkey_version ?? '').split('.').map(Number);
+  if (!Number.isInteger(major) || !Number.isInteger(minor)) return false;
+  const [sinceMajor, sinceMinor] = SETSLOT_REPLICATED_SINCE;
+  return major > sinceMajor || (major === sinceMajor && minor >= sinceMinor);
+}
 
 // One check of a replica and its primary, from fresh reads.
 type ResetJudgement =
@@ -87,7 +97,7 @@ export class SlotStateResetKind implements ActionKindHandler {
   readonly kind = 'slot_state_reset' as const;
   readonly label = 'Clear stale slot flags on a replica';
   readonly description =
-    'Sends CLUSTER SETSLOT <slot> STABLE to a replica that still reports slots as migrating or importing after the move ended.';
+    'Sends CLUSTER SETSLOT <slot> STABLE to the primary of a replica that still reports slots as migrating or importing after the move ended; the primary passes it on to its replicas.';
   readonly anonymousApprove = false;
   // A replica's local flags do not fail the cluster, and a cluster failing for another reason
   // should not keep this from running. The replica and its primary must answer, which the
@@ -113,11 +123,22 @@ export class SlotStateResetKind implements ActionKindHandler {
         shared.connected && !shared.agent && support.clusterEnabled(connectionId) === true
           ? await cluster.readPlacementPrimaries(connectionId).catch(() => null)
           : undefined;
-      return judgeTopologySupport(support, connectionId, {
+      const infos = servers ? servers.map((each) => each.serverInfo) : servers;
+      const judged = judgeTopologySupport(support, connectionId, {
         raft: cluster.isRaftCluster(connectionId),
         refused: this.refused.issueOf(connectionId),
-        servers: servers ? servers.map((each) => each.serverInfo) : servers,
+        servers: infos,
       });
+      if (!infos || infos.every((info) => info && setSlotReachesReplicas(info))) return judged;
+      const issues: ActionSupportIssue[] = [
+        ...judged.issues,
+        {
+          reason: 'server_version',
+          detail:
+            "Clearing a replica's slot flags needs Valkey 8.0 or later on every primary: only those pass CLUSTER SETSLOT on to their replicas, and a replica refuses it from a client.",
+        },
+      ];
+      return { issues, maxMode: maxModeOf(issues) };
     });
   }
 
@@ -152,9 +173,9 @@ export class SlotStateResetKind implements ActionKindHandler {
   private async judge(
     connectionId: string,
     replicaId: string,
-    members: readonly SlotMoveNode[],
-    report: SlotMoveRead['report'],
+    read: SlotMoveRead,
   ): Promise<ResetJudgement> {
+    const { nodes: members, report } = read;
     const replica = members.find((each) => each.id === replicaId);
     if (!replica) return blocked('stale', `${shortId(replicaId)} is no longer in the cluster.`);
     if (replica.state === 'failed') {
@@ -196,6 +217,14 @@ export class SlotStateResetKind implements ActionKindHandler {
         primary.id,
       );
     }
+    // A primary whose slot migrations could not be read may be running one.
+    if (report.complete === false && !(report.jobsReadNodeIds ?? []).includes(primary.id)) {
+      return blocked(
+        'unknown',
+        `Could not read the slot migrations of ${shown(primary.address)}.`,
+        primary.id,
+      );
+    }
     if (
       report.jobViews.some(
         (job) => job.sourceNodeId === primary.id || job.targetNodeId === primary.id,
@@ -207,26 +236,20 @@ export class SlotStateResetKind implements ActionKindHandler {
         primary.id,
       );
     }
-    const unowned = flagged.filter((slot) => !owns(primaryView.self, slot));
-    if (unowned.length > 0) {
-      return blocked(
-        'stale',
-        `${shown(primary.address)} does not own slots ${slotRangesText(unowned)}, so clearing them on its replica is not safe.`,
-      );
-    }
+    // Whether the primary still owns a flagged slot does not matter: after a move the old
+    // owner's replica keeps the migrating flag of a slot its primary gave away.
     return { ok: true, replica, primary, members: [...members], flagged };
   }
 
   async discover(connectionId: string): Promise<ActionDraft[]> {
     const findings = this.deps.cluster.replicaSlotFlags(connectionId);
     if (findings.length === 0) return [];
-    // One read of the cluster for every finding; a failed one reaches the proposer, which
-    // logs it and leaves open proposals alone.
-    const members = await this.deps.cluster.readClusterMembers(connectionId);
-    const { report } = await this.deps.cluster.readSlotMoves(connectionId);
+    // One read of the cluster, members and migrations together, for every finding; a failed
+    // one reaches the proposer, which logs it and leaves open proposals alone.
+    const read = await this.deps.cluster.readSlotMoves(connectionId);
     const drafts: ActionDraft[] = [];
     for (const replicaId of [...new Set(findings.map((each) => each.replicaId))]) {
-      const judged = await this.judge(connectionId, replicaId, members, report);
+      const judged = await this.judge(connectionId, replicaId, read);
       if (!judged.ok || judged.flagged.length === 0) continue;
       drafts.push(this.draftOf(judged));
     }
@@ -239,22 +262,23 @@ export class SlotStateResetKind implements ActionKindHandler {
       replicaId: replica.id,
       replicaAddress: shown(replica.address),
       primaryId: primary.id,
+      primaryAddress: shown(primary.address),
       slots: flagged,
     };
     const count = flagged.length;
     return {
-      // The slots and the members are part of the key, so a newer picture replaces the open
-      // proposal.
-      findingKey: `slotreset:${replica.id}:${idsKey(flagged.map(String))}:${idsKey(members.map((each) => each.id))}`,
+      // The primary, the slots and the members are part of the key, so a newer picture
+      // replaces the open proposal.
+      findingKey: `slotreset:${replica.id}:${primary.id}:${idsKey(flagged.map(String))}:${idsKey(members.map((each) => each.id))}`,
       title: `Clear stale slot flags on ${shown(replica.address)}`,
       reason:
         `${shown(replica.address)} still reports slot${count === 1 ? '' : 's'} ${slotRangesText(flagged)} as migrating or importing on its own line, ` +
-        `but its primary ${shown(primary.address)} owns ${count === 1 ? 'it' : 'them'} and runs no migration. ` +
-        'CLUSTER SETSLOT <slot> STABLE clears the flag on the replica only.',
-      nodeIds: [replica.id, primary.id],
+        `but its primary ${shown(primary.address)} flags no slot and runs no migration. ` +
+        'A replica refuses CLUSTER SETSLOT, so it is sent to the primary, which passes it on to its replicas; on the primary it changes nothing.',
+      nodeIds: [primary.id, replica.id],
       commands: flagged.map((slot) => ({
-        nodeId: replica.id,
-        address: replica.address,
+        nodeId: primary.id,
+        address: primary.address,
         command: `${SLOT_STATE_RESET_COMMAND} ${slot} STABLE`,
       })),
       payload,
@@ -306,9 +330,11 @@ export class SlotStateResetKind implements ActionKindHandler {
     connectionId: string,
     payload: SlotStateResetPayload,
   ): Promise<ResetJudgement> {
-    const members = await this.deps.cluster.readClusterMembers(connectionId);
-    const { report } = await this.deps.cluster.readSlotMoves(connectionId);
-    return this.judge(connectionId, payload.replicaId, members, report);
+    return this.judge(
+      connectionId,
+      payload.replicaId,
+      await this.deps.cluster.readSlotMoves(connectionId),
+    );
   }
 
   async validate(action: Action): Promise<ActionBlocker[]> {
@@ -327,8 +353,8 @@ export class SlotStateResetKind implements ActionKindHandler {
   async inPlace(action: Action): Promise<boolean | null> {
     const payload = action.payload as SlotStateResetPayload;
     try {
-      const members = await this.deps.cluster.readClusterMembers(action.connectionId);
-      const replica = members.find((each) => each.id === payload.replicaId);
+      const { nodes } = await this.deps.cluster.readSlotMoves(action.connectionId);
+      const replica = nodes.find((each) => each.id === payload.replicaId);
       if (!replica) return null;
       const view = await this.ownView(action.connectionId, replica);
       if ('problem' in view) return null;
@@ -340,22 +366,31 @@ export class SlotStateResetKind implements ActionKindHandler {
 
   async execute(action: Action, context: ActionRunContext): Promise<ActionResult> {
     const payload = action.payload as SlotStateResetPayload;
-    const entry = { nodeId: payload.replicaId, address: payload.replicaAddress };
     const results: ActionNodeResult[] = [];
-    const record = async (status: ActionNodeStatus, message: string | null) => {
+    const all = slotRangesText(payload.slots);
+    // One result, for the primary the commands go to. `after` holds the slots still to clear,
+    // so a run that cleared some before it stopped shows as a change.
+    const record = async (
+      primary: { id: string; address: string },
+      status: ActionNodeStatus,
+      message: string | null,
+      after: string | null,
+    ) => {
       const result: ActionNodeResult = {
-        ...entry,
+        nodeId: primary.id,
+        address: shown(primary.address),
         status,
         message,
-        before: slotRangesText(payload.slots),
-        after: null,
+        before: all,
+        after,
         at: context.now(),
       };
       results.splice(0, results.length, result);
       await context.note(result);
     };
+    const proposedPrimary = { id: payload.primaryId, address: payload.primaryAddress };
     const nothingSent = async (message: string): Promise<ActionResult> => {
-      await record('not_sent', message);
+      await record(proposedPrimary, 'not_sent', message, all);
       return { nodes: results, verified: false, warnings: [] };
     };
 
@@ -374,11 +409,13 @@ export class SlotStateResetKind implements ActionKindHandler {
     if (blockers.length > 0 || !judged.ok) {
       return nothingSent(`${blockers[0]?.detail ?? 'The check failed.'} Nothing was sent.`);
     }
+    const { primary, replica } = judged;
     const slots = judged.flagged;
-    await record('maybe_sent', ACTION_SENDING_NOTE);
+    await record(primary, 'maybe_sent', ACTION_SENDING_NOTE, null);
     const cleared: number[] = [];
+    const left = () => slotRangesText(slots.filter((slot) => !cleared.includes(slot)));
     for (const slot of slots) {
-      const call = await this.deps.cluster.callNode(action.connectionId, judged.replica, [
+      const call = await this.deps.cluster.callNode(action.connectionId, primary, [
         'CLUSTER',
         'SETSLOT',
         String(slot),
@@ -386,6 +423,15 @@ export class SlotStateResetKind implements ActionKindHandler {
       ]);
       if (call.status === 'replied') {
         cleared.push(slot);
+        // Kept after each slot, so a run cut off by a restart shows what went out.
+        if (cleared.length < slots.length) {
+          await record(
+            primary,
+            'maybe_sent',
+            `Sent for slots ${slotRangesText(cleared)}; the run had not finished.`,
+            null,
+          );
+        }
         continue;
       }
       if (call.status === 'reply_error') {
@@ -393,24 +439,30 @@ export class SlotStateResetKind implements ActionKindHandler {
         this.supportCache.clear(action.connectionId);
       }
       const done =
-        cleared.length > 0 ? ` Slots ${slotRangesText(cleared)} were cleared before it.` : '';
+        cleared.length > 0 ? ` It was sent for slots ${slotRangesText(cleared)} before it.` : '';
       await record(
-        call.status === 'reply_error' ? 'failed' : call.status,
+        primary,
+        call.status === 'maybe_sent' ? 'maybe_sent' : 'failed',
         `Slot ${slot}: ${call.message}.${done}`,
+        call.status === 'maybe_sent' ? null : cleared.length > 0 ? left() : all,
       );
       return { nodes: results, verified: false, warnings: [] };
     }
 
     let still: number[] | null = null;
     try {
-      const view = await this.ownView(action.connectionId, judged.replica);
+      const view = await this.ownView(action.connectionId, replica);
       if (!('problem' in view))
         still = flaggedSlotsOf(view.self).filter((slot) => slots.includes(slot));
     } catch {
       still = null;
     }
-    const message = `Cleared slots ${slotRangesText(cleared)}.`;
-    await record('done', message);
+    await record(
+      primary,
+      'done',
+      `Sent CLUSTER SETSLOT STABLE for slots ${slotRangesText(cleared)}, passed on to ${shown(replica.address)}.`,
+      still === null ? null : slotRangesText(still),
+    );
     if (still === null) {
       return {
         nodes: results,

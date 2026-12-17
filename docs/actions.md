@@ -98,20 +98,23 @@ When a cluster node is replaced, for example a Kubernetes pod that comes back wi
 
 ### Clear stale slot flags on a replica
 
-After slots move between primaries, a replica can keep reporting some of them as migrating or importing on its own line of `CLUSTER NODES` (valkey#1664), long after its primary finished the move. The flag is stale. `CLUSTER SETSLOT <slot> STABLE` on the replica clears it, and changes nothing else.
+After slots move between primaries, a replica can keep reporting some of them as migrating or importing on its own line of `CLUSTER NODES` (valkey#1664), long after its primary finished the move, for example after the replica restarted with the flag still in its `nodes.conf`. The flag is stale. A replica refuses `CLUSTER SETSLOT` from a client, so `CLUSTER SETSLOT <slot> STABLE` goes to its primary: a primary of Valkey 8.0 or later passes every `SETSLOT` on to its replicas before it runs it, which clears the flag on them. On a primary that has no flag for that slot it changes nothing.
 
 - **Detects:** the migrating or importing case of the `replica_slot_state` event, on a replica's own line. The case of a replica that owns slots is never proposed: `SETSLOT STABLE` is not its fix. Cluster mode only, not under Raft.
 - **Proposes,** for each such replica, when fresh reads show that:
   - the replica answers as itself and is still a replica, and its primary answers as itself; neither is marked `fail` in the cluster's node list or in their own replies;
-  - the primary's own line shows no slot migrating or importing, and no slot migration of the primary is running;
-  - the primary owns every slot the replica flags.
-- **Sends:** `CLUSTER SETSLOT <slot> STABLE` to the replica, one command per flagged slot, after recording it. Nothing is sent to the primary. The action holds the replica and its primary for its few seconds.
+  - the primary's own line shows no slot migrating or importing, and the slot migrations of the primary were read and none is running.
+
+  The primary need not own the slots: the replica of the old owner keeps the migrating flag of a slot its primary gave away.
+- **Sends:** `CLUSTER SETSLOT <slot> STABLE` to the primary, one command per flagged slot, recording each. The primary passes each one on to every replica it has and waits for them, so all of its replicas lose a flag for that slot; none of them should have one while the primary has none. The action holds the replica and its primary for its few seconds.
 - **Stops it:**
-  - any of the checks above, on a read right before sending. The proposal goes stale when the replica flags slots it does not cover, no longer flags them, or follows another primary, or when the cluster's members change; the next pass proposes again for the cluster as it is. While the `replica_slot_state` check does not report the replica, for example right after BetterDB restarts, it waits instead;
-  - a refused command or a replica that does not answer stops the run there; the result says which slots were cleared before it. BetterDB never retries.
+  - any of the checks above, on a read right before sending. The proposal goes stale when the replica flags slots it does not cover, no longer flags them, or follows another primary. While the `replica_slot_state` check does not report the replica, for example right after BetterDB restarts, it waits instead;
+  - when the cluster's members change, the next pass replaces the open proposal with one for the cluster as it is;
+  - a refused command or a primary that does not answer stops the run there; the result says which slots it was sent for before it. BetterDB never retries.
 - **Verifies:** it reads the replica's own line right after, and it is done when none of the slots is flagged.
 - **Revert:** none. Marking a slot as migrating again on a replica has no use.
 - **Install flag:** `BETTERDB_TOPOLOGY_ACTIONS=true`.
+- **Server:** Valkey 8.0 or later on every primary. Redis and older Valkey do not pass `SETSLOT` on to replicas, so it stops at Observe there.
 - It needs a signed-in admin. On a connection through a read-only agent it stops at Observe, and on a managed service it stops at Observe.
 
 ### Apply a recommended config change
@@ -187,7 +190,7 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 | Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` |
 | Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
 | Sign-in | Not needed (needed in cloud mode) | Needed | Needed | Needed |
-| Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A Valkey or Redis cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version |
+| Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A Valkey 8.0+ cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version |
 | ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+cluster\|setslot`, `+cluster\|nodes`](minimum-acl.md#actions-clear-stale-slot-flags-on-a-replica) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
 
 An approved action that has not started can be cancelled with **Cancel this action** on its card. It ends **Rejected**, and like a rejected proposal it is not proposed again for 7 days. An action that is already running cannot be cancelled.

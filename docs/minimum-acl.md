@@ -126,7 +126,7 @@ The `node_forget` action on the [Actions page](actions.md) reads `CLUSTER NODES`
 
 ### Actions: clear stale slot flags on a replica
 
-The `slot_state_reset` action on the [Actions page](actions.md) reads `CLUSTER NODES` on a replica and its primary, and the slot migrations of the cluster, and sends `CLUSTER SETSLOT <slot> STABLE` to the replica, only with `BETTERDB_TOPOLOGY_ACTIONS=true`. The base rule set above already has `+cluster|nodes` and the migration reads:
+The `slot_state_reset` action on the [Actions page](actions.md) reads `CLUSTER NODES` on a replica and its primary, and the slot migrations of the cluster, and sends `CLUSTER SETSLOT <slot> STABLE` to the primary, which passes it on to the replica, only with `BETTERDB_TOPOLOGY_ACTIONS=true`. The base rule set above already has `+cluster|nodes` and the migration reads:
 
 ```
 +cluster|nodes +cluster|setslot

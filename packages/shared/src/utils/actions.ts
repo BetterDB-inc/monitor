@@ -49,6 +49,7 @@ export const SlotStateResetPayloadSchema = z.object({
   replicaId: z.string().min(1),
   replicaAddress: z.string(),
   primaryId: z.string().min(1),
+  primaryAddress: z.string(),
   slots: z.array(z.number().int().min(0)),
 });
 

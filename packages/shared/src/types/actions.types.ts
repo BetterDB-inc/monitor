@@ -177,6 +177,8 @@ export interface SlotStateResetPayload {
   replicaId: string;
   replicaAddress: string;
   primaryId: string;
+  // Where the commands go: a replica refuses CLUSTER SETSLOT, its primary passes it on.
+  primaryAddress: string;
   slots: number[];
 }
 
