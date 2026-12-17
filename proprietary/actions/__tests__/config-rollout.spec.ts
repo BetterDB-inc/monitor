@@ -633,6 +633,20 @@ describe('runConfigRollout records what it wrote to the config file', () => {
     expect(refused.nodes[0]).toMatchObject({ status: 'done', written: false });
   });
 
+  it('notes the file as unknown while CONFIG REWRITE goes out, and a changed failed node as not written', async () => {
+    const persisted = setup({ plan: { nodes: [entry('n1')], persist: true } });
+    await persisted.run();
+    const n1 = persisted.notes.filter((each) => each.nodeId === 'n1');
+    expect(n1.map((each) => each.written)).toEqual([false, false, undefined, true]);
+
+    const failed = setup({
+      script: (args, id) =>
+        args[1] === 'SET' && id === 'n1' ? { status: 'maybe_sent', message: 'timeout' } : undefined,
+      plan: { nodes: [entry('n1')] },
+    });
+    expect((await failed.run()).nodes[0]).toMatchObject({ status: 'maybe_sent', written: false });
+  });
+
   it('keeps it unknown whether the file was written when CONFIG REWRITE got no answer', async () => {
     const { run } = setup({
       script: (args) =>

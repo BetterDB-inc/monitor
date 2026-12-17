@@ -803,8 +803,15 @@ interface SeedBackoff {
 export interface CobHeld {
   nodeAddr: string;
   since: number;
+  // The last poll that saw the pressure.
+  lastAt: number;
   limit: { hard: number; soft: number; seconds: number };
 }
+
+// In the loop config_tune is for, the server cuts the replica off and it comes back for a new
+// full sync, which can take minutes: pressure seen again within this long still counts as one
+// hold.
+export const COB_HOLD_GAP_MS = 5 * 60_000;
 
 interface LegacyReplicaSlotEvent {
   id: string;
@@ -6171,9 +6178,11 @@ export class AnomalyService
     this.noteCobHeld(key, nodeAddr ?? `${ctx.host}:${ctx.port}`, state, limit, timestamp);
   }
 
-  // A replica seen this poll whose buffer is at CRITICAL, or over the soft limit itself for
-  // its seconds, holds the primary for config_tune. A replica the detector only remembers does
-  // not. The hold starts again when the limit it is judged against changes.
+  // A replica seen this poll whose buffer is at CRITICAL, or over the soft limit itself,
+  // shows the pressure config_tune is for. The server cuts such a replica off within the soft
+  // seconds and it syncs again, so the hold lasts while the pressure is seen again within
+  // COB_HOLD_GAP_MS, not only while one replica stays over. It starts again when the limit it
+  // is judged against changes.
   private noteCobHeld(
     key: string,
     nodeAddr: string,
@@ -6181,28 +6190,31 @@ export class AnomalyService
     limit: SlaveOutputBufferLimit | null,
     timestamp: number,
   ): void {
-    const held =
+    const previous = this.cobHeld.get(key);
+    const pressured =
       limit !== null &&
       [...state.replicas.values()].some(
         (replica) =>
           replica.lastSeenAt === timestamp &&
-          (replica.ackedLevel === 'critical' ||
-            (limit.softSeconds > 0 &&
-              replica.softOverSince != null &&
-              timestamp - replica.softOverSince > limit.softSeconds * 1000)),
+          (replica.ackedLevel === 'critical' || replica.softOverSince != null),
       );
-    if (!held) {
-      this.cobHeld.delete(key);
+    if (!pressured) {
+      if (previous && timestamp - previous.lastAt > COB_HOLD_GAP_MS) this.cobHeld.delete(key);
       return;
     }
     const judged = { hard: limit.hardBytes, soft: limit.softBytes, seconds: limit.softSeconds };
-    const previous = this.cobHeld.get(key);
-    const same =
+    const going =
       previous !== undefined &&
+      timestamp - previous.lastAt <= COB_HOLD_GAP_MS &&
       previous.limit.hard === judged.hard &&
       previous.limit.soft === judged.soft &&
       previous.limit.seconds === judged.seconds;
-    this.cobHeld.set(key, { nodeAddr, since: same ? previous.since : timestamp, limit: judged });
+    this.cobHeld.set(key, {
+      nodeAddr,
+      since: going ? previous.since : timestamp,
+      lastAt: timestamp,
+      limit: judged,
+    });
   }
 
   /**
@@ -6212,8 +6224,11 @@ export class AnomalyService
    */
   cobPressure(connectionId: string): CobHeld[] {
     const peers = new Set(this.slotMovePeersOf(connectionId));
+    // A primary not read for longer than the gap, or whose pressure was last seen that long
+    // ago, holds nothing.
+    const now = Date.now();
     return [...this.cobHeld]
-      .filter(([key]) => peers.has(connectionOfStateKey(key)))
+      .filter(([key, held]) => peers.has(connectionOfStateKey(key)) && now - held.lastAt <= COB_HOLD_GAP_MS)
       .map(([, held]) => ({ ...held, limit: { ...held.limit } }));
   }
 

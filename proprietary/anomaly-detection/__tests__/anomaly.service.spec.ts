@@ -19569,52 +19569,51 @@ describe('AnomalyService', () => {
       expect(events[0].message).toContain('10.0.0.5:6380');
     });
 
-    it('holds the pressure for config_tune while CRITICAL, from when it began, and drops it on recovery', async () => {
+    it('holds the pressure for config_tune while CRITICAL, from when it began, through a short gap', async () => {
       const first = now;
       dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
       await poll();
-      const held = {
+      const held = (lastAt: number) => ({
         nodeAddr: expect.stringMatching(/:\d+$/),
         since: first,
+        lastAt,
         limit: { hard: HARD, soft: 64 * MB, seconds: 60 },
-      };
-      expect(service.cobPressure('conn-1')).toEqual([held]);
-      now += 5_000;
+      });
+      expect(service.cobPressure('conn-1')).toEqual([held(first)]);
+      // The server cut the replica off; it syncs again and comes back pressured.
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      now += 60_000;
       await poll();
-      expect(service.cobPressure('conn-1')).toEqual([held]);
+      expect(service.cobPressure('conn-1')).toEqual([held(first)]);
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      now += 60_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([held(now)]);
 
       dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(0));
-      now += 5_000;
+      now += 5 * 60_000 + 1;
       await poll();
       expect(service.cobPressure('conn-1')).toEqual([]);
     });
 
-    it('holds for config_tune only over the soft limit itself for its seconds, not over 60% of it', async () => {
+    it('holds for config_tune over the soft limit itself, not over 60% of it', async () => {
       dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 0.8)));
-      for (let index = 0; index < 15; index += 1) {
-        await poll();
-        now += 5_000;
-      }
+      await poll();
       expect(service.cobPressure('conn-1')).toEqual([]);
       dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 1.2)));
-      const over = now;
-      for (let index = 0; index < 14; index += 1) {
-        await poll();
-        now += 5_000;
-      }
+      now += 5_000;
+      await poll();
       expect(service.cobPressure('conn-1')).toEqual([
-        expect.objectContaining({ since: expect.any(Number) }),
+        expect.objectContaining({ since: now, lastAt: now }),
       ]);
-      expect(service.cobPressure('conn-1')[0].since).toBeGreaterThan(over + 60_000);
     });
 
-    it('drops the config_tune hold once the replica is no longer seen', async () => {
+    it('drops the config_tune hold once nothing has been read or seen for the gap', async () => {
       dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
       await poll();
       expect(service.cobPressure('conn-1')).toHaveLength(1);
-      dbClient.getClients = jest.fn().mockResolvedValue([]);
-      now += 5_000;
-      await poll();
+      // No poll ran since: time without reads does not keep it.
+      now += 5 * 60_000 + 1;
       expect(service.cobPressure('conn-1')).toEqual([]);
     });
 

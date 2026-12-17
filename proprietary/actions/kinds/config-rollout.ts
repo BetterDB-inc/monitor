@@ -152,9 +152,11 @@ export async function runConfigRollout(
       before,
       after,
       at: context.now(),
-      // Not written to the config file (yet): recorded so a revert of this knows. A
-      // CONFIG REWRITE that replies later marks it written.
-      ...(status === 'done' ? { written: false } : {}),
+      // Not written to the config file (yet): recorded so a revert of this knows, for every
+      // node this may have changed. A CONFIG REWRITE that replies later marks it written.
+      ...(status === 'done' || status === 'maybe_sent' || status === 'failed'
+        ? { written: false }
+        : {}),
     });
     const node = nodes.find((each) => each.id === entry.nodeId);
     if (!node) {
@@ -291,6 +293,9 @@ export async function runConfigRollout(
         : []),
     ];
     for (const node of rewrite) {
+      // Unknown while it goes out, so a restart before the answer is kept does not leave a
+      // definite "not written".
+      await markWritten(node.id, undefined);
       const call = await deps.cluster.callNode(connectionId, node, ['CONFIG', 'REWRITE']);
       await markWritten(
         node.id,

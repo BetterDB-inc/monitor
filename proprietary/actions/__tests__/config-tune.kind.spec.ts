@@ -103,6 +103,7 @@ function setup(
             {
               nodeAddr: '10.0.0.1:6379',
               since,
+              lastAt: NOW,
               limit: options.heldLimit ?? { hard: 256 * MIB, soft: 64 * MIB, seconds: 60 },
             },
           ],
@@ -278,9 +279,9 @@ describe('ConfigTuneKind', () => {
       const { kind, findings } = setup();
       const limit = { hard: 256 * MIB, soft: 64 * MIB, seconds: 60 };
       findings.cobPressure.mockReturnValue([
-        { nodeAddr: '10.0.0.1:6379', since: 0, limit },
-        { nodeAddr: '10.0.0.1:6379@16379', since: 0, limit },
-        { nodeAddr: '10.0.0.2:6379', since: 0, limit },
+        { nodeAddr: '10.0.0.1:6379', since: 0, lastAt: NOW, limit },
+        { nodeAddr: '10.0.0.1:6379@16379', since: 0, lastAt: NOW, limit },
+        { nodeAddr: '10.0.0.2:6379', since: 0, lastAt: NOW, limit },
       ]);
       const [draft] = await kind.discover('conn-1');
       expect(draft.reason).toContain('on 10.0.0.1:6379, 10.0.0.2:6379 has been');
@@ -320,6 +321,7 @@ describe('ConfigTuneKind', () => {
         {
           nodeAddr: '10.0.0.1:6379',
           since: NOW - 1000,
+          lastAt: NOW,
           limit: { hard: 256 * MIB, soft: 64 * MIB, seconds: 60 },
         },
       ]);
