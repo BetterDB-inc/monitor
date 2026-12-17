@@ -97,3 +97,17 @@ tests:
       - equal:
           path: spec.endpoints[0].metricRelabelings[0].action
           value: drop
+
+  - it: renders each label once, keeping the chart's value when labels repeat one
+    set:
+      metrics.serviceMonitor.enabled: true
+      metrics.serviceMonitor.labels:
+        app.kubernetes.io/instance: custom
+        release: kube-prometheus-stack
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: bdb
+      - equal:
+          path: metadata.labels.release
+          value: kube-prometheus-stack

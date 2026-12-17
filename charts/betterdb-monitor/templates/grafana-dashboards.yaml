@@ -24,10 +24,7 @@ metadata:
   name: {{ printf "%s-dashboard-%s" $prefix $dashboard }}
   namespace: {{ $.Values.metrics.grafanaDashboards.namespace | default $.Release.Namespace }}
   labels:
-    {{- include "betterdb-monitor.labels" $ | nindent 4 }}
-    {{- with $.Values.metrics.grafanaDashboards.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- include "betterdb-monitor.mergedLabels" (dict "ctx" $ "extra" $.Values.metrics.grafanaDashboards.labels) | nindent 4 }}
   {{- with $.Values.metrics.grafanaDashboards.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}

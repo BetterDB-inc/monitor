@@ -75,3 +75,23 @@ true
 {{- define "betterdb-monitor.metricsToken.secretKey" -}}
 {{- ternary .Values.metrics.existingSecretKey "metrics-token" (ne .Values.metrics.existingSecret "") -}}
 {{- end -}}
+
+{{/*
+Chart labels plus user-supplied extras, each key rendered once. The chart's
+labels win, the same as the Service template: an extra that repeats a chart
+label is dropped, so no key is emitted twice and the selector labels stay
+intact. Call with (dict "ctx" $ "extra" <map>).
+*/}}
+{{- define "betterdb-monitor.mergedLabels" -}}
+{{- $chartLabels := include "betterdb-monitor.labels" .ctx | fromYaml -}}
+{{- $extraLabels := dict -}}
+{{- range $key, $value := .extra -}}
+{{- if not (hasKey $chartLabels $key) -}}
+{{- $_ := set $extraLabels $key $value -}}
+{{- end -}}
+{{- end -}}
+{{- include "betterdb-monitor.labels" .ctx }}
+{{- with $extraLabels }}
+{{ toYaml . }}
+{{- end -}}
+{{- end -}}

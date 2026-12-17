@@ -11,10 +11,7 @@ metadata:
   name: {{ include "betterdb-monitor.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "betterdb-monitor.labels" . | nindent 4 }}
-    {{- with .Values.metrics.serviceMonitor.labels }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- include "betterdb-monitor.mergedLabels" (dict "ctx" . "extra" .Values.metrics.serviceMonitor.labels) | nindent 4 }}
 spec:
   namespaceSelector:
     matchNames:

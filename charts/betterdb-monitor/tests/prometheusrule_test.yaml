@@ -59,3 +59,17 @@ tests:
       - equal:
           path: spec.groups[2].name
           value: my-team
+
+  - it: renders each label once, keeping the chart's value when labels repeat one
+    set:
+      metrics.prometheusRule.enabled: true
+      metrics.prometheusRule.labels:
+        app.kubernetes.io/instance: custom
+        release: kube-prometheus-stack
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: bdb
+      - equal:
+          path: metadata.labels.release
+          value: kube-prometheus-stack

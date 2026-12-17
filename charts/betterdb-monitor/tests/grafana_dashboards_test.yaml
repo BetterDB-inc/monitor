@@ -61,3 +61,17 @@ tests:
       - matchRegex:
           path: metadata.name
           pattern: '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+
+  - it: renders each label once, keeping the chart's value when labels repeat one
+    set:
+      metrics.grafanaDashboards.enabled: true
+      metrics.grafanaDashboards.labels:
+        grafana_dashboard: "1"
+        app.kubernetes.io/instance: custom
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: bdb
+      - equal:
+          path: metadata.labels.grafana_dashboard
+          value: "1"
