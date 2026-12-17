@@ -35,13 +35,14 @@ describe('data-node credentials from env', () => {
     expect(node()).toEqual({ nodeUsername: 'app', nodePassword: 'node-pw' });
   });
 
-  it('takes the password from DB_PASSWORD when only the username is set', () => {
+  it('never takes the password from DB_PASSWORD: the Sentinel password stays off the data nodes', () => {
     process.env.DB_NODE_USERNAME = 'monitor';
-    expect(node()).toEqual({ nodeUsername: 'monitor', nodePassword: 's3cret' });
+    expect(node()).toEqual({ nodeUsername: 'monitor', nodePassword: undefined });
   });
 
   it('keeps an empty value as set', () => {
     process.env.DB_NODE_USERNAME = '';
-    expect(node()).toEqual({ nodeUsername: '', nodePassword: 's3cret' });
+    process.env.DB_NODE_PASSWORD = '';
+    expect(node()).toEqual({ nodeUsername: '', nodePassword: '' });
   });
 });

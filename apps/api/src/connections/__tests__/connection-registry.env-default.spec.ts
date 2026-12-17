@@ -1,11 +1,7 @@
 jest.mock('../../database/adapters/unified.adapter');
 
 import { Logger } from '@nestjs/common';
-import {
-  ConnectionRegistry,
-  ENV_DEFAULT_RETRY_MAX_MS,
-  ENV_DEFAULT_RETRY_MIN_MS,
-} from '../connection-registry.service';
+import { ConnectionRegistry } from '../connection-registry.service';
 import { UnifiedDatabaseAdapter } from '../../database/adapters/unified.adapter';
 import { ExternalMetricsStore } from '../../external-metrics/external-metrics-store';
 
@@ -54,39 +50,6 @@ function adapterFailing(failures: number) {
   });
 }
 
-// Lets pending promises run until `count` connects are waiting.
-async function untilHeld(releases: unknown[], count: number) {
-  for (let i = 0; i < 50 && releases.length < count; i++) await jest.advanceTimersByTimeAsync(0);
-  expect(releases).toHaveLength(count);
-}
-
-// Adapters whose connect() resolves when the test says so, one per adapter created.
-function adaptersOnHold() {
-  const releases: Array<(error?: Error) => void> = [];
-  const adapters: Array<{ disconnect: jest.Mock }> = [];
-  jest.mocked(UnifiedDatabaseAdapter).mockImplementation(() => {
-    const adapter = {
-      connect: jest.fn(
-        () =>
-          new Promise<void>((resolve, reject) => {
-            releases.push((error) => (error ? reject(error) : resolve()));
-          }),
-      ),
-      disconnect: jest.fn().mockResolvedValue(undefined),
-      isConnected: jest.fn().mockReturnValue(true),
-      getCapabilities: jest.fn().mockReturnValue({ dbType: 'valkey', version: '9.0.0' }),
-    };
-    adapters.push(adapter);
-    return adapter as never;
-  });
-  return { releases, adapters };
-}
-
-// Run the pending retry timer and let the async attempt settle.
-async function runRetry(ms: number) {
-  await jest.advanceTimersByTimeAsync(ms);
-}
-
 describe('ConnectionRegistry env default connection', () => {
   const original = process.env.DB_HOST;
 
@@ -116,7 +79,14 @@ describe('ConnectionRegistry env default connection', () => {
     process.env.DB_HOST = 'localhost';
     jest
       .mocked(UnifiedDatabaseAdapter)
-      .mockImplementation(() => ({ connect: jest.fn().mockRejectedValue(new Error('refused')) }) as never);
+      .mockImplementation(
+        () =>
+          ({
+            connect: jest.fn().mockRejectedValue(new Error('refused')),
+            disconnect: jest.fn().mockResolvedValue(undefined),
+            isConnected: jest.fn().mockReturnValue(false),
+          }) as never,
+      );
     const { registry } = build();
     await loadConnections(registry);
     expect(UnifiedDatabaseAdapter).toHaveBeenCalledWith(expect.objectContaining({ host: 'localhost' }));
@@ -126,211 +96,71 @@ describe('ConnectionRegistry env default connection', () => {
     await registry.onModuleDestroy();
   });
 
-  describe('retry after a failed boot connection', () => {
+  describe('a DB_HOST that cannot be reached at the first start', () => {
     beforeEach(() => {
-      jest.useFakeTimers();
       process.env.DB_HOST = 'valkey.internal';
     });
 
-    afterEach(() => {
-      jest.useRealTimers();
-    });
-
-    it('keeps retrying with a doubling delay and connects once the database is up', async () => {
-      adapterFailing(3);
-      const { registry, storage } = build();
-      await loadConnections(registry);
-      expect(registry.getConfig()).toBeNull();
-
-      await runRetry(ENV_DEFAULT_RETRY_MIN_MS); // 2nd attempt fails
-      await runRetry(ENV_DEFAULT_RETRY_MIN_MS * 2); // 3rd attempt fails
-      expect(storage.saveConnection).not.toHaveBeenCalled();
-      await runRetry(ENV_DEFAULT_RETRY_MIN_MS * 4); // 4th attempt connects
-
-      expect(storage.saveConnection).toHaveBeenCalledTimes(1);
-      expect(registry.getDefaultId()).toBe('env-default');
-      expect(registry.getStartupConnectionErrors()).toEqual([]);
-      await registry.onModuleDestroy();
-    });
-
-    it('caps the delay between attempts', async () => {
-      adapterFailing(Number.MAX_SAFE_INTEGER);
-      const { registry } = build();
-      await loadConnections(registry);
-      for (let i = 0; i < 8; i++) {
-        await runRetry(ENV_DEFAULT_RETRY_MAX_MS);
-      }
-      const attempts = jest.mocked(UnifiedDatabaseAdapter).mock.calls.length;
-      await runRetry(ENV_DEFAULT_RETRY_MAX_MS);
-      expect(jest.mocked(UnifiedDatabaseAdapter).mock.calls.length).toBe(attempts + 1);
-      await registry.onModuleDestroy();
-    });
-
-    it('stops retrying on shutdown', async () => {
-      adapterFailing(Number.MAX_SAFE_INTEGER);
-      const { registry } = build();
-      await loadConnections(registry);
-      await registry.onModuleDestroy();
-      const attempts = jest.mocked(UnifiedDatabaseAdapter).mock.calls.length;
-      await runRetry(ENV_DEFAULT_RETRY_MAX_MS * 4);
-      expect(jest.mocked(UnifiedDatabaseAdapter).mock.calls.length).toBe(attempts);
-    });
-
-    it('stops retrying when the same host and port were added as another connection', async () => {
+    it('is stored and registered anyway, as the default, for the health checks to reconnect', async () => {
       adapterFailing(1);
       const { registry, storage } = build();
       await loadConnections(registry);
-      const id = await registry.addConnection({ name: 'From the UI', host: 'valkey.internal', port: 6379 });
 
-      await runRetry(ENV_DEFAULT_RETRY_MAX_MS);
-      expect(registry.getConfig('env-default')).toBeNull();
-      expect(storage.saveConnection).toHaveBeenCalledTimes(1);
-      expect(registry.getConfig(id)).not.toBeNull();
+      expect(storage.saveConnection).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'env-default', host: 'valkey.internal', isDefault: true }),
+      );
+      expect(registry.getConfig('env-default')).toEqual(
+        expect.objectContaining({ credentialStatus: 'unknown' }),
+      );
+      expect(registry.getDefaultId()).toBe('env-default');
+      expect(registry.getStartupConnectionErrors()).toEqual([
+        expect.objectContaining({ name: 'Default', host: 'valkey.internal', error: 'refused' }),
+      ]);
+      // A fresh adapter, not the one that failed, is what the health checks reconnect.
+      const adapters = jest.mocked(UnifiedDatabaseAdapter).mock.results.map((each) => each.value);
+      expect(adapters).toHaveLength(2);
+      expect(adapters[0].disconnect).toHaveBeenCalled();
+      expect(registry.get('env-default')).toBe(adapters[1]);
       await registry.onModuleDestroy();
     });
 
-    it('stops retrying when the database refuses the credentials', async () => {
+    it('marks refused credentials as invalid', async () => {
       jest.mocked(UnifiedDatabaseAdapter).mockImplementation(
         () =>
           ({
             connect: jest.fn().mockRejectedValue(new Error('WRONGPASS invalid username-password pair')),
             disconnect: jest.fn().mockResolvedValue(undefined),
+            isConnected: jest.fn().mockReturnValue(false),
           }) as never,
       );
       const { registry } = build();
       await loadConnections(registry);
-      const attempts = jest.mocked(UnifiedDatabaseAdapter).mock.calls.length;
-      await runRetry(ENV_DEFAULT_RETRY_MAX_MS * 4);
-      expect(jest.mocked(UnifiedDatabaseAdapter).mock.calls.length).toBe(attempts);
+      expect(registry.getConfig('env-default')).toEqual(
+        expect.objectContaining({
+          credentialStatus: 'invalid',
+          credentialError: 'WRONGPASS invalid username-password pair',
+        }),
+      );
       await registry.onModuleDestroy();
     });
 
-    it('does not retry settings that cannot work', async () => {
+    it('stores nothing when the settings cannot work', async () => {
       adapterFailing(0);
-      const { registry } = build({ authMode: 'certificate', tls: false });
+      const { registry, storage } = build({ authMode: 'certificate', tls: false });
       await loadConnections(registry);
-      await runRetry(ENV_DEFAULT_RETRY_MAX_MS * 4);
       expect(UnifiedDatabaseAdapter).not.toHaveBeenCalled();
-      expect(registry.getStartupConnectionErrors()).toHaveLength(1);
-      await registry.onModuleDestroy();
-    });
-
-    it('drops a retry that connects after shutdown started', async () => {
-      const { releases, adapters } = adaptersOnHold();
-      const { registry, storage } = build();
-      const booting = loadConnections(registry);
-      await untilHeld(releases, 1);
-      releases[0](new Error('refused'));
-      await booting;
-      await jest.advanceTimersByTimeAsync(ENV_DEFAULT_RETRY_MIN_MS);
-      await untilHeld(releases, 2);
-
-      await registry.onModuleDestroy();
-      releases[1]();
-      await jest.advanceTimersByTimeAsync(0);
-      expect(adapters[1].disconnect).toHaveBeenCalled();
-      expect(registry.getConfig('env-default')).toBeNull();
       expect(storage.saveConnection).not.toHaveBeenCalled();
-    });
-
-    it('drops a retry whose endpoint was added in the UI while it connected', async () => {
-      const { releases, adapters } = adaptersOnHold();
-      const { registry } = build();
-      const booting = loadConnections(registry);
-      await untilHeld(releases, 1);
-      releases[0](new Error('refused'));
-      await booting;
-      await jest.advanceTimersByTimeAsync(ENV_DEFAULT_RETRY_MIN_MS);
-      await untilHeld(releases, 2);
-
-      const adding = registry.addConnection({ name: 'From the UI', host: 'valkey.internal', port: 6379 });
-      await untilHeld(releases, 3);
-      releases[2]();
-      const id = await adding;
-      releases[1]();
-      await jest.advanceTimersByTimeAsync(0);
-      expect(adapters[1].disconnect).toHaveBeenCalled();
       expect(registry.getConfig('env-default')).toBeNull();
-      expect(registry.getConfig(id)).not.toBeNull();
-      await registry.onModuleDestroy();
+      expect(registry.getStartupConnectionErrors()).toHaveLength(1);
     });
 
-    it('keeps a default the user picks while the retry is being stored', async () => {
+    it('keeps its row when other connections are added, so a restart still loads it', async () => {
       adapterFailing(1);
       const { registry, storage } = build();
       await loadConnections(registry);
-      let stored: () => void = () => undefined;
-      storage.saveConnection.mockImplementationOnce(
-        () =>
-          new Promise<void>((resolve) => {
-            stored = resolve;
-          }),
-      );
-      await jest.advanceTimersByTimeAsync(ENV_DEFAULT_RETRY_MIN_MS);
-      const id = await registry.addConnection({ name: 'Other', host: 'other.internal', port: 6379, setAsDefault: true });
-      stored();
-      await jest.advanceTimersByTimeAsync(0);
-
-      expect(registry.getDefaultId()).toBe(id);
-      expect(registry.getConfig('env-default')).toEqual(expect.objectContaining({ isDefault: false }));
-      expect(storage.updateConnection).toHaveBeenCalledWith('env-default', { isDefault: false });
-      await registry.onModuleDestroy();
-    });
-
-    it('removes its stored row when the UI added the endpoint while it was being stored', async () => {
-      adapterFailing(1);
-      const { registry, storage } = build();
-      await loadConnections(registry);
-      (storage as unknown as { deleteConnection: jest.Mock }).deleteConnection = jest.fn().mockResolvedValue(undefined);
-      let stored: () => void = () => undefined;
-      storage.saveConnection.mockImplementationOnce(
-        () =>
-          new Promise<void>((resolve) => {
-            stored = resolve;
-          }),
-      );
-      await jest.advanceTimersByTimeAsync(ENV_DEFAULT_RETRY_MIN_MS);
-      const id = await registry.addConnection({ name: 'From the UI', host: 'valkey.internal', port: 6379 });
-      stored();
-      await jest.advanceTimersByTimeAsync(0);
-      expect((storage as unknown as { deleteConnection: jest.Mock }).deleteConnection).toHaveBeenCalledWith('env-default');
-      expect(registry.getConfig('env-default')).toBeNull();
-      expect(registry.getConfig(id)).not.toBeNull();
-      await registry.onModuleDestroy();
-    });
-
-    it('becomes the default when the user removed theirs while it was being stored', async () => {
-      adapterFailing(1);
-      const { registry, storage } = build();
-      await loadConnections(registry);
-      const other = await registry.addConnection({ name: 'Other', host: 'other.internal', port: 6379, setAsDefault: true });
-      let stored: () => void = () => undefined;
-      storage.saveConnection.mockImplementationOnce(
-        () =>
-          new Promise<void>((resolve) => {
-            stored = resolve;
-          }),
-      );
-      await jest.advanceTimersByTimeAsync(ENV_DEFAULT_RETRY_MIN_MS);
-      (storage as unknown as { deleteConnection: jest.Mock }).deleteConnection = jest.fn().mockResolvedValue(undefined);
-      await registry.removeConnection(other);
-      stored();
-      await jest.advanceTimersByTimeAsync(0);
-      expect(registry.getDefaultId()).toBe('env-default');
-      expect(storage.updateConnection).toHaveBeenCalledWith('env-default', { isDefault: true });
-      await registry.onModuleDestroy();
-    });
-
-    it('does not take over a default the user chose while it was retrying', async () => {
-      // Boot fails; the UI connection and the retry both connect.
-      adapterFailing(1);
-      const { registry } = build();
-      await loadConnections(registry);
-      const id = await registry.addConnection({ name: 'Other', host: 'other.internal', port: 6379, setAsDefault: true });
-
-      await runRetry(ENV_DEFAULT_RETRY_MIN_MS);
-      expect(registry.getConfig('env-default')).toEqual(expect.objectContaining({ isDefault: false }));
-      expect(registry.getDefaultId()).toBe(id);
+      await registry.addConnection({ name: 'Other', host: 'other.internal', port: 6379 });
+      expect(storage.saveConnection).toHaveBeenCalledWith(expect.objectContaining({ id: 'env-default' }));
+      expect(registry.getConfig('env-default')).not.toBeNull();
       await registry.onModuleDestroy();
     });
   });

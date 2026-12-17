@@ -40,13 +40,6 @@ function sameTlsMaterial(a: DatabaseConnectionConfig['tlsConfig'], b: DatabaseCo
 }
 
 export const CHILD_CONNECT_TIMEOUT_MS = 10_000;
-// Backoff for retrying an env default connection that failed at boot.
-export const ENV_DEFAULT_RETRY_MIN_MS = 5_000;
-export const ENV_DEFAULT_RETRY_MAX_MS = 60_000;
-
-// The environment's settings cannot work as they are (certificate auth without TLS, for
-// example); retrying would not change that.
-class EnvDefaultConfigError extends Error {}
 
 export type ConnectionRemovalListener = (id: string) => void | Promise<void>;
 
@@ -152,9 +145,6 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   // Nothing derived from them may be written while in this state: it would land
   // in storage as plaintext. Children discovered from such a seed join the set.
   private readonly memoryOnlySecrets = new Set<string>();
-  private envDefaultRetry: NodeJS.Timeout | null = null;
-  private envDefaultRetryDelayMs = ENV_DEFAULT_RETRY_MIN_MS;
-  private destroyed = false;
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -181,11 +171,6 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
-    this.destroyed = true;
-    if (this.envDefaultRetry) {
-      clearTimeout(this.envDefaultRetry);
-      this.envDefaultRetry = null;
-    }
     this.logger.log('Shutting down connection registry...');
     const disconnectPromises: Promise<void>[] = [];
 
@@ -223,12 +208,28 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       const dbConfig = this.configService.get('database');
       try {
         this.logger.log(`Attempting to connect to configured database: ${dbConfig?.host}:${dbConfig?.port}`);
-        await this.createEnvDefaultConnection();
-        this.logger.log('Successfully connected to database from environment configuration');
+        const connectError = await this.createEnvDefaultConnection();
+        if (connectError === null) {
+          this.logger.log('Successfully connected to database from environment configuration');
+        } else {
+          this.logger.error(
+            `Failed to connect to configured database (${dbConfig?.host}:${dbConfig?.port}): ${connectError.message}`
+          );
+          this.logger.warn(
+            'The connection is kept and reconnected by the health checks, so a database that starts later is ' +
+            'picked up. If it does not come up, verify DB_HOST, DB_PORT and the other database environment variables.'
+          );
+          this.startupConnectionErrors.push({
+            name: 'Default',
+            host: dbConfig?.host || 'unknown',
+            port: dbConfig?.port || 0,
+            error: connectError.message,
+          });
+        }
       } catch (error) {
         const errorMsg = error instanceof Error ? error.message : String(error);
         this.logger.error(
-          `Failed to connect to configured database (${dbConfig?.host}:${dbConfig?.port}): ${errorMsg}`
+          `Failed to set up the configured database (${dbConfig?.host}:${dbConfig?.port}): ${errorMsg}`
         );
         this.logger.warn(
           'App started without connections. Please verify your DB_HOST, DB_PORT, and other database ' +
@@ -240,7 +241,6 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
           port: dbConfig?.port || 0,
           error: errorMsg,
         });
-        if (this.envDefaultRetryable(error)) this.scheduleEnvDefaultRetry();
       }
     } else {
       for (const config of savedConnections) {
@@ -367,60 +367,6 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     }
     if (this.findIdByHostPort(request.host, request.port)) {
       throw new Error(`A connection for ${request.host}:${request.port} already exists`);
-    }
-  }
-
-  /**
-   * The env default is only persisted once it connects, so a DB_HOST that is
-   * unreachable at boot (a database that starts after BetterDB, or a network
-   * that is not up yet) would stay unmonitored until a restart. Retry it in the
-   * background with a doubling delay capped at ENV_DEFAULT_RETRY_MAX_MS.
-   */
-  private scheduleEnvDefaultRetry(): void {
-    if (this.destroyed || this.envDefaultRetry) return;
-    const delay = this.envDefaultRetryDelayMs;
-    this.envDefaultRetryDelayMs = Math.min(delay * 2, ENV_DEFAULT_RETRY_MAX_MS);
-    this.envDefaultRetry = setTimeout(() => {
-      this.envDefaultRetry = null;
-      void this.retryEnvDefaultConnection();
-    }, delay);
-    this.envDefaultRetry.unref?.();
-  }
-
-  /** Whether retrying can help: not when the credentials were refused or the settings are wrong. */
-  private envDefaultRetryable(error: unknown): boolean {
-    if (error instanceof EnvDefaultConfigError) return false;
-    return !this.isAuthenticationError(error instanceof Error ? error.message : String(error));
-  }
-
-  private async retryEnvDefaultConnection(): Promise<void> {
-    if (this.destroyed || this.configs.has(ENV_DEFAULT_ID)) return;
-    const dbConfig = this.configService.get('database');
-    if (dbConfig && this.findIdByHostPort(dbConfig.host, dbConfig.port)) {
-      // Added through the UI while we were retrying: that connection owns it now.
-      this.logger.log(
-        `Stopped retrying the environment connection: ${dbConfig.host}:${dbConfig.port} was added as another connection`,
-      );
-      return;
-    }
-    try {
-      if (!(await this.createEnvDefaultConnection())) return;
-      // Only the environment connection's own error: names are not unique.
-      this.startupConnectionErrors = this.startupConnectionErrors.filter(
-        (e) => !(e.name === 'Default' && e.host === dbConfig?.host && e.port === dbConfig?.port),
-      );
-      this.logger.log('Connected to the database from environment configuration after retrying');
-    } catch (error) {
-      if (this.destroyed) return;
-      const message = error instanceof Error ? error.message : String(error);
-      if (!this.envDefaultRetryable(error)) {
-        this.logger.error(`Stopped retrying the environment connection: ${message}`);
-        return;
-      }
-      this.logger.warn(
-        `Environment connection still unavailable, retrying in ${this.envDefaultRetryDelayMs}ms: ${message}`,
-      );
-      this.scheduleEnvDefaultRetry();
     }
   }
 
@@ -560,10 +506,14 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Connects and stores the default connection from the environment. False when it was not
-   * registered: shutdown started, or the UI added the same host and port while connecting.
+   * Stores and registers the default connection from the environment, also when it cannot
+   * connect yet: it is then kept like a stored connection that failed at boot, and the health
+   * checks reconnect it, so a database that starts after BetterDB is picked up without a
+   * restart. Returns the connect error, or null when it connected. Throws, storing nothing,
+   * when the settings cannot work (certificate auth without TLS, for example) or the record
+   * cannot be stored.
    */
-  private async createEnvDefaultConnection(): Promise<boolean> {
+  private async createEnvDefaultConnection(): Promise<Error | null> {
     const dbConfig = this.configService.get('database');
     if (!dbConfig) {
       throw new Error('Database configuration not found');
@@ -583,70 +533,46 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       tls: dbConfig.tls ?? false,
       tlsConfig: dbConfig.tlsConfig,
       authMode: dbConfig.authMode,
-      // Decided once connected, so a default the user picks meanwhile is kept.
-      isDefault: false,
+      isDefault: true,
       createdAt: now,
       updatedAt: now,
     };
-    try {
-      assertAuthConfig(config);
-    } catch (error) {
-      throw new EnvDefaultConfigError(error instanceof Error ? error.message : String(error), { cause: error });
-    }
+    assertAuthConfig(config);
 
-    // Create and test connection BEFORE persisting state
-    const adapter = this.createAdapter(config);
+    let adapter = this.createAdapter(config);
+    let connectError: Error | null = null;
     try {
       await adapter.connect();
     } catch (error) {
-      // Connection failed - don't persist anything, let the error bubble up
-      this.logger.error(`Failed to connect to default: ${error instanceof Error ? error.message : error}`);
-      throw error;
-    }
-
-    // The connect can take seconds: shutdown may have started, or the UI may have added the
-    // same endpoint, meanwhile. Either way this connection is not registered.
-    const superseded = () => this.destroyed || this.findIdByHostPort(config.host, config.port) !== null;
-    if (superseded()) {
+      connectError = error instanceof Error ? error : new Error(String(error));
+      // A fresh adapter for the health checks to reconnect, as for stored connections.
       await adapter.disconnect().catch(() => undefined);
-      this.logger.log('Dropped the environment connection: shutdown started or the endpoint was added meanwhile');
-      return false;
+      adapter = this.createAdapter(config);
     }
-    config.isDefault = this.defaultId === null;
 
-    // Connection succeeded - now persist state
-    // If storage fails, disconnect the adapter to prevent leaks
     try {
       // Store encrypted config in DB, decrypted config in memory
       await this.storage.saveConnection(this.encryptConfig(config));
-      if (superseded()) {
-        await adapter.disconnect().catch(() => undefined);
-        // Leave no stored row behind: the next boot would load it beside the UI's
-        // connection for the same endpoint, and it cannot be removed.
-        await this.storage.deleteConnection(config.id).catch((err) => {
-          this.logger.warn(`Failed to remove the dropped environment connection: ${err instanceof Error ? err.message : err}`);
-        });
-        return false;
-      }
-      // The user may have picked, or removed, the default while the record was being stored.
-      const isDefault = this.defaultId === null || this.defaultId === config.id;
-      if (config.isDefault !== isDefault) {
-        config.isDefault = isDefault;
-        await this.storage.updateConnection(config.id, { isDefault }).catch((err) => {
-          this.logger.warn(`Failed to update whether the environment connection is the default: ${err instanceof Error ? err.message : err}`);
-        });
-      }
-      const isFirstConnection = this.configs.size === 0;
-      // Mark credentials as valid since connection succeeded
-      this.configs.set(config.id, { ...config, credentialStatus: 'valid' });
-      this.connections.set(config.id, adapter);
-      if (config.isDefault) {
-        this.defaultId = config.id;
-      }
+    } catch (error) {
+      // Storage failed - disconnect the adapter to prevent leaks
+      await adapter.disconnect().catch(() => { });
+      this.logger.error(`Failed to persist default connection: ${error instanceof Error ? error.message : error}`);
+      throw error;
+    }
+
+    const isAuthError = connectError !== null && this.isAuthenticationError(connectError.message);
+    this.configs.set(config.id, {
+      ...config,
+      credentialStatus: connectError === null ? 'valid' : isAuthError ? 'invalid' : 'unknown',
+      credentialError: isAuthError ? connectError?.message : undefined,
+    });
+    this.connections.set(config.id, adapter);
+    this.defaultId = config.id;
+    if (connectError === null) {
       const envCaps = adapter.getCapabilities();
       this.usageTelemetry?.trackDbConnect({
         connectionType: config.host === 'agent' ? 'agent' : 'direct',
-        isFirstConnection,
+        isFirstConnection: true,
         host: config.host,
         port: config.port,
         tls: config.tls ?? false,
@@ -654,13 +580,8 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         dbVersion: envCaps.version ?? 'unknown',
       });
       this.logger.log('Created and connected to default connection from env vars');
-      return true;
-    } catch (error) {
-      // Storage failed - disconnect the adapter to prevent leaks
-      await adapter.disconnect().catch(() => { });
-      this.logger.error(`Failed to persist default connection: ${error instanceof Error ? error.message : error}`);
-      throw error;
     }
+    return connectError;
   }
 
   createAdapter(config: DatabaseConnectionConfig, connectionName?: string): DatabasePort {

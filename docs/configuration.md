@@ -149,13 +149,13 @@ This means:
 | `DB_PASSWORD` | No       | -           | Valkey/Redis password                       |
 | `DB_TYPE`     | No       | `auto`      | Database type: `auto`, `valkey`, or `redis` |
 | `DB_NODE_USERNAME` | No  | -           | The username the nodes BetterDB reaches from `DB_HOST` (a Sentinel's primaries and replicas, or a cluster's other nodes) log in with. An empty value means no username (the `default` user). Unset falls back to `DB_USERNAME` |
-| `DB_NODE_PASSWORD` | No  | -           | The password of those nodes. Unset falls back to `DB_PASSWORD` |
+| `DB_NODE_PASSWORD` | No  | -           | The password of those nodes. Never taken from `DB_PASSWORD` for node fan-out (see below) |
 
 BetterDB does not need an admin user. See [Minimum ACL](minimum-acl) for a read-only monitoring user and the features each command enables.
 
-If `DB_HOST` cannot be reached when BetterDB starts with no stored connections, BetterDB keeps retrying in the background (after 5 seconds, then doubling up to once a minute) until it connects. It stops when the database refuses the credentials, when the `DB_*` settings cannot work as set (such as certificate authentication without TLS), or when the same host and port are added as a connection in the UI; fix the settings and restart. As before, `DB_HOST` is only used when no connection is stored yet: if another connection is added while the retry is still waiting, a restart does not try `DB_HOST` again, and you add it in the UI. Once the connection from `DB_HOST` has been stored, the health checks reconnect it like any other connection.
+If `DB_HOST` cannot be reached when BetterDB first starts with it, the connection is stored anyway and the health checks keep reconnecting it, every 10 seconds, like any other connection, so a database that starts after BetterDB is picked up without a restart. Settings that cannot work as set, such as certificate authentication without TLS, are not stored; fix them and restart. `DB_HOST` is only used when no connection is stored yet.
 
-`DB_NODE_USERNAME` and `DB_NODE_PASSWORD` work like **Data node credentials** in the connection form: the nodes BetterDB connects to from `DB_HOST`, the ones a Sentinel monitors or a cluster's other nodes, log in with them. When only one is set, the other is taken from `DB_USERNAME` or `DB_PASSWORD`. Leave both unset for a cluster whose nodes take the same credentials as `DB_HOST`.
+`DB_NODE_USERNAME` and `DB_NODE_PASSWORD` work like **Data node credentials** in the connection form: the connections BetterDB adds for the nodes it finds from `DB_HOST`, a Sentinel's primaries and replicas or a cluster's other nodes, log in with them, and so does node fan-out for a Sentinel. Per-node reads that a cluster connection makes itself still use `DB_USERNAME` and `DB_PASSWORD`. When only `DB_NODE_PASSWORD` is set, the username is taken from `DB_USERNAME`. The password is never taken from `DB_PASSWORD` for node fan-out, so the Sentinel's own password is not sent to the addresses it reports; auto-registered nodes still fall back to it, as with the form. Leave both unset for a cluster whose nodes take the same credentials as `DB_HOST`.
 
 ### Storage Backend
 

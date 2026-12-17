@@ -50,8 +50,10 @@ before the connection is saved.
 
 For the connection configured from the environment (`DB_HOST` pointing at a
 Sentinel), set `DB_NODE_USERNAME` and `DB_NODE_PASSWORD` instead. They follow
-the same rules: each one unset falls back to `DB_USERNAME` or `DB_PASSWORD`,
-and an empty `DB_NODE_USERNAME` means no username. Changing them takes effect
+the same rules, with one difference: an unset `DB_NODE_USERNAME` falls back to
+`DB_USERNAME`, but node fan-out never sends `DB_PASSWORD`, the Sentinel's own
+password, to the data nodes. An empty `DB_NODE_USERNAME` means no username.
+Changing them takes effect
 on the next restart, for the seed and the nodes it registered.
 
 Leaving the node username blank means "inherit the seed username". To
