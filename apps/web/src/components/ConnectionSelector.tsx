@@ -417,14 +417,7 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
               ? ''
               : formData.nodeUsername || undefined
             : undefined,
-          // "Connect without a username" with an empty password means no AUTH: send '' so it is
-          // not read as unset, which falls back to the Sentinel's own password.
-          nodePassword:
-            testResult?.isSentinel && !usesCertificateAuth
-              ? formData.nodeNoUsername
-                ? formData.nodePassword
-                : formData.nodePassword || undefined
-              : undefined,
+          nodePassword: testResult?.isSentinel && !usesCertificateAuth ? formData.nodePassword || undefined : undefined,
           dbIndex: formData.dbIndex,
           tls: formData.tls,
           tlsConfig: buildTlsConfigPayload(formData.tls, formData.tlsCfg),

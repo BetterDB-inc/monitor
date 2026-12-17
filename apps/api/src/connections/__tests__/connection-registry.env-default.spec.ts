@@ -116,11 +116,10 @@ describe('ConnectionRegistry env default connection', () => {
       expect(registry.getStartupConnectionErrors()).toEqual([
         expect.objectContaining({ name: 'Default', host: 'valkey.internal', error: 'refused' }),
       ]);
-      // A fresh adapter, not the one that failed, is what the health checks reconnect.
+      // The adapter that failed is the one the health checks reconnect.
       const adapters = jest.mocked(UnifiedDatabaseAdapter).mock.results.map((each) => each.value);
-      expect(adapters).toHaveLength(2);
-      expect(adapters[0].disconnect).toHaveBeenCalled();
-      expect(registry.get('env-default')).toBe(adapters[1]);
+      expect(adapters).toHaveLength(1);
+      expect(registry.get('env-default')).toBe(adapters[0]);
       await registry.onModuleDestroy();
     });
 

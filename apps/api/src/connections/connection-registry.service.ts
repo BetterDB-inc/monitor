@@ -533,18 +533,19 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     };
     assertAuthConfig(config);
 
-    let adapter = this.createAdapter(config);
+    const adapter = this.createAdapter(config);
     let connectError: Error | null = null;
     try {
       await adapter.connect();
     } catch (error) {
       connectError = error instanceof Error ? error : new Error(String(error));
-      await adapter.disconnect().catch(() => undefined);
       // Refused credentials will not work later either: store nothing, rather than have the
       // health checks send the wrong password every 10 seconds.
-      if (this.isAuthenticationError(connectError.message)) throw connectError;
-      // A fresh adapter for the health checks to reconnect, as for stored connections.
-      adapter = this.createAdapter(config);
+      if (this.isAuthenticationError(connectError.message)) {
+        await adapter.disconnect().catch(() => undefined);
+        throw connectError;
+      }
+      // The adapter drops its client on a failed connect; the health checks reconnect it.
     }
 
     try {
@@ -1559,7 +1560,8 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     if (seed.credentialStatus === 'decryption_failed' || seed.nodePasswordEncrypted) return null;
     if (seed.nodeUsername === undefined && seed.nodePassword === undefined) return null;
     // The Sentinel's own credentials are never sent to an address it reports. For the
-    // connection from the environment, an unset DB_NODE_* field was already filled from DB_*.
+    // connection from the environment, an unset DB_NODE_USERNAME was filled from DB_USERNAME
+    // when DB_NODE_PASSWORD is set; the password is never filled from DB_PASSWORD.
     return { username: seed.nodeUsername, password: seed.nodePassword };
   }
 
