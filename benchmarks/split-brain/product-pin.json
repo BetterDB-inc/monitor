@@ -1,10 +1,10 @@
 {
-  "commit": "80bb520c",
+  "commit": "2b073095",
   "files": {
     "proprietary/anomaly-detection/topology-divergence.ts": "c8e135c171032b246a4cacb89d3c0fad6bf8004d0b4bf01241534260a2db72bf",
     "proprietary/anomaly-detection/topology-divergence-monitor.ts": "1b7f9805cc1fb2cf7aac432e6fc9cd75687798f109186278417cc0c01b5fc729",
     "proprietary/anomaly-detection/topology-observers.ts": "5ea87b6d3e7efa2bea8c6be615d071dc8cea45366193c03f9f09cd01d7dc3b11",
-    "proprietary/anomaly-detection/topology-divergence-report.ts": "6c47a4fb55b524f4f7bf28a4470d0b8b82c4336594767c9f248c2e225e7c6452",
+    "proprietary/anomaly-detection/topology-divergence-report.ts": "41d8941bd01e28436ed9fe46f4d648c671696c205a3bf641d0d6df5cd5f42aa6",
     "proprietary/anomaly-detection/partial-membership.ts": "a96a58960f1def41f487d31c5341e898f134c478db388b5e04e20ee2daad3d51",
     "proprietary/anomaly-detection/topology-targets.ts": "70b2d6e20828ecb40ca4657bfcb1cd737407c086df66a08f2e0c519f590420a0",
     "proprietary/anomaly-detection/types.ts": "5a813c3618b538808102927479da50195c1996c42baec8d2629d3d683c636ba6",
