@@ -6094,7 +6094,10 @@ export class AnomalyService
     this.cobState.set(key, state);
 
     if (connectedSlaves === 0 && state.replicas.size === 0 && syncFullDelta === 0) {
-      this.cobHeld.delete(key);
+      // A replica cut off in the loop may stay away for minutes before its next sync: the hold
+      // goes only once its gap has passed.
+      const held = this.cobHeld.get(key);
+      if (held && timestamp - held.lastAt > cobHoldGap(held)) this.cobHeld.delete(key);
       return;
     }
 

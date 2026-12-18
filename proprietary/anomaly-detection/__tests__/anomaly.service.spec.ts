@@ -19692,6 +19692,38 @@ describe('AnomalyService', () => {
       expect(service.cobPressure('conn-1')).toEqual([]);
     });
 
+    it('keeps a hold that saw a cut-off while the primary has no replica for a while', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      const since = now;
+      now += 5_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      await poll();
+      // The replica stays away for minutes before its next sync.
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '0', sync_full: '2' },
+      });
+      for (const minutes of [3, 6, 9]) {
+        now = since + minutes * 60_000;
+        await poll();
+      }
+      now = since + 12 * 60_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since, lastAt: now, cutOffs: 1 }),
+      ]);
+    });
+
     it('does not let a hold without a cut-off span more than the short gap', async () => {
       dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
       await poll();
