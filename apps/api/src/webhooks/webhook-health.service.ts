@@ -134,10 +134,16 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
    */
   async checkWebhookHealth(webhook: Webhook): Promise<WebhookHealthMetrics> {
     try {
-      // Get recent deliveries for health assessment
+      // A maintenance window records SUPPRESSED rows instead of sending. They say
+      // nothing about the receiver, and counting them as non-successes would
+      // auto-disable a webhook during a long window.
+      // Filtered in the query, so the sample is the newest 100 real attempts.
       const deliveries = await this.storageClient.getDeliveriesByWebhook(
         webhook.id,
-        this.HEALTH_CHECK_SAMPLE_SIZE
+        this.HEALTH_CHECK_SAMPLE_SIZE,
+        0,
+        undefined,
+        DeliveryStatus.SUPPRESSED,
       );
 
       if (deliveries.length === 0) {

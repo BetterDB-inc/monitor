@@ -1,9 +1,19 @@
-import { Injectable, Inject, Logger, NotFoundException, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  Inject,
+  Logger,
+  NotFoundException,
+  OnModuleInit,
+  OnModuleDestroy,
+  Optional,
+} from '@nestjs/common';
 import type { WebhookDelivery } from '@betterdb/shared';
 import { DeliveryStatus } from '@betterdb/shared';
 import { StoragePort } from '../common/interfaces/storage-port.interface';
 import { WebhooksService } from './webhooks.service';
 import { WebhookDispatcherService } from './webhook-dispatcher.service';
+import { MaintenanceWindowService } from './maintenance/maintenance-window.service';
 
 @Injectable()
 export class WebhookProcessorService implements OnModuleInit, OnModuleDestroy {
@@ -47,6 +57,7 @@ export class WebhookProcessorService implements OnModuleInit, OnModuleDestroy {
     @Inject('STORAGE_CLIENT') private readonly storageClient: StoragePort,
     private readonly webhooksService: WebhooksService,
     private readonly dispatcherService: WebhookDispatcherService,
+    @Optional() private readonly maintenance?: MaintenanceWindowService,
   ) {}
 
   async onModuleInit() {
@@ -213,6 +224,17 @@ export class WebhookProcessorService implements OnModuleInit, OnModuleDestroy {
 
     if (delivery.status === DeliveryStatus.SUCCESS) {
       throw new Error('Cannot retry successful delivery');
+    }
+
+    // A held opener is sent by the replay once its window is over; sending it
+    // by hand now would skip the delivered bookkeeping and page twice.
+    if (
+      delivery.status === DeliveryStatus.SUPPRESSED &&
+      this.maintenance?.isHeld(delivery.eventType, delivery.payload.data, delivery.connectionId)
+    ) {
+      throw new ConflictException(
+        'This alert is held by a maintenance window and will be sent when the window ends; it cannot be retried by hand now',
+      );
     }
 
     // Get webhook to check retry policy

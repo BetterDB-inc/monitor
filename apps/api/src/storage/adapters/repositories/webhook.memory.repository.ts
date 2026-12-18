@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { DeliveryStatus, lifecycleSubject } from '@betterdb/shared';
 import {
   Webhook,
   WebhookDelivery,
@@ -132,9 +133,16 @@ export class WebhookMemoryRepository {
     webhookId: string,
     limit: number = 50,
     offset: number = 0,
+    status?: DeliveryStatus,
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
     return Array.from(this.deliveries.values())
-      .filter((d) => d.webhookId === webhookId)
+      .filter(
+        (d) =>
+          d.webhookId === webhookId &&
+          (status === undefined || d.status === status) &&
+          (excludeStatus === undefined || d.status !== excludeStatus),
+      )
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(offset, offset + limit)
       .map((d) => ({ ...d }));
@@ -175,6 +183,26 @@ export class WebhookMemoryRepository {
       .map((d) => ({ ...d }));
   }
 
+  async getLatestLifecycleDeliveries(events: WebhookEventType[]): Promise<WebhookDelivery[]> {
+    const wanted = new Set(events);
+    const latest = new Map<string, WebhookDelivery>();
+    for (const d of this.deliveries.values()) {
+      if (!wanted.has(d.eventType)) continue;
+      const subject = lifecycleSubject(d.eventType, d.payload.data);
+      const key = `${d.connectionId ?? ''}|${d.eventType}|${subject}|${lifecycleStatusClass(d.status)}`;
+      const held = latest.get(key);
+      if (
+        !held ||
+        eventTime(d) > eventTime(held) ||
+        (eventTime(d) === eventTime(held) &&
+          (d.createdAt > held.createdAt || (d.createdAt === held.createdAt && d.id > held.id)))
+      ) {
+        latest.set(key, d);
+      }
+    }
+    return [...latest.values()].map((d) => ({ ...d }));
+  }
+
   async pruneOldDeliveries(cutoffTimestamp: number, connectionId?: string): Promise<number> {
     const before = this.deliveries.size;
     Array.from(this.deliveries.entries())
@@ -185,4 +213,20 @@ export class WebhookMemoryRepository {
       .forEach(([id]) => this.deliveries.delete(id));
     return before - this.deliveries.size;
   }
+}
+
+function eventTime(d: WebhookDelivery): number {
+  return typeof d.payload.timestamp === 'number' ? d.payload.timestamp : d.createdAt;
+}
+
+function lifecycleStatusClass(status: DeliveryStatus): 1 | 2 | 3 {
+  if (status === DeliveryStatus.SUPPRESSED) return 1;
+  if (
+    status === DeliveryStatus.SUCCESS ||
+    status === DeliveryStatus.RETRYING ||
+    status === DeliveryStatus.PENDING
+  ) {
+    return 2;
+  }
+  return 3;
 }
