@@ -378,6 +378,7 @@ export function summarizeDisagreements(
     const who = merged ? `${subjectIds.length} nodes` : nameOf(subjectIds[0]);
     if (kind === 'config_epoch') return `Config epoch of ${who}: views differed.`;
     if (kind === 'membership') return `${who}: views differed on whether ${merged ? 'they are members' : 'it is a member'}.`;
+    if (kind === 'role') return `${who}: views differed on ${merged ? 'their roles' : 'its role'}.`;
     return `${who}: views differed on whether ${merged ? 'they are failing' : 'it is failing'}.`;
   };
 

@@ -4,6 +4,7 @@ import {
   DivergenceTracker,
   TOPOLOGY_DIVERGENCE_BLIND_MS,
   type TopologyDisagreement,
+  type TrackedDisagreement,
   type TopologyView,
   compareTopologyViews,
   compareTopologyViewsInSteps,
@@ -1739,5 +1740,437 @@ describe('durationOf', () => {
     expect(durationOf(47 * 3_600_000)).toBe('47h');
     expect(durationOf(48 * 3_600_000)).toBe('2d');
     expect(durationOf(10 * 86_400_000)).toBe('10d');
+  });
+});
+
+describe('role divergence', () => {
+  it('reports a role disagreement when peers see a replica as a slotless master', () => {
+    const staleMaster: NodePatch = { flags: ['master'], master: '-', slots: [], configEpoch: 146 };
+    const found = compareTopologyViews([
+      view('p1', { r1: staleMaster }),
+      view('p2', { r1: staleMaster }),
+      view('r1', { r1: { configEpoch: 145 } }),
+      view('p3', { r1: { configEpoch: 145 } }),
+    ]);
+
+    expect(byKey(found, 'role:r1')).toEqual({
+      key: 'role:r1',
+      kind: 'role',
+      subjectIds: ['r1'],
+      positions: [
+        { value: 'primary', observers: ['p1', 'p2'] },
+        { value: 'replica', observers: ['p3', 'r1'] },
+      ],
+    });
+    expect(byKey(found, 'config_epoch:r1')).toEqual({
+      key: 'config_epoch:r1',
+      kind: 'config_epoch',
+      subjectIds: ['r1'],
+      positions: [
+        { value: '145', observers: ['p3', 'r1'] },
+        { value: '146', observers: ['p1', 'p2'] },
+      ],
+    });
+  });
+
+  it('reports nothing when all views agree on a re-joining slotless master', () => {
+    const joining: NodePatch = { flags: ['master'], master: '-', slots: [], configEpoch: 0 };
+    const found = compareTopologyViews([
+      view('p1', { r1: joining }),
+      view('p2', { r1: joining }),
+      view('r1', { r1: joining }),
+    ]);
+
+    expect(found).toEqual([]);
+  });
+
+  it('ignores a peer holding a stale role when that peer flags the node fail?', () => {
+    const found = compareTopologyViews([
+      view('p1', { r1: { flags: ['master', 'fail?'], master: '-', slots: [] } }),
+      view('p2'),
+      view('r1'),
+    ]);
+
+    expect(found.filter((d) => d.kind === 'role')).toEqual([]);
+  });
+
+  it('holds role disagreements until the 120s grace period has elapsed', () => {
+    const rule = { minRounds: 3, minAgeMs: { role: 120_000 } };
+    const stale: TrackedDisagreement = {
+      key: 'role:r1',
+      kind: 'role',
+      subjectIds: ['r1'],
+      positions: [
+        { value: 'primary', observers: ['p1'] },
+        { value: 'replica', observers: ['p2', 'r1'] },
+      ],
+      firstSeenAt: 0,
+      lastSeenAt: 119_000,
+      rounds: 24,
+    };
+
+    expect(confirmedDisagreements([stale], 119_000, rule)).toEqual([]);
+    expect(confirmedDisagreements([{ ...stale, lastSeenAt: 120_000, rounds: 25 }], 120_000, rule)).toHaveLength(1);
+  });
+
+  it('requires a healthy self view before comparing roles', () => {
+    const staleMaster: NodePatch = { flags: ['master'], master: '-', slots: [], configEpoch: 146 };
+    const withoutSelf = compareTopologyViews([
+      view('p1', { r1: staleMaster }),
+      view('p2', { r1: { configEpoch: 146 } }),
+    ]);
+    const failingSelf = compareTopologyViews([
+      view('p1', { r1: staleMaster }),
+      view('r1', { r1: { flags: ['slave', 'fail'], configEpoch: 145 } }),
+    ]);
+
+    expect(withoutSelf.filter((d) => d.kind === 'role')).toEqual([]);
+    expect(failingSelf.filter((d) => d.kind === 'role')).toEqual([]);
+  });
+
+  it('excludes lower-epoch peers from role voting while still reporting config_epoch', () => {
+    const found = compareTopologyViews([
+      view('p1', { r1: { flags: ['master'], master: '-', slots: [], configEpoch: 145 } }),
+      view('r1', { r1: { configEpoch: 146 } }),
+    ]);
+
+    expect(found.filter((d) => d.kind === 'role')).toEqual([]);
+    expect(byKey(found, 'config_epoch:r1')).toBeDefined();
+  });
+
+  it('resolves role divergences after two consecutive agreeing polls regardless of minRounds', () => {
+    const roleGroup = {
+      signature: 'topology_divergence:p1',
+      dissent: ['p1'],
+      others: ['p2', 'r1'],
+      disagreements: [
+        {
+          key: 'role:r1',
+          kind: 'role' as const,
+          subjectIds: ['r1'],
+          positions: [
+            { value: 'primary', observers: ['p1'] },
+            { value: 'replica', observers: ['p2', 'r1'] },
+          ],
+          firstSeenAt: 0,
+          lastSeenAt: 120_000,
+          rounds: 25,
+        },
+      ],
+    };
+
+    const openMin3 = new Map<string, OpenDivergence>();
+    settleOpenDivergences({
+      open: openMin3,
+      openSignatures: [roleGroup.signature],
+      confirmed: [roleGroup],
+      pendingSignatures: new Set(),
+      comparable: true,
+      at: 120_000,
+      minRounds: 3,
+    });
+    expect(
+      settleOpenDivergences({
+        open: openMin3,
+        openSignatures: [roleGroup.signature],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 125_000,
+        minRounds: 3,
+      }).has(roleGroup.signature),
+    ).toBe(true);
+    expect(
+      settleOpenDivergences({
+        open: openMin3,
+        openSignatures: [roleGroup.signature],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 130_000,
+        minRounds: 3,
+      }).has(roleGroup.signature),
+    ).toBe(false);
+
+    const openMin1 = new Map<string, OpenDivergence>();
+    settleOpenDivergences({
+      open: openMin1,
+      openSignatures: [roleGroup.signature],
+      confirmed: [roleGroup],
+      pendingSignatures: new Set(),
+      comparable: true,
+      at: 120_000,
+      minRounds: 1,
+    });
+    expect(
+      settleOpenDivergences({
+        open: openMin1,
+        openSignatures: [roleGroup.signature],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 125_000,
+        minRounds: 1,
+      }).has(roleGroup.signature),
+    ).toBe(true);
+    expect(
+      settleOpenDivergences({
+        open: openMin1,
+        openSignatures: [roleGroup.signature],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 130_000,
+        minRounds: 1,
+      }).has(roleGroup.signature),
+    ).toBe(false);
+
+    // Mixed config_epoch + role group must respect minRounds (3), not lower to ROLE_RECOVERY_ROUNDS (2)
+    const mixedGroup = {
+      ...roleGroup,
+      signature: 'topology_divergence:mixed',
+      disagreements: [
+        ...roleGroup.disagreements,
+        {
+          key: 'config_epoch:a',
+          kind: 'config_epoch' as const,
+          subjectIds: ['a'],
+          positions: [
+            { value: '1', observers: ['a'] },
+            { value: '2', observers: ['b', 'c'] },
+          ],
+          firstSeenAt: 0,
+          lastSeenAt: 120_000,
+          rounds: 25,
+        },
+      ],
+    };
+    const openMixed = new Map<string, OpenDivergence>();
+    settleOpenDivergences({
+      open: openMixed,
+      openSignatures: [mixedGroup.signature],
+      confirmed: [mixedGroup],
+      pendingSignatures: new Set(),
+      comparable: true,
+      at: 120_000,
+      minRounds: 3,
+    });
+    for (const at of [125_000, 130_000]) {
+      expect(
+        settleOpenDivergences({
+          open: openMixed,
+          openSignatures: [mixedGroup.signature],
+          confirmed: [],
+          pendingSignatures: new Set(),
+          comparable: true,
+          at,
+          minRounds: 3,
+        }).has(mixedGroup.signature),
+      ).toBe(true);
+    }
+    expect(
+      settleOpenDivergences({
+        open: openMixed,
+        openSignatures: [mixedGroup.signature],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 135_000,
+        minRounds: 3,
+      }).has(mixedGroup.signature),
+    ).toBe(false);
+  });
+
+  it('holds an open role finding when the subject stops answering until the blind limit', () => {
+    const tracker = new DivergenceTracker();
+    const roleDisagreement: TopologyDisagreement = {
+      key: 'role:r1',
+      kind: 'role',
+      subjectIds: ['r1'],
+      positions: [
+        { value: 'primary', observers: ['p1', 'p2'] },
+        { value: 'replica', observers: ['p3', 'r1'] },
+      ],
+    };
+
+    tracker.observe({ at: 1000, disagreements: [roleDisagreement], unanswered: [], views: 4 });
+    expect(tracker.tracked().map((d) => d.key)).toEqual(['role:r1']);
+
+    // Subject 'r1' stops answering -> role disagreement is not emitted, but held within blind limit
+    // even though two sides ('p1','p2' and 'p3') still answer
+    tracker.observe({ at: 60_000, disagreements: [], unanswered: ['r1'], views: 3 });
+    expect(tracker.tracked().map((d) => d.key)).toEqual(['role:r1']);
+
+    // Past TOPOLOGY_DIVERGENCE_BLIND_MS without subject answering -> dropped
+    tracker.observe({ at: 1000 + TOPOLOGY_DIVERGENCE_BLIND_MS + 1, disagreements: [], unanswered: ['r1'], views: 3 });
+    expect(tracker.tracked()).toEqual([]);
+  });
+
+  it('requires two clean rounds for an adopted role-only event even when minRounds is 1', () => {
+    const open = new Map<string, OpenDivergence<DivergenceGroup>>();
+    const sig = 'role-only-adopted';
+
+    expect(
+      settleOpenDivergences({
+        open,
+        openSignatures: [sig],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 10_000,
+        minRounds: 1,
+        roleOnlySignatures: new Set([sig]),
+      }).has(sig),
+    ).toBe(true);
+
+    expect(
+      settleOpenDivergences({
+        open,
+        openSignatures: [sig],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 15_000,
+        minRounds: 1,
+        roleOnlySignatures: new Set([sig]),
+      }).has(sig),
+    ).toBe(false);
+  });
+
+  it('uses current group kinds instead of stale roleOnlySignatures when a role-only event gains config_epoch', () => {
+    const sig = 'topology_divergence:role-then-mixed';
+    const open = new Map<string, OpenDivergence<DivergenceGroup>>();
+    const mixedGroup: DivergenceGroup = {
+      signature: sig,
+      dissent: ['a'],
+      others: ['b', 'c'],
+      disagreements: [
+        {
+          key: 'role:a',
+          kind: 'role',
+          subjectIds: ['a'],
+          positions: [
+            { value: 'primary', observers: ['a'] },
+            { value: 'replica', observers: ['b', 'c'] },
+          ],
+          firstSeenAt: 0,
+          lastSeenAt: 10_000,
+          rounds: 3,
+        },
+        {
+          key: 'config_epoch:a',
+          kind: 'config_epoch',
+          subjectIds: ['a'],
+          positions: [
+            { value: '1', observers: ['a'] },
+            { value: '2', observers: ['b', 'c'] },
+          ],
+          firstSeenAt: 5_000,
+          lastSeenAt: 10_000,
+          rounds: 2,
+        },
+      ],
+    };
+
+    settleOpenDivergences({
+      open,
+      openSignatures: [sig],
+      confirmed: [mixedGroup],
+      pendingSignatures: new Set(),
+      comparable: true,
+      at: 10_000,
+      minRounds: 3,
+      roleOnlySignatures: new Set([sig]),
+    });
+
+    // Two clean rounds should keep the mixed group open when minRounds=3, even though roleOnlySignatures still has sig.
+    for (const at of [15_000, 20_000]) {
+      expect(
+        settleOpenDivergences({
+          open,
+          openSignatures: [sig],
+          confirmed: [],
+          pendingSignatures: new Set(),
+          comparable: true,
+          at,
+          minRounds: 3,
+          roleOnlySignatures: new Set([sig]),
+        }).has(sig),
+      ).toBe(true);
+    }
+
+    expect(
+      settleOpenDivergences({
+        open,
+        openSignatures: [sig],
+        confirmed: [],
+        pendingSignatures: new Set(),
+        comparable: true,
+        at: 25_000,
+        minRounds: 3,
+        roleOnlySignatures: new Set([sig]),
+      }).has(sig),
+    ).toBe(false);
+  });
+
+  it('holds a role disagreement when peers turn fail? until an eligible peer agrees or blind timeout expires', () => {
+    const tracker = new DivergenceTracker();
+    const roleDisagreement: TopologyDisagreement = {
+      key: 'role:n1',
+      kind: 'role',
+      subjectIds: ['n1'],
+      positions: [
+        { value: 'primary', observers: ['n2'] },
+        { value: 'replica', observers: ['n1'] },
+      ],
+    };
+
+    tracker.observe({
+      at: 0,
+      disagreements: [roleDisagreement],
+      unanswered: [],
+      views: 2,
+      roleAgreed: new Set(),
+    });
+    expect(tracker.tracked().map((d) => d.key)).toEqual(['role:n1']);
+
+    // Peers report fail? -> disagreement is not reported, but no eligible peer agreed with n1, so hold it.
+    tracker.observe({
+      at: 10_000,
+      disagreements: [],
+      unanswered: [],
+      views: 2,
+      failing: new Set(['n1']),
+      roleAgreed: new Set(),
+    });
+    expect(tracker.tracked().map((d) => d.key)).toEqual(['role:n1']);
+
+    // Once blind timeout expires without usable evidence, it clears.
+    tracker.observe({
+      at: TOPOLOGY_DIVERGENCE_BLIND_MS + 1,
+      disagreements: [],
+      unanswered: [],
+      views: 2,
+      failing: new Set(['n1']),
+      roleAgreed: new Set(),
+    });
+    expect(tracker.tracked()).toEqual([]);
+
+    // Re-open and verify an eligible agreeing peer clears it immediately.
+    tracker.observe({
+      at: TOPOLOGY_DIVERGENCE_BLIND_MS + 10_000,
+      disagreements: [roleDisagreement],
+      unanswered: [],
+      views: 2,
+      roleAgreed: new Set(),
+    });
+    tracker.observe({
+      at: TOPOLOGY_DIVERGENCE_BLIND_MS + 15_000,
+      disagreements: [],
+      unanswered: [],
+      views: 2,
+      roleAgreed: new Set(['n1']),
+    });
+    expect(tracker.tracked()).toEqual([]);
   });
 });
