@@ -322,7 +322,7 @@ cache_params = await prepare_params(responses_params, opts)
 
 ### OpenAI Agents SDK
 
-Caches at the Agents SDK `Model.get_response()` level, so agent runs that replay the same tool-call sequences (evaluation, testing, multi-agent orchestration) skip the API. Requires `pip install "betterdb-agent-cache[openai_agents]"`.
+Caches at the Agents SDK `Model.get_response()` and `Model.stream_response()` level (both share one cache key), so agent runs that replay the same tool-call sequences (evaluation, testing, multi-agent orchestration) skip the API. Requires `pip install "betterdb-agent-cache[openai_agents]"`.
 
 Wrap the model provider (recommended) so every model an agent run resolves is cache-enabled:
 
@@ -345,7 +345,40 @@ base_model = OpenAIChatCompletionsModel(model="gpt-4o", openai_client=client)
 agent = Agent(name="Assistant", model=CachedModel(base_model, cache=cache))
 ```
 
-`stream_response()` is delegated uncached (matching the streaming convention), and stores fail open — a Valkey error logs and returns the live response rather than crashing the run.
+#### Streaming
+
+`CachedModel.stream_response()` is cache-aware. On a miss the upstream event
+stream passes through unchanged while the terminal response is captured and
+persisted after the stream completes; on a hit the stored response is replayed
+as synthesized Responses events and the underlying model is not called.
+
+Streamed requests share cache entries with their non-streamed twins — a
+`Runner.run_streamed(...)` call hits what a `Runner.run(...)` call stored, and
+vice-versa.
+
+Only fully completed responses are stored — truncated (`response.incomplete`),
+failed, cancelled, or early-stopped streams are not, and neither are streams
+containing tool or agent steps (mirrors the `@betterdb/agent-cache`
+`wrapStream` convention). Non-streaming `get_response()` continues to cache
+tool calls, but a streamed request never replays a tool-call entry; it is
+treated as a miss and the model is called.
+
+A replayed stream has the same event shape as a live one, carries
+`response.id = None` (same as a non-streamed hit) and counts zero requests in
+`usage`. Responses with neither text nor a tool call (e.g. reasoning-only) are not stored on either path, and an existing entry with no answer is treated as a miss. The upstream stream
+is closed as soon as the consumer stops reading.
+
+Requests that reference server-side context (`previous_response_id`,
+`conversation_id` or a stored `prompt`) bypass the cache on both
+`get_response()` and `stream_response()`: no lookup and no store. The provider
+adds context the cache key cannot see, so the same visible input could need a
+different answer.
+
+A cache hit has no server-side response, so `last_response_id` is `None`
+after a hit. Don't use `CachedModel` with `auto_previous_response_id=True` or
+with runs chained by hand on `last_response_id`: after a hit the next turn
+carries no `previous_response_id`, so the earlier history is not sent. This
+is also why a streamed request never replays a cached tool call.
 
 ### Anthropic
 
@@ -451,7 +484,7 @@ Connect [BetterDB Monitor](https://github.com/BetterDB-inc/monitor) to the same 
 - **Session `get_all()`:** SCAN-based. Fine for dozens of fields per thread; consider Redis HASH if you have thousands.
 - **LangGraph `list()`:** Loads all checkpoint data for a thread into memory before filtering. Acceptable for hundreds of checkpoints per thread. For millions, use `langgraph-checkpoint-redis` with Redis 8+ instead.
 - **`active_sessions` gauge:** Approximate and does not survive process restarts.
-- **Streaming responses:** Not cached by any adapter. Accumulate the full response before storing.
+- **Streaming responses:** Cache-aware for the Agents SDK adapter via `CachedModel.stream_response()`. Other adapters still follow the accumulate-before-store convention.
 
 ## License
 
