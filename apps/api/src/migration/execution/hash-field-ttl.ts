@@ -24,6 +24,11 @@ const MAX_LISTED_KEYS = 20;
 /** One per migration run: memoizes each side's HFE support so the probe runs once. */
 export interface HashFieldTtlContext {
   source: HfeSupport;
+  /**
+   * HPTTL was denied (NOPERM) at least once. Sticky: keys migrate concurrently,
+   * so a probe that succeeds later must not erase the denial the notice reports.
+   */
+  sourceDenied: boolean;
   target: Exclude<HfeSupport, 'denied'>;
   /**
    * When the target cannot store field TTLs: copy the hash without them (true,
@@ -44,6 +49,7 @@ export function createHashFieldTtlContext(
 ): HashFieldTtlContext {
   return {
     source: 'unknown',
+    sourceDenied: false,
     target: 'unknown',
     dropFieldTtls: opts.dropFieldTtls ?? false,
     fieldsWithTtl: 0,
@@ -111,7 +117,8 @@ export async function readFieldTtls(
       String(fields.length),
       ...fields,
     )) as unknown[];
-    ctx.source = 'supported';
+    // A concurrent probe may already have recorded a denial or a missing command; keep it.
+    if (ctx.source === 'unknown') ctx.source = 'supported';
     return raw.map((v) => Number(v));
   } catch (err) {
     const msg = messageOf(err);
@@ -121,6 +128,7 @@ export async function readFieldTtls(
     }
     if (NOPERM_RE.test(msg)) {
       ctx.source = 'denied';
+      ctx.sourceDenied = true;
       return null;
     }
     throw err;
@@ -138,7 +146,14 @@ export function isExpiredFieldTtl(ttl: number): boolean {
 async function execMulti(target: Valkey, build: (m: Chain) => void): Promise<void> {
   const multi = target.multi();
   build(multi);
-  const results = await multi.exec();
+  let results: Awaited<ReturnType<Chain['exec']>>;
+  try {
+    results = await multi.exec();
+  } catch (err) {
+    const msg = messageOf(err);
+    // EXECABORT hides the real cause (OOM, NOPERM …) in previousErrors: put it in the message.
+    throw msg === (err instanceof Error ? err.message : String(err)) ? err : new Error(msg, { cause: err });
+  }
   if (!results) throw new Error('transaction returned no results');
   for (const [err] of results) if (err) throw err;
 }

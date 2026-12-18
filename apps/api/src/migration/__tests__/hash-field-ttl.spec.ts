@@ -73,6 +73,25 @@ describe('hash-field-ttl / readFieldTtls', () => {
     expect(client.call).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a denial once seen, even if a concurrent probe then succeeds', async () => {
+    const call = jest.fn()
+      .mockRejectedValueOnce(new Error('NOPERM this user has no permissions'))
+      .mockResolvedValueOnce([5000]);
+    const { client } = sourceClient(call);
+    const ctx = createHashFieldTtlContext();
+
+    // Both probes start before either settles, as with keys migrated in parallel.
+    await Promise.all([
+      readFieldTtls(asValkey(client), 'h1', [f1], ctx),
+      readFieldTtls(asValkey(client), 'h2', [f1], ctx),
+    ]);
+
+    expect(ctx.sourceDenied).toBe(true);
+    const job = { notices: [] as string[] };
+    pushHashFieldTtlNotices(job as never, ctx);
+    expect(job.notices).toEqual([expect.stringContaining('NOPERM')]);
+  });
+
   it('rethrows other errors', async () => {
     const { client } = sourceClient(jest.fn().mockRejectedValue(new Error('LOADING dataset')));
     const ctx = createHashFieldTtlContext();
@@ -299,6 +318,7 @@ describe('hash-field-ttl / pushHashFieldTtlNotices', () => {
     const job = { notices: [] as string[] };
     const ctx = createHashFieldTtlContext({ dropFieldTtls: true });
     ctx.source = 'denied';
+    ctx.sourceDenied = true;
     ctx.fieldTtlsDropped = 3;
     for (let i = 0; i < 22; i++) noteKeyNotCopied(ctx, `h:${i}`);
 

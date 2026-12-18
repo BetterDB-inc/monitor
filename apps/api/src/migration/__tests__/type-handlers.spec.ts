@@ -590,7 +590,7 @@ describe('type-handlers / migrateKey', () => {
       expect(t.rename).not.toHaveBeenCalled();
     });
 
-    it('HDELs a field HSCAN returned again after it expired, and skips the key if nothing is left', async () => {
+    it('HDELs a field HSCAN returned again after it expired', async () => {
       const src = createMockSource({
         call: jest.fn()
           .mockResolvedValueOnce([-1])
@@ -604,10 +604,40 @@ describe('type-handlers / migrateKey', () => {
         cmd === 'EVAL' ? Promise.reject(new Error('ERR no such key')) : Promise.resolve(1),
       );
 
-      const result = await migrateKey(src, t, 'hash:1', 'hash');
+      await migrateKey(src, t, 'hash:1', 'hash');
 
       expect(t.hdel).toHaveBeenCalledWith(expect.stringMatching(/^__betterdb_mig_/), Buffer.from('f1'));
-      expect(result.ok).toBe(true);
+    });
+
+    it('fails on "no such key" when any written field was permanent (it cannot have expired)', async () => {
+      // 1 permanent field + 1 with a TTL: if the temp key is gone (evicted, say), that is a failure.
+      const src = sourceWithTtls([-1, 3_600_000]);
+      src.hscanBuffer.mockResolvedValue(['0', [Buffer.from('f1'), Buffer.from('v1'), Buffer.from('f2'), Buffer.from('v2')]]);
+      const t = createMockTarget();
+      t.call.mockImplementation((cmd: string) =>
+        cmd === 'EVAL' ? Promise.reject(new Error('ERR no such key')) : Promise.resolve('OK'),
+      );
+
+      const result = await migrateKey(src, t, 'hash:1', 'hash');
+
+      expect(result.ok).toBe(false);
+      expect(result.error).toBe('ERR no such key');
+    });
+
+    it('logs the real cause when the MULTI is aborted (no +hpexpire on the target user)', async () => {
+      const src = sourceWithTtls([5000]);
+      const t = createMockTarget();
+      t.call.mockImplementation((cmd: string) =>
+        cmd === 'HPEXPIRE'
+          ? Promise.reject(new Error("NOPERM User mig has no permissions to run the 'hpexpire' command"))
+          : Promise.resolve('OK'),
+      );
+
+      const result = await migrateKey(src, t, 'hash:1', 'hash');
+
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain('EXECABORT');
+      expect(result.error).toContain("NOPERM User mig has no permissions to run the 'hpexpire' command");
     });
 
     it('treats "no such key" on the rename as expired when fields had TTLs', async () => {

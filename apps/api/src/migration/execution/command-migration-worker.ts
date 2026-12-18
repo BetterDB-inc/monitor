@@ -216,7 +216,7 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
 
 /** Job notices for hash field TTLs that were not copied. Runs on every exit of a run. */
 export function pushHashFieldTtlNotices(job: ExecutionJob, hashFieldTtl: HashFieldTtlContext): void {
-  if (hashFieldTtl.source === 'denied') {
+  if (hashFieldTtl.sourceDenied) {
     job.notices.push(
       'Hash field TTLs were not copied: the source user may not run HPTTL (NOPERM). Allow +hpttl to preserve per-field expiry.',
     );

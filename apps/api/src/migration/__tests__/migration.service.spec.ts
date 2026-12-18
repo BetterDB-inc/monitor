@@ -473,19 +473,56 @@ describe('MigrationService with SSH-tunneled connections', () => {
 });
 
 describe('MigrationService HFE detection', () => {
-  it('runs HFE detection on a Redis source instead of reporting it unsupported', async () => {
+  const hashKey = { key: 'h:1', rawKey: Buffer.from('h:1'), keyBytes: 3, type: 'hash', clientIndex: 0 };
+
+  async function analyseRedisSource(version: string) {
+    const { sampleKeyTypes } = require('../analysis/type-sampler');
     const { detectHfe } = require('../analysis/hfe-detector');
+    jest.mocked(sampleKeyTypes).mockResolvedValueOnce([hashKey]);
     jest.mocked(detectHfe).mockClear();
     const registry = createMockRegistry();
-    registry.mockAdapter.getCapabilities.mockReturnValue({ dbType: 'redis', version: '8.2.1', hasCommandLog: false });
+    registry.mockAdapter.getCapabilities.mockReturnValue({ dbType: 'redis', version, hasCommandLog: false });
+    // A sampled key makes later steps (memory sampling, overlap) pipeline commands: answer each with null.
+    (registry.mockClient as Record<string, unknown>).pipeline = () => {
+      const queued: unknown[] = [];
+      const chain: Record<string, unknown> = new Proxy({}, {
+        get: (_t, prop) => prop === 'exec'
+          ? async () => queued.map(() => [null, null])
+          : (..._args: unknown[]) => { queued.push(prop); return chain; },
+      });
+      return chain;
+    };
     const service = new MigrationService(registry as any);
-
     const { id } = await service.startAnalysis({ sourceConnectionId: 'conn-1', targetConnectionId: 'conn-2' });
-    const job = await waitForTerminal(service, id);
+    return { job: await waitForTerminal(service, id), detectHfe: jest.mocked(detectHfe) };
+  }
 
+  it('runs HFE detection on a sampled hash of a Redis source', async () => {
+    const { detectHfe: mocked } = require('../analysis/hfe-detector');
+    jest.mocked(mocked).mockResolvedValueOnce({
+      hfeDetected: true, hfeSupported: true, hfeKeyCount: 1, hfeOversizedHashesSkipped: 0, sampledHashCount: 1,
+    });
+
+    const { job, detectHfe } = await analyseRedisSource('8.2.1');
+
+    expect(job.error).toBeUndefined();
     expect(job.status).toBe('completed');
-    // No hash keys in the sample, so nothing was probed, and nothing marks the source as lacking HFE.
+    expect(detectHfe).toHaveBeenCalledTimes(1);
+    expect(detectHfe.mock.calls[0][1]).toEqual([hashKey.rawKey]);
     expect(job.hfeSupported).toBe(true);
+    expect(job.hfeDetected).toBe(true);
+  });
+
+  it('reports a Redis source without HFE as unsupported because the server rejects HEXPIRETIME', async () => {
+    const { detectHfe: mocked } = require('../analysis/hfe-detector');
+    jest.mocked(mocked).mockResolvedValueOnce({
+      hfeDetected: false, hfeSupported: false, hfeKeyCount: 0, hfeOversizedHashesSkipped: 0, sampledHashCount: 1,
+    });
+
+    const { job, detectHfe } = await analyseRedisSource('7.2.5');
+
+    expect(detectHfe).toHaveBeenCalledTimes(1);
+    expect(job.hfeSupported).toBe(false);
     expect(job.hfeDetected).toBe(false);
   });
 });

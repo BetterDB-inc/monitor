@@ -4,7 +4,6 @@ import { execPipeline } from './pipeline-results';
 import { readStreamMeta, writeStreamMeta, type StreamMeta } from './stream-metadata';
 import {
   createHashFieldTtlContext,
-  isExpiredFieldTtl,
   noteKeyNotCopied,
   readFieldTtls,
   writeHashPage,
@@ -170,7 +169,9 @@ async function migrateHash(
     // Use HSCAN for all sizes so binary field names are preserved as Buffers
     let cursor = '0';
     let written = 0;
-    let hasFieldTtls = false;
+    // True while every field written so far had a TTL. Only such a hash can vanish
+    // from the temp key by field expiry; one permanent field keeps it alive.
+    let allWrittenHaveTtl = true;
     do {
       const [next, pairs] = await source.hscanBuffer(key, cursor, 'COUNT', SCAN_BATCH);
       cursor = String(next);
@@ -178,8 +179,7 @@ async function migrateHash(
       const names: Buffer[] = [];
       for (let i = 0; i < pairs.length; i += 2) names.push(pairs[i]);
       const ttls = await readFieldTtls(source, key, names, hfe);
-      // Field TTLs, or fields that expired mid-copy, can leave the key empty before the RENAME.
-      if (ttls?.some((t) => t > 0 || isExpiredFieldTtl(t))) hasFieldTtls = true;
+      if (!ttls || ttls.some((t) => t === -1)) allWrittenHaveTtl = false;
       // Fields and their TTLs land together (one MULTI); expired fields are not written.
       written += await writeHashPage(target, writeKey, pairs, ttls, hfe);
     } while (cursor !== '0');
@@ -192,7 +192,8 @@ async function migrateHash(
       } catch (err) {
         // Fields with only a few ms left can all expire on the temp key before
         // the RENAME, which then finds no key: the hash expired, it did not fail.
-        if (hasFieldTtls && /no such key/i.test(err instanceof Error ? err.message : String(err))) {
+        // With any permanent field the key cannot have expired (eviction, say), so it fails.
+        if (allWrittenHaveTtl && /no such key/i.test(err instanceof Error ? err.message : String(err))) {
           return false;
         }
         throw err;
