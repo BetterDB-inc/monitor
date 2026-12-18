@@ -124,6 +124,14 @@ The `node_forget` action on the [Actions page](actions.md) reads `CLUSTER NODES`
 +cluster|nodes +config|get +cluster|forget
 ```
 
+### Actions: clear stale slot flags on a replica
+
+The `slot_state_reset` action on the [Actions page](actions.md) reads `CLUSTER NODES` and `INFO` (the server version and the replication link) on a replica and its primary, and the slot migrations of the cluster, and sends `CLUSTER SETSLOT <slot> STABLE` to the primary, which passes it on to the replica, only with `BETTERDB_TOPOLOGY_ACTIONS=true`. The base rule set above already has `+cluster|nodes` and the migration reads:
+
+```
++cluster|nodes +cluster|setslot +info
+```
+
 ### Actions: apply a recommended config change
 
 The `config_set` action on the [Actions page](actions.md) reads a short list of parameters with `CONFIG GET` and the server version with `INFO server` on every node of the cluster, and sends `CONFIG SET` only to the nodes that differ from the rest, and `CONFIG REWRITE` when you tick **Also run CONFIG REWRITE**, only with `BETTERDB_CONFIG_ACTIONS=true`. The base rule set above already has `+config|get` and `+info`; add them if your user was made without them:

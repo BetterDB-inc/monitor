@@ -31,6 +31,7 @@ const KIND_FILTERS: Array<{ value: string; label: string }> = [
   { value: 'migration_cancel', label: 'Cancel a stuck slot migration' },
   { value: 'config_set', label: 'Apply a recommended config change' },
   { value: 'node_forget', label: 'Forget a ghost node' },
+  { value: 'slot_state_reset', label: 'Clear stale slot flags on a replica' },
   { value: 'cache_threshold_adjust', label: 'Cache threshold' },
   { value: 'cache_tool_ttl_adjust', label: 'Cache tool TTL' },
   { value: 'cache_invalidate', label: 'Cache invalidation' },
