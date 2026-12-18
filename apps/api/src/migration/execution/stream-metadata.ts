@@ -1,5 +1,5 @@
 import type Valkey from 'iovalkey';
-import { execPipeline } from './pipeline-results';
+import { callRoutedByKey, execPipeline } from './pipeline-results';
 
 /**
  * Stream state that XRANGE/XADD does not carry: the stream's own ID counters,
@@ -162,8 +162,9 @@ export async function writeStreamMeta(
 ): Promise<string | undefined> {
   if (!wroteEntries) {
     // Materialize an empty stream: MKSTREAM needs a group, so create and drop a placeholder.
-    await target.call('XGROUP', 'CREATE', writeKey, PLACEHOLDER_GROUP, '0', 'MKSTREAM');
-    await target.call('XGROUP', 'DESTROY', writeKey, PLACEHOLDER_GROUP);
+    // XGROUP names no key for iovalkey, so it is routed by writeKey explicitly.
+    await callRoutedByKey(target, writeKey, 'xgroup', 'CREATE', writeKey, PLACEHOLDER_GROUP, '0', 'MKSTREAM');
+    await callRoutedByKey(target, writeKey, 'xgroup', 'DESTROY', writeKey, PLACEHOLDER_GROUP);
   }
 
   if (meta.lastGeneratedId !== null) {
@@ -172,10 +173,10 @@ export async function writeStreamMeta(
         ? ['ENTRIESADDED', String(meta.entriesAdded), 'MAXDELETEDID', meta.maxDeletedEntryId]
         : [];
     try {
-      await target.call('XSETID', writeKey, meta.lastGeneratedId, ...extended);
+      await target.call('xsetid', writeKey, meta.lastGeneratedId, ...extended);
     } catch (err) {
       if (extended.length === 0 || !isSyntaxError(err)) throw err;
-      await target.call('XSETID', writeKey, meta.lastGeneratedId);
+      await target.call('xsetid', writeKey, meta.lastGeneratedId);
     }
   }
 
@@ -184,8 +185,10 @@ export async function writeStreamMeta(
     const entriesRead =
       group.entriesRead !== null ? ['ENTRIESREAD', String(group.entriesRead)] : [];
     try {
-      await target.call(
-        'XGROUP',
+      await callRoutedByKey(
+        target,
+        writeKey,
+        'xgroup',
         'CREATE',
         writeKey,
         group.name,
@@ -194,12 +197,12 @@ export async function writeStreamMeta(
       );
     } catch (err) {
       if (entriesRead.length === 0 || !isSyntaxError(err)) throw err;
-      await target.call('XGROUP', 'CREATE', writeKey, group.name, group.lastDeliveredId);
+      await callRoutedByKey(target, writeKey, 'xgroup', 'CREATE', writeKey, group.name, group.lastDeliveredId);
     }
 
     for (const consumer of group.consumers) {
       try {
-        await target.call('XGROUP', 'CREATECONSUMER', writeKey, group.name, consumer);
+        await callRoutedByKey(target, writeKey, 'xgroup', 'CREATECONSUMER', writeKey, group.name, consumer);
       } catch (err) {
         // CREATECONSUMER is 6.2+; XCLAIM below still creates consumers that own pending entries.
         if (!isSyntaxError(err)) throw err;
@@ -213,7 +216,7 @@ export async function writeStreamMeta(
       const pipeline = target.pipeline();
       for (const entry of group.pending.slice(i, i + CLAIM_BATCH)) {
         pipeline.call(
-          'XCLAIM',
+          'xclaim', // lowercase: names writeKey, so the pipeline gets its slot
           writeKey,
           group.name,
           entry.consumer,
