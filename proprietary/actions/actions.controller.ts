@@ -97,6 +97,15 @@ function parseConfirmName(body: unknown): string | undefined {
   return typeof name === 'string' ? name : undefined;
 }
 
+// The host:port the admin was shown, sent back to turn on Auto for it.
+function parseConfirmAddress(body: unknown): string | undefined {
+  const address =
+    typeof body === 'object' && body !== null
+      ? (body as { confirmAddress?: unknown }).confirmAddress
+      : undefined;
+  return typeof address === 'string' ? address : undefined;
+}
+
 // Only an admin sees who turned on Auto by email.
 function kindShownTo(
   request: Pick<RequestWithActor, 'actor'>,
@@ -239,6 +248,7 @@ export class ActionsController {
         parseMode(body),
         this.requestOf(request),
         parseConfirmName(body),
+        parseConfirmAddress(body),
       );
       if ('status' in result) throw actionRefusal(result);
       return result;

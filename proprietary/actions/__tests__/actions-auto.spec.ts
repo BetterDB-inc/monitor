@@ -127,7 +127,8 @@ async function autoKit(): Promise<Kit> {
 // A pass a moment after the opt-in: a proposal made in the same millisecond does not count.
 const later = () => Date.now() + 1_000;
 
-const turnOn = (k: Kit) => k.service.setMode('seed', 'config_set', 'auto', adminRequest(), 'prod');
+const turnOn = (k: Kit) =>
+  k.service.setMode('seed', 'config_set', 'auto', adminRequest(), 'prod', '10.0.0.1:6379');
 
 describe('choosing Auto', () => {
   it('is not offered, and nothing new is shown, while the install flag is off', async () => {
@@ -161,7 +162,9 @@ describe('choosing Auto', () => {
   it('needs a person signed in to the web app, not a token or the CLI', async () => {
     const k = await autoKit();
     const token = { ...adminRequest(), actor: { ...adminRequest().actor, via: 'token' as const } };
-    expect(await k.service.setMode('seed', 'config_set', 'auto', token, 'prod')).toMatchObject({
+    expect(
+      await k.service.setMode('seed', 'config_set', 'auto', token, 'prod', '10.0.0.1:6379'),
+    ).toMatchObject({
       status: 'mode_unavailable',
       blockedBy: 'no_sign_in',
     });
@@ -177,7 +180,14 @@ describe('choosing Auto', () => {
       fakeHandler('migration_cancel', { modeCeiling: 'auto', anonymousApprove: true }),
     ]);
     k.support.flag.mockReturnValue(true);
-    await k.service.setMode('seed', 'migration_cancel', 'auto', adminRequest(), 'prod');
+    await k.service.setMode(
+      'seed',
+      'migration_cancel',
+      'auto',
+      adminRequest(),
+      'prod',
+      '10.0.0.1:6379',
+    );
     k.support.signIn.mockReturnValue(false);
     const [, status] = await k.service.kinds('seed');
     expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'approve' });
@@ -188,12 +198,42 @@ describe('choosing Auto', () => {
   it('needs the connection name typed', async () => {
     const k = await autoKit();
     expect(
-      await k.service.setMode('seed', 'config_set', 'auto', adminRequest(), 'staging'),
+      await k.service.setMode(
+        'seed',
+        'config_set',
+        'auto',
+        adminRequest(),
+        'staging',
+        '10.0.0.1:6379',
+      ),
     ).toEqual({
       status: 'bad_mode',
       message: 'Type the name of this connection in confirmName to turn on Auto.',
     });
     expect(await k.storage.getActionModes('seed')).toEqual([]);
+  });
+
+  it('needs the address the admin was shown, and refuses one the connection left', async () => {
+    const k = await autoKit();
+    expect(await k.service.setMode('seed', 'config_set', 'auto', adminRequest(), 'prod')).toEqual({
+      status: 'bad_mode',
+      message:
+        'Send the address this connection points at (10.0.0.1:6379) in confirmAddress to turn on Auto.',
+    });
+    // The connection was pointed elsewhere while the dialog was open.
+    k.support.connectionOf.mockReturnValue({ name: 'prod', host: '10.0.0.9', port: 6379 });
+    expect(await turnOn(k)).toEqual({
+      status: 'bad_mode',
+      message:
+        'This connection now points at 10.0.0.9:6379, not 10.0.0.1:6379. Turn on Auto again to confirm the new address.',
+    });
+    expect(await k.storage.getActionModes('seed')).toEqual([]);
+  });
+
+  it('shows the address Auto would be tied to', async () => {
+    const k = await autoKit();
+    const [, status] = await k.service.kinds('seed');
+    expect(status).toMatchObject({ connectionName: 'prod', connectionAddress: '10.0.0.1:6379' });
   });
 
   it('stores who opted in, and lowering the mode clears it', async () => {
@@ -241,6 +281,27 @@ describe('choosing Auto', () => {
     ]);
     // An admin may still approve.
     expect(status.support.maxMode).toBe('approve');
+  });
+
+  it('ties Auto to the new address when an admin turns it on again', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.support.connectionOf.mockReturnValue({ name: 'prod', host: '10.0.0.9', port: 6379 });
+    expect(
+      await k.service.setMode(
+        'seed',
+        'config_set',
+        'auto',
+        adminRequest(),
+        'prod',
+        '10.0.0.9:6379',
+      ),
+    ).toMatchObject({
+      mode: 'auto',
+      effectiveMode: 'auto',
+      autoOptIn: { host: '10.0.0.9', port: 6379 },
+      support: { issues: [] },
+    });
   });
 
   it('runs a stored Auto without an opt-in as Approve', async () => {

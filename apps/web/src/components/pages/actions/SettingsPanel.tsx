@@ -31,14 +31,21 @@ const AUTO_SENDS: Partial<Record<ActionKind, string>> = {
   node_forget: 'CLUSTER FORGET of a ghost node id, on every node that still lists it.',
 };
 
-const AUTO_RULES = [
-  'Every safety check an approval runs is run again before Auto starts an action, and before each command.',
-  'Auto starts at most one action at a time on this cluster, and at most 6 in an hour. Over that, a proposal waits for an admin.',
-  'Two actions of this kind that Auto started and that end Failed, Blocked or with a node maybe sent within 24 hours set it back to Approve.',
-  'Proposals already open when you turn it on are started too.',
-  'It holds only while this connection points at the address it points at now.',
-  'Reverts stay manual. A rejected proposal, or a parameter that is no longer proposed, is not started.',
-];
+function autoRules(status: ActionKindStatus): string[] {
+  return [
+    'Auto approves an action only when every safety check an approval runs passes, and the checks run again right before the action starts. Between the commands of one action, only the kind’s own reads are repeated, such as each node’s value for a config change.',
+    'Auto runs at most one action at a time on this cluster, and starts at most 6 in an hour. A proposal over that limit stays open and Auto starts it once the limit allows; an admin can approve it sooner.',
+    'Two actions of this kind that Auto started and that end Failed, Blocked or with a node maybe sent within 24 hours set it back to Approve.',
+    'Proposals already open when you turn it on are started too.',
+    'Reverts always need an admin. A rejected proposal is held back for 7 days; after that the same problem can be proposed again, and Auto starts it.',
+    ...(status.kind === 'config_set'
+      ? [
+          'Stop proposing this keeps a parameter from being proposed on this cluster, and so from being started by Auto, until it is removed from the list on this tab.',
+        ]
+      : []),
+    `Auto is tied to ${status.connectionAddress}, the address this connection points at now. Pointed elsewhere, the kind runs as Approve until an admin turns Auto on again.`,
+  ];
+}
 
 function AutoDialog({
   status,
@@ -53,18 +60,22 @@ function AutoDialog({
 }) {
   const [typed, setTyped] = useState('');
   const label = `Type ${status.connectionName} to confirm`;
+  // Auto is already chosen when it is turned on again, for a new address.
+  const renewing = status.mode === 'auto';
   return (
     <Dialog open onOpenChange={(next) => !saving && !next && onClose()}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>Turn on Auto for {status.label.toLowerCase()}</DialogTitle>
+          <DialogTitle>
+            {renewing ? 'Turn on Auto again' : 'Turn on Auto'}: {status.label}
+          </DialogTitle>
           <DialogDescription>
             Auto runs these actions on this connection without an approval. It sends:{' '}
             {AUTO_SENDS[status.kind] ?? status.description}
           </DialogDescription>
         </DialogHeader>
         <ul aria-label="Auto rules" className="list-disc pl-5 text-sm text-muted-foreground">
-          {AUTO_RULES.map((rule) => (
+          {autoRules(status).map((rule) => (
             <li key={rule}>{rule}</li>
           ))}
         </ul>
@@ -79,7 +90,7 @@ function AutoDialog({
         </label>
         <DialogFooter>
           <Button variant="outline" disabled={saving} onClick={onClose}>
-            Keep it off
+            {renewing ? 'Cancel' : 'Keep it off'}
           </Button>
           <Button
             disabled={saving || typed !== status.connectionName}
@@ -93,7 +104,7 @@ function AutoDialog({
   );
 }
 
-function AutoState({ status }: { status: ActionKindStatus }) {
+function AutoState({ status, canMutate }: { status: ActionKindStatus; canMutate: boolean }) {
   const optIn = status.autoOptIn;
   if (status.mode === 'auto' && optIn) {
     return (
@@ -109,7 +120,10 @@ function AutoState({ status }: { status: ActionKindStatus }) {
       className="text-sm text-yellow-600 dark:text-yellow-500"
       data-testid={`auto-drop-${status.kind}`}
     >
-      {`Auto was set back to Approve at ${formatDateTime(drop.at)}: ${drop.detail} Choose Auto again to turn it back on.`}
+      {`Auto was set back to Approve at ${formatDateTime(drop.at)}: ${drop.detail}`}
+      {canMutate &&
+        status.selectableModes.includes('auto') &&
+        ' Choose Auto again to turn it back on.'}
     </p>
   );
 }
@@ -207,7 +221,15 @@ function KindRow({
   const save = async (mode: ActionMode, confirmName?: string) => {
     setError(null);
     try {
-      await setMode.mutateAsync({ connectionId, kind: status.kind, mode, confirmName });
+      await setMode.mutateAsync({
+        connectionId,
+        kind: status.kind,
+        mode,
+        confirm:
+          confirmName === undefined
+            ? undefined
+            : { name: confirmName, address: status.connectionAddress },
+      });
     } catch (err) {
       setError(err);
     }
@@ -253,13 +275,14 @@ function KindRow({
         {status.effectiveMode !== status.mode && (
           <p className="text-sm">Running as {MODE_LABELS[status.effectiveMode]} here.</p>
         )}
-        {!placement && <AutoState status={status} />}
+        {!placement && <AutoState status={status} canMutate={canMutate} />}
         {!placement && canMutate && autoNeedsRenewal(status) && (
           <Button
             variant="outline"
             size="sm"
             onClick={() => setAutoOpen(true)}
             disabled={setMode.isPending}
+            aria-label={`Turn on Auto again for ${status.label}`}
           >
             Turn on Auto again
           </Button>

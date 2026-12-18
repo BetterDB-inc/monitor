@@ -179,7 +179,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
               <div data-testid="action-held">
                 <p className="text-sm text-muted-foreground">
                   {action.startedBy === 'auto'
-                    ? 'It runs once this clears, and ends Blocked if it has not 10 minutes after Auto started it:'
+                    ? 'It runs once this clears, and ends Blocked if it has not 10 minutes after Auto approved it:'
                     : 'It runs once this clears, and ends Blocked if it has not 10 minutes after the approval:'}
                 </p>
                 <BlockerList blockers={gate.blockers} warnings={gate.warnings} />
