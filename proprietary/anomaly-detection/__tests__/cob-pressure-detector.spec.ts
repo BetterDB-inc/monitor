@@ -430,6 +430,37 @@ describe('evaluateCobPressure', () => {
     expect(findings).toHaveLength(1);
     expect(findings[0].kind).toBe('resync-loop');
     expect(findings[0].replicaAddr).toBe('10.0.0.5:6380');
+    expect(state.lastCutOffAt).toBe(base + 10_000);
+  });
+
+  it('records no cut-off when CLIENT LIST is missing, though it still warns of the loop', () => {
+    const state = createCobConnectionState();
+    const warn = evaluateCobPressure(
+      state,
+      input({ replicas: [{ addr: '10.0.0.5:6380', omem: HARD * 0.7 }] }),
+    );
+    acknowledgeCobFinding(state, warn[0]);
+    const findings = evaluateCobPressure(
+      state,
+      input({
+        replicas: null,
+        memClientsSlaves: HARD * 0.7,
+        syncFullDelta: 1,
+        timestamp: base + 10_000,
+      }),
+    );
+    expect(findings.map((finding) => finding.kind)).toContain('resync-loop');
+    expect(state.lastCutOffAt).toBeUndefined();
+    evaluateCobPressure(
+      state,
+      input({
+        replicas: null,
+        memClientsSlaves: HARD * 0.7,
+        syncFullDelta: 1,
+        timestamp: base + 20_000,
+      }),
+    );
+    expect(state.lastCutOffAt).toBeUndefined();
   });
 
   it('does not fire on a sync_full increment without prior pressure (fresh replica)', () => {

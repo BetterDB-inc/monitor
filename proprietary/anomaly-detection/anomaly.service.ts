@@ -799,6 +799,22 @@ interface SeedBackoff {
   retryAt: number;
 }
 
+// A primary whose replica output buffer is held at the limit, for config_tune.
+export interface CobHeld {
+  nodeAddr: string;
+  since: number;
+  // The last poll that saw the pressure.
+  lastAt: number;
+  // Polls in the hold that saw a pressured replica cut off: it vanished while sync_full rose.
+  cutOffs: number;
+  limit: { hard: number; soft: number; seconds: number };
+}
+
+// In the loop config_tune is for, the server cuts the replica off and it comes back for a new
+// full sync, which can take minutes: pressure seen again within this long still counts as one
+// hold.
+export const COB_HOLD_GAP_MS = 5 * 60_000;
+
 interface LegacyReplicaSlotEvent {
   id: string;
   message: string;
@@ -1261,6 +1277,9 @@ export class AnomalyService
   // hysteresis state, cached slave limit triplet with slow recheck, and the
   // last-seen sync_full counter for delta computation.
   private cobState = new Map<string, CobConnectionState>();
+  // Primaries whose replica buffer is held at CRITICAL, or past the soft limit for its seconds,
+  // by state key, with when that began: what config_tune raises the limit for.
+  private cobHeld = new Map<string, CobHeld>();
   // Fork-based-save COW/OOM memory-risk (valkey#3609): per-connection
   // escalation hysteresis for the live-COW and projected-next-fork advisories,
   // plus the last rdb_changes_since_last_save counter (+ its timestamp) so the
@@ -1992,6 +2011,9 @@ export class AnomalyService
     this.forkMemoryState.delete(connectionId);
     this.forkMemLastChanges.delete(connectionId);
     const hadCobState = this.cobState.delete(connectionId);
+    for (const key of [...this.cobHeld.keys()]) {
+      if (connectionOfStateKey(key) === connectionId) this.cobHeld.delete(key);
+    }
     this.cobLimitCache.delete(connectionId);
     this.cobLimitRecheck.delete(connectionId);
     this.cobLastSyncFull.delete(connectionId);
@@ -6019,6 +6041,7 @@ export class AnomalyService
   ): Promise<void> {
     const key = nodeAddr ? topologyStateKey(ctx.connectionId, nodeAddr) : ctx.connectionId;
     if (info.role !== 'master') {
+      this.cobHeld.delete(key);
       const hadState = this.cobState.delete(key);
       this.cobLastSyncFull.delete(key);
       if (hadState && !nodeAddr) {
@@ -6049,6 +6072,7 @@ export class AnomalyService
     this.cobState.set(key, state);
 
     if (connectedSlaves === 0 && state.replicas.size === 0 && syncFullDelta === 0) {
+      this.cobHeld.delete(key);
       return;
     }
 
@@ -6156,6 +6180,65 @@ export class AnomalyService
       );
       acknowledgeCobFinding(state, finding);
     }
+    this.noteCobHeld(key, nodeAddr ?? `${ctx.host}:${ctx.port}`, state, limit, timestamp);
+  }
+
+  // A replica seen this poll whose buffer is at CRITICAL, or over the soft limit itself, or a
+  // pressured replica cut off, shows the pressure config_tune is for; config_tune also needs
+  // the cut-offs themselves, so short bursts that never get a replica cut off do not count. The server cuts such a replica off within the soft
+  // seconds and it syncs again, so the hold lasts while the pressure is seen again within
+  // COB_HOLD_GAP_MS, not only while one replica stays over. It starts again when the limit it
+  // is judged against changes.
+  private noteCobHeld(
+    key: string,
+    nodeAddr: string,
+    state: CobConnectionState,
+    limit: SlaveOutputBufferLimit | null,
+    timestamp: number,
+  ): void {
+    const previous = this.cobHeld.get(key);
+    const cutOff = state.lastCutOffAt === timestamp;
+    const pressured =
+      limit !== null &&
+      (cutOff ||
+        [...state.replicas.values()].some(
+          (replica) =>
+            replica.lastSeenAt === timestamp &&
+            (replica.ackedLevel === 'critical' || replica.softOverSince != null),
+        ));
+    if (!pressured) {
+      if (previous && timestamp - previous.lastAt > COB_HOLD_GAP_MS) this.cobHeld.delete(key);
+      return;
+    }
+    const judged = { hard: limit.hardBytes, soft: limit.softBytes, seconds: limit.softSeconds };
+    const going =
+      previous !== undefined &&
+      timestamp - previous.lastAt <= COB_HOLD_GAP_MS &&
+      previous.limit.hard === judged.hard &&
+      previous.limit.soft === judged.soft &&
+      previous.limit.seconds === judged.seconds;
+    this.cobHeld.set(key, {
+      nodeAddr,
+      since: going ? previous.since : timestamp,
+      lastAt: timestamp,
+      cutOffs: (going ? previous.cutOffs : 0) + (cutOff ? 1 : 0),
+      limit: judged,
+    });
+  }
+
+  /**
+   * Primaries of this connection's cluster (the seed and its members) whose replica output
+   * buffer is held at CRITICAL, or past the soft limit for its seconds, with when that began
+   * and the replica limit it was judged against, in bytes.
+   */
+  cobPressure(connectionId: string): CobHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    // A primary not read for longer than the gap, or whose pressure was last seen that long
+    // ago, holds nothing.
+    const now = Date.now();
+    return [...this.cobHeld]
+      .filter(([key, held]) => peers.has(connectionOfStateKey(key)) && now - held.lastAt <= COB_HOLD_GAP_MS)
+      .map(([, held]) => ({ ...held, limit: { ...held.limit } }));
   }
 
   private seedCobReads(ctx: ConnectionContext): CobReads {
@@ -15080,6 +15163,7 @@ export class AnomalyService
       this.cobLastSyncFull,
       this.cobLimitCache,
       this.cobLimitRecheck,
+      this.cobHeld,
       this.fanoutNodeEventIds,
       this.restoredCobLevel,
     ];

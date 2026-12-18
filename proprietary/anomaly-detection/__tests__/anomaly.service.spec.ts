@@ -19596,6 +19596,89 @@ describe('AnomalyService', () => {
       expect(events[0].message).toContain('10.0.0.5:6380');
     });
 
+    it('holds the pressure for config_tune while CRITICAL, from when it began, through a short gap', async () => {
+      const first = now;
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      const held = (lastAt: number) => ({
+        nodeAddr: expect.stringMatching(/:\d+$/),
+        since: first,
+        lastAt,
+        cutOffs: 0,
+        limit: { hard: HARD, soft: 64 * MB, seconds: 60 },
+      });
+      expect(service.cobPressure('conn-1')).toEqual([held(first)]);
+      // The server cut the replica off; it syncs again and comes back pressured.
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      now += 60_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([held(first)]);
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      now += 60_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([held(now)]);
+
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(0));
+      now += 5 * 60_000 + 1;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([]);
+    });
+
+    it('counts a pressured replica cut off while sync_full rose, the loop config_tune is for', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      // The pressured replica vanished and a full sync started: a cut-off.
+      now += 5_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([expect.objectContaining({ cutOffs: 1 })]);
+    });
+
+    it('counts no cut-off while CLIENT LIST cannot be read, however often sync_full rises', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      dbClient.getClients = jest.fn().mockRejectedValue(new Error('NOPERM'));
+      for (const syncFull of ['2', '3', '4']) {
+        now += 60_000;
+        (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+          ...replicatedInfo(),
+          memory: {
+            used_memory: '1000000',
+            allocator_frag_ratio: '1.1',
+            mem_clients_slaves: String(Math.round(HARD * 0.95)),
+          },
+          replication: { connected_slaves: '1', sync_full: syncFull },
+        });
+        await poll();
+      }
+      expect(service.cobPressure('conn-1')).toEqual([expect.objectContaining({ cutOffs: 0 })]);
+    });
+
+    it('holds for config_tune over the soft limit itself, not over 60% of it', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 0.8)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([]);
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 1.2)));
+      now += 5_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since: now, lastAt: now }),
+      ]);
+    });
+
+    it('drops the config_tune hold once nothing has been read or seen for the gap', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toHaveLength(1);
+      // No poll ran since: time without reads does not keep it.
+      now += 5 * 60_000 + 1;
+      expect(service.cobPressure('conn-1')).toEqual([]);
+    });
+
     it('does not re-emit while pressure holds steady (hysteresis)', async () => {
       (dbClient.getClients as jest.Mock).mockResolvedValue(replicaClient(HARD * 0.7));
       await poll();

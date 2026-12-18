@@ -25,6 +25,7 @@ import { listAllActions } from '../list-all-actions';
 import type { ActionSupportSource } from './migration-cancel.kind';
 import { RefusedCommands, SupportCache } from './kind-support';
 import {
+  configCommandText,
   configOrderOf,
   configRevertDraft,
   configValueOf,
@@ -261,7 +262,7 @@ export class ConfigSetKind implements ActionKindHandler {
           .map((node) => ({
             nodeId: node.nodeId,
             address: node.address,
-            command: `CONFIG SET ${fix.parameter} ${fix.target}`,
+            command: configCommandText(plainConfigParameter(fix.parameter).setArgs(fix.target)),
           })),
         payload,
       });
@@ -472,7 +473,7 @@ export class ConfigSetKind implements ActionKindHandler {
       commands: odd.map((node) => ({
         nodeId: node.nodeId,
         address: node.address,
-        command: `CONFIG SET ${parameter} ${configArg(target)}`,
+        command: configCommandText(plainConfigParameter(parameter).setArgs(target)),
       })),
       payload: {
         source: 'drift',
@@ -559,6 +560,19 @@ export class ConfigSetKind implements ActionKindHandler {
     }
     if (ignores.some((each) => each.key === row.name)) {
       return stale(`Proposals for ${row.name} are switched off on this cluster.`);
+    }
+    // A raise of the same parameter is open: the two would set it to different values.
+    try {
+      const { items } = await this.deps.storage.listActions(action.connectionId, {
+        kinds: ['config_tune'],
+        states: ['proposed', 'approved', 'running'],
+        limit: 50,
+      });
+      if (items.some((each) => (each.payload as { parameter?: string }).parameter === parameter)) {
+        return stale(`A raise of ${parameter} is open on this cluster.`);
+      }
+    } catch {
+      return unknown('Could not read the open config actions.');
     }
     let nodes: SlotMoveNode[];
     try {
@@ -706,6 +720,7 @@ export class ConfigSetKind implements ActionKindHandler {
               ? 'per_node'
               : 'all',
         persist: payload.persist === true,
+        undoneWritten: (nodeId) => payload.undoneWritten?.[nodeId],
       },
       context,
     );
@@ -716,7 +731,7 @@ export class ConfigSetKind implements ActionKindHandler {
     return configRevertDraft(
       action,
       plainConfigParameter(payload.parameter),
-      (restore, targets) => ({
+      (restore, targets, undoneWritten) => ({
         source: sourceOf(payload),
         ...(payload.hazardId !== undefined ? { hazardId: payload.hazardId } : {}),
         parameter: payload.parameter,
@@ -728,6 +743,7 @@ export class ConfigSetKind implements ActionKindHandler {
           current: node.after ?? this.targetOf(payload, node.nodeId),
         })),
         targets,
+        ...(undoneWritten ? { undoneWritten } : {}),
       }),
     );
   }

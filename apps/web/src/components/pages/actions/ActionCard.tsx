@@ -26,10 +26,13 @@ export const PERSIST_LABEL = 'Also run CONFIG REWRITE.';
 export const PERSIST_NOTE =
   "This writes the node's whole running configuration to its config file, not only this change. It fails when the node has no config file or the file is read-only. Where an operator or a Helm chart owns the configuration, change it there instead; a restart will otherwise undo this.";
 
+// Config kinds set every node and can write the config file.
+const isConfigKind = (kind: ActionView['kind']) => kind === 'config_set' || kind === 'config_tune';
+
 // A drift fix or a revert sets each node from the value recorded for it, so it goes on past a
 // node that no longer holds that value.
 function perNodeRun(action: Pick<ActionView, 'kind' | 'payload'>): boolean {
-  if (action.kind !== 'config_set') return false;
+  if (!isConfigKind(action.kind)) return false;
   const payload = action.payload as { source?: string; targets?: unknown };
   return payload.source === 'drift' || payload.targets !== undefined;
 }
@@ -116,7 +119,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
     try {
       await approve.mutateAsync({
         id: action.id,
-        ...(action.kind === 'config_set' && action.revertOf === null ? { persist } : {}),
+        ...(isConfigKind(action.kind) && action.revertOf === null ? { persist } : {}),
       });
       setConfirming(false);
     } catch (err) {
@@ -196,7 +199,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
         )}
         {action.state === 'proposed' && (
           <>
-            {action.kind === 'config_set' && action.revertOf === null && (
+            {isConfigKind(action.kind) && action.revertOf === null && (
               <label className="flex items-start gap-2 text-sm">
                 <input
                   type="checkbox"
@@ -289,14 +292,16 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
             </DialogDescription>
           </DialogHeader>
           <CommandBlock action={action} />
-          {action.kind === 'config_set' && (
+          {isConfigKind(action.kind) && (
             <p className="text-sm">
               {(
                 action.revertOf === null
                   ? persist
                   : (action.payload as { persist?: boolean }).persist
               )
-                ? 'It will also run CONFIG REWRITE on each changed node.'
+                ? action.revertOf === null
+                  ? 'It will also run CONFIG REWRITE on each changed node.'
+                  : 'It will also run CONFIG REWRITE on each node it sets back, and on a node it skips whose config file the undone change was, or may have been, written to.'
                 : 'It will not write the config file.'}
             </p>
           )}

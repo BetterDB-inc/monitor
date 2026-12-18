@@ -144,7 +144,7 @@ function KindRow({
           </p>
         ))}
         {error !== null && <p className="text-sm text-destructive">{errorMessage(error)}</p>}
-        {status.kind === 'config_set' && (
+        {(status.kind === 'config_set' || status.kind === 'config_tune') && (
           <IgnoreList connectionId={connectionId} kind={status.kind} canMutate={canMutate} />
         )}
       </CardContent>
