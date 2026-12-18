@@ -8,6 +8,7 @@ import type {
   PlacementSettings,
 } from '@betterdb/shared';
 import { autoBudgetOf, placementLatencyLimitMs, windowStartMinute } from '@betterdb/shared';
+import { exportBufferBlockers, type PlacementExportFacts } from './placement-export-buffer';
 import { DEFAULT_REBALANCE_POLICY, type NodeMemory } from '../anomaly-detection/rebalance-planner';
 import type { StaleClients } from './placement-redirects';
 
@@ -150,6 +151,7 @@ export interface PlacementGateFacts {
   // A level is not quiet until the read covers the whole sustain window.
   levelCoveredFrom?: number;
   unreadable: string[];
+  exportBuffer?: PlacementExportFacts | null;
 }
 
 const CLUSTER_EVENTS: Record<string, PlacementBlockerKind> = {
@@ -210,17 +212,24 @@ const ROLLBACK_KINDS = new Set<PlacementBlockerKind>([
   'failover',
   'fork',
   'latency',
+  'export_buffer',
   'unknown',
 ]);
 
+// export_buffer_warming: a forecast on a measured snapshot rate breaches, but the source's write
+// stream is not measured yet. Auto waits for it; an admin may still approve.
+// export_buffer_unmeasured: the same, on a source whose replication backlog is inactive, so its write
+// stream can never be measured. Auto stays held; an admin may judge it and approve.
 const AUTO_ONLY = new Set<PlacementBlockerKind>([
   'coverage',
   'outside_window',
   'quarantined',
+  'export_buffer_warming',
+  'export_buffer_unmeasured',
   'stale_clients',
 ]);
 
-const WARNING_ONLY = new Set<PlacementBlockerKind>(['incident_history']);
+const WARNING_ONLY = new Set<PlacementBlockerKind>(['incident_history', 'export_buffer_estimate']);
 
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -322,6 +331,12 @@ export function placementGate(
       'cluster',
       `The plan's ${facts.moveCount} moves would go over ${budget} which has ${limits.maxMigrationsPerHour - facts.budget.jobsUsed} left.`,
     );
+  }
+  if (facts.exportBuffer) {
+    const judged = exportBufferBlockers(facts.exportBuffer, now);
+    for (const each of [...judged.blockers, ...judged.warnings]) {
+      raise(each.kind, each.scope, each.detail, each.nodeId);
+    }
   }
   if (facts.paused) raise('paused', 'cluster', 'An admin paused slot moves.');
   if (!facts.supported)

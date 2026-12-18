@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { KV_CACHE_SAMPLE_COUNTER_COLUMNS } from './kv-cache-sample-columns';
 import { chunkedSqliteDelete } from './sqlite-chunked-delete';
+import { decodeCounterSnapshots, encodeCounterSnapshots } from './capture-counter-snapshots.codec';
 import { LOG_RUN_ID_UNIQUE_INDEXES } from './log-run-id-indexes';
 import { toIncidentBoundary, type IncidentBoundaryRow } from './incident-boundary-row';
 import { otelSpanCap, otelSpanCapCheckInterval, otelSpanLowWaterMark } from '../otel-span-cap';
@@ -26,6 +27,9 @@ import type {
   ActionIgnore,
   ActionListParams,
   ActionMode,
+  ActionModeRecord,
+  ActionAutoOptIn,
+  ActionAutoDrop,
   ActionPage,
   ActionPatch,
   ActionState,
@@ -61,6 +65,10 @@ import {
 } from './placement-action-rows';
 import {
   ACTIONS_DDL,
+  ACTIONS_ADDED_COLUMNS,
+  ACTION_MODES_ADDED_COLUMNS,
+  ACTION_MODES_OF_CONNECTION,
+  actionModeFromRow,
   ACTION_LOCK_PREFIX_PATTERN,
   ActionLockTaken,
   actionColumns,
@@ -446,6 +454,18 @@ function addDivergenceReplicaViewColumns(db: Database.Database): void {
   }
   if (!cols.some((c) => c.name === 'replica_view')) {
     db.prepare(`ALTER TABLE replication_divergence_windows ADD COLUMN replica_view TEXT`).run();
+  }
+}
+
+function addCaptureSessionsCounterSnapshotsColumn(db: Database.Database): void {
+  const table = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'capture_sessions'`)
+    .get();
+  // Fresh databases get the column from createSchema's CREATE TABLE.
+  if (table === undefined) return;
+  const cols = db.prepare(`PRAGMA table_info(capture_sessions)`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === 'counter_snapshots')) {
+    db.prepare(`ALTER TABLE capture_sessions ADD COLUMN counter_snapshots TEXT`).run();
   }
 }
 
@@ -2943,6 +2963,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         termination_reason TEXT,
         target_node TEXT,
         node_segments TEXT,
+        counter_snapshots TEXT,
         created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000)
       );
 
@@ -3037,6 +3058,18 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       SELECT 1, (SELECT COALESCE(MAX(commit_key), 0) FROM cluster_node_load_commits)
       WHERE NOT EXISTS (SELECT 1 FROM cluster_node_load_commit_sequence WHERE id = 1);
     `);
+
+    for (const [table, added] of [
+      ['action_modes', ACTION_MODES_ADDED_COLUMNS],
+      ['actions', ACTIONS_ADDED_COLUMNS],
+    ] as const) {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+      for (const [column, type] of added) {
+        if (!cols.some((c) => c.name === column)) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+        }
+      }
+    }
 
     const scaleRecommendationCols = this.db
       .prepare('PRAGMA table_info(scale_recommendations)')
@@ -3138,6 +3171,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       COMMAND_STATS_SAMPLES_NULLABLE,
     );
     addCaptureSessionsTargetNodeColumn(this.db!);
+    addCaptureSessionsCounterSnapshotsColumn(this.db!);
     addMemoryProposalIntegrityColumns(this.db!);
     addKvCacheCoverageColumns(this.db!);
     addDivergenceReplicaViewColumns(this.db!);
@@ -3319,6 +3353,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ON CONFLICT(id) DO UPDATE SET
         correlation_id = COALESCE(excluded.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(excluded.related_metrics, anomaly_events.related_metrics),
+        message = COALESCE(excluded.message, anomaly_events.message),
         scope_id = COALESCE(anomaly_events.scope_id, excluded.scope_id),
         replica_addr = COALESCE(excluded.replica_addr, anomaly_events.replica_addr),
         node_addr = COALESCE(excluded.node_addr, anomaly_events.node_addr),
@@ -3329,9 +3364,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         kind = COALESCE(anomaly_events.kind, excluded.kind),
         retry_trigger = COALESCE(anomaly_events.retry_trigger, excluded.retry_trigger),
         fleet_episode_id = COALESCE(anomaly_events.fleet_episode_id, excluded.fleet_episode_id),
-        cluster_wide = COALESCE(anomaly_events.cluster_wide, excluded.cluster_wide),
-        affected_connections = COALESCE(anomaly_events.affected_connections, excluded.affected_connections),
-        scope_connections = COALESCE(anomaly_events.scope_connections, excluded.scope_connections),
+        cluster_wide = COALESCE(excluded.cluster_wide, anomaly_events.cluster_wide),
+        affected_connections = COALESCE(excluded.affected_connections, anomaly_events.affected_connections),
+        scope_connections = COALESCE(excluded.scope_connections, anomaly_events.scope_connections),
         fleet_joined_late = COALESCE(anomaly_events.fleet_joined_late, excluded.fleet_joined_late),
         resolved = MAX(anomaly_events.resolved, excluded.resolved),
         resolved_at = COALESCE(anomaly_events.resolved_at, excluded.resolved_at),
@@ -3391,6 +3426,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       ON CONFLICT(id) DO UPDATE SET
         correlation_id = COALESCE(excluded.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(excluded.related_metrics, anomaly_events.related_metrics),
+        message = COALESCE(excluded.message, anomaly_events.message),
         scope_id = COALESCE(anomaly_events.scope_id, excluded.scope_id),
         replica_addr = COALESCE(excluded.replica_addr, anomaly_events.replica_addr),
         node_addr = COALESCE(excluded.node_addr, anomaly_events.node_addr),
@@ -3401,9 +3437,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         kind = COALESCE(anomaly_events.kind, excluded.kind),
         retry_trigger = COALESCE(anomaly_events.retry_trigger, excluded.retry_trigger),
         fleet_episode_id = COALESCE(anomaly_events.fleet_episode_id, excluded.fleet_episode_id),
-        cluster_wide = COALESCE(anomaly_events.cluster_wide, excluded.cluster_wide),
-        affected_connections = COALESCE(anomaly_events.affected_connections, excluded.affected_connections),
-        scope_connections = COALESCE(anomaly_events.scope_connections, excluded.scope_connections),
+        cluster_wide = COALESCE(excluded.cluster_wide, anomaly_events.cluster_wide),
+        affected_connections = COALESCE(excluded.affected_connections, anomaly_events.affected_connections),
+        scope_connections = COALESCE(excluded.scope_connections, anomaly_events.scope_connections),
         fleet_joined_late = COALESCE(anomaly_events.fleet_joined_late, excluded.fleet_joined_late),
         resolved = MAX(anomaly_events.resolved, excluded.resolved),
         resolved_at = COALESCE(anomaly_events.resolved_at, excluded.resolved_at),
@@ -3461,7 +3497,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     const conditions: string[] = [];
     const params: any[] = [];
 
-    if (options.connectionId) {
+    if (options.connectionId && options.aboutNode?.connectionIds.length) {
+      const siblings = options.aboutNode.connectionIds.map(() => '?').join(', ');
+      conditions.push(
+        `(connection_id = ? OR (connection_id IN (${siblings}) AND CASE WHEN json_valid(node) THEN json_type(node, '$.address') = 'text' AND json_extract(node, '$.nodeId') = ? END))`,
+      );
+      params.push(options.connectionId, ...options.aboutNode.connectionIds, options.aboutNode.nodeId);
+    } else if (options.connectionId) {
       conditions.push('connection_id = ?');
       params.push(options.connectionId);
     }
@@ -6004,14 +6046,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     })();
   }
 
-  async getActionModes(
-    connectionId: string,
-  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+  async getActionModes(connectionId: string): Promise<ActionModeRecord[]> {
     if (!this.db) throw new Error('Database not initialized');
-    const rows = this.db
-      .prepare('SELECT kind, mode, updated_at FROM action_modes WHERE connection_id = ? ORDER BY kind')
-      .all(connectionId) as { kind: string; mode: ActionMode; updated_at: number }[];
-    return rows.map((row) => ({ kind: row.kind, mode: row.mode, updatedAt: Number(row.updated_at) }));
+    const rows = this.db.prepare(ACTION_MODES_OF_CONNECTION('?')).all(connectionId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map(actionModeFromRow);
   }
 
   async saveActionMode(
@@ -6019,16 +6060,57 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     kind: string,
     mode: ActionMode,
     updatedAt: number,
+    autoOptIn: ActionAutoOptIn | null = null,
   ): Promise<void> {
     if (!this.db) throw new Error('Database not initialized');
     this.db
       .prepare(
-        `INSERT INTO action_modes (connection_id, kind, mode, updated_at) VALUES (?, ?, ?, ?)
+        `INSERT INTO action_modes (connection_id, kind, mode, updated_at,
+           auto_opt_in_at, auto_opt_in_user, auto_opt_in_email, auto_opt_in_host, auto_opt_in_port,
+           auto_drop_reason, auto_drop_detail, auto_drop_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
          ON CONFLICT(connection_id, kind) DO UPDATE SET
            mode = excluded.mode,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           auto_opt_in_at = excluded.auto_opt_in_at,
+           auto_opt_in_user = excluded.auto_opt_in_user,
+           auto_opt_in_email = excluded.auto_opt_in_email,
+           auto_opt_in_host = excluded.auto_opt_in_host,
+           auto_opt_in_port = excluded.auto_opt_in_port,
+           auto_drop_reason = NULL,
+           auto_drop_detail = NULL,
+           auto_drop_at = NULL`,
       )
-      .run(connectionId, kind, mode, updatedAt);
+      .run(
+        connectionId,
+        kind,
+        mode,
+        updatedAt,
+        autoOptIn?.at ?? null,
+        autoOptIn?.userId ?? null,
+        autoOptIn?.email ?? null,
+        autoOptIn?.host ?? null,
+        autoOptIn?.port ?? null,
+      );
+  }
+
+  async dropActionAuto(
+    connectionId: string,
+    kind: string,
+    optInAt: number,
+    drop: ActionAutoDrop,
+  ): Promise<boolean> {
+    if (!this.db) throw new Error('Database not initialized');
+    const changed = this.db
+      .prepare(
+        `UPDATE action_modes SET mode = 'approve', updated_at = ?,
+           auto_opt_in_at = NULL, auto_opt_in_user = NULL, auto_opt_in_email = NULL,
+           auto_opt_in_host = NULL, auto_opt_in_port = NULL,
+           auto_drop_reason = ?, auto_drop_detail = ?, auto_drop_at = ?
+         WHERE connection_id = ? AND kind = ? AND mode = 'auto' AND auto_opt_in_at = ?`,
+      )
+      .run(drop.at, drop.reason, drop.detail, drop.at, connectionId, kind, optInAt).changes;
+    return changed > 0;
   }
 
   async createActionIfNoneOpen(action: Action): Promise<Action | null> {
@@ -7699,7 +7781,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       config.password || null,
       config.passwordEncrypted ? 1 : 0,
       config.nodeUsername ?? null,
-      config.nodePassword || null,
+      // '' (no password) is kept apart from unset (falls back to the seed's).
+      config.nodePassword ?? null,
       config.nodePassword ? (config.nodePasswordEncrypted ? 1 : 0) : null,
       config.dbIndex || 0,
       config.tls ? 1 : 0,
@@ -7738,7 +7821,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       password: row.password || undefined,
       passwordEncrypted: row.password_encrypted === 1,
       nodeUsername: row.node_username ?? undefined,
-      nodePassword: row.node_password || undefined,
+      nodePassword: row.node_password ?? undefined,
       nodePasswordEncrypted: row.node_password_encrypted === 1 ? true : undefined,
       dbIndex: row.db_index,
       tls: row.tls === 1,
@@ -7778,7 +7861,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       password: row.password || undefined,
       passwordEncrypted: row.password_encrypted === 1,
       nodeUsername: row.node_username ?? undefined,
-      nodePassword: row.node_password || undefined,
+      nodePassword: row.node_password ?? undefined,
       nodePasswordEncrypted: row.node_password_encrypted === 1 ? true : undefined,
       dbIndex: row.db_index,
       tls: row.tls === 1,
@@ -8465,8 +8548,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       INSERT INTO capture_sessions (
         id, connection_id, status, source, trigger_id, schedule_id, requested_by,
         started_at, ended_at, duration_ms, byte_count, line_count, byte_cap, line_cap,
-        termination_reason, target_node, node_segments
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        termination_reason, target_node, node_segments, counter_snapshots
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       )
       .run(
@@ -8487,6 +8570,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         session.terminationReason ?? null,
         session.targetNode ?? null,
         session.nodeSegments ? JSON.stringify(session.nodeSegments) : null,
+        encodeCounterSnapshots(session.counterSnapshots),
       );
 
     return session.id;
@@ -8563,6 +8647,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       terminationReason: (row.termination_reason as string | null) ?? undefined,
       targetNode: (row.target_node as string | null) ?? undefined,
       nodeSegments: parseNodeSegmentsJson(row.node_segments),
+      counterSnapshots: decodeCounterSnapshots(row.counter_snapshots),
     };
   }
 
@@ -8602,6 +8687,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (patch.nodeSegments !== undefined) {
       sets.push('node_segments = ?');
       params.push(JSON.stringify(patch.nodeSegments));
+    }
+    if (patch.counterSnapshots !== undefined) {
+      sets.push('counter_snapshots = ?');
+      params.push(encodeCounterSnapshots(patch.counterSnapshots));
     }
 
     if (sets.length === 0) return false;

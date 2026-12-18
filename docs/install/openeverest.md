@@ -26,7 +26,8 @@ The plugin ships as one Helm chart, `betterdb-openeverest`, installed next to Op
     "BetterDB did not acknowledge this node" while it keeps reconnecting. The agent URL is
     `wss://<monitor-host>/api/agent/ws`; for a Monitor in the same cluster the Service works
     too, e.g. `ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws`.
-- An **agent token**, created in BetterDB under Connections → Via Agent.
+- An **agent token**. In BetterDB, open Connections → Via Agent → **OpenEverest**: it issues the
+  token and prints the `helm install` command below with the agent URL filled in.
 
 ## Install
 
@@ -38,8 +39,8 @@ helm install betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-ope
 ```
 
 The URL and token come from Helm values, or from `betterdb.existingSecret` (a Secret with keys
-`url` and `token`) for anything that rotates; a change to the Secret is picked up without a
-restart. OpenEverest's **Settings → BetterDB** panel shows them read-only and has no way to change
+`url` and `token`, and optionally `dashboardUrl`) for anything that rotates; a change to the Secret
+is picked up without a restart. OpenEverest's **Settings → BetterDB** panel shows them read-only and has no way to change
 them: the backend is a plain ClusterIP Service, so no request can repoint where the agents stream
 to, whatever headers it carries. The chart's NetworkPolicy (`networkPolicy.enabled`, on by
 default) additionally admits only everest-server pods to the backend; it needs a CNI that enforces
@@ -56,6 +57,32 @@ Then reload the OpenEverest UI, open a Valkey instance and pick the **BetterDB**
 
 **Open in BetterDB** links to the BetterDB the plugin streams to. Each node appears there as its
 own connection, named `<namespace>/<instance>/<pod>`.
+
+### Dashboard URL
+
+By default **Open in BetterDB** is derived from the agent URL: same host, `ws` → `http` and
+`wss` → `https`. That fits BetterDB Cloud, but not an agent URL browsers cannot open, such as the
+in-cluster `ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws` (the link would become
+`http://betterdb-monitor.betterdb.svc:3001/`), a private ingress or a split-horizon name. Set the
+address people use instead:
+
+```bash
+helm upgrade betterdb-openeverest oci://ghcr.io/betterdb-inc/charts/betterdb-openeverest \
+  --namespace everest-system --reuse-values \
+  --set betterdb.dashboardUrl=https://monitor.example.com
+```
+
+With `betterdb.existingSecret`, add the key `dashboardUrl` to that Secret instead; the chart
+refuses to install with both `betterdb.existingSecret` and `betterdb.dashboardUrl` set. Only `http://` and
+`https://` URLs without a user name or password are used; any other value is ignored with a line in the plugin log, and the derived
+URL stays. **Settings → BetterDB** says which applies: set in settings, derived from the agent URL,
+or a configured value ignored. Changing only the dashboard URL updates the button without
+reconnecting the agents.
+
+Without a settings Secret the plugin reads `BETTERDB_CLOUD_URL` and `BETTERDB_TOKEN` from its
+environment (set through `extraEnv`); `BETTERDB_DASHBOARD_URL` sets the dashboard URL there, checked
+the same way. A Secret without a `dashboardUrl` key keeps the environment's, and a Secret that
+only adds `dashboardUrl` to the environment's URL and token does not reconnect the agents.
 
 ### Self-hosted BetterDB behind a private CA
 
@@ -130,8 +157,12 @@ BetterDB server enforces it: `CLIENT KILL`, `CONFIG SET`, `SLOWLOG RESET`, `COMM
 UI and in the CLI. Everything BetterDB reads (INFO, slow and command logs, clients, ACL log,
 cluster topology, memory, keyspace sampling) works as usual.
 
-The agent connects to each node by pod IP with TLS verified against the Secret's CA, chain only,
-since pod IPs are not in the server certificate's names. It re-reads the Secret when it changes,
+The agent connects to each node at the endpoint the node announces in `CLUSTER SHARDS`: its
+hostname with provider-valkey 0.2.0, or its IP when it announces none. When `CLUSTER SHARDS` fails
+and the agent falls back to `CLUSTER NODES`, it dials the IP and port from that reply, also for a
+node that announces a hostname. TLS is verified against the
+Secret's CA, chain only. The name is not compared, so a node dialled at an address that is not in
+the server certificate's names still verifies. It re-reads the Secret when it changes,
 so a password rotation reconnects on its own.
 
 ## How the agent finds the nodes
@@ -143,6 +174,13 @@ failover. In BetterDB every node keeps a stable identity (cluster, namespace, in
 scoped by the agent token's name), so history survives agent restarts and fail-overs. To rotate
 the token without losing history, create the new token under the same name; a token with a
 different name gets its own set of connections and cannot take over another's.
+
+The Monitor groups these connections by instance in the connection switcher, Manage Connections
+and the Fleet page: one `namespace/instance` group per instance (with the cluster name when
+connections from more than one cluster are listed), each node under it by pod name with its
+primary or replica role. After a failover the roles follow on the next discovery, when the agent
+reconnects the nodes whose role changed. Searching by the full `namespace/instance/pod` name
+still finds a node inside a collapsed group.
 
 ## Troubleshooting
 
@@ -164,9 +202,7 @@ kubectl logs -n everest-system deploy/betterdb-openeverest -f
 
 ## Not yet
 
-- The Monitor shows each node as a separate connection; grouping by OpenEverest instance is
-  planned.
-- A "Connect OpenEverest" screen in BetterDB that issues the token and prints the `helm install`
-  command is planned; today you create the token under Connections → Via Agent.
+- Views of an instance as a whole (one Cluster page or anomaly view per instance): each node
+  still opens its own pages.
 - A monitoring `integration` listing (OpenEverest's native Monitoring step) follows once
   provider-valkey publishes connection sources and a monitor credential.

@@ -90,6 +90,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
 | `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster or paused it in Auto, Auto paused itself, or the monitor dropped Auto to Approve |
+| `action.auto.dropped` | Auto dropped for a kind of action | The monitor set a kind of action on the Actions page from Auto back to Approve |
 | `scale.recommended` | Scaling recommended | A cluster's [scaling recommendation](scaling-recommendation) to add shards or remove one opened, or its target shard count moved past any target it had |
 | `scale.recommendation_cleared` | Scaling recommendation cleared | A scaling recommendation cleared after 24 measured hours in which it no longer held, was acted on, was turned off, gave way to scale out, or, for scale in, was no longer safe |
 
@@ -709,6 +710,27 @@ Fires once per connection and reason when a footprint collection finds LMCache a
 }
 ```
 
+#### latency.regression.detected (Pro)
+
+Fires when a command's P99 latency regresses after an upgrade or degrades for a sustained period. `basis` says how the P99s were measured: `interval` (`LATENCY HISTOGRAM` deltas pooled per command until a sample holds at least 1,000 calls, estimated inside factor-2 buckets) or `cumulative` (`INFO latencystats` since server start, used when the connection has no usable histogram data; `+latency|histogram` enables `interval`). `runbook` differs by basis: cumulative findings point to `GET /metrics/latencystats/history`; interval findings point to the stored histograms instead, because that endpoint is cumulative. The first step names the `X-Connection-Id` header to send, with the ID of the affected connection (`env-default` in the example).
+
+```json
+{
+  "kind": "sustained_degradation",
+  "currentVersion": "8.1.0",
+  "commands": [
+    { "command": "hmget", "baselineP99Us": 2000, "currentP99Us": 6000, "degradationFactor": 3, "callsPerMin": 120 }
+  ],
+  "topologyRefreshCorrelated": false,
+  "basis": "interval",
+  "prefetchBatchMaxSize": null,
+  "runbook": ["This finding uses pooled per-interval P99s (at least 1,000 calls each) from consecutive LATENCY HISTOGRAM snapshots: compare the bucket deltas of each command before and after the change via GET /latency-analytics/histograms with the X-Connection-Id header set to env-default (and startTime, endTime, limit). GET /metrics/latencystats/history is cumulative since server start and can look flat for this regression."],
+  "message": "Sustained P99 latency degradation: hmget p99 6.0ms (baseline 2.0ms, 3.0x).",
+  "timestamp": 1735689600000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
 #### retry_amplification.detected (Pro)
 
 Fires when the anomaly detector sees a self-sustaining retry loop rather than a transient blip. Polls are grouped into 60-second windows and compared with the median of the last 30 normal windows (detection starts after 10). A window is hot when commands per client are at least 1.3× baseline, ops/s at least 1.2× baseline and the client count within ±15% of baseline, while a P99 latency regression, an error-reply burst or connection churn is present. A burst shorter than 3 hot windows is treated as transient and never alerts. After 3 hot windows the event fires in one of two shapes, given in `pattern`:
@@ -855,6 +877,22 @@ Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) o
   "reason": "admin",
   "actor": { "via": "session", "userId": "2f6c1a9e-3b7d-4e8f-9a0b-1c2d3e4f5a6b", "email": "ops@example.com" },
   "detail": null,
+  "timestamp": 1735691100000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### action.auto.dropped (Pro)
+
+Fires when the monitor sets a kind of action on the [Actions page](./actions.md) from Auto back to Approve on a connection. `kind` is the kind of action, such as `config_set`. `reason` is `circuit_breaker` when two actions Auto started of that kind ended Failed or Blocked, or with a node whose command was sent and whose answer is not known, within 24 hours; it is `unsupported` when the connection no longer takes that kind of change, for example when it is reached through an agent. `detail` says why in words, and `message` names the kind as well, for chat. An admin has to choose Auto again. Only one monitor sends it when several share the storage.
+
+```json
+{
+  "metricType": "action_mode",
+  "kind": "config_set",
+  "reason": "circuit_breaker",
+  "detail": "2 actions Auto started in the last 24 hours failed, were blocked, or may have changed a node without confirming it.",
+  "message": "Auto for Apply a recommended config change was set back to Approve: 2 actions Auto started in the last 24 hours failed, were blocked, or may have changed a node without confirming it.",
   "timestamp": 1735691100000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }

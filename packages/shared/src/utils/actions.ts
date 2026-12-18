@@ -5,8 +5,11 @@ import type {
   ActionPayload,
   ActionResult,
   ConfigSetPayload,
+  ConfigTunePayload,
   MigrationCancelPayload,
   NativeActionKind,
+  NodeForgetPayload,
+  SlotStateResetPayload,
 } from '../types/actions.types';
 
 const SlotRangeSchema = z.tuple([z.number().int().min(0), z.number().int().min(0)]);
@@ -33,6 +36,40 @@ export const ConfigSetPayloadSchema = z.object({
   ),
   agreeing: z.array(z.object({ nodeId: z.string().min(1), address: z.string() })).optional(),
   targets: z.record(z.string(), z.string()).optional(),
+  undoneWritten: z.record(z.string(), z.boolean()).optional(),
+});
+
+export const ConfigTunePayloadSchema = z.object({
+  tuneId: z.enum(['cob_replica', 'commandlog_reply', 'maxclients']),
+  parameter: z.string().min(1),
+  target: z.string(),
+  persist: z.boolean(),
+  nodes: z.array(
+    z.object({
+      nodeId: z.string().min(1),
+      address: z.string(),
+      current: z.string().nullable(),
+    }),
+  ),
+  evidence: z.record(z.string(), z.number()),
+  targets: z.record(z.string(), z.string()).optional(),
+  undoneWritten: z.record(z.string(), z.boolean()).optional(),
+});
+
+export const NodeForgetPayloadSchema = z.object({
+  ghostId: z.string().min(1),
+  ghostIds: z.array(z.string().min(1)),
+  endpoint: z.string(),
+  liveId: z.string(),
+  nodes: z.array(z.object({ nodeId: z.string().min(1), address: z.string() })),
+});
+
+export const SlotStateResetPayloadSchema = z.object({
+  replicaId: z.string().min(1),
+  replicaAddress: z.string(),
+  primaryId: z.string().min(1),
+  primaryAddress: z.string(),
+  slots: z.array(z.number().int().min(0)),
 });
 
 export const ActionNodeResultSchema = z.object({
@@ -43,6 +80,7 @@ export const ActionNodeResultSchema = z.object({
   before: z.string().nullable(),
   after: z.string().nullable(),
   at: z.number(),
+  written: z.boolean().optional(),
 });
 
 export const ActionResultSchema = z.object({
@@ -54,6 +92,11 @@ export const ActionResultSchema = z.object({
 export function parseActionPayload(kind: NativeActionKind, value: unknown): ActionPayload {
   if (kind === 'migration_cancel') {
     return MigrationCancelPayloadSchema.parse(value) as MigrationCancelPayload;
+  }
+  if (kind === 'node_forget') return NodeForgetPayloadSchema.parse(value) as NodeForgetPayload;
+  if (kind === 'config_tune') return ConfigTunePayloadSchema.parse(value) as ConfigTunePayload;
+  if (kind === 'slot_state_reset') {
+    return SlotStateResetPayloadSchema.parse(value) as SlotStateResetPayload;
   }
   return ConfigSetPayloadSchema.parse(value) as ConfigSetPayload;
 }
@@ -73,9 +116,10 @@ export function actionNodeMayHaveChanged(node: ActionNodeResult): boolean {
   return node.status === 'failed' && node.after !== node.before;
 }
 
-// The nodes a revert of a config_set action sets back, each to its `before` value.
+// The nodes a revert of a config action sets back, each to its `before` value. Any config
+// kind's payload names its target, and per-node targets when it has them.
 export function configRevertNodes(action: Pick<Action, 'payload' | 'result'>): ActionNodeResult[] {
-  const payload = action.payload as ConfigSetPayload;
+  const payload = action.payload as { target: string; targets?: Record<string, string> };
   return (action.result?.nodes ?? []).filter(
     (node) =>
       actionNodeMayHaveChanged(node) &&

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import Valkey from 'iovalkey';
 import { SemanticCache } from '../SemanticCache';
 import { SemanticCacheUsageError } from '../errors';
@@ -361,6 +361,196 @@ describe('SemanticCache integration', () => {
         expect(rejectResult.nearestMiss!.deltaToThreshold).toBeLessThanOrEqual(0);
       } finally {
         await judgeCache.flush();
+      }
+    });
+  });
+
+  describe('entry usage tracking: real Valkey', () => {
+    it('recordEntryUsage on an expired key does not resurrect it', async () => {
+      if (skip) return;
+
+      const name = `betterdb_resurrect_${Date.now()}`;
+      const c = new SemanticCache({
+        name,
+        client,
+        embedFn: fakeEmbed,
+        defaultThreshold: 0.5,
+        telemetry: { registry: new Registry() },
+      });
+
+      try {
+        await c.initialize();
+        const key = await c.store('ephemeral prompt', 'answer', { ttl: 1 });
+        // Let the per-entry TTL expire the key out from under us.
+        await new Promise((r) => setTimeout(r, 1500));
+        expect(await client.exists(key)).toBe(0);
+
+        // Exercise the usage script directly (and awaited — the hit path is
+        // fire-and-forget) against the now-gone key: the EXISTS guard must
+        // make it a no-op rather than recreating the hash.
+        await (c as unknown as { trackEntryUsage(k: string[]): Promise<void> }).trackEntryUsage([
+          key,
+        ]);
+
+        expect(await client.exists(key)).toBe(0);
+      } finally {
+        await c.flush();
+      }
+    });
+
+    it('entryAnalytics counts an entry with HDEL-ed usage fields as never-hit', async () => {
+      if (skip) return;
+
+      const name = `betterdb_analytics_int_${Date.now()}`;
+      const c = new SemanticCache({
+        name,
+        client,
+        embedFn: fakeEmbed,
+        defaultThreshold: 0.5,
+        telemetry: { registry: new Registry() },
+      });
+
+      try {
+        await c.initialize();
+        const kA = await c.store('alpha analytics prompt', 'a');
+        await c.store('beta analytics prompt', 'b');
+        await c.store('gamma analytics prompt', 'c');
+
+        // Simulate a pre-upgrade entry: strip its usage fields. The complement
+        // counts must still treat it as never-hit / cold.
+        await client.hdel(kA, 'hit_count', 'last_accessed_at');
+        await new Promise((r) => setTimeout(r, 800)); // indexing
+
+        // Hit one entry so exactly one has hit_count >= 1.
+        const hit = await c.check('beta analytics prompt');
+        expect(hit.hit).toBe(true);
+        await c._drainUsageWrites();
+        await new Promise((r) => setTimeout(r, 800)); // index the usage write
+
+        const analytics = await c.entryAnalytics();
+        expect(analytics.totalEntries).toBe(3);
+        // Both the HDEL-ed entry and the untouched one count as never-hit.
+        expect(analytics.neverHitCount).toBe(2);
+      } finally {
+        await c.flush();
+      }
+    });
+
+    it('entryAnalytics takes the FT.SEARCH fast path on a fresh index (no SCAN fallback)', async () => {
+      if (skip) return;
+      const name = `betterdb_fastpath_${Date.now()}`;
+      const logger = { warn: vi.fn() };
+      const c = new SemanticCache({
+        name,
+        client,
+        embedFn: fakeEmbed,
+        defaultThreshold: 0.5,
+        logger,
+        telemetry: { registry: new Registry() },
+      });
+      const scanSpy = vi.spyOn(client, 'scan');
+      try {
+        await c.initialize();
+        const hot = await c.store('fast path hot prompt', 'h');
+        await c.store('fast path warm prompt', 'w');
+        await c.store('fast path cold prompt', 'c');
+        await new Promise((r) => setTimeout(r, 800)); // indexing
+
+        expect((await c.check('fast path hot prompt')).hit).toBe(true);
+        expect((await c.check('fast path hot prompt')).hit).toBe(true);
+        await c._drainUsageWrites();
+        await new Promise((r) => setTimeout(r, 800)); // index the usage writes
+
+        scanSpy.mockClear();
+        const a = await c.entryAnalytics({ topN: 5 });
+
+        // The regression this guards: Valkey Search rejects a bare `*` query,
+        // which silently sent every call to the sampled SCAN fallback.
+        const fallbackWarnings = logger.warn.mock.calls.filter(([msg]) =>
+          String(msg).includes('falling back'),
+        );
+        expect(fallbackWarnings).toEqual([]);
+        expect(scanSpy).not.toHaveBeenCalled();
+        expect(a.sampled).toBe(false);
+
+        expect(a.totalEntries).toBe(3);
+        expect(a.hitAtLeastOnceCount).toBe(1);
+        expect(a.neverHitCount).toBe(2);
+        expect(a.coldEntryCount).toBe(2);
+        expect(a.topEntries.map((e) => e.key)).toEqual([hot]);
+        expect(a.topEntries[0].hitCount).toBe(2);
+      } finally {
+        scanSpy.mockRestore();
+        await c.flush();
+      }
+    });
+
+    it('an older usage write never moves last_accessed_at backwards', async () => {
+      if (skip) return;
+      const name = `betterdb_monotonic_${Date.now()}`;
+      const c = new SemanticCache({
+        name,
+        client,
+        embedFn: fakeEmbed,
+        defaultThreshold: 0.5,
+        telemetry: { registry: new Registry() },
+      });
+      type UsageInternals = { execEntryUsage(keys: string[], now: string): Promise<unknown> };
+      try {
+        await c.initialize();
+        const key = await c.store('monotonic prompt', 'answer');
+        const exec = (now: string) =>
+          (c as unknown as UsageInternals).execEntryUsage([key], now);
+        // A newer hit lands first, then a delayed batch carrying an older timestamp.
+        await exec('2000000000000');
+        await exec('1000000000000');
+        expect(await client.hget(key, 'last_accessed_at')).toBe('2000000000000');
+        // Both hits still count.
+        expect(await client.hget(key, 'hit_count')).toBe('2');
+        await exec('3000000000000');
+        expect(await client.hget(key, 'last_accessed_at')).toBe('3000000000000');
+      } finally {
+        await c.flush();
+      }
+    });
+
+    it('entryAnalytics counts never-hit entries as cold when the cutoff is before the epoch', async () => {
+      if (skip) return;
+      const name = `betterdb_epoch_${Date.now()}`;
+      const logger = { warn: vi.fn() };
+      const c = new SemanticCache({
+        name,
+        client,
+        embedFn: fakeEmbed,
+        defaultThreshold: 0.5,
+        logger,
+        telemetry: { registry: new Registry() },
+      });
+      const scanSpy = vi.spyOn(client, 'scan');
+      try {
+        await c.initialize();
+        await c.store('epoch hot prompt', 'h');
+        await c.store('epoch never prompt', 'n');
+        await new Promise((r) => setTimeout(r, 800)); // indexing
+        expect((await c.check('epoch hot prompt')).hit).toBe(true);
+        await c._drainUsageWrites();
+        await new Promise((r) => setTimeout(r, 800)); // index the usage write
+        scanSpy.mockClear();
+        // ~82 years back puts the cutoff before 1970.
+        const a = await c.entryAnalytics({ coldAfterDays: 30_000 });
+        // A rejected two-clause query would fall back to SCAN, which returns
+        // the same counts for 2 entries, so assert the fast path really ran.
+        expect(
+          logger.warn.mock.calls.filter(([m]) => String(m).includes('falling back')),
+        ).toEqual([]);
+        expect(scanSpy).not.toHaveBeenCalled();
+        expect(a.sampled).toBe(false);
+        expect(a.totalEntries).toBe(2);
+        expect(a.neverHitCount).toBe(1);
+        expect(a.coldEntryCount).toBe(1);
+      } finally {
+        scanSpy.mockRestore();
+        await c.flush();
       }
     });
   });

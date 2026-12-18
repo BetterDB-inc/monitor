@@ -2,6 +2,7 @@ import { Client, ClientBase, ClientConfig, Pool, PoolClient, PoolConfig } from '
 import { KV_CACHE_SAMPLE_COUNTER_COLUMNS } from './kv-cache-sample-columns';
 import { isTrueFlag } from '../../config/env-normalize';
 import { chunkedPostgresDelete } from './postgres-chunked-delete';
+import { decodeCounterSnapshots, encodeCounterSnapshots } from './capture-counter-snapshots.codec';
 import { LOG_RUN_ID_UNIQUE_INDEXES } from './log-run-id-indexes';
 import { POSTGRES_LEGACY_ANOMALY_BACKFILL } from './anomaly-kind-backfill';
 import { toIncidentBoundary } from './incident-boundary-row';
@@ -26,6 +27,9 @@ import type {
   ActionIgnore,
   ActionListParams,
   ActionMode,
+  ActionModeRecord,
+  ActionAutoOptIn,
+  ActionAutoDrop,
   ActionPage,
   ActionPatch,
   ActionState,
@@ -85,6 +89,10 @@ import {
 import { storedScaleRecommendationSettings } from '@betterdb/shared';
 import {
   ACTIONS_DDL,
+  ACTIONS_ADDED_COLUMNS,
+  ACTION_MODES_ADDED_COLUMNS,
+  ACTION_MODES_OF_CONNECTION,
+  actionModeFromRow,
   ACTION_LOCK_PREFIX_PATTERN,
   actionColumns,
   actionCursor,
@@ -479,6 +487,7 @@ const ANOMALY_EVENT_WIDTH = 33;
 const ANOMALY_EVENT_ON_CONFLICT = `ON CONFLICT (id) DO UPDATE SET
         correlation_id = COALESCE(EXCLUDED.correlation_id, anomaly_events.correlation_id),
         related_metrics = COALESCE(EXCLUDED.related_metrics, anomaly_events.related_metrics),
+        message = COALESCE(EXCLUDED.message, anomaly_events.message),
         scope_id = COALESCE(anomaly_events.scope_id, EXCLUDED.scope_id),
         replica_addr = COALESCE(EXCLUDED.replica_addr, anomaly_events.replica_addr),
         node_addr = COALESCE(EXCLUDED.node_addr, anomaly_events.node_addr),
@@ -489,9 +498,9 @@ const ANOMALY_EVENT_ON_CONFLICT = `ON CONFLICT (id) DO UPDATE SET
         kind = COALESCE(anomaly_events.kind, EXCLUDED.kind),
         retry_trigger = COALESCE(anomaly_events.retry_trigger, EXCLUDED.retry_trigger),
         fleet_episode_id = COALESCE(anomaly_events.fleet_episode_id, EXCLUDED.fleet_episode_id),
-        cluster_wide = COALESCE(anomaly_events.cluster_wide, EXCLUDED.cluster_wide),
-        affected_connections = COALESCE(anomaly_events.affected_connections, EXCLUDED.affected_connections),
-        scope_connections = COALESCE(anomaly_events.scope_connections, EXCLUDED.scope_connections),
+        cluster_wide = COALESCE(EXCLUDED.cluster_wide, anomaly_events.cluster_wide),
+        affected_connections = COALESCE(EXCLUDED.affected_connections, anomaly_events.affected_connections),
+        scope_connections = COALESCE(EXCLUDED.scope_connections, anomaly_events.scope_connections),
         fleet_joined_late = COALESCE(anomaly_events.fleet_joined_late, EXCLUDED.fleet_joined_late),
         resolved = anomaly_events.resolved OR EXCLUDED.resolved,
         resolved_at = COALESCE(anomaly_events.resolved_at, EXCLUDED.resolved_at),
@@ -2111,6 +2120,22 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_connection_id ON anomaly_events(connection_id);
       CREATE INDEX IF NOT EXISTS idx_anomaly_events_created_at ON anomaly_events(created_at);
 
+      CREATE OR REPLACE FUNCTION anomaly_event_node_id(raw TEXT) RETURNS TEXT
+      LANGUAGE plpgsql IMMUTABLE STRICT AS $node_id$
+      DECLARE
+        parsed JSONB;
+      BEGIN
+        parsed := raw::jsonb;
+        IF jsonb_typeof(parsed) = 'object'
+          AND jsonb_typeof(parsed -> 'nodeId') = 'string'
+          AND jsonb_typeof(parsed -> 'address') = 'string' THEN
+          RETURN parsed ->> 'nodeId';
+        END IF;
+        RETURN NULL;
+      EXCEPTION WHEN data_exception THEN
+        RETURN NULL;
+      END $node_id$;
+
       -- Bulk-Delete Audit Table (one row per execute run of the SCANDEL-style tool)
       CREATE TABLE IF NOT EXISTS bulk_delete_audits (
         id TEXT PRIMARY KEY,
@@ -2939,6 +2964,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         termination_reason TEXT,
         target_node TEXT,
         node_segments JSONB,
+        counter_snapshots JSONB,
         created_at TIMESTAMPTZ DEFAULT NOW(),
         CHECK (status IN ('running','completed','truncated','failed','skipped')),
         CHECK (source IN ('manual','trigger','schedule'))
@@ -2946,6 +2972,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
       ALTER TABLE capture_sessions ADD COLUMN IF NOT EXISTS target_node TEXT;
       ALTER TABLE capture_sessions ADD COLUMN IF NOT EXISTS node_segments JSONB;
+      ALTER TABLE capture_sessions ADD COLUMN IF NOT EXISTS counter_snapshots JSONB;
 
       CREATE INDEX IF NOT EXISTS idx_capture_sessions_connection_id ON capture_sessions(connection_id);
       CREATE INDEX IF NOT EXISTS idx_capture_sessions_started_at ON capture_sessions(started_at DESC);
@@ -3127,6 +3154,12 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         ON placement_locks(action_id);
 
       ${ACTIONS_DDL}
+      ${ACTION_MODES_ADDED_COLUMNS.map(
+        ([column, type]) => `ALTER TABLE action_modes ADD COLUMN IF NOT EXISTS ${column} ${type};`,
+      ).join('\n      ')}
+      ${ACTIONS_ADDED_COLUMNS.map(
+        ([column, type]) => `ALTER TABLE actions ADD COLUMN IF NOT EXISTS ${column} ${type};`,
+      ).join('\n      ')}
 
       ${SCALE_RECOMMENDATION_DDL}
       ${SCALE_RECOMMENDATION_ADDED_COLUMNS.map(
@@ -3295,7 +3328,12 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const params: any[] = [];
     let paramIndex = 1;
 
-    if (options.connectionId) {
+    if (options.connectionId && options.aboutNode?.connectionIds.length) {
+      conditions.push(
+        `(connection_id = $${paramIndex++} OR (connection_id = ANY($${paramIndex++}) AND anomaly_event_node_id(node) = $${paramIndex++}))`,
+      );
+      params.push(options.connectionId, options.aboutNode.connectionIds, options.aboutNode.nodeId);
+    } else if (options.connectionId) {
       conditions.push(`connection_id = $${paramIndex++}`);
       params.push(options.connectionId);
     }
@@ -5938,19 +5976,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     });
   }
 
-  async getActionModes(
-    connectionId: string,
-  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+  async getActionModes(connectionId: string): Promise<ActionModeRecord[]> {
     if (!this.pool) throw new Error('Database not initialized');
-    const result = await this.pool.query(
-      'SELECT kind, mode, updated_at FROM action_modes WHERE connection_id = $1 ORDER BY kind',
-      [connectionId],
-    );
-    return result.rows.map((row) => ({
-      kind: row.kind,
-      mode: row.mode,
-      updatedAt: Number(row.updated_at),
-    }));
+    const result = await this.pool.query(ACTION_MODES_OF_CONNECTION('$1'), [connectionId]);
+    return result.rows.map(actionModeFromRow);
   }
 
   async saveActionMode(
@@ -5958,15 +5987,55 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     kind: string,
     mode: ActionMode,
     updatedAt: number,
+    autoOptIn: ActionAutoOptIn | null = null,
   ): Promise<void> {
     if (!this.pool) throw new Error('Database not initialized');
     await this.pool.query(
-      `INSERT INTO action_modes (connection_id, kind, mode, updated_at) VALUES ($1, $2, $3, $4)
+      `INSERT INTO action_modes (connection_id, kind, mode, updated_at,
+         auto_opt_in_at, auto_opt_in_user, auto_opt_in_email, auto_opt_in_host, auto_opt_in_port,
+         auto_drop_reason, auto_drop_detail, auto_drop_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, NULL, NULL)
        ON CONFLICT (connection_id, kind) DO UPDATE SET
          mode = EXCLUDED.mode,
-         updated_at = EXCLUDED.updated_at`,
-      [connectionId, kind, mode, updatedAt],
+         updated_at = EXCLUDED.updated_at,
+         auto_opt_in_at = EXCLUDED.auto_opt_in_at,
+         auto_opt_in_user = EXCLUDED.auto_opt_in_user,
+         auto_opt_in_email = EXCLUDED.auto_opt_in_email,
+         auto_opt_in_host = EXCLUDED.auto_opt_in_host,
+         auto_opt_in_port = EXCLUDED.auto_opt_in_port,
+         auto_drop_reason = NULL,
+         auto_drop_detail = NULL,
+         auto_drop_at = NULL`,
+      [
+        connectionId,
+        kind,
+        mode,
+        updatedAt,
+        autoOptIn?.at ?? null,
+        autoOptIn?.userId ?? null,
+        autoOptIn?.email ?? null,
+        autoOptIn?.host ?? null,
+        autoOptIn?.port ?? null,
+      ],
     );
+  }
+
+  async dropActionAuto(
+    connectionId: string,
+    kind: string,
+    optInAt: number,
+    drop: ActionAutoDrop,
+  ): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `UPDATE action_modes SET mode = 'approve', updated_at = $1,
+         auto_opt_in_at = NULL, auto_opt_in_user = NULL, auto_opt_in_email = NULL,
+         auto_opt_in_host = NULL, auto_opt_in_port = NULL,
+         auto_drop_reason = $2, auto_drop_detail = $3, auto_drop_at = $1
+       WHERE connection_id = $4 AND kind = $5 AND mode = 'auto' AND auto_opt_in_at = $6`,
+      [drop.at, drop.reason, drop.detail, connectionId, kind, optInAt],
+    );
+    return (result.rowCount ?? 0) > 0;
   }
 
   async createActionIfNoneOpen(action: Action): Promise<Action | null> {
@@ -8044,7 +8113,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         config.password || null,
         config.passwordEncrypted || false,
         config.nodeUsername ?? null,
-        config.nodePassword || null,
+        // '' (no password) is kept apart from unset (falls back to the seed's).
+        config.nodePassword ?? null,
         config.nodePassword ? config.nodePasswordEncrypted === true : null,
         config.dbIndex || 0,
         config.tls || false,
@@ -8076,7 +8146,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       password: row.password || undefined,
       passwordEncrypted: row.password_encrypted || false,
       nodeUsername: row.node_username ?? undefined,
-      nodePassword: row.node_password || undefined,
+      nodePassword: row.node_password ?? undefined,
       nodePasswordEncrypted: row.node_password_encrypted === true ? true : undefined,
       dbIndex: row.db_index,
       tls: row.tls,
@@ -8112,7 +8182,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       password: row.password || undefined,
       passwordEncrypted: row.password_encrypted || false,
       nodeUsername: row.node_username ?? undefined,
-      nodePassword: row.node_password || undefined,
+      nodePassword: row.node_password ?? undefined,
       nodePasswordEncrypted: row.node_password_encrypted === true ? true : undefined,
       dbIndex: row.db_index,
       tls: row.tls,
@@ -8809,8 +8879,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       `INSERT INTO capture_sessions (
         id, connection_id, status, source, trigger_id, schedule_id, requested_by,
         started_at, ended_at, duration_ms, byte_count, line_count, byte_cap, line_cap,
-        termination_reason, target_node, node_segments
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+        termination_reason, target_node, node_segments, counter_snapshots
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
       [
         session.id,
         connectionId,
@@ -8829,6 +8899,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         session.terminationReason ?? null,
         session.targetNode ?? null,
         session.nodeSegments ? JSON.stringify(session.nodeSegments) : null,
+        encodeCounterSnapshots(session.counterSnapshots),
       ],
     );
 
@@ -8910,6 +8981,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       terminationReason: (row.termination_reason as string | null) ?? undefined,
       targetNode: (row.target_node as string | null) ?? undefined,
       nodeSegments: normaliseNodeSegments(row.node_segments),
+      counterSnapshots: decodeCounterSnapshots(row.counter_snapshots),
     };
   }
 
@@ -8950,6 +9022,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (patch.nodeSegments !== undefined) {
       sets.push(`node_segments = $${p++}`);
       params.push(JSON.stringify(patch.nodeSegments));
+    }
+    if (patch.counterSnapshots !== undefined) {
+      sets.push(`counter_snapshots = $${p++}`);
+      params.push(encodeCounterSnapshots(patch.counterSnapshots));
     }
 
     if (sets.length === 0) return false;

@@ -122,7 +122,9 @@ function CoverageNotice({ coverage }: { coverage: FanoutCoverage | null | undefi
             <code>nodeUsername</code> / <code>nodePassword</code>) when adding the Sentinel
             connection, or tick{' '}
             <span className="font-medium">Connect to data nodes without a username</span> and
-            leave the password empty when the data nodes need no AUTH. {READD}
+            leave the password empty when the data nodes need no AUTH. {READD} For the
+            connection set from the environment, set <code>DB_NODE_USERNAME</code> /{' '}
+            <code>DB_NODE_PASSWORD</code> and restart BetterDB instead.
           </p>
         </Notice>
       );
@@ -164,7 +166,10 @@ function CoverageNotice({ coverage }: { coverage: FanoutCoverage | null | undefi
             Add the connection through <code>POST /api/connections</code> with{' '}
             <code>"nodeUsername": ""</code> to check the data nodes with the client certificate, or
             with <code>nodeUsername</code> / <code>nodePassword</code> for AUTH, then delete this
-            connection so the two do not report under the same address.
+            connection so the two do not report under the same address. For the connection set
+            from the environment, set <code>DB_NODE_USERNAME=""</code> (or{' '}
+            <code>DB_NODE_USERNAME</code> / <code>DB_NODE_PASSWORD</code>) and restart BetterDB
+            instead.
           </p>
         </Notice>
       );

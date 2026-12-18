@@ -120,6 +120,12 @@ export const envSchema = z
     DB_PORT: z.coerce.number().int().min(1).max(65535).default(6379),
     DB_USERNAME: z.string().default('default'),
     DB_PASSWORD: z.string().default(''),
+    // Data-node credentials for a Sentinel DB_HOST: the primaries and replicas
+    // it monitors (auto-registered children and anomaly node fan-out) log in
+    // with these instead of DB_USERNAME/DB_PASSWORD. An empty DB_NODE_USERNAME
+    // means no username (the `default` user, password only).
+    DB_NODE_USERNAME: z.string().optional(),
+    DB_NODE_PASSWORD: z.string().optional(),
     DB_TYPE: z.enum(['valkey', 'redis', 'auto']).default('auto'),
     // Connect to the monitored database over TLS (managed providers such as
     // Aiven or ElastiCache Serverless). isTrueFlag trims whitespace.
@@ -242,6 +248,9 @@ export const envSchema = z
       .string()
       .default('true')
       .transform((v) => !isNegativeEnvValue(v)),
+    ANOMALY_OUTAGE_GROUP_WINDOW_MS: z.coerce.number().int().min(0).max(2_147_483_647).default(10000),
+    ANOMALY_OUTAGE_GROUP_MIN_NODES: z.coerce.number().int().min(2).default(2),
+    ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS: z.coerce.number().int().min(0).default(86400000),
     ANOMALY_TOPOLOGY_DIVERGENCE_ENABLED: z
       .string()
       .default('true')
@@ -323,6 +332,18 @@ export const envSchema = z
       .default('false')
       .transform((v) => v === 'true')
       .describe('Allow admins to approve recommended config changes on the Actions page'),
+
+    BETTERDB_TOPOLOGY_ACTIONS: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to approve changes to cluster membership on the Actions page'),
+
+    BETTERDB_ACTIONS_AUTO: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to turn on Auto for kinds of action on an Enterprise licence'),
 
     // Version check configuration
     VERSION_CHECK_INTERVAL_MS: z.coerce.number().int().min(60000).default(3600000),

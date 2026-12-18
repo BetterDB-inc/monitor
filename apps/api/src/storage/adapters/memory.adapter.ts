@@ -197,6 +197,9 @@ import type {
   ActionIgnore,
   ActionListParams,
   ActionMode,
+  ActionModeRecord,
+  ActionAutoOptIn,
+  ActionAutoDrop,
   ActionPage,
   ActionPatch,
   ActionState,
@@ -802,6 +805,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     this.anomalyEvents.set(event.id, {
       ...existing,
+      message: event.message ?? existing.message,
       correlationId: event.correlationId ?? existing.correlationId,
       relatedMetrics: event.relatedMetrics ?? existing.relatedMetrics,
       replicaAddr: event.replicaAddr ?? existing.replicaAddr,
@@ -813,9 +817,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       kind: existing.kind ?? event.kind,
       retryTrigger: existing.retryTrigger ?? event.retryTrigger,
       fleetEpisodeId: existing.fleetEpisodeId ?? event.fleetEpisodeId,
-      clusterWide: existing.clusterWide ?? event.clusterWide,
-      affectedConnections: existing.affectedConnections ?? event.affectedConnections,
-      scopeConnections: existing.scopeConnections ?? event.scopeConnections,
+      clusterWide: event.clusterWide ?? existing.clusterWide,
+      affectedConnections: event.affectedConnections ?? existing.affectedConnections,
+      scopeConnections: event.scopeConnections ?? existing.scopeConnections,
       fleetJoinedLate: existing.fleetJoinedLate ?? event.fleetJoinedLate,
       resolved: existing.resolved || event.resolved,
       resolvedAt: existing.resolvedAt ?? event.resolvedAt,
@@ -866,8 +870,18 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async getAnomalyEvents(options: AnomalyQueryOptions = {}): Promise<StoredAnomalyEvent[]> {
     let filtered = [...this.anomalyEvents.values()];
 
-    if (options.connectionId)
-      filtered = filtered.filter((e) => e.connectionId === options.connectionId);
+    if (options.connectionId) {
+      const connectionId = options.connectionId;
+      const about = options.aboutNode;
+      filtered = filtered.filter(
+        (e) =>
+          e.connectionId === connectionId ||
+          (about !== undefined &&
+            e.connectionId !== undefined &&
+            about.connectionIds.includes(e.connectionId) &&
+            e.node?.nodeId === about.nodeId),
+      );
+    }
     if (options.startTime) filtered = filtered.filter((e) => e.timestamp >= options.startTime!);
     if (options.endTime) filtered = filtered.filter((e) => e.timestamp <= options.endTime!);
     if (options.savedAfter !== undefined) {
@@ -2292,15 +2306,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return pruned;
   }
 
-  private actionModes = new Map<string, { kind: string; mode: ActionMode; updatedAt: number }>();
+  private actionModes = new Map<string, ActionModeRecord>();
   private actions = new Map<string, Action>();
 
-  async getActionModes(
-    connectionId: string,
-  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+  async getActionModes(connectionId: string): Promise<ActionModeRecord[]> {
     return [...this.actionModes.entries()]
       .filter(([key]) => key.startsWith(`${connectionId}\u0000`))
-      .map(([, value]) => ({ ...value }))
+      .map(([, value]) => structuredClone(value))
       .sort((a, b) => (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
   }
 
@@ -2309,8 +2321,34 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     kind: string,
     mode: ActionMode,
     updatedAt: number,
+    autoOptIn: ActionAutoOptIn | null = null,
   ): Promise<void> {
-    this.actionModes.set(`${connectionId}\u0000${kind}`, { kind, mode, updatedAt });
+    this.actionModes.set(`${connectionId}\u0000${kind}`, {
+      kind,
+      mode,
+      updatedAt,
+      autoOptIn: autoOptIn ? { ...autoOptIn } : null,
+      autoDrop: null,
+    });
+  }
+
+  async dropActionAuto(
+    connectionId: string,
+    kind: string,
+    optInAt: number,
+    drop: ActionAutoDrop,
+  ): Promise<boolean> {
+    const key = `${connectionId}\u0000${kind}`;
+    const current = this.actionModes.get(key);
+    if (current?.mode !== 'auto' || current.autoOptIn?.at !== optInAt) return false;
+    this.actionModes.set(key, {
+      ...current,
+      mode: 'approve',
+      updatedAt: drop.at,
+      autoOptIn: null,
+      autoDrop: { ...drop },
+    });
+    return true;
   }
 
   async createActionIfNoneOpen(action: Action): Promise<Action | null> {
@@ -3636,6 +3674,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (patch.lineCount !== undefined) session.lineCount = patch.lineCount;
     if (patch.terminationReason !== undefined) session.terminationReason = patch.terminationReason;
     if (patch.nodeSegments !== undefined) session.nodeSegments = patch.nodeSegments;
+    if (patch.counterSnapshots !== undefined) session.counterSnapshots = patch.counterSnapshots;
     return true;
   }
 

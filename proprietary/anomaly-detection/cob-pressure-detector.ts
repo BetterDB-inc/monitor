@@ -47,6 +47,10 @@ export type CobLevel = 'none' | 'warning' | 'critical';
 interface ReplicaPressureState {
   ackedLevel: CobLevel;
   softBreachSince: number | null;
+  // Since when the buffer has been at or over the soft limit itself: the server cuts the
+  // replica off once that lasts the soft seconds. softBreachSince starts earlier, at a warning
+  // fraction of it.
+  softOverSince?: number | null;
   lastPressuredAt: number | null;
   lastSeenAt: number;
 }
@@ -54,6 +58,9 @@ interface ReplicaPressureState {
 export interface CobConnectionState {
   replicas: Map<string, ReplicaPressureState>;
   syncFullTimes: number[];
+  // The last poll that saw a pressured replica cut off: it vanished from CLIENT LIST while
+  // sync_full rose. A poll without CLIENT LIST never records one.
+  lastCutOffAt?: number;
   /** connected_slaves from the previous evaluation, for explaining sync_full increments. */
   lastConnectedSlaves: number | null;
   /**
@@ -198,6 +205,11 @@ function assessRatio(
   replicaState: ReplicaPressureState,
   timestamp: number,
 ): RatioAssessment {
+  if (limit.softBytes > 0 && omem >= limit.softBytes) {
+    replicaState.softOverSince ??= timestamp;
+  } else {
+    replicaState.softOverSince = null;
+  }
   const hardRatio = limit.hardBytes > 0 ? omem / limit.hardBytes : 0;
   if (limit.hardBytes > 0 && hardRatio >= COB_CRIT_RATIO) {
     return { level: 'critical', kind: 'hard-approach', ratio: hardRatio, pressured: true };
@@ -370,6 +382,9 @@ export function evaluateCobPressure(
         }
         return replicaState.lastSeenAt !== timestamp;
       });
+      // A cut-off is recorded only when CLIENT LIST showed the replica gone. Without the list,
+      // every remembered replica counts for the resync-loop alert, but none was seen cut off.
+      if (input.replicas !== null && overflowCandidates.length > 0) state.lastCutOffAt = timestamp;
       if (overflowCandidates.length > 0 && resyncRefireOpen(state, timestamp)) {
         const [addr] = overflowCandidates[0];
         findings.push({

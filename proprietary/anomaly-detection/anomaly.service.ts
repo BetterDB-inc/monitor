@@ -55,7 +55,7 @@ import { ClientListCache } from '@app/common/services/client-list-cache';
 import { rearmLevel } from './rearm-level';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { MetricBuffer } from './metric-buffer';
-import { FleetSpikeCollapser } from './fleet-spike-collapser';
+import { FleetOutagePolicy, FleetSpikeCollapser } from './fleet-spike-collapser';
 import { SpikeDetector } from './spike-detector';
 import { Correlator } from './correlator';
 import {
@@ -166,6 +166,14 @@ import { readPlacementPrimaryFacts, unreadableAmong } from '../placement/placeme
 import { movedCountOf } from '../placement/placement-redirects';
 import type { PlacementGateIncident, PlacementGateSignal } from '../placement/placement-gate';
 import type { PlacementIncidentsRead } from '../placement/placement-facts';
+import {
+  exportLimitFrom,
+  observeWriteStream,
+  writeStreamRate,
+  type ExportBufferLimit,
+  type WriteStream,
+} from '../placement/placement-export-buffer';
+import { slotsOf } from '../placement/placement-steps';
 import {
   PLACEMENT_GATE_EVENT_TYPES,
   forkOf,
@@ -316,6 +324,7 @@ import {
 import { parseRaftState, isRaftSeeking } from './raft-health-detector';
 import { InfoParser } from '@app/database/parsers/info.parser';
 import { MetricsParser } from '@app/database/parsers/metrics.parser';
+import { ProxyShardsUnavailableError } from '@app/database/parsers/proxy-info.parser';
 import {
   isReadOnlyReplicaRole,
   isReplicaRole,
@@ -473,7 +482,7 @@ import {
   forkAlertScore,
 } from './fork-memory-risk-detector';
 import { ReplicationStreamSample, ReplicationStreamTracker } from './replication-stream';
-import { OutboxEntry, PersistenceOutbox } from './anomaly-persistence-outbox';
+import { OutboxEntry, PendingSave, PersistenceOutbox } from './anomaly-persistence-outbox';
 import {
   DIVERGENCE_COMPOUND_SIGNALS,
   DIVERGENCE_FLOOR_BYTES,
@@ -642,6 +651,12 @@ import {
 } from './types';
 
 /** A topology the fan-out does not dial, and how many of its primaries that leaves unchecked. */
+interface RaftLateMember {
+  event: AnomalyEvent;
+  ctx: ConnectionContext;
+  rows: string[];
+}
+
 interface FanoutGap {
   reason: FanoutCoverageReason;
   notDialed: number;
@@ -742,6 +757,9 @@ const SEED_RETRY_MAX_MS = 5 * 60_000;
 const OPEN_EVENTS_MAX_RETRY_MS = 60_000;
 const GUARD_EVENT_SAVE_ATTEMPTS = 3;
 const GUARD_EVENT_SAVE_RETRY_MS = 500;
+/** How often the polls read the write stream of a watched node, and how long after its last use. */
+const WRITE_STREAM_POLL_MS = 10_000;
+const WRITE_STREAM_WATCH_MS = 10 * 60_000;
 
 const ADOPTED_METRICS: MetricType[] = [
   MetricType.CLIENT_SATURATION,
@@ -798,6 +816,61 @@ interface SeedBackoff {
   failures: number;
   retryAt: number;
 }
+
+// A primary whose replica output buffer is held at the limit, for config_tune.
+export interface CobHeld {
+  nodeAddr: string;
+  since: number;
+  // The last poll that saw the pressure.
+  lastAt: number;
+  // Polls in the hold that saw a pressured replica cut off: it vanished while sync_full rose.
+  cutOffs: number;
+  limit: { hard: number; soft: number; seconds: number };
+}
+
+// In the loop config_tune is for, the server cuts the replica off and it comes back for a new
+// full sync, which can take minutes: pressure seen again within this long still counts as one
+// hold.
+export const COB_HOLD_GAP_MS = 5 * 60_000;
+// Once a hold has seen a cut-off, the gap may be this long instead: on a large primary one fork
+// and RDB transfer can take longer than COB_HOLD_GAP_MS, and the pressure only shows again near
+// the end of each sync.
+export const COB_LOOP_GAP_MS = 15 * 60_000;
+
+function cobHoldGap(held: CobHeld): number {
+  return held.cutOffs > 0 ? COB_LOOP_GAP_MS : COB_HOLD_GAP_MS;
+}
+
+// Commands whose replies keep crossing commandlog-reply-larger-than on a node, for config_tune.
+export interface LargeReplyHeld {
+  nodeAddr: string;
+  // The threshold the replies were judged against, in bytes.
+  thresholdBytes: number;
+  // The largest of those replies, in bytes.
+  worstBytes: number;
+  commands: string[];
+  // The poll that last saw them.
+  at: number;
+}
+
+// Connections a node refused at maxclients, for config_tune.
+export interface ClientRefusalHeld {
+  nodeAddr: string;
+  // The maxclients they were refused at.
+  maxClients: number;
+  // New refusals counted since the first poll that saw some, while they keep coming.
+  refused: number;
+  // The last poll that saw new refusals.
+  lastAt: number;
+}
+
+// Refusals at maxclients count for config_tune for this long after the last ones were seen.
+export const CLIENT_REFUSAL_HOLD_MS = 60 * 60_000;
+// A large-reply finding counts for config_tune only while polls keep reading it.
+export const LARGE_REPLY_HELD_MS = 5 * 60_000;
+// config_tune counts only large replies logged this recently: the log keeps old entries until
+// newer ones push them out, so a burst long past would otherwise read as a hot command.
+export const LARGE_REPLY_RECENT_MS = 60 * 60_000;
 
 interface LegacyReplicaSlotEvent {
   id: string;
@@ -1161,6 +1234,8 @@ export class AnomalyService
   // doesn't alert, `active` dedupes the alert once the gate has fired.
   private ghostMemberFirstSeen = new Map<string, Map<string, number>>();
   private activeGhostMembers = new Map<string, Set<string>>();
+  // The findings of the latest read, by signature, for the actions that fix them.
+  private ghostMemberFindings = new Map<string, Map<string, GhostMember>>();
   // Ghost-membership Layer 2 (valkey#2788): per-connection CLUSTER NODES
   // membership history, the only way to see a FORGET-then-rejoin — no single
   // snapshot distinguishes a resurrected node from an ordinary member.
@@ -1228,6 +1303,8 @@ export class AnomalyService
   private orphanedSlotLastProbe = new Map<string, number>();
   private replicaSlotFirstSeen = new Map<string, Map<string, number>>();
   private activeReplicaSlotAnomalies = new Map<string, Set<string>>();
+  // The replica slot findings of the latest read, by signature, for the actions that fix them.
+  private replicaSlotFindings = new Map<string, Map<string, ReplicaSlotAnomaly>>();
   // signature -> emitted event id, so a recovered condition can resolve exactly
   // its own event (clearing the activeOnly banner) instead of all of them.
   private replicaSlotEventIds = new Map<string, Map<string, string>>();
@@ -1265,6 +1342,14 @@ export class AnomalyService
   // hysteresis state, cached slave limit triplet with slow recheck, and the
   // last-seen sync_full counter for delta computation.
   private cobState = new Map<string, CobConnectionState>();
+  // Primaries whose replica buffer is held at CRITICAL, or past the soft limit for its seconds,
+  // by state key, with when that began: what config_tune raises the limit for.
+  private cobHeld = new Map<string, CobHeld>();
+  // Per connection, for config_tune.
+  private largeReplyHeld = new Map<string, LargeReplyHeld>();
+  private clientRefusalHeld = new Map<string, ClientRefusalHeld>();
+  // The last readable rejected_connections of each connection.
+  private clientRejectedSeen = new Map<string, number>();
   // Fork-based-save COW/OOM memory-risk (valkey#3609): per-connection
   // escalation hysteresis for the live-COW and projected-next-fork advisories,
   // plus the last rdb_changes_since_last_save counter (+ its timestamp) so the
@@ -1334,6 +1419,7 @@ export class AnomalyService
   private readonly latchHolders = new Map<string, string>();
   private readonly anomalySaveHooks = new WeakMap<AnomalyEvent, (stored: StoredAnomalyEvent) => void>();
   private readonly lastPolledAt = new Map<string, number>();
+  private pollingStartedAt?: number;
   private readonly spikeContexts = new WeakMap<AnomalyEvent, ConnectionContext>();
   private readonly spikeSaves = new WeakMap<AnomalyEvent, Promise<void>>();
   private readonly pendingSpikeSaves = new Set<Promise<void>>();
@@ -1422,6 +1508,11 @@ export class AnomalyService
   private raftLastSeeking = new Map<string, number>();
   private raftLeaderlessActive = new Map<string, boolean>();
   private raftMode = new Map<string, boolean>();
+  private readonly raftObserved = new Set<string>();
+  private readonly raftCloses = new Map<string, { connectionId: string; leaderId?: string }>();
+  private readonly raftClosing = new Map<string, { depth: number; late: RaftLateMember[] }>();
+  private readonly raftLeaderChecks = new Map<string, string>();
+  private readonly dismissals = new Set<string>();
   private raftNodeTimeoutMs = new Map<string, number>();
   private raftNodeTimeoutRecheck = new Map<string, number>();
   private prevCpuByConnection = new Map<string, { sys: number; user: number; ts: number }>();
@@ -1527,16 +1618,22 @@ export class AnomalyService
         minFraction: this.numberEnv('ANOMALY_FLEET_MIN_FRACTION', 0.5),
         minNodes: this.numberEnv('ANOMALY_FLEET_MIN_NODES', 3),
         holdMs: this.numberEnv('ANOMALY_FLEET_HOLD_MS', 300_000),
+        outages: this.outagePolicies(),
       },
       {
         now: () => Date.now(),
         scopeOf: (connectionId) => this.correlationScopeOf(connectionId),
-        registeredInScope: (scope) => this.connectionsInScope(scope).length,
+        registeredInScope: (scope) => this.nodesAmong(this.connectionsInScope(scope)),
         polledInScope: (scope, since) =>
-          this.connectionsInScope(scope).filter((id) => (this.lastPolledAt.get(id) ?? 0) >= since).length,
+          this.nodesAmong(
+            this.connectionsInScope(scope).filter((id) => (this.lastPolledAt.get(id) ?? 0) >= since),
+          ),
         pollIntervalMs: () => this.getIntervalMs(),
         floorOf: (metric) => this.resolveSpikeConfig(metric).minAbsoluteChange ?? 0,
         emit: (anomaly, notify, audience) => this.emitSpikeAnomaly(anomaly, notify, audience),
+        nodeKeyOf: (connectionId) => this.nodeKeyOf(connectionId),
+        update: (leader) => this.updateFleetLeader(leader),
+        isLive: (connectionId) => this.isLiveConnection(connectionId),
       },
     );
 
@@ -1596,6 +1693,33 @@ export class AnomalyService
     }
     const n = typeof raw === 'number' ? raw : Number(raw);
     return Number.isFinite(n) ? n : fallback;
+  }
+
+  private outagePolicies(): Partial<Record<MetricType, FleetOutagePolicy>> {
+    const grouping = {
+      windowMs: this.numberEnv('ANOMALY_OUTAGE_GROUP_WINDOW_MS', 10_000),
+      minNodes: this.numberEnv('ANOMALY_OUTAGE_GROUP_MIN_NODES', 2),
+      maxHoldMs: this.numberEnv('ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS', 86_400_000),
+    };
+    return {
+      [MetricType.CLUSTER_STATE]: {
+        ...grouping,
+        outageType: AnomalyType.DROP,
+        recoveryType: AnomalyType.SPIKE,
+        describe: (anomalyType, affected, inScope) =>
+          anomalyType === AnomalyType.DROP
+            ? `Cluster state is fail on ${affected} of ${inScope} nodes — slots may be uncovered`
+            : `Cluster state recovered to ok on ${affected} of ${inScope} nodes`,
+      },
+      [MetricType.RAFT_HEALTH]: {
+        ...grouping,
+        outageType: AnomalyType.DROP,
+        describe: (anomalyType, affected, inScope) =>
+          anomalyType === AnomalyType.DROP
+            ? `Raft has no reachable leader on ${affected} of ${inScope} nodes`
+            : `Raft leadership is flapping on ${affected} of ${inScope} nodes`,
+      },
+    };
   }
 
   protected getIntervalMs(): number {
@@ -1864,6 +1988,9 @@ export class AnomalyService
     this.raftLastSeeking.delete(connectionId);
     this.raftLeaderlessActive.delete(connectionId);
     this.raftMode.delete(connectionId);
+    this.raftObserved.delete(connectionId);
+    for (const dropped of this.fleetSpikes.forgetConnection(connectionId)) dropped.resolved = true;
+    this.forgetLateRaftMember(connectionId);
     this.raftNodeTimeoutMs.delete(connectionId);
     this.raftNodeTimeoutRecheck.delete(connectionId);
     for (const key of this.reshardSnapshotKeysOf(connectionId)) {
@@ -1893,6 +2020,9 @@ export class AnomalyService
     this.placementIncidentReads.delete(connectionId);
     this.placementIncidentsReading.delete(connectionId);
     this.slotMigrationReadOnPoll.delete(connectionId);
+    for (const [key, watched] of this.writeStreams) {
+      if (watched.connectionId === connectionId) this.writeStreams.delete(key);
+    }
     this.hotKeyNoteLogged.delete(connectionId);
     this.forgetNodeWriteP99(connectionId);
     this.reshardWriteP99.delete(connectionId);
@@ -1903,6 +2033,9 @@ export class AnomalyService
     this.incidentEventsDroppedSpans.delete(connectionId);
     this.resyncLoopState.delete(connectionId);
     this.clientLockoutState.delete(connectionId);
+    this.clientRefusalHeld.delete(connectionId);
+    this.clientRejectedSeen.delete(connectionId);
+    this.largeReplyHeld.delete(connectionId);
     this.authFailureState.delete(connectionId);
     this.authFailureLastScan.delete(connectionId);
     this.aclSnapshot.delete(connectionId);
@@ -1922,6 +2055,7 @@ export class AnomalyService
     this.sentinelMastersSnapshotAt.delete(connectionId);
     this.sentinelMastersConsumedAt.delete(connectionId);
     this.replicaSlotFirstSeen.delete(connectionId);
+    this.replicaSlotFindings.delete(connectionId);
     this.activeReplicaSlotAnomalies.delete(connectionId);
     this.replicaSlotEventIds.delete(connectionId);
     this.replicaSlotEventOwners.delete(connectionId);
@@ -1956,6 +2090,9 @@ export class AnomalyService
     this.forkMemoryState.delete(connectionId);
     this.forkMemLastChanges.delete(connectionId);
     const hadCobState = this.cobState.delete(connectionId);
+    for (const key of [...this.cobHeld.keys()]) {
+      if (connectionOfStateKey(key) === connectionId) this.cobHeld.delete(key);
+    }
     this.cobLimitCache.delete(connectionId);
     this.cobLimitRecheck.delete(connectionId);
     this.cobLastSyncFull.delete(connectionId);
@@ -2120,6 +2257,7 @@ export class AnomalyService
       const sentinelMode = isSentinelMode(info);
       const timestamp = Date.now();
       this.lastPolledAt.set(ctx.connectionId, timestamp);
+      this.pollingStartedAt ??= timestamp;
       const clusterKeyUnknown = !this.connectionClusterKeys.has(ctx.connectionId);
       if (info['cluster_enabled'] === '1') {
         this.clusterNodeViews.rememberOwnRole(ctx.connectionId, nodeRoleOfInfo(info['role']), timestamp);
@@ -2609,7 +2747,7 @@ export class AnomalyService
                 this.logger.warn(
                   `Anomaly detected for ${ctx.connectionName}: ${clusterEvent.message}`,
                 );
-                await this.addAnomaly(clusterEvent, ctx);
+                await this.addSpikeAnomaly(clusterEvent, ctx);
 
                 this.reportClusterStateChange(ctx, lastState, clusterState, clusterInfo);
                 this.clusterStateChangedAt.set(ctx.connectionId, Date.now());
@@ -2890,7 +3028,10 @@ export class AnomalyService
       // limit. State-based with per-offending-command dedupe.
       if (live) await this.detectLargeReplyPressure(ctx, timestamp);
     } catch (error) {
-      this.logger.error(`Failed to poll metrics for ${ctx.connectionName}:`, error);
+      // A proxy shard that is down fails every poll; the poller logs that once.
+      if (!(error instanceof ProxyShardsUnavailableError)) {
+        this.logger.error(`Failed to poll metrics for ${ctx.connectionName}:`, error);
+      }
       if (this.tracksHotShards(ctx.connectionId)) {
         await this.detectHotShards(ctx, Date.now(), undefined);
       }
@@ -3534,7 +3675,7 @@ export class AnomalyService
     if (!legacy) return;
     const eventIds = this.replicaSlotEventIds.get(connectionId) ?? new Map<string, string>();
     const signatures = new Map(
-      findings.map((a) => [this.buildReplicaSlotMessage(a), replicaSlotSignature(a)]),
+      findings.map((a) => [this.legacyReplicaSlotMessage(a), replicaSlotSignature(a)]),
     );
     const unclaimed: LegacyReplicaSlotEvent[] = [];
     for (const event of legacy) {
@@ -3589,6 +3730,7 @@ export class AnomalyService
       this.clientLockoutState.set(ctx.connectionId, state);
     }
 
+    this.noteClientRefusals(info, ctx, timestamp);
     const finding = evaluateClientLockout(state, {
       connectedClients: this.parseNumber(info.connected_clients),
       maxClients: this.parseNumber(info.maxclients),
@@ -3608,6 +3750,57 @@ export class AnomalyService
       clientLockoutRearm(state, finding.level),
     );
     commitClientLockoutLevel(state, finding.level);
+  }
+
+  // New refusals at maxclients, for config_tune. A poll whose maxclients cannot be read
+  // leaves the count where it was, so refusals in the gap show on the next one.
+  private noteClientRefusals(
+    info: Record<string, string>,
+    ctx: ConnectionContext,
+    timestamp: number,
+  ): void {
+    const rejected = this.parseNumber(info.rejected_connections);
+    const maxClients = this.parseNumber(info.maxclients);
+    if (rejected === null || maxClients === null || maxClients <= 0) return;
+    const seen = this.clientRejectedSeen.get(ctx.connectionId);
+    this.clientRejectedSeen.set(ctx.connectionId, rejected);
+    // The first read, or a counter reset by a restart.
+    if (seen === undefined || rejected <= seen) return;
+    const previous = this.clientRefusalHeld.get(ctx.connectionId);
+    const going =
+      previous !== undefined &&
+      previous.maxClients === maxClients &&
+      timestamp - previous.lastAt <= CLIENT_REFUSAL_HOLD_MS;
+    this.clientRefusalHeld.set(ctx.connectionId, {
+      nodeAddr: `${ctx.host}:${ctx.port}`,
+      maxClients,
+      refused: (going ? previous.refused : 0) + rejected - seen,
+      lastAt: timestamp,
+    });
+  }
+
+  /**
+   * Nodes of this connection's cluster (the seed and its members) that refused connections at
+   * maxclients in the last CLIENT_REFUSAL_HOLD_MS.
+   */
+  clientRefusals(connectionId: string): ClientRefusalHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    const now = Date.now();
+    return [...this.clientRefusalHeld]
+      .filter(([key, held]) => peers.has(key) && now - held.lastAt <= CLIENT_REFUSAL_HOLD_MS)
+      .map(([, held]) => ({ ...held }));
+  }
+
+  /**
+   * Nodes of this connection's cluster whose large-reply log holds hot commands now, with the
+   * threshold they were judged against and the largest reply.
+   */
+  largeReplyPressure(connectionId: string): LargeReplyHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    const now = Date.now();
+    return [...this.largeReplyHeld]
+      .filter(([key, held]) => peers.has(key) && now - held.at <= LARGE_REPLY_HELD_MS)
+      .map(([, held]) => ({ ...held, commands: [...held.commands] }));
   }
 
   private buildClientLockoutEvent(
@@ -5691,6 +5884,7 @@ export class AnomalyService
       );
 
       if (cachedEntries.length === 0) {
+        this.largeReplyHeld.delete(ctx.connectionId);
         // Nothing to evaluate this poll. Also clears any stale active
         // offenders (e.g. after COMMANDLOG RESET) so a future recurrence
         // re-alerts rather than staying suppressed by dedupe forever.
@@ -5731,6 +5925,7 @@ export class AnomalyService
       // stay armed — suppressing recurrence alerts if logging is later
       // re-enabled, until a COMMANDLOG RESET or connection cleanup.
       if (thresholdBytes === null || thresholdBytes < 0) {
+        this.largeReplyHeld.delete(ctx.connectionId);
         if ((this.activeLargeReplyOffenders.get(ctx.connectionId)?.size ?? 0) > 0) {
           this.activeLargeReplyOffenders.set(ctx.connectionId, new Set());
         }
@@ -5746,6 +5941,22 @@ export class AnomalyService
       });
 
       const offenders = detectLargeReplyPressure(entries, thresholdBytes);
+      // Log timestamps are in seconds.
+      const recent = detectLargeReplyPressure(
+        entries.filter((entry) => entry.timestamp * 1000 >= timestamp - LARGE_REPLY_RECENT_MS),
+        thresholdBytes,
+      );
+      if (recent.length > 0) {
+        this.largeReplyHeld.set(ctx.connectionId, {
+          nodeAddr: `${ctx.host}:${ctx.port}`,
+          thresholdBytes,
+          worstBytes: Math.max(...recent.map((offender) => offender.worstBytes)),
+          commands: recent.map((offender) => offender.command),
+          at: timestamp,
+        });
+      } else {
+        this.largeReplyHeld.delete(ctx.connectionId);
+      }
 
       const active = this.connectionClaims(
         this.activeLargeReplyOffenders,
@@ -5980,6 +6191,7 @@ export class AnomalyService
   ): Promise<void> {
     const key = nodeAddr ? topologyStateKey(ctx.connectionId, nodeAddr) : ctx.connectionId;
     if (info.role !== 'master') {
+      this.cobHeld.delete(key);
       const hadState = this.cobState.delete(key);
       this.cobLastSyncFull.delete(key);
       if (hadState && !nodeAddr) {
@@ -6010,6 +6222,10 @@ export class AnomalyService
     this.cobState.set(key, state);
 
     if (connectedSlaves === 0 && state.replicas.size === 0 && syncFullDelta === 0) {
+      // A replica cut off in the loop may stay away for minutes before its next sync: the hold
+      // goes only once its gap has passed.
+      const held = this.cobHeld.get(key);
+      if (held && timestamp - held.lastAt > cobHoldGap(held)) this.cobHeld.delete(key);
       return;
     }
 
@@ -6117,6 +6333,65 @@ export class AnomalyService
       );
       acknowledgeCobFinding(state, finding);
     }
+    this.noteCobHeld(key, nodeAddr ?? `${ctx.host}:${ctx.port}`, state, limit, timestamp);
+  }
+
+  // A replica seen this poll whose buffer is at CRITICAL, or over the soft limit itself, or a
+  // pressured replica cut off, shows the pressure config_tune is for; config_tune also needs
+  // the cut-offs themselves, so short bursts that never get a replica cut off do not count. The server cuts such a replica off within the soft
+  // seconds and it syncs again, so the hold lasts while the pressure is seen again within
+  // COB_HOLD_GAP_MS, or COB_LOOP_GAP_MS once a cut-off was seen, not only while one replica
+  // stays over. It starts again when the limit it is judged against changes.
+  private noteCobHeld(
+    key: string,
+    nodeAddr: string,
+    state: CobConnectionState,
+    limit: SlaveOutputBufferLimit | null,
+    timestamp: number,
+  ): void {
+    const previous = this.cobHeld.get(key);
+    const cutOff = state.lastCutOffAt === timestamp;
+    const pressured =
+      limit !== null &&
+      (cutOff ||
+        [...state.replicas.values()].some(
+          (replica) =>
+            replica.lastSeenAt === timestamp &&
+            (replica.ackedLevel === 'critical' || replica.softOverSince != null),
+        ));
+    if (!pressured) {
+      if (previous && timestamp - previous.lastAt > cobHoldGap(previous)) this.cobHeld.delete(key);
+      return;
+    }
+    const judged = { hard: limit.hardBytes, soft: limit.softBytes, seconds: limit.softSeconds };
+    const going =
+      previous !== undefined &&
+      timestamp - previous.lastAt <= cobHoldGap(previous) &&
+      previous.limit.hard === judged.hard &&
+      previous.limit.soft === judged.soft &&
+      previous.limit.seconds === judged.seconds;
+    this.cobHeld.set(key, {
+      nodeAddr,
+      since: going ? previous.since : timestamp,
+      lastAt: timestamp,
+      cutOffs: (going ? previous.cutOffs : 0) + (cutOff ? 1 : 0),
+      limit: judged,
+    });
+  }
+
+  /**
+   * Primaries of this connection's cluster (the seed and its members) whose replica output
+   * buffer is held at CRITICAL, or past the soft limit for its seconds, with when that began
+   * and the replica limit it was judged against, in bytes.
+   */
+  cobPressure(connectionId: string): CobHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    // A primary not read for longer than the gap, or whose pressure was last seen that long
+    // ago, holds nothing.
+    const now = Date.now();
+    return [...this.cobHeld]
+      .filter(([key, held]) => peers.has(connectionOfStateKey(key)) && now - held.lastAt <= cobHoldGap(held))
+      .map(([, held]) => ({ ...held, limit: { ...held.limit } }));
   }
 
   private seedCobReads(ctx: ConnectionContext): CobReads {
@@ -6337,7 +6612,7 @@ export class AnomalyService
       this.cpSatLastConnectedSlaves.set(ctx.connectionId, connectedSlaves);
     }
 
-    const recentControlPlaneEvents = this.recentAnomalies
+    const recentControlPlaneEvents = [...this.recentAnomalies, ...this.fleetSpikes.pendingOf(ctx.connectionId)]
       .filter((a) => {
         return (
           a.connectionId === ctx.connectionId &&
@@ -6481,7 +6756,7 @@ export class AnomalyService
    */
   private async getActiveRaftOutages(connectionId: string): Promise<AnomalyEvent[]> {
     try {
-      return await this.getRecentAnomalies(
+      return await this.readRecentAnomalies(
         undefined,
         undefined,
         AnomalySeverity.CRITICAL,
@@ -6489,6 +6764,7 @@ export class AnomalyService
         100,
         connectionId,
         true,
+        {},
       );
     } catch {
       // Storage unavailable — fall back to the in-memory cache. This must NOT
@@ -6507,27 +6783,226 @@ export class AnomalyService
   }
 
   /**
-   * Resolve every active CRITICAL raft_health incident for the connection.
+   * Resolve every active CRITICAL raft_health incident for the connection,
+   * except a grouped leader that a live member still holds open.
    * Returns true only when all were resolved (or there were none), so callers can
-   * retry on the next poll after a storage blip.
+   * retry on the next poll.
    */
-  private async resolveRaftOutages(connectionId: string): Promise<boolean> {
+  private async resolveRaftOutages(connectionId: string, cascade = true): Promise<boolean> {
+    if (this.raftOutagePending(connectionId)) return false;
     const active = await this.getActiveRaftOutages(connectionId);
+    const ordered = [...active.filter((ev) => ev.fleetEpisodeId), ...active.filter((ev) => !ev.fleetEpisodeId)];
     let allResolved = true;
-    for (const ev of active) {
-      let ok = false;
-      try {
-        ok = (await this.resolveAnomalyOutcome(ev.id)) === 'resolved';
-      } catch {
-        ok = false;
-      }
-      if (!ok) allResolved = false;
+    const leaders = new Set<string>();
+    for (const ev of ordered) {
+      const outcome = ev.fleetEpisodeId ? await this.resolveRaftRow(ev.id) : await this.closeRaftLeader(ev.id);
+      if (outcome === 'resolved' && ev.fleetEpisodeId) leaders.add(ev.fleetEpisodeId);
+      if (outcome === 'retry') this.noteRaftClose(ev.id, connectionId, ev.fleetEpisodeId);
+      if (outcome !== 'resolved') allResolved = false;
+    }
+    if (cascade) {
+      for (const leaderId of leaders) await this.recheckRaftLeader(leaderId, connectionId);
     }
     return allResolved;
   }
 
+  private async recheckRaftLeader(leaderId: string, memberConnectionId: string): Promise<void> {
+    if (await this.resolveRaftLeader(leaderId, memberConnectionId)) this.raftLeaderChecks.delete(leaderId);
+    else this.raftLeaderChecks.set(leaderId, memberConnectionId);
+  }
+
+  private async resolveRaftRow(id: string): Promise<'resolved' | 'retry' | 'gone'> {
+    try {
+      return await this.resolveAnomalyOutcome(id);
+    } catch {
+      return 'retry';
+    }
+  }
+
+  private async closeRaftLeader(
+    leaderId: string,
+    write: () => Promise<'resolved' | 'retry' | 'gone'> = () => this.resolveAnomalyOutcome(leaderId),
+  ): Promise<'resolved' | 'held' | 'retry' | 'gone'> {
+    this.fleetSpikes.pauseHoldLedBy(leaderId);
+    const closing = this.raftClosing.get(leaderId) ?? { depth: 0, late: [] };
+    closing.depth += 1;
+    this.raftClosing.set(leaderId, closing);
+    let outcome: 'resolved' | 'held' | 'retry' | 'gone';
+    try {
+      const live = await this.liveMemberOf(leaderId);
+      outcome = live === undefined ? 'retry' : live ? 'held' : await write();
+    } catch {
+      outcome = 'retry';
+    }
+    closing.depth -= 1;
+    if (closing.depth === 0) this.raftClosing.delete(leaderId);
+    if (outcome === 'resolved') await this.raiseLateMembers(closing.late.splice(0));
+    else if (closing.depth === 0) closing.late.length = 0;
+    if (outcome === 'resolved') this.fleetSpikes.endOutageLedBy(leaderId);
+    this.fleetSpikes.resumeHoldLedBy(leaderId);
+    return outcome;
+  }
+
+  private async raiseLateMembers(late: RaftLateMember[]): Promise<void> {
+    for (const { event, ctx, rows } of late) {
+      if (!this.connectionRegistry.isListed(ctx.connectionId)) continue;
+      for (const id of rows) await this.resolveAnomalyOutcome(id).catch(() => undefined);
+      if (!this.connectionRegistry.isListed(ctx.connectionId)) continue;
+      this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
+      await this.addSpikeAnomaly(event, ctx);
+    }
+  }
+
+  private raiseAfterLeaderClose(leaderId: string, event: AnomalyEvent, ctx: ConnectionContext, rows: string[]): void {
+    const late = this.raftClosing.get(leaderId)?.late;
+    if (!late || late.some((member) => member.ctx.connectionId === ctx.connectionId)) return;
+    late.push({ event, ctx, rows });
+  }
+
+  private forgetLateRaftMember(connectionId: string): void {
+    for (const { late } of this.raftClosing.values()) {
+      const kept = late.filter(({ ctx }) => ctx.connectionId !== connectionId);
+      late.splice(0, late.length, ...kept);
+    }
+  }
+
+  private noteRaftClose(id: string, connectionId: string, leaderId?: string): void {
+    for (const noted of this.raftCloses.keys()) {
+      if (!this.persistenceOutbox.has(noted)) this.raftCloses.delete(noted);
+    }
+    if (this.persistenceOutbox.has(id)) this.raftCloses.set(id, { connectionId, leaderId });
+  }
+
+  private async closeLanded(id: string): Promise<void> {
+    this.endHoldOfClosed(id);
+    const close = this.raftCloses.get(id);
+    this.raftCloses.delete(id);
+    if (close?.leaderId) await this.recheckRaftLeader(close.leaderId, close.connectionId);
+  }
+
+  private async resolveRaftLeader(leaderId: string, memberConnectionId: string): Promise<boolean> {
+    const leader = await this.openRaftLeader(leaderId);
+    if (leader === undefined) return false;
+    if (leader === null) {
+      this.fleetSpikes.endOutageLedBy(leaderId);
+      return true;
+    }
+    const connectionId = leader.connectionId;
+    if (!connectionId || connectionId === memberConnectionId) return true;
+    const recoveryUnseen = this.raftLeaderlessSince.has(connectionId) || !this.raftObserved.has(connectionId);
+    if (this.isLiveRaftNode(connectionId) && recoveryUnseen) return true;
+    if (await this.resolveRaftOutages(connectionId, false)) return true;
+    return (await this.liveMemberOf(leaderId)) === true;
+  }
+
+  private async retryRaftLeaderChecks(): Promise<void> {
+    for (const [leaderId, memberConnectionId] of [...this.raftLeaderChecks]) {
+      await this.recheckRaftLeader(leaderId, memberConnectionId);
+    }
+  }
+
+  private raftOutagePending(connectionId: string): boolean {
+    return this.fleetSpikes.hasPending(connectionId, MetricType.RAFT_HEALTH, AnomalyType.DROP);
+  }
+
+  private async orphanedRaftMembers(events: AnomalyEvent[]): Promise<AnomalyEvent[]> {
+    const orphans: AnomalyEvent[] = [];
+    for (const event of events) {
+      if (event.fleetEpisodeId && !(await this.raftLeaderOpen(event.fleetEpisodeId))) orphans.push(event);
+    }
+    return orphans;
+  }
+
+  private async raftLeaderOpen(leaderId: string): Promise<boolean> {
+    return (await this.openRaftLeader(leaderId)) !== null;
+  }
+
+  private async openRaftLeader(leaderId: string): Promise<AnomalyEvent | null | undefined> {
+    try {
+      const leader = await this.readRecentAnomalies(
+        undefined,
+        undefined,
+        undefined,
+        MetricType.RAFT_HEALTH,
+        1,
+        undefined,
+        true,
+        { excludeFleetMembers: true, fleetEpisodeId: leaderId },
+      );
+      return leader.find((e) => e.id === leaderId) ?? null;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async heldByLiveMember(leaderId: string): Promise<boolean> {
+    return (await this.liveMemberOf(leaderId)) !== false;
+  }
+
+  private async liveMemberOf(leaderId: string): Promise<boolean | undefined> {
+    const holds = (e: { fleetEpisodeId?: string; connectionId?: string }) =>
+      e.fleetEpisodeId === leaderId && e.connectionId !== undefined && this.isLiveRaftNode(e.connectionId);
+    const read = new Set<string>();
+    const readMembers = new Set<string>();
+    let after: AnomalyEventCursor | undefined;
+    try {
+      for (;;) {
+        const page = await this.storage.getAnomalyEvents({
+          metricType: MetricType.RAFT_HEALTH,
+          resolved: false,
+          fleetEpisodeId: leaderId,
+          order: 'asc',
+          limit: FLEET_MEMBER_PAGE_SIZE,
+          after,
+        });
+        if (page.some(holds)) return true;
+        for (const row of page) {
+          read.add(row.id);
+          if (row.fleetEpisodeId === leaderId && row.connectionId) readMembers.add(row.connectionId);
+        }
+        if (page.length < FLEET_MEMBER_PAGE_SIZE) break;
+        after = page[page.length - 1];
+      }
+    } catch {
+      return undefined;
+    }
+    return (
+      [...readMembers].some((connectionId) => this.isLiveRaftNode(connectionId)) ||
+      [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].some(
+        (e) => !e.resolved && !read.has(e.id) && holds(e),
+      )
+    );
+  }
+
+  private isLiveRaftNode(connectionId: string): boolean {
+    return (
+      this.isLiveConnection(connectionId) &&
+      (!this.raftMode.has(connectionId) || this.raftMode.get(connectionId) === true)
+    );
+  }
+
+  private isLiveConnection(connectionId: string): boolean {
+    if (!this.connectionRegistry.isListed(connectionId)) return false;
+    const since = Date.now() - 3 * this.getIntervalMs();
+    const polledAt = this.lastPolledAt.get(connectionId);
+    return (polledAt ?? this.pollingStartedAt ?? Date.now()) >= since;
+  }
+
   private async settleRaftFlappingEvents(connectionId: string): Promise<void> {
-    await this.settleEvents(this.raftFlappingEventIds, connectionId);
+    const ids = this.raftFlappingEventIds.get(connectionId);
+    if (ids) {
+      const pending: string[] = [];
+      for (const id of ids) {
+        if (await this.heldByLiveMember(id)) {
+          pending.push(id);
+          continue;
+        }
+        if ((await this.resolveAnomalyOutcome(id)) === 'retry') pending.push(id);
+        else this.fleetSpikes.endHoldLedBy(id);
+      }
+      if (pending.length > 0) this.raftFlappingEventIds.set(connectionId, pending);
+      else this.raftFlappingEventIds.delete(connectionId);
+    }
     if (!this.raftFlappingEventIds.has(connectionId)) this.raftLastElectionAt.delete(connectionId);
   }
 
@@ -6592,7 +7067,7 @@ export class AnomalyService
         connectionId: ctx.connectionId,
       };
       this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
-      await this.addAnomaly(event, ctx);
+      await this.addSpikeAnomaly(event, ctx);
       this.raftTermChanges.set(ctx.connectionId, []); // dedupe: clear only after a successful emit
       this.raftFlappingEventIds.set(ctx.connectionId, [
         ...(this.raftFlappingEventIds.get(ctx.connectionId) ?? []),
@@ -6657,10 +7132,18 @@ export class AnomalyService
       const outageConfirmed = this.raftLeaderlessActive.get(ctx.connectionId) === true;
       if (timestamp - since >= fireMs && (seeking || outageConfirmed)) {
         const active = await this.getActiveRaftOutages(ctx.connectionId);
+        const orphans = await this.orphanedRaftMembers(active);
+        const closing = active.filter(
+          (ev) => ev.fleetEpisodeId && !orphans.includes(ev) && this.raftClosing.has(ev.fleetEpisodeId),
+        );
         // Mark the outage active regardless (so recovery knows to resolve later),
         // then emit only when nothing is currently pinned.
         this.raftLeaderlessActive.set(ctx.connectionId, true);
-        if (active.length === 0) {
+        if (active.length === orphans.length + closing.length && !this.raftOutagePending(ctx.connectionId)) {
+          for (const orphan of orphans) {
+            if (orphan.fleetEpisodeId) this.fleetSpikes.endOutageLedBy(orphan.fleetEpisodeId);
+            await this.resolveAnomalyOutcome(orphan.id).catch(() => undefined);
+          }
           const heldMs = timestamp - since;
           const event: AnomalyEvent = {
             id: randomUUID(),
@@ -6683,8 +7166,13 @@ export class AnomalyService
             resolved: false,
             connectionId: ctx.connectionId,
           };
-          this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
-          await this.addAnomaly(event, ctx);
+          const closingLeader = closing[0]?.fleetEpisodeId;
+          if (closingLeader) {
+            this.raiseAfterLeaderClose(closingLeader, event, ctx, closing.map((ev) => ev.id));
+          } else {
+            this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
+            await this.addSpikeAnomaly(event, ctx);
+          }
         }
       }
     } else {
@@ -6704,6 +7192,7 @@ export class AnomalyService
         }
       }
     }
+    this.raftObserved.add(ctx.connectionId);
   }
 
   /**
@@ -7771,7 +8260,11 @@ export class AnomalyService
 
   private unsavedUnresolvedEvents(source: string): AnomalyEvent[] {
     const held = new Map(
-      [...this.recentAnomalies, ...this.persistenceOutbox.unsavedAnomalies()].map((event) => [
+      [
+        ...this.recentAnomalies,
+        ...this.persistenceOutbox.unsavedAnomalies(),
+        ...this.fleetSpikes.pendingOf(source),
+      ].map((event) => [
         event.id,
         event,
       ]),
@@ -8147,6 +8640,161 @@ export class AnomalyService
       pingP50Ms,
       memory,
     };
+  }
+
+  private readonly exportLimitCache = new Map<
+    string,
+    { at: number; limit: ExportBufferLimit | null }
+  >();
+
+  /** The replica-class output buffer limit a slot export link is held to, as the server applies it. */
+  async readExportLimit(connectionId: string, nodeId: string): Promise<ExportBufferLimit | null> {
+    const key = `${connectionId}:${nodeId}`;
+    const cached = this.exportLimitCache.get(key);
+    if (cached && Date.now() - cached.at < 60_000) return cached.limit;
+    try {
+      const [config, replication] = await Promise.all([
+        this.readShard(connectionId, nodeId, 'CONFIG GET on the node timed out', async (client) => {
+          const raw = await client.call('CONFIG', 'GET', 'client-output-buffer-limit');
+          return MetricsParser.parseConfigGet(raw as string[])['client-output-buffer-limit'] ?? null;
+        }),
+        this.readShard(connectionId, nodeId, 'reading INFO replication timed out', (client) =>
+          client.info('replication'),
+        ),
+      ]);
+      const backlog = Number(
+        (InfoParser.parse(replication) as Record<string, Record<string, string> | undefined>)
+          .replication?.repl_backlog_size,
+      );
+      const limit = exportLimitFrom(config, Number.isFinite(backlog) ? backlog : null);
+      this.exportLimitCache.set(key, { at: Date.now(), limit });
+      return limit;
+    } catch (err) {
+      this.logger.debug(
+        `Export buffer limit read failed for ${nodeId}: ${err instanceof Error ? err.message : err}`,
+      );
+      return null;
+    }
+  }
+
+  private readonly writeStreams = new Map<
+    string,
+    {
+      connectionId: string;
+      nodeId: string;
+      askedAt: number;
+      readAt: number;
+      stream: WriteStream | null;
+      /** The last read found the replication backlog inactive. */
+      inactive?: boolean;
+      reading: Promise<void> | null;
+    }
+  >();
+
+  /**
+   * Whether the last read of the node's replication stream found its backlog inactive, so that its
+   * write stream cannot be measured however long it is watched.
+   */
+  writeStreamUnavailable(connectionId: string, nodeId: string): boolean {
+    return this.writeStreams.get(`${connectionId}:${nodeId}`)?.inactive === true;
+  }
+
+  /**
+   * Bytes per second the node adds to its replication stream, which is its write stream, smoothed
+   * as the slot rates are. The first call starts the series and the polls keep it going for 10
+   * minutes after the last call. null until the series covers 30 s, after a gap, and for a node with
+   * no backlog: its offset stands still whatever is written.
+   */
+  async readReplicationRate(connectionId: string, nodeId: string): Promise<number | null> {
+    const key = `${connectionId}:${nodeId}`;
+    const askedAt = Date.now();
+    const watched = this.writeStreams.get(key) ?? {
+      connectionId,
+      nodeId,
+      askedAt,
+      readAt: 0,
+      stream: null,
+      reading: null,
+    };
+    watched.askedAt = askedAt;
+    this.writeStreams.set(key, watched);
+    if (!watched.stream || askedAt - watched.stream.at >= 1_000) await this.readWriteStream(watched);
+    // A failed read leaves the last one, which says nothing about now once it is old.
+    const { stream } = watched;
+    return stream && Date.now() - stream.at <= WRITE_STREAM_POLL_MS ? writeStreamRate(stream) : null;
+  }
+
+  private pollWriteStreams(connectionId: string): void {
+    const now = Date.now();
+    for (const [key, watched] of this.writeStreams) {
+      if (watched.connectionId !== connectionId) continue;
+      if (now - watched.askedAt > WRITE_STREAM_WATCH_MS) this.writeStreams.delete(key);
+      else if (now - watched.readAt >= WRITE_STREAM_POLL_MS) void this.readWriteStream(watched);
+    }
+  }
+
+  private readWriteStream(watched: {
+    connectionId: string;
+    nodeId: string;
+    readAt: number;
+    stream: WriteStream | null;
+    inactive?: boolean;
+    reading: Promise<void> | null;
+  }): Promise<void> {
+    watched.reading ??= (async () => {
+      watched.readAt = Date.now();
+      try {
+        const raw = await this.readShard(
+          watched.connectionId,
+          watched.nodeId,
+          'reading INFO replication timed out',
+          (client) => client.info('replication'),
+        );
+        const replication = (
+          InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>
+        ).replication;
+        const offset = Number(replication?.master_repl_offset);
+        watched.inactive = replication !== undefined && replication.repl_backlog_active !== '1';
+        watched.stream =
+          replication?.repl_backlog_active === '1' && Number.isFinite(offset)
+            ? observeWriteStream(watched.stream, offset, Date.now())
+            : null;
+      } catch (err) {
+        this.logger.debug(
+          `Replication offset read failed for ${watched.nodeId}: ${err instanceof Error ? err.message : err}`,
+        );
+      } finally {
+        watched.reading = null;
+      }
+    })();
+    return watched.reading;
+  }
+
+  /** The source's slot export buffer and its count of closes for passing a buffer limit. */
+  async readExportState(
+    connectionId: string,
+    nodeId: string,
+  ): Promise<{ bufferBytes: number | null; disconnections: number | null } | null> {
+    try {
+      const raw = await this.readShard(
+        connectionId,
+        nodeId,
+        'reading INFO memory and stats timed out',
+        (client) => client.info('memory', 'stats'),
+      );
+      const info = InfoParser.parse(raw) as Record<string, Record<string, string> | undefined>;
+      const number = (value: string | undefined) =>
+        value !== undefined && Number.isFinite(Number(value)) ? Number(value) : null;
+      return {
+        bufferBytes: number(info.memory?.mem_cluster_slot_export),
+        disconnections: number(info.stats?.client_output_buffer_limit_disconnections),
+      };
+    } catch (err) {
+      this.logger.debug(
+        `Export state read failed for ${nodeId}: ${err instanceof Error ? err.message : err}`,
+      );
+      return null;
+    }
   }
 
   async pingNode(
@@ -9988,10 +10636,16 @@ export class AnomalyService
     nodes: ClusterNode[],
   ): Promise<void> {
     try {
+      const findings = detectGhostMembers(nodes);
+      const held = this.liveScopeState(
+        this.connectionClaims(this.ghostMemberFindings, scope, () => new Map<string, GhostMember>()),
+      );
+      held.clear();
+      for (const finding of findings) held.set(ghostMemberSignature(finding), finding);
       await this.applyTopologyPersistenceGate({
         ctx,
         timestamp,
-        findings: detectGhostMembers(nodes),
+        findings,
         signatureOf: ghostMemberSignature,
         scope,
         firstSeenByConn: this.ghostMemberFirstSeen,
@@ -10241,6 +10895,14 @@ export class AnomalyService
         ? (signature: string) => notReadReplicaIds.has(signature.split('|')[0])
         : undefined;
       const findings = detectReplicaSlotState(nodes, shards);
+      const held = this.liveScopeState(
+        this.connectionClaims(this.replicaSlotFindings, scope, () => new Map<string, ReplicaSlotAnomaly>()),
+      );
+      // A replica not read this poll keeps its finding, as the gate keeps its state.
+      for (const signature of [...held.keys()]) {
+        if (!preserveSignature?.(signature)) held.delete(signature);
+      }
+      for (const finding of findings) held.set(replicaSlotSignature(finding), finding);
       this.claimLegacyReplicaSlotEvents(scope, findings, unseenReplicaIds);
       const owners = this.connectionClaims(this.replicaSlotEventOwners, scope, () => new Map<string, string>());
       await this.applyTopologyPersistenceGate({
@@ -10838,13 +11500,46 @@ export class AnomalyService
       );
     }
 
-    const state = a.reason === 'replica_migrating' ? 'MIGRATING' : 'IMPORTING';
-    const slotList = this.formatSlotList(a.affectedSlots);
-    // Every stuck slot needs its own SETSLOT STABLE, not just the first.
+    // A replica refuses CLUSTER SETSLOT from a client; a primary of Valkey 8.0 or later passes
+    // every SETSLOT on to its replicas, MIGRATING and IMPORTING too, so a replica also shows the
+    // flag while a slot move runs. STABLE on the primary then would abort that move. Every stuck
+    // slot needs its own SETSLOT STABLE, not just the first.
+    const primary = a.primaryAddress
+      ? `its primary ${this.clientAddress(a.primaryAddress)}`
+      : 'its primary';
     return (
-      `WARNING: Replica ${replica} is reporting slot(s) ${slotList} in ${state} state — replicas must ` +
-      `never carry slot-migration state, so this is a stuck, inconsistent cluster state (valkey#1664).${shard} ` +
-      `Run \`CLUSTER SETSLOT <slot> STABLE\` on ${addr} for each affected slot (${slotList}) to clear it.`
+      `${this.replicaSlotStateText(a, replica, shard)} ` +
+      `Only once ${primary} shows no migrating or importing flag for those slots and no slot move is running, ` +
+      `run \`CLUSTER SETSLOT <slot> STABLE\` on it for each affected slot ` +
+      `(${this.formatSlotList(a.affectedSlots)}); a primary of Valkey 8.0 or later passes it on to its replicas. ` +
+      `While the primary still flags a slot, the move is still running, and STABLE would abort it.`
+    );
+  }
+
+  /**
+   * The message a replica slot-state finding had before rows carried dedupe keys, to claim
+   * those rows by. Their text never changes.
+   */
+  private legacyReplicaSlotMessage(a: ReplicaSlotAnomaly): string {
+    if (a.reason === 'slot_view_divergence') return this.buildReplicaSlotMessage(a);
+    const addr = this.clientAddress(a.replicaAddress);
+    const replica = `${addr} (${a.replicaId.substring(0, 8)})`;
+    const shard =
+      a.shardId && a.shardSlots && a.shardSlots.length > 0
+        ? ` Its shard (${a.shardId.substring(0, 8)}) authoritatively owns slots ${this.formatSlotRanges(a.shardSlots)}.`
+        : '';
+    return (
+      `${this.replicaSlotStateText(a, replica, shard)} ` +
+      `Run \`CLUSTER SETSLOT <slot> STABLE\` on ${addr} for each affected slot ` +
+      `(${this.formatSlotList(a.affectedSlots)}) to clear it.`
+    );
+  }
+
+  private replicaSlotStateText(a: ReplicaSlotAnomaly, replica: string, shard: string): string {
+    const state = a.reason === 'replica_migrating' ? 'MIGRATING' : 'IMPORTING';
+    return (
+      `WARNING: Replica ${replica} is reporting slot(s) ${this.formatSlotList(a.affectedSlots)} in ${state} state — replicas must ` +
+      `never carry slot-migration state, so this is a stuck, inconsistent cluster state (valkey#1664).${shard}`
     );
   }
 
@@ -11627,6 +12322,26 @@ export class AnomalyService
     void save.finally(() => this.pendingSpikeSaves.delete(save));
   }
 
+  private nodeKeyOf(connectionId: string): string {
+    return (
+      this.connectionRegistry.getObservedNodeId(connectionId) ??
+      this.connectionRegistry.getConfig(connectionId)?.membership?.nodeId ??
+      connectionId
+    );
+  }
+
+  private updateFleetLeader(leader: AnomalyEvent): void {
+    if (this.automaticRaftLeaderClose(leader.id)) this.reopenRaftLeader(leader);
+    this.persistAnomaly(leader, this.spikeContexts.get(leader)).catch((err) => {
+      this.logger.error(`Failed to update fleet alert ${leader.id}`, err);
+      this.persistenceOutbox.enqueueRewrite(leader, Date.now());
+    });
+  }
+
+  private nodesAmong(connectionIds: string[]): number {
+    return new Set(connectionIds.map((id) => this.nodeKeyOf(id))).size;
+  }
+
   private connectionsInScope(scope: string): string[] {
     return this.connectionRegistry
       .list()
@@ -11815,11 +12530,13 @@ export class AnomalyService
       this.failureDomainAdopted,
       this.ghostMemberFirstSeen,
       this.activeGhostMembers,
+      this.ghostMemberFindings,
       this.ghostHistories,
       this.ghostHistoryReaders,
       this.failoverChurnState,
       this.replicaSlotFirstSeen,
       this.activeReplicaSlotAnomalies,
+      this.replicaSlotFindings,
       this.replicaSlotEventIds,
       this.replicaFanoutUnreachable,
       this.replicaSlotUnreachable,
@@ -11847,13 +12564,16 @@ export class AnomalyService
     return claims;
   }
 
-  private persistAnomaly(anomaly: AnomalyEvent, ctx?: ConnectionContext): Promise<void> {
+  private persistAnomaly(anomaly: AnomalyEvent, ctx?: ConnectionContext): Promise<boolean> {
     const { id } = anomaly;
     const save = (this.saveTails.get(id) ?? Promise.resolve()).then(() =>
       this.writeAnomaly(anomaly, ctx),
     );
     const tail = save
-      .catch(() => undefined)
+      .then(
+        () => undefined,
+        () => undefined,
+      )
       .finally(() => {
         if (this.saveTails.get(id) === tail) this.saveTails.delete(id);
       });
@@ -11861,10 +12581,10 @@ export class AnomalyService
     return save;
   }
 
-  private async writeAnomaly(anomaly: AnomalyEvent, ctx?: ConnectionContext): Promise<void> {
+  private async writeAnomaly(anomaly: AnomalyEvent, ctx?: ConnectionContext): Promise<boolean> {
     const context = ctx ?? this.anomalyContexts.get(anomaly);
     const connectionId = context?.connectionId || anomaly.connectionId;
-    if (!connectionId) return;
+    if (!connectionId) return false;
     const wasResolved = anomaly.resolved;
     const firstSave = !anomaly.persisted;
     const stored = this.toStoredAnomalyEvent(anomaly, context);
@@ -11890,6 +12610,7 @@ export class AnomalyService
       const now = Date.now();
       this.persistenceOutbox.enqueueResolve(anomaly.id, anomaly.resolvedAt ?? now, now, onCloseDrop);
     }
+    return stored.resolved;
   }
 
   private announceSaved(anomaly: AnomalyEvent, saved: SavedAnomaly): void {
@@ -11926,8 +12647,10 @@ export class AnomalyService
 
   private async drainPersistenceOutbox(): Promise<void> {
     await this.sweepRemovedConnections();
+    await this.retryRaftLeaderChecks();
     await this.retryGroupSaves();
     for (const entry of this.persistenceOutbox.due(Date.now())) {
+      if (!this.persistenceOutbox.isCurrent(entry)) continue;
       if (!(await this.retryPersistence(entry))) return;
     }
   }
@@ -11960,9 +12683,49 @@ export class AnomalyService
     }
   }
 
+  private async retryRaftLeaderSave(entry: PendingSave): Promise<boolean> {
+    const outcome = await this.closeRaftLeader(entry.id, async () =>
+      (await this.persistAnomaly(entry.anomaly, entry.ctx)) ? 'resolved' : 'retry',
+    );
+    if (outcome === 'resolved') {
+      await this.closeLanded(entry.id);
+      return true;
+    }
+    if (outcome === 'held') {
+      this.reopenRaftLeader(entry.anomaly);
+      try {
+        await this.persistAnomaly(entry.anomaly, entry.ctx);
+        return true;
+      } catch {
+        this.persistenceOutbox.defer(entry.id, Date.now());
+        return false;
+      }
+    }
+    this.persistenceOutbox.defer(entry.id, Date.now());
+    return false;
+  }
+
+  private automaticRaftLeaderClose(id: string): boolean {
+    const close = this.raftCloses.get(id);
+    return close !== undefined && !close.leaderId && this.connectionRegistry.getConfig(close.connectionId) !== undefined;
+  }
+
+  private reopenRaftLeader(leader: AnomalyEvent): void {
+    this.raftCloses.delete(leader.id);
+    this.persistenceOutbox.dropClose(leader.id);
+    leader.resolved = false;
+    leader.resolvedAt = undefined;
+  }
+
   private async retryPersistence(entry: OutboxEntry): Promise<boolean> {
+    const leaderClose = this.automaticRaftLeaderClose(entry.id);
     if (entry.kind === 'resolve') {
-      if ((await this.resolveAnomalyOutcome(entry.id)) !== 'retry') {
+      let outcome = leaderClose ? await this.closeRaftLeader(entry.id) : await this.resolveAnomalyOutcome(entry.id);
+      if (outcome === 'held' && this.dismissals.has(entry.id)) outcome = await this.resolveAnomalyOutcome(entry.id);
+      if (outcome === 'resolved') await this.closeLanded(entry.id);
+      if (outcome !== 'retry') {
+        this.raftCloses.delete(entry.id);
+        this.dismissals.delete(entry.id);
         this.persistenceOutbox.settle(entry.id);
         return true;
       }
@@ -11973,8 +12736,10 @@ export class AnomalyService
       this.persistenceOutbox.settle(entry.id);
       return true;
     }
+    if (leaderClose && entry.anomaly.resolved) return this.retryRaftLeaderSave(entry);
     try {
-      await this.persistAnomaly(entry.anomaly, entry.ctx);
+      const savedResolved = await this.persistAnomaly(entry.anomaly, entry.ctx);
+      if (savedResolved) await this.closeLanded(entry.id);
       return true;
     } catch (err) {
       this.logger.debug(
@@ -13311,6 +14076,66 @@ export class AnomalyService
     return [...(this.stuckSlotMigrationFindings.get(connectionId) ?? [])];
   }
 
+  /**
+   * Stale-twin ghost memberships (valkey#1757) of the cluster this connection belongs to
+   * that have been alerted, i.e. passed the re-MEET grace window, with when each was first
+   * seen. The other ghost reasons are left out: CLUSTER FORGET is not their fix.
+   */
+  ghostMembers(connectionId: string): { finding: GhostMember; since: number }[] {
+    // The reader may be another connection of the cluster: its findings sit under the
+    // cluster's key, which a seed with no topology read of its own finds through identity.
+    const scope = this.clusterScopes.get(connectionId) ?? this.clusterScopeOf(connectionId);
+    const held = this.ghostMemberFindings.get(scope);
+    const active = this.activeGhostMembers.get(scope);
+    const firstSeen = this.ghostMemberFirstSeen.get(scope);
+    if (!held || !active || !firstSeen) return [];
+    return [...held].flatMap(([signature, finding]) => {
+      const since = firstSeen.get(signature);
+      return finding.reason === 'stale_twin' && active.has(signature) && since !== undefined
+        ? [{ finding, since }]
+        : [];
+    });
+  }
+
+  /** The cluster's members as the seed lists them, without the slot migration scan. */
+  async readClusterMembers(connectionId: string): Promise<SlotMoveNode[]> {
+    const discovery = this.clusterDiscovery;
+    if (!discovery) throw new Error('the monitor does not connect to the cluster nodes directly');
+    return discovery.discoverNodesIsolated(connectionId, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS);
+  }
+
+  /**
+   * Replicas of this connection's cluster that report slots as migrating or importing on their
+   * own line (valkey#1664) and have been alerted, with the slots and when each was first seen.
+   * Slot-view divergence is left out: SETSLOT STABLE is not its fix.
+   */
+  replicaSlotFlags(
+    connectionId: string,
+  ): { replicaId: string; replicaAddress: string; slots: number[]; since: number }[] {
+    const scope = this.clusterScopes.get(connectionId) ?? this.clusterScopeOf(connectionId);
+    const held = this.replicaSlotFindings.get(scope);
+    const active = this.activeReplicaSlotAnomalies.get(scope);
+    const firstSeen = this.replicaSlotFirstSeen.get(scope);
+    if (!held || !active || !firstSeen) return [];
+    return [...held].flatMap(([signature, finding]) => {
+      const since = firstSeen.get(signature);
+      return finding.reason !== 'slot_view_divergence' && active.has(signature) && since !== undefined
+        ? [
+            {
+              replicaId: finding.replicaId,
+              replicaAddress: finding.replicaAddress,
+              slots: [...finding.affectedSlots],
+              since,
+            },
+          ]
+        : [];
+    });
+  }
+
+  isRaftCluster(connectionId: string): boolean | null {
+    return this.raftMode.get(connectionId) ?? null;
+  }
+
   isSlotMigrationStuck(connectionId: string, jobName: string): boolean | null {
     const watch = this.slotMigrationWatch.get(connectionId);
     return watch ? isStuckSlotMigration(watch, jobName) : null;
@@ -13400,6 +14225,32 @@ export class AnomalyService
     return moved.length === 0
       ? null
       : moved.reduce((total, each) => total + each.cpuUsecPerSecond, 0);
+  }
+
+  /**
+   * Inbound bytes of every command on the moved slots. Reads count too, but a read's request is
+   * a key name, so on most workloads the writes dominate; this makes the forecast lean high,
+   * never low. null when the sample is stale or any of the slots has no rate: rates outlive a
+   * failed CLUSTER SLOT-STATS, and a partial sum would read as quiet.
+   */
+  slotBytesInOf(
+    connectionId: string,
+    nodeId: string,
+    ranges: ReadonlyArray<[number, number]>,
+  ): number | null {
+    const sample = this.sampleOf(connectionId);
+    if (!sample || Date.now() - sample.timestamp > this.prometheusService.shardLoadStalenessMs) {
+      return null;
+    }
+    const rates = new Map(
+      (this.shardLoad?.getSlots(connectionId, nodeId) ?? []).map((each) => [
+        each.slot,
+        each.networkBytesInPerSecond,
+      ]),
+    );
+    const wanted = slotsOf(ranges);
+    if (wanted.some((slot) => !rates.has(slot))) return null;
+    return wanted.reduce((total, slot) => total + rates.get(slot)!, 0);
   }
 
   placementActionProposed(connectionId: string, action: PlacementAction): void {
@@ -13679,10 +14530,13 @@ export class AnomalyService
     timestamp: number,
     nodes: readonly ClusterNode[] | undefined,
   ): Promise<void> {
+    this.pollWriteStreams(connectionId);
     const read = this.slotMigrationReadOnPoll.get(connectionId);
     this.slotMigrationReadOnPoll.delete(connectionId);
     await this.slotMoveFollower?.followOnPoll(connectionId, {
       report: read?.timestamp === timestamp ? read.report : undefined,
+      // The poll takes its timestamp before it reads.
+      reportReadFrom: timestamp,
       nodes: nodes ? runNodesOf(nodes) : undefined,
     });
   }
@@ -14048,17 +14902,47 @@ export class AnomalyService
     activeOnly = false,
     fleet: FleetEventFilter = {},
   ): Promise<ServedAnomalyEvent[]> {
+    const readConnectionId = fleet.episodeId ? undefined : connectionId;
     const events = await this.readRecentAnomalies(
       startTime,
       endTime,
       severity,
       metricType,
       limit,
-      fleet.episodeId ? undefined : connectionId,
+      readConnectionId,
       activeOnly,
-      this.fleetQueryOf(connectionId, fleet),
+      { ...this.fleetQueryOf(connectionId, fleet), ...this.aboutNodeQueryOf(readConnectionId) },
     );
     return events.map((event) => this.withServedNode(event));
+  }
+
+  private inConnectionOrAboutNode(
+    connectionId: string | undefined,
+    about: AnomalyQueryOptions['aboutNode'],
+  ): (event: AnomalyEvent) => boolean {
+    return (e) =>
+      !connectionId ||
+      e.connectionId === connectionId ||
+      (about !== undefined &&
+        e.connectionId !== undefined &&
+        about.connectionIds.includes(e.connectionId) &&
+        e.node?.nodeId === about.nodeId);
+  }
+
+  private aboutNodeQueryOf(connectionId: string | undefined): Pick<AnomalyQueryOptions, 'aboutNode'> {
+    if (!connectionId) return {};
+    const nodeId = this.knownNodeIdOf(connectionId);
+    const clusterKey = this.connectionClusterKeys.get(connectionId);
+    if (nodeId === undefined || clusterKey === undefined) return {};
+    const peers = new Set(
+      [...this.connectionClusterKeys]
+        .filter(([peer, peerKey]) => peer !== connectionId && peerKey === clusterKey)
+        .map(([peer]) => peer),
+    );
+    const filedUnder = this.clusterIdentity?.eventConnectionOf(connectionId);
+    if (filedUnder !== undefined && filedUnder !== connectionId) peers.add(filedUnder);
+    const connectionIds = [...peers];
+    return connectionIds.length > 0 ? { aboutNode: { nodeId, connectionIds } } : {};
   }
 
   async getFleetEpisodeMembers(episodeId: string): Promise<ServedAnomalyEvent[]> {
@@ -14149,13 +15033,14 @@ export class AnomalyService
     limit: number,
     connectionId: string | undefined,
     activeOnly: boolean,
-    fleetQuery: Pick<AnomalyQueryOptions, 'excludeFleetMembers' | 'fleetEpisodeId'>,
+    query: Pick<AnomalyQueryOptions, 'excludeFleetMembers' | 'fleetEpisodeId' | 'aboutNode'>,
   ): Promise<AnomalyEvent[]> {
+    const inConnection = this.inConnectionOrAboutNode(connectionId, query.aboutNode);
     const inFleetQuery = (e: AnomalyEvent) =>
-      (!fleetQuery.excludeFleetMembers || !e.fleetEpisodeId) &&
-      (!fleetQuery.fleetEpisodeId ||
-        e.id === fleetQuery.fleetEpisodeId ||
-        e.fleetEpisodeId === fleetQuery.fleetEpisodeId);
+      (!query.excludeFleetMembers || !e.fleetEpisodeId) &&
+      (!query.fleetEpisodeId ||
+        e.id === query.fleetEpisodeId ||
+        e.fleetEpisodeId === query.fleetEpisodeId);
     // Active-incident feed (e.g. the data-loss banner): return every UNRESOLVED
     // event of any age. Must query durable storage — the in-memory cache is
     // capped and lost on restart, and a lingering open incident can be older
@@ -14169,7 +15054,7 @@ export class AnomalyService
         resolved: false,
         limit,
         connectionId,
-        ...fleetQuery,
+        ...query,
       });
       const storedEvents = stored.map((s) => this.storedToAnomalyEvent(s));
 
@@ -14182,7 +15067,7 @@ export class AnomalyService
         (e) =>
           !e.resolved &&
           !seen.has(e.id) &&
-          (!connectionId || e.connectionId === connectionId) &&
+          inConnection(e) &&
           (!metricType || e.metricType === metricType) &&
           (!severity || e.severity === severity) &&
           (!endTime || e.timestamp <= endTime) &&
@@ -14201,7 +15086,7 @@ export class AnomalyService
       metricType: metricType as string,
       limit,
       connectionId,
-      ...fleetQuery,
+      ...query,
     });
     const storedEvents = stored.map((s) => this.storedToAnomalyEvent(s));
 
@@ -14215,7 +15100,7 @@ export class AnomalyService
       const cached = this.recentAnomalies.filter(
         (e) =>
           !seen.has(e.id) &&
-          (!connectionId || e.connectionId === connectionId) &&
+          inConnection(e) &&
           (!metricType || e.metricType === metricType) &&
           (!severity || e.severity === severity) &&
           (!endTime || e.timestamp <= endTime) &&
@@ -14300,6 +15185,7 @@ export class AnomalyService
       if (connectionId)
         groups = groups.filter((g) => g.anomalies.some((a) => a.connectionId === connectionId));
       if (pattern) groups = groups.filter((g) => g.pattern === pattern);
+      if (startTime) groups = groups.filter((g) => g.timestamp >= startTime);
       if (endTime) groups = groups.filter((g) => g.timestamp <= endTime);
       return groups.sort((a, b) => b.timestamp - a.timestamp).slice(0, boundedLimit);
     }
@@ -14782,6 +15668,7 @@ export class AnomalyService
       this.cobLastSyncFull,
       this.cobLimitCache,
       this.cobLimitRecheck,
+      this.cobHeld,
       this.fanoutNodeEventIds,
       this.restoredCobLevel,
     ];
@@ -15068,13 +15955,13 @@ export class AnomalyService
 
   private static readonly FANOUT_GAP_NOTICES: Partial<Record<FanoutCoverageReason, string>> = {
     no_sentinel_credentials:
-      'the connection has no data-node credentials. Set nodeUsername/nodePassword ("Data node credentials" in the connection form), or "Connect to data nodes without a username" with an empty password when the data nodes need no AUTH.',
+      'the connection has no data-node credentials. Set nodeUsername/nodePassword ("Data node credentials" in the connection form, or DB_NODE_USERNAME/DB_NODE_PASSWORD for the connection from the environment), or "Connect to data nodes without a username" with an empty password when the data nodes need no AUTH.',
     sentinel_credentials_unreadable:
       'its stored data-node password could not be decrypted. Check that ENCRYPTION_KEY is set to the key the connection was saved with.',
     connection_secrets_unreadable:
       'its stored secrets (password, TLS key or SSH material) could not be decrypted. Check that ENCRYPTION_KEY is set to the key the connection was saved with.',
     certificate_auth:
-      'the connection uses certificate auth, and the connection form stores no data-node settings in that mode. Add it through POST /api/connections with nodeUsername "" to check the data nodes with the client certificate, or with nodeUsername/nodePassword for AUTH.',
+      'the connection uses certificate auth, and the connection form stores no data-node settings in that mode. Add it through POST /api/connections with nodeUsername "" to check the data nodes with the client certificate, or with nodeUsername/nodePassword for AUTH. For the connection from the environment, set DB_NODE_USERNAME="" (or DB_NODE_USERNAME/DB_NODE_PASSWORD) and restart instead.',
   };
 
   /**
@@ -15169,8 +16056,14 @@ export class AnomalyService
   private registeredAddresses(): RegisteredAddress {
     const connected = this.connectionRegistry.list().filter((c) => c.isConnected);
     const registered = new Set(connected.map((c) => `${c.host.toLowerCase()}:${c.port}`));
+    // An agent connection is listed as "agent:0", never under its node's
+    // address, so it is matched by the node it reported as itself.
     const clusterNodeIds = new Set(
-      connected.flatMap((c) => (c.membership?.source === 'cluster' ? [c.membership.nodeId] : [])),
+      connected.flatMap((c) => {
+        if (c.membership?.source === 'cluster') return [c.membership.nodeId];
+        const observed = c.connectionType === 'agent' ? this.connectionRegistry.getObservedNodeId(c.id) : undefined;
+        return observed ? [observed] : [];
+      }),
     );
     return (host, port, nodeId) =>
       registered.has(`${host.toLowerCase()}:${port}`) || (!!nodeId && clusterNodeIds.has(nodeId));
@@ -15982,9 +16875,10 @@ export class AnomalyService
         }
         if (!this.removedConnectionSweeps.delete(connectionId)) continue;
         for (const event of open) {
-          await this.resolveAnomalyOutcome(event.id, () => {
+          const outcome = await this.resolveAnomalyOutcome(event.id, () => {
             this.retryRemovedConnectionSweep(connectionId);
           });
+          if (outcome === 'resolved') this.fleetSpikes.endOutageLedBy(event.id);
         }
       } catch (err) {
         this.logger.warn(
@@ -16007,9 +16901,10 @@ export class AnomalyService
 
   private async closeRemovedEvents(connectionId: string, ids: string[]): Promise<void> {
     for (const id of ids) {
-      await this.resolveAnomalyOutcome(id, () => {
+      const outcome = await this.resolveAnomalyOutcome(id, () => {
         this.retryRemovedConnectionSweep(connectionId);
       });
+      if (outcome === 'resolved') this.fleetSpikes.endOutageLedBy(id);
     }
     await this.sweepRemovedConnections();
   }
@@ -16320,8 +17215,15 @@ export class AnomalyService
       let groups = [...this.recentGroups];
 
       if (connectionId) {
-        events = events.filter((e) => e.connectionId === connectionId);
+        events = events.filter(
+          this.inConnectionOrAboutNode(connectionId, this.aboutNodeQueryOf(connectionId).aboutNode),
+        );
         groups = groups.filter((g) => g.anomalies.some((a) => a.connectionId === connectionId));
+      }
+
+      if (startTime) {
+        events = events.filter((e) => e.timestamp >= startTime);
+        groups = groups.filter((g) => g.timestamp >= startTime);
       }
 
       if (endTime) {
@@ -16407,9 +17309,27 @@ export class AnomalyService
   }
 
   async resolveAnomaly(anomalyId: string): Promise<boolean> {
+    this.raftCloses.delete(anomalyId);
     const resolved = (await this.resolveAnomalyOutcome(anomalyId, undefined, false)) === 'resolved';
-    if (resolved) this.untrackTopologyEvent(anomalyId);
+    if (resolved) {
+      this.untrackTopologyEvent(anomalyId);
+      this.fleetSpikes.endHoldLedBy(anomalyId);
+    } else {
+      this.noteDismissal(anomalyId);
+    }
     return resolved;
+  }
+
+  private noteDismissal(anomalyId: string): void {
+    for (const id of this.dismissals) {
+      if (!this.persistenceOutbox.has(id)) this.dismissals.delete(id);
+    }
+    if (this.persistenceOutbox.has(anomalyId)) this.dismissals.add(anomalyId);
+  }
+
+  private endHoldOfClosed(anomalyId: string): void {
+    if (this.dismissals.delete(anomalyId)) this.fleetSpikes.endHoldLedBy(anomalyId);
+    else this.fleetSpikes.endOutageLedBy(anomalyId);
   }
 
   private untrackTopologyEvent(eventId: string): void {
@@ -16530,6 +17450,7 @@ export class AnomalyService
         this.incidentsDirty = true;
         anomaly.resolvedAt ??= resolvedAt;
         this.untrackTopologyEvent(anomaly.id);
+        this.fleetSpikes.endHoldLedBy(anomaly.id);
         continue;
       }
       let persisted = false;
@@ -16543,6 +17464,7 @@ export class AnomalyService
         this.incidentsDirty = true;
         anomaly.resolvedAt ??= resolvedAt;
         this.untrackTopologyEvent(anomaly.id);
+        this.fleetSpikes.endHoldLedBy(anomaly.id);
       } else {
         allResolved = false;
       }

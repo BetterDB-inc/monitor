@@ -125,6 +125,9 @@ export function AnomalyDashboard() {
   const { hasFeature } = useLicense();
   const captureActionEnabled =
     hasFeature(Feature.MONITOR_ANOMALY_TRIGGER) && !!currentConnection?.id;
+  const canCaptureNext = (anomaly: { connectionId?: string }) =>
+    captureActionEnabled &&
+    (anomaly.connectionId === undefined || anomaly.connectionId === currentConnection?.id);
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = searchParams.get('tab') === 'incidents' ? 'incidents' : 'overview';
   const overviewOpen = tab === 'overview';
@@ -343,7 +346,10 @@ export function AnomalyDashboard() {
       <RaftHealthBanner events={raftHealthEvents ?? undefined} />
       <ReplicaSlotStateBanner events={replicaSlotStateEvents ?? undefined} />
       <HotShardCaptureNotice connectionId={currentConnection?.id} />
-      <RebalanceRuns connectionId={currentConnection?.id} />
+      <RebalanceRuns
+        connectionId={currentConnection?.id}
+        showHistory={currentConnection?.capabilities?.clusterEnabled === true}
+      />
       <RebalanceSuggestion
         connectionId={currentConnection?.id}
         mode={placement ? placement.effectiveMode : placementError ? undefined : 'observe'}
@@ -651,7 +657,7 @@ export function AnomalyDashboard() {
                                     <span className="text-xs">
                                       baseline: {formatValue(anomaly.baseline, anomaly.metricType)}
                                     </span>
-                                    {captureActionEnabled && (
+                                    {canCaptureNext(anomaly) && (
                                       <Button
                                         size="sm"
                                         variant="ghost"
@@ -738,7 +744,7 @@ export function AnomalyDashboard() {
                               {event.zScore.toFixed(1)}σ from baseline
                             </p>
                           </div>
-                          {captureActionEnabled && (
+                          {canCaptureNext(event) && (
                             <Button
                               size="sm"
                               variant="ghost"

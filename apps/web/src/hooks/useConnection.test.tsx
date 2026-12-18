@@ -411,6 +411,37 @@ describe('useConnectionState', () => {
     }
   });
 
+  it('refreshes agent connections so their role follows a failover', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const identity = {
+        platform: 'openeverest' as const,
+        cluster: 'main',
+        namespace: 'ns',
+        instance: 'db',
+        node: 'n1',
+      };
+      mocks.fetchApi.mockResolvedValue({
+        connections: [{ ...connection('pod-0'), agentIdentity: { ...identity, role: 'primary' as const } }],
+        currentId: null,
+      });
+      const { result } = renderHook(() => useConnectionState());
+      await waitFor(() => expect(result.current.connections).toHaveLength(1));
+
+      mocks.fetchApi.mockResolvedValue({
+        connections: [{ ...connection('pod-0'), agentIdentity: { ...identity, role: 'replica' as const } }],
+        currentId: null,
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONNECTIONS_REFRESH_MS);
+      });
+
+      expect(result.current.connections[0].agentIdentity?.role).toBe('replica');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not poll when no connection follows cluster topology', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {

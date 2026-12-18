@@ -148,8 +148,14 @@ This means:
 | `DB_USERNAME` | No       | `default`   | Valkey/Redis ACL username                   |
 | `DB_PASSWORD` | No       | -           | Valkey/Redis password                       |
 | `DB_TYPE`     | No       | `auto`      | Database type: `auto`, `valkey`, or `redis` |
+| `DB_NODE_USERNAME` | No  | -           | The username the nodes BetterDB reaches from `DB_HOST` (a Sentinel's primaries and replicas, or a cluster's other nodes) log in with. An empty value means no username (the `default` user). Unset, with `DB_NODE_PASSWORD` set, falls back to `DB_USERNAME`; with both unset the nodes have no credentials of their own |
+| `DB_NODE_PASSWORD` | No  | -           | The password of those nodes. Never taken from `DB_PASSWORD` for node fan-out (see below) |
 
 BetterDB does not need an admin user. See [Minimum ACL](minimum-acl) for a read-only monitoring user and the features each command enables.
+
+If `DB_HOST` cannot be reached when BetterDB first starts with it, the connection is stored anyway and the health checks keep reconnecting it, every 10 seconds, like any other connection, so a database that starts after BetterDB is picked up without a restart. Refused credentials, and certificate authentication without TLS, are not stored; fix them and restart. Other errors, such as a TLS file that cannot be read, are stored and retried like an unreachable host. `DB_HOST` creates the connection only when no connection is stored yet. After that, while `DB_HOST` is set, each start updates that connection from the `DB_*` variables, and it cannot be removed; unset `DB_HOST` to remove it, for example after a mistyped host.
+
+`DB_NODE_USERNAME` and `DB_NODE_PASSWORD` work like **Data node credentials** in the connection form: the connections BetterDB adds for the nodes it finds from `DB_HOST`, a Sentinel's primaries and replicas or a cluster's other nodes, log in with them, and so does node fan-out for a Sentinel. Per-node reads that a cluster connection makes itself still use `DB_USERNAME` and `DB_PASSWORD`. When only `DB_NODE_PASSWORD` is set, the username is taken from `DB_USERNAME`. The password is never taken from `DB_PASSWORD` for node fan-out, so the Sentinel's own password is not sent to the addresses it reports; auto-registered nodes still fall back to it, as with the form. Leave both unset for a cluster whose nodes take the same credentials as `DB_HOST`.
 
 ### Storage Backend
 
@@ -255,6 +261,9 @@ The Valkey/Redis client connects to `127.0.0.1:<local-forwarded-port>` through t
 | `ANOMALY_FLEET_MIN_FRACTION`             | No       | `0.5`     | Share of the cluster's polling nodes that must spike together for one cluster-wide finding                                            |
 | `ANOMALY_FLEET_MIN_NODES`                | No       | `3`       | Fewest nodes that must spike together for one cluster-wide finding                                                                    |
 | `ANOMALY_FLEET_HOLD_MS`                  | No       | `300000`  | After a cluster-wide finding, how long repeats of the same spike are folded into it (milliseconds)                                    |
+| `ANOMALY_OUTAGE_GROUP_WINDOW_MS`         | No       | `10000`   | How long cluster state and Raft quorum loss reports from one cluster are held to group them into one alert (milliseconds; `0` turns this off) |
+| `ANOMALY_OUTAGE_GROUP_MIN_NODES`         | No       | `2`       | Fewest nodes of one cluster that must report the same outage for one grouped alert |
+| `ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS`       | No       | `86400000` | How long later reports of the same outage keep joining a grouped alert (milliseconds; `0` stops later reports from joining an existing alert) |
 | `ANOMALY_CACHE_TTL_MS`                   | No       | `3600000` | Anomaly detection cache TTL (milliseconds)                                                                                            |
 | `ANOMALY_PROMETHEUS_INTERVAL_MS`         | No       | `30000`   | Prometheus summary update interval (milliseconds)                                                                                     |
 | `ANOMALY_SLOWLOG_IGNORE_OWN_CLIENTS`     | No       | `true`    | Leave BetterDB's own clients (`BetterDB-Monitor`, `BetterDB-Agent`, `BetterDB-CLI`, and `-` suffixes) out of slowlog anomaly counts and the `slowlog.threshold` webhook. `BetterDB-Migration-*` still counts |
@@ -271,6 +280,8 @@ The Valkey/Redis client connects to `127.0.0.1:<local-forwarded-port>` through t
 | `BETTERDB_SLOT_MIGRATION` | No | `false` | Let admins run a suggested slot rebalance on Valkey 9.0+ clusters from the Anomalies page ([Running a plan](anomaly-detection.md#running-a-plan)), and approve cancelling a stuck slot migration on the [Actions page](actions.md). A warning is logged at startup when it is `true` |
 | `BETTERDB_PLACEMENT_AUTO` | No | `false` | Let admins turn on the Auto [placement mode](anomaly-detection.md#placement-modes) for a cluster on an Enterprise licence. While it is not `true`, Auto is blocked with `auto_flag_off` |
 | `BETTERDB_CONFIG_ACTIONS` | No | `false` | Let admins approve config changes on the [Actions page](actions.md). Without it the **Apply a recommended config change** kind stops at Recommend. It also needs durable storage and sign-in |
+| `BETTERDB_TOPOLOGY_ACTIONS` | No | `false` | Let admins approve changes to cluster membership on the [Actions page](actions.md), such as **Forget a ghost node** and **Clear stale slot flags on a replica**. Without it those kinds stop at Recommend. It also needs durable storage and sign-in |
+| `BETTERDB_ACTIONS_AUTO` | No | `false` | Let an admin signed in to the web app turn on Auto for a kind of action on the [Actions page](actions.md) whose ceiling allows it (config changes, cancelling a stuck slot migration, forgetting a ghost node, clearing stale slot flags on a replica). It also needs an Enterprise licence; without one, turning it on answers `402`. Auto holds only while the connection points at the host and port it was turned on for: pointed elsewhere, the kind runs as Approve with `host_changed`, and actions Auto approved but not yet started expire. Without the flag these kinds stop at Approve; slot moves keep their own Auto, under `BETTERDB_PLACEMENT_AUTO` |
 
 ### Monitor Health Gate
 

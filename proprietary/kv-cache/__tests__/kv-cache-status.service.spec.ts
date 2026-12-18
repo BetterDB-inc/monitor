@@ -45,6 +45,19 @@ describe('KvCacheStatusService', () => {
     expect(toPublicEngine({ ...engine, scrapeUrl: 'http://vllm/metrics?flag&empty=' } as any).scrapeUrl).toBe('http://vllm/metrics?flag&empty=');
   });
 
+  it.each([
+    ['GET http://u:p@a:9000/metrics failed; retry https://tok@b/x', 'GET http://***@a:9000/metrics failed; retry https://***@b/x'],
+    ['GET http://user:p@ss@host:9000/metrics -> 401', 'GET http://***@host:9000/metrics -> 401'],
+    ['http://host/a@b and https://u:p@c/x', 'http://host/a@b and https://***@c/x'],
+    ['connect ECONNREFUSED 10.0.0.1:9000', 'connect ECONNREFUSED 10.0.0.1:9000'],
+  ])('masks credentials in lastError %s', (lastError, expected) => {
+    expect(toPublicEngine({ ...engine, lastError } as any).lastError).toBe(expected);
+  });
+
+  it('keeps a null lastError null', () => {
+    expect(toPublicEngine(engine as any).lastError).toBeNull();
+  });
+
   it('keeps a null scrape URL null', () => {
     expect(toPublicEngine({ ...engine, scrapeUrl: null } as any).scrapeUrl).toBeNull();
   });

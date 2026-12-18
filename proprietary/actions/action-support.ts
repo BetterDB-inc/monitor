@@ -24,6 +24,12 @@ const ISSUE_MAX_MODE: Readonly<Record<ActionSupportReason, ActionMode>> = {
   flag_off: 'recommend',
   memory_storage: 'recommend',
   no_sign_in: 'recommend',
+  raft: 'observe',
+  needs_node_access: 'observe',
+  auto_flag_off: 'approve',
+  tier: 'approve',
+  auto_no_sign_in: 'approve',
+  host_changed: 'approve',
 };
 
 export function supportIssueMaxMode(reason: ActionSupportReason): ActionMode {
@@ -163,5 +169,15 @@ export class ActionSupportReader {
 
   flag(name: string): boolean {
     return flagOn(this.config, name);
+  }
+
+  // The name an admin types to turn on Auto, and where the connection points.
+  connectionOf(connectionId: string): { name: string; host: string; port: number } {
+    const config = this.registry.getConfig(connectionId);
+    return {
+      name: config?.name || connectionId,
+      host: config?.host ?? '',
+      port: config?.port ?? 0,
+    };
   }
 }

@@ -3,15 +3,38 @@ import type { PlacementMode } from './placement.types';
 
 export type ActionMode = PlacementMode;
 
-export type NativeActionKind = 'migration_cancel' | 'config_set';
+export type NativeActionKind =
+  | 'migration_cancel'
+  | 'config_set'
+  | 'node_forget'
+  | 'config_tune'
+  | 'slot_state_reset';
 export type ActionKind = NativeActionKind | 'slot_move';
 
-export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = ['migration_cancel', 'config_set'];
-export const ACTION_KINDS: readonly ActionKind[] = ['slot_move', 'migration_cancel', 'config_set'];
+export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
+  'migration_cancel',
+  'config_set',
+  'node_forget',
+  'config_tune',
+  'slot_state_reset',
+];
+export const ACTION_KINDS: readonly ActionKind[] = [
+  'slot_move',
+  'migration_cancel',
+  'config_set',
+  'node_forget',
+  'config_tune',
+  'slot_state_reset',
+];
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
 export const ACTION_DEFAULT_MODE: ActionMode = 'recommend';
-export const ACTION_SETTABLE_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve'];
+export const ACTION_SETTABLE_MODES: readonly ActionMode[] = [
+  'observe',
+  'recommend',
+  'approve',
+  'auto',
+];
 
 export type ActionState =
   | 'proposed'
@@ -66,7 +89,16 @@ export type ActionSupportReason =
   | 'flag_off'
   | 'memory_storage'
   | 'no_sign_in'
-  | 'agent_connection';
+  | 'agent_connection'
+  | 'raft'
+  | 'needs_node_access'
+  // Auto for native kinds is off on this install, or the licence does not include it.
+  | 'auto_flag_off'
+  | 'tier'
+  // Auto needs sign-in, even for a kind an install without sign-in may approve.
+  | 'auto_no_sign_in'
+  // Auto was turned on for another address than the one this connection points at now.
+  | 'host_changed';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;
@@ -102,6 +134,9 @@ export interface ActionNodeResult {
   before: string | null;
   after: string | null;
   at: number;
+  // Config kinds: whether the node's config file was written (CONFIG REWRITE replied) after
+  // its value was set. Absent on results recorded before this was kept.
+  written?: boolean;
 }
 
 export interface ActionResult {
@@ -129,6 +164,20 @@ export interface ConfigSetPayload {
   // For a drift fix: the nodes that held the target when it was proposed.
   agreeing?: { nodeId: string; address: string }[];
   targets?: Record<string, string>;
+  // A revert: per node, whether the action it undoes wrote that node's config file.
+  undoneWritten?: Record<string, boolean>;
+}
+
+// A node id that other nodes still list as failed after a node was replaced at its address.
+export interface NodeForgetPayload {
+  ghostId: string;
+  // Every ghost id on the cluster when this was proposed. Their entries carry the address of
+  // the live node there, so none of them is ever dialled.
+  ghostIds: string[];
+  endpoint: string;
+  liveId: string;
+  // The nodes that listed the ghost id when this was proposed.
+  nodes: { nodeId: string; address: string }[];
 }
 
 export interface ActionIgnore {
@@ -143,7 +192,38 @@ export interface ActionIgnoreView extends ActionIgnore {
   label: string;
 }
 
-export type ActionPayload = MigrationCancelPayload | ConfigSetPayload;
+// A limit a detector names, raised to a value BetterDB works out from a fixed formula and set
+// on every node of the cluster. Values are stored as the server reports them (bytes).
+export type ConfigTuneId = 'cob_replica' | 'commandlog_reply' | 'maxclients';
+
+export interface ConfigTunePayload {
+  tuneId: ConfigTuneId;
+  parameter: string;
+  target: string;
+  persist: boolean;
+  nodes: { nodeId: string; address: string; current: string | null }[];
+  // The numbers the proposal was worked out from, shown with it.
+  evidence: Record<string, number>;
+  targets?: Record<string, string>;
+  undoneWritten?: Record<string, boolean>;
+}
+
+// Slots a replica still reports as migrating or importing on its own line, after the move.
+export interface SlotStateResetPayload {
+  replicaId: string;
+  replicaAddress: string;
+  primaryId: string;
+  // Where the commands go: a replica refuses CLUSTER SETSLOT, its primary passes it on.
+  primaryAddress: string;
+  slots: number[];
+}
+
+export type ActionPayload =
+  | MigrationCancelPayload
+  | ConfigSetPayload
+  | NodeForgetPayload
+  | ConfigTunePayload
+  | SlotStateResetPayload;
 
 export interface Action {
   id: string;
@@ -170,6 +250,36 @@ export interface Action {
   endedAt: number | null;
   expiresAt: number;
   message: string | null;
+  // Who started it: an admin's approval, or Auto. Absent on actions stored before Auto.
+  startedBy?: ActionStartedBy;
+}
+
+export type ActionStartedBy = 'approval' | 'auto';
+
+// An admin chose Auto for a kind on a connection, typing the connection's name.
+export interface ActionAutoOptIn {
+  userId: string;
+  email: string | null;
+  at: number;
+  // The address the connection pointed at when Auto was turned on. Auto holds only while the
+  // monitor still connects there.
+  host: string;
+  port: number;
+}
+
+// Why the monitor dropped a kind from Auto to Approve. It stays until an admin picks a mode.
+export interface ActionAutoDrop {
+  reason: 'circuit_breaker' | 'unsupported';
+  detail: string;
+  at: number;
+}
+
+export interface ActionModeRecord {
+  kind: string;
+  mode: ActionMode;
+  updatedAt: number;
+  autoOptIn: ActionAutoOptIn | null;
+  autoDrop: ActionAutoDrop | null;
 }
 
 export interface ActionView extends Action {
@@ -209,6 +319,17 @@ export interface ActionKindStatus {
   selectableModes: ActionMode[];
   support: ActionKindSupport;
   settingsLink: string | null;
+  // The highest mode this kind can ever run in.
+  modeCeiling: ActionMode;
+  autoOptIn: ActionAutoOptIn | null;
+  autoDrop: ActionAutoDrop | null;
+  // The name to type to turn on Auto: the name of the connection the kind's mode belongs to.
+  connectionName: string;
+  // The host:port Auto would be tied to if it were turned on now; sent back to turn it on.
+  connectionAddress: string;
+  // While the kind is in Auto: why Auto starts no action on the cluster now (one is still
+  // running, or the hour's allowance is used up), or null when it may.
+  autoPaceHold: string | null;
 }
 
 export type InboxItemSource = 'action' | 'placement' | 'cache_proposal' | 'scale_recommendation';

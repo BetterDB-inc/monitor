@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Inject, Optional, NotFoundException, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
-import { TopologyMembership, ConnectionStatus, CreateConnectionRequest, CredentialStatus, TestConnectionResponse, DatabaseConnectionConfig, DatabaseConnectionType, NodeAvailabilityZones, normalizeNodeAvailabilityZones, tlsConfigStatus } from '@betterdb/shared';
+import { AgentIdentity, TopologyMembership, ConnectionStatus, CreateConnectionRequest, CredentialStatus, TestConnectionResponse, DatabaseConnectionConfig, DatabaseConnectionType, NodeAvailabilityZones, normalizeNodeAvailabilityZones, tlsConfigStatus } from '@betterdb/shared';
 import { StoragePort } from '../common/interfaces/storage-port.interface';
 import { DatabasePort } from '../common/interfaces/database-port.interface';
 import { UnifiedDatabaseAdapter } from '../database/adapters/unified.adapter';
@@ -206,24 +206,34 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
 
       // DB_HOST explicitly set - attempt connection but provide helpful guidance on failure
       const dbConfig = this.configService.get('database');
+      let failure: { error: string; kept: boolean } | null = null;
       try {
         this.logger.log(`Attempting to connect to configured database: ${dbConfig?.host}:${dbConfig?.port}`);
-        await this.createEnvDefaultConnection();
-        this.logger.log('Successfully connected to database from environment configuration');
+        const connectError = await this.createEnvDefaultConnection();
+        if (connectError === null) {
+          this.logger.log('Successfully connected to database from environment configuration');
+        } else {
+          failure = { error: connectError.message, kept: true };
+        }
       } catch (error) {
-        const errorMsg = error instanceof Error ? error.message : String(error);
+        failure = { error: error instanceof Error ? error.message : String(error), kept: false };
+      }
+      if (failure) {
         this.logger.error(
-          `Failed to connect to configured database (${dbConfig?.host}:${dbConfig?.port}): ${errorMsg}`
+          `Failed to connect to configured database (${dbConfig?.host}:${dbConfig?.port}): ${failure.error}`
         );
         this.logger.warn(
-          'App started without connections. Please verify your DB_HOST, DB_PORT, and other database ' +
-          'environment variables are correct, or add a connection via the UI in Settings.'
+          failure.kept
+            ? 'The connection is kept and reconnected by the health checks, so a database that starts later is ' +
+                'picked up. If it does not come up, verify DB_HOST, DB_PORT and the other database environment variables.'
+            : 'App started without connections. Please verify your DB_HOST, DB_PORT, and other database ' +
+                'environment variables are correct, or add a connection via the UI in Settings.'
         );
         this.startupConnectionErrors.push({
           name: 'Default',
           host: dbConfig?.host || 'unknown',
           port: dbConfig?.port || 0,
-          error: errorMsg,
+          error: failure.error,
         });
       }
     } else {
@@ -391,6 +401,22 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       !decryptFailed &&
       (config.username ?? '') === (dbConfig.username ?? '') &&
       (config.password ?? '') === (dbConfig.password ?? '');
+    // An empty value ('' means no username, or no password) is not the same as unset (falls
+    // back to DB_*), and storage keeps the difference.
+    const sameNodeCredentials =
+      !config.nodePasswordEncrypted &&
+      config.nodeUsername === dbConfig.nodeUsername &&
+      config.nodePassword === dbConfig.nodePassword;
+    // What auto-registered children log in with, as addManagedChild derives it: the data-node
+    // credentials when set, else the seed's own.
+    const childCredentials = {
+      username: dbConfig.nodeUsername ?? dbConfig.username,
+      password: dbConfig.nodePassword ?? dbConfig.password,
+    };
+    const sameChildCredentials =
+      !decryptFailed &&
+      (config.username ?? '') === (childCredentials.username ?? '') &&
+      (config.password ?? '') === (childCredentials.password ?? '');
     const sameTls =
       (config.tls ?? false) === (dbConfig.tls ?? false) &&
       sameTlsMaterial(config.tlsConfig, envTlsConfig) &&
@@ -400,6 +426,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     if (config.id === ENV_DEFAULT_ID) {
       const same =
         sameCredentials &&
+        sameNodeCredentials &&
         sameTls &&
         config.host === dbConfig.host &&
         config.port === dbConfig.port;
@@ -413,6 +440,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         username: dbConfig.username,
         password: dbConfig.password,
         passwordEncrypted: false,
+        nodeUsername: dbConfig.nodeUsername,
+        nodePassword: dbConfig.nodePassword,
+        nodePasswordEncrypted: false,
         tls: dbConfig.tls ?? false,
         tlsConfig: envTlsConfig,
         authMode: dbConfig.authMode,
@@ -423,15 +453,14 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       };
       this.logger.log('Default connection updated from the environment (DB_* settings changed since it was stored)');
     } else if (config.membership?.seedId === ENV_DEFAULT_ID && config.membership.origin === 'auto') {
-      if (sameCredentials && sameTls) {
+      if (sameChildCredentials && sameTls) {
         return config;
       }
-      // Same derivation as addManagedChild: the env default carries no separate
-      // data-node credentials, so children authenticate exactly like the seed.
+      // Same derivation as addManagedChild (see childCredentials).
       synced = {
         ...config,
-        username: dbConfig.username,
-        password: dbConfig.password,
+        username: childCredentials.username,
+        password: childCredentials.password,
         passwordEncrypted: false,
         tls: dbConfig.tls ?? false,
         tlsConfig: envTlsConfig,
@@ -445,7 +474,10 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       return config;
     }
 
-    if (decryptFailed && !this.encryption) {
+    // An encrypted node password that could not be read is kept as ciphertext with its flag
+    // set: the seed's own password may have nothing to decrypt, so check it on its own.
+    const nodePasswordUnreadable = config.nodePasswordEncrypted === true;
+    if ((decryptFailed || nodePasswordUnreadable) && !this.encryption) {
       // The stored record is encrypted and the cipher is missing: persisting the
       // rebuilt record would write the password and TLS passphrase in plaintext,
       // and once ENCRYPTION_KEY returns they would compare equal to the
@@ -467,7 +499,15 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     return synced;
   }
 
-  private async createEnvDefaultConnection(): Promise<void> {
+  /**
+   * Stores and registers the default connection from the environment, also when it cannot
+   * connect yet: it is then kept like a stored connection that failed at boot, and the health
+   * checks reconnect it, so a database that starts after BetterDB is picked up without a
+   * restart. Returns the connect error, or null when it connected. Throws, storing nothing,
+   * when the settings cannot work (certificate auth without TLS, for example), the credentials
+   * are refused, or the record cannot be stored.
+   */
+  private async createEnvDefaultConnection(): Promise<Error | null> {
     const dbConfig = this.configService.get('database');
     if (!dbConfig) {
       throw new Error('Database configuration not found');
@@ -481,6 +521,8 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       port: dbConfig.port,
       username: dbConfig.username,
       password: dbConfig.password,
+      nodeUsername: dbConfig.nodeUsername,
+      nodePassword: dbConfig.nodePassword,
       dbIndex: 0,
       tls: dbConfig.tls ?? false,
       tlsConfig: dbConfig.tlsConfig,
@@ -491,25 +533,38 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     };
     assertAuthConfig(config);
 
-    // Create and test connection BEFORE persisting state
     const adapter = this.createAdapter(config);
+    let connectError: Error | null = null;
     try {
       await adapter.connect();
     } catch (error) {
-      // Connection failed - don't persist anything, let the error bubble up
-      this.logger.error(`Failed to connect to default: ${error instanceof Error ? error.message : error}`);
-      throw error;
+      connectError = error instanceof Error ? error : new Error(String(error));
+      // Refused credentials will not work later either: store nothing, rather than have the
+      // health checks send the wrong password every 10 seconds.
+      if (this.isAuthenticationError(connectError.message)) {
+        await adapter.disconnect().catch(() => undefined);
+        throw connectError;
+      }
+      // The adapter drops its client on a failed connect; the health checks reconnect it.
     }
 
-    // Connection succeeded - now persist state
-    // If storage fails, disconnect the adapter to prevent leaks
     try {
       // Store encrypted config in DB, decrypted config in memory
       await this.storage.saveConnection(this.encryptConfig(config));
-      // Mark credentials as valid since connection succeeded
-      this.configs.set(config.id, { ...config, credentialStatus: 'valid' });
-      this.connections.set(config.id, adapter);
-      this.defaultId = config.id;
+    } catch (error) {
+      // Storage failed - disconnect the adapter to prevent leaks
+      await adapter.disconnect().catch(() => { });
+      this.logger.error(`Failed to persist default connection: ${error instanceof Error ? error.message : error}`);
+      throw error;
+    }
+
+    this.configs.set(config.id, {
+      ...config,
+      credentialStatus: connectError === null ? 'valid' : 'unknown',
+    });
+    this.connections.set(config.id, adapter);
+    this.defaultId = config.id;
+    if (connectError === null) {
       const envCaps = adapter.getCapabilities();
       this.usageTelemetry?.trackDbConnect({
         connectionType: config.host === 'agent' ? 'agent' : 'direct',
@@ -521,12 +576,8 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         dbVersion: envCaps.version ?? 'unknown',
       });
       this.logger.log('Created and connected to default connection from env vars');
-    } catch (error) {
-      // Storage failed - disconnect the adapter to prevent leaks
-      await adapter.disconnect().catch(() => { });
-      this.logger.error(`Failed to persist default connection: ${error instanceof Error ? error.message : error}`);
-      throw error;
     }
+    return connectError;
   }
 
   createAdapter(config: DatabaseConnectionConfig, connectionName?: string): DatabasePort {
@@ -980,8 +1031,11 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   }
 
   async removeConnection(id: string): Promise<void> {
-    if (id === ENV_DEFAULT_ID) {
-      throw new Error('Cannot remove the default environment connection');
+    // While DB_HOST is set the environment owns this connection and would bring it back on the
+    // next start. Once it is unset, the stored connection (also one that never connected, from
+    // a mistyped DB_HOST) can be removed like any other.
+    if (id === ENV_DEFAULT_ID && process.env.DB_HOST) {
+      throw new Error('Cannot remove the default environment connection while DB_HOST is set');
     }
     const config = this.configs.get(id);
     if (config && !config.membership) {
@@ -1142,6 +1196,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
           supportsSlotStats: capabilities.hasSlotStats,
           clusterEnabled: capabilities.clusterEnabled,
           isSentinel: capabilities.isSentinel,
+          isProxy: capabilities.isProxy,
         },
       };
     } catch (error) {
@@ -1181,6 +1236,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
             supportsSlotStats: caps.hasSlotStats,
             clusterEnabled: caps.clusterEnabled,
             isSentinel: caps.isSentinel,
+            isProxy: caps.isProxy,
           };
         } catch {
           // Capabilities unavailable
@@ -1223,6 +1279,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         autoRegisterNodes: config.autoRegisterNodes,
         membership: config.membership,
         nodeAvailabilityZones: this.zoneMapOwner(config).nodeAvailabilityZones,
+        ...(config.agentIdentity ? { agentIdentity: config.agentIdentity } : {}),
       });
     }
 
@@ -1328,7 +1385,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     id: string,
     name: string,
     adapter: DatabasePort,
-    options: { serverless?: boolean; readOnly?: boolean } = {},
+    options: { serverless?: boolean; readOnly?: boolean; identity?: AgentIdentity } = {},
   ): Promise<void> {
     const now = Date.now();
     const config: DatabaseConnectionConfig = {
@@ -1341,6 +1398,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       updatedAt: now,
       credentialStatus: 'valid',
       ...(options.readOnly === true ? { readOnly: true } : {}),
+      ...(options.identity ? { agentIdentity: options.identity } : {}),
     };
 
     this.connections.set(id, adapter);
@@ -1501,6 +1559,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     if (!dialsDataNodes(seed)) return null;
     if (seed.credentialStatus === 'decryption_failed' || seed.nodePasswordEncrypted) return null;
     if (seed.nodeUsername === undefined && seed.nodePassword === undefined) return null;
+    // The Sentinel's own credentials are never sent to an address it reports. For the
+    // connection from the environment, an unset DB_NODE_USERNAME was filled from DB_USERNAME
+    // when DB_NODE_PASSWORD is set; the password is never filled from DB_PASSWORD.
     return { username: seed.nodeUsername, password: seed.nodePassword };
   }
 

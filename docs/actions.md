@@ -5,7 +5,7 @@ nav_order: 4.1
 
 # Actions
 
-BetterDB can propose changes to a database, and with your approval make them. The **Actions** page lists every change waiting for a decision, whichever part of BetterDB it comes from, and keeps a history of what was decided and what happened.
+BetterDB can propose changes to a database, and with your approval make them. For some kinds you can let it make them without an approval, on [Auto](#auto-for-actions). The **Actions** page lists every change waiting for a decision, whichever part of BetterDB it comes from, and keeps a history of what was decided and what happened.
 
 Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-detection.md)).
 
@@ -13,10 +13,15 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
 
 - [The inbox](#the-inbox)
 - [Modes](#modes)
+- [Auto for actions](#auto-for-actions)
 - [Kinds of action](#kinds-of-action)
   - [Slot move](#slot-move)
   - [Cancel a stuck slot migration](#cancel-a-stuck-slot-migration)
+  - [Forget a ghost node](#forget-a-ghost-node)
+  - [Clear stale slot flags on a replica](#clear-stale-slot-flags-on-a-replica)
   - [Apply a recommended config change](#apply-a-recommended-config-change)
+  - [Raise a limit a detector names](#raise-a-limit-a-detector-names)
+- [Not handled](#not-handled)
 - [Safety rules](#safety-rules)
 - [Requirements](#requirements)
 - [Activity log](#activity-log)
@@ -27,14 +32,14 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
 The page has three tabs.
 
 - **Inbox** lists open items, oldest first. It shows four sources:
-  - generic actions (the two kinds below), which you approve or reject on this page;
+  - generic actions (the kinds below), which you approve or reject on this page;
   - slot moves proposed by placement, which you review on the Cluster page;
   - pending [cache proposals](ai-features.md), which you review on the Cache Proposals page;
   - open [scaling recommendations](scaling-recommendation), which you review on the Cluster page. BetterDB does not change the shard count, so there is nothing to approve; a snoozed recommendation is left out. A recommendation to add shards has the kind `scale_out`, one to remove a shard `scale_in`.
 
-  A generic action shows the exact commands it will send, one per node, and the result of its safety checks. Approve opens a confirmation that repeats the commands and the number of nodes. Once approved, the card shows **Waiting to run**, then **Running** with each node's result as it arrives.
-- **History** lists closed items, newest first, with a kind filter. Expand a row to see each node's result, the warnings, the message and every safety check that was run. A config change can be reverted from here.
-- **Settings** sets the mode of each kind on this connection, and lists the config parameters BetterDB no longer proposes on this cluster.
+  A generic action shows the exact commands it will send, one per node, and the result of its safety checks. Approve opens a confirmation that repeats the commands and the number of nodes. Once approved, the card shows **Waiting to run**, then **Running** with each node's result as it arrives. An action that Auto approved says **Approved by Auto**.
+- **History** lists closed items, newest first, with a kind filter. The **By** column shows who approved an action, or **Approved by Auto**. Expand a row to see each node's result, the warnings, the message and every safety check that was run. A config change can be reverted from here.
+- **Settings** sets the mode of each kind on this connection, says who turned on Auto and when, or why Auto was set back to Approve, and lists the config parameters BetterDB no longer proposes on this cluster.
 
 The sidebar shows the number of open items next to **Actions**. A link of the form `/actions?id=<action id>` opens the tab that holds that action.
 
@@ -47,9 +52,21 @@ Each kind of action has its own mode on each connection.
 | Observe | Nothing is proposed and nothing runs. Setting a kind to Observe expires its open proposals and any approved action that has not started. Reverts are kept. |
 | Recommend | Proposals are stored and shown with their exact commands. Approving is refused. This is the default. |
 | Approve | An admin can approve a proposal, and BetterDB then runs it within seconds. |
-| Auto | Not available for the two kinds below yet. |
+| Auto | BetterDB runs a proposal without an approval, under the same safety checks, a pace limit and a breaker. Only some kinds, and off by default; see [Auto for actions](#auto-for-actions). Slot moves have their own Auto on the Cluster page. |
 
-A connection can be limited to a lower mode than the one you pick, for example when the install flag is off or the connection runs on a managed service. The Settings tab says why. An action that is already approved or running is not stopped by a mode change.
+A connection can be limited to a lower mode than the one you pick, for example when the install flag is off or the connection runs on a managed service. The Settings tab says why. An action that is already approved or running is not stopped by a mode change, except one that Auto approved and that has not started: lowering the kind from Auto expires it.
+
+## Auto for actions
+
+On Auto, BetterDB approves a proposal itself, as soon as every safety check an approval runs passes, and runs it as it runs an approved one. The kinds that can run on Auto are [cancelling a stuck slot migration](#cancel-a-stuck-slot-migration), [forgetting a ghost node](#forget-a-ghost-node), [clearing stale slot flags on a replica](#clear-stale-slot-flags-on-a-replica) and [applying a recommended config change](#apply-a-recommended-config-change). Every other kind stops at Approve, through the page and the API alike. Slot moves are not covered here: they have their own Auto on the Cluster page.
+
+- **Switches.** Auto needs the install flag `BETTERDB_ACTIONS_AUTO=true` (see [Configuration](configuration.md)), an Enterprise licence, and sign-in. Without any of them, Auto is not offered and every kind stops at Approve. The Settings tab says which is missing only for a kind already set to Auto, for example after the flag was turned off; an install that never turned Auto on sees nothing new. The kind's own install flag and support still apply.
+- **Opt-in.** An admin signed in to the web app picks Auto for a kind on the Settings tab. The dialog shows the host and port the connection points at, and the admin types the connection's name to confirm. An API token or the CLI cannot turn it on. The opt-in records who made it and when, and the host and port that were confirmed; if the connection was pointed elsewhere after the dialog showed its address, turning it on is refused. When the connection is later pointed at another address, the kind runs as Approve and an action Auto approved but not yet started expires; **Turn on Auto again** renews the opt-in for the new address. Picking any other mode clears the opt-in.
+- **What it starts.** Proposals made after the opt-in, and proposals that were already open when it was made. Reverts always need an admin. A rejected proposal is held back for 7 days, as described under [Safety rules](#safety-rules); after that the same problem can be proposed again, and Auto starts it. A rejected config change is held back only while the same nodes differ on that parameter: when another node drifts on it, to any value, the new proposal includes the rejected nodes again, and Auto changes them. To keep a config parameter from being proposed, and so from being started by Auto, choose **Stop proposing this**; it lasts until the parameter is removed from the list on the Settings tab.
+- **Pace.** Auto runs at most one action at a time on a cluster, and starts at most 6 in an hour. A proposal over that limit stays open: an admin can approve it, and otherwise Auto starts it on a later pass, once the limit allows. Its card says whether Auto starts it on its next check, or what holds it.
+- **Checks.** Auto approves a proposal only when every safety check an approval runs passes, and the runner runs them again right before the action starts, as for an approved action. They are not run again between the commands of one action: there, only the kind's own reads are repeated, such as the value of each node before a config change sets it. An action Auto approved that has not started expires when the kind is lowered from Auto, the opt-in is renewed, the connection is pointed at another address, or the install flag, the licence or sign-in goes away. A short loss of the connection does not expire it; the action waits for its checks as an approved one does.
+- **Breaker.** When two actions of the same kind that Auto started on the same connection end **Failed**, **Blocked**, or with a node **maybe sent**, within 24 hours, the kind goes back to Approve on that connection. Only actions approved after the opt-in count, and a run that a restart stopped before it sent anything does not. Auto is also dropped when the connection comes to be reached through an agent, which cannot send changes. The drop is recorded in the activity log as `action.mode` by `system:actions`, sent as the `action.auto.dropped` webhook, and shown on the Settings tab with its reason and time. Auto stays off until an admin turns it on again.
+- **Config changes on Auto** do not run `CONFIG REWRITE`: a change Auto made is not written to the config file.
 
 ## Kinds of action
 
@@ -65,9 +82,58 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
 - **Verifies:** it reads the node's migrations once a second for up to 30 seconds and is done when the stuck jobs are gone. The source node's own listing decides whether a job still runs, also when the target already lists its import as failed.
 - **A node that does not answer** does not switch the kind off. The server version is judged on the primaries that answered, since a stuck migration often has one that doesn't.
 - **Revert:** none. Start the migration again if it is still wanted.
+- **Highest mode:** Auto.
 - **Install flag:** `BETTERDB_SLOT_MIGRATION=true`.
 - An install without sign-in may approve it, as it can already run the same command from a slot rebalance. The activity log records an anonymous actor with the request IP. In cloud mode, where workspace roles are not checked yet, it needs sign-in like the other kind.
 - When the stuck jobs on a node change, the open proposal for that node is replaced by one for the new set. A proposal goes stale as soon as the detector sees one of its jobs making progress again, since the command would stop that job too.
+
+### Forget a ghost node
+
+When a cluster node is replaced, for example a Kubernetes pod that comes back with a new node id at the same address, the other nodes can keep the old id in their tables, marked `fail`. That id never goes away by itself. The fix is `CLUSTER FORGET <id>` on every node that still lists it, inside the ban that each node puts on a forgotten id: a node that still knows the id gossips it back to the others once their ban ends. The ban is `cluster-blacklist-ttl` seconds on a server that has that setting, and 60 seconds on one that does not, which is also its default.
+
+- **Detects:** the stale-twin case of the [`ghost_membership`](anomaly-detection.md#checks-that-run-once-per-cluster) event, a failed id at the same address as the live node that replaced it, held for 90 seconds. The other two cases of that event, two live ids on one address and a node announcing a loopback address, are never proposed: `CLUSTER FORGET` would make them worse. Cluster mode only, not under Raft.
+- **Proposes,** for each ghost id, when a fresh `CLUSTER NODES` from every node shows that:
+  - every node that lists the id marks it `fail`. `fail?` or `noaddr` alone is not enough: a live node whose old address another node took is marked `noaddr` too, for a while;
+  - no node shows the id owning slots;
+  - no node is a replica of the id. Such a replica has to follow a live primary first;
+  - no node marks another member `fail`, and no node lists a member the cluster's node list does not have yet. A node BetterDB cannot read may still know the id and gossip it back, so it waits. Other ghost ids that the cluster's node list marks `fail` are not members: they are not read, like the id being forgotten;
+  - each node answers as itself: a reply from an address that answers with another node id does not count;
+  - a live node answers at the address the `ghost_membership` check found the id at. Without one, the id's node may only be down;
+  - no node has a slot migration open with the id;
+  - at least one node still lists it.
+- **Sends:** `CLUSTER FORGET <id>` to every node that lists it, all at once, after recording each one. No ghost id's own entry is ever dialled, since its address is a live node's. The action holds every node of the cluster for its few seconds.
+- **Stops it:**
+  - any of the checks above, on a read right before sending. The proposal goes stale when a node it does not cover starts listing the id, or a node joins or leaves the cluster; the next pass proposes again for the nodes as they are. While the `ghost_membership` check does not report the id, for example right after BetterDB restarts, a proposal or an approved action waits instead; a run that starts and finds it not reported sends nothing and fails;
+  - sending starts only if that read, and the read of `cluster-blacklist-ttl` on every node it sends to, took less than 15 seconds, and the commands can go out within three quarters of the shortest ban among those nodes; otherwise nothing is sent. A node whose `cluster-blacklist-ttl` cannot be read holds the run, since its ban may be shorter;
+  - a node that answers `Unknown node` had already forgotten the id and is skipped. Any other error, or a node that does not answer, is recorded for that node, and the run is not verified. BetterDB never retries.
+- **Verifies:** after the commands, it reads `CLUSTER NODES` on every node, and it is done when no node lists the id. A node that still knew the id can gossip it back once the bans run out; the `ghost_membership` check then reports it again, and a new proposal follows. After a run that did not reach every node, check `CLUSTER NODES` on the nodes it did not reach: a node that shows the id without an address does not pass it on, and the `ghost_membership` check, which reads one node, may not report it again.
+- **Revert:** none. A node that was forgotten but is in fact alive rejoins with `CLUSTER MEET`.
+- **Highest mode:** Auto. The check right after the commands is the only one: a node that gossips the id back once the bans end is reported again by `ghost_membership`, and a new proposal follows. On Auto that proposal runs again, within the pace limit, and since each run ends **Done** the breaker does not stop a ghost that keeps coming back. If the same id is forgotten again and again, find the node that still gossips it, such as one BetterDB cannot read.
+- **Install flag:** `BETTERDB_TOPOLOGY_ACTIONS=true`.
+- It needs a signed-in admin. It reads every node to find what to propose, so on a connection through a read-only agent it stops at Observe, and on a managed service it stops at Observe.
+
+### Clear stale slot flags on a replica
+
+After slots move between primaries, a replica can keep reporting some of them as migrating or importing on its own line of `CLUSTER NODES` (valkey#1664), long after its primary finished the move, for example after the replica restarted with the flag still in its `nodes.conf`. The flag is stale. A replica refuses `CLUSTER SETSLOT` from a client, so `CLUSTER SETSLOT <slot> STABLE` goes to its primary: a primary of Valkey 8.0 or later passes every `SETSLOT` on to its replicas before it runs it, which clears the flag on them. On a primary that has no flag for that slot it changes nothing.
+
+- **Detects:** the migrating or importing case of the `replica_slot_state` event, on a replica's own line. The case of a replica that owns slots is never proposed: `SETSLOT STABLE` is not its fix. Cluster mode only, not under Raft.
+- **Proposes,** for each such replica, when fresh reads show that:
+  - the replica answers as itself and is still a replica, and its primary answers as itself; neither is marked `fail` in the cluster's node list or in their own replies;
+  - the primary's own line shows no slot migrating or importing, and the slot migrations of the primary were read and none is running;
+  - the primary and the replica run Valkey 8.0 or later, and the replica is in sync with it (`master_link_status:up`): a primary passes `SETSLOT` only to such replicas.
+
+  The primary need not own the slots: the replica of the old owner keeps the migrating flag of a slot its primary gave away.
+- **Sends:** `CLUSTER SETSLOT <slot> STABLE TIMEOUT 1000` to the primary, one command per flagged slot, recording each, and reads the primary's own line again before each one. The primary passes each one on to every replica in sync with it and waits up to a second for them, so all of them lose a flag for that slot; none of them should have one while the primary has none. A primary that answers `NOREPLICAS` had already passed the command on, so the run records it as **maybe sent**. The action holds the replica and its primary for its few seconds.
+- **Stops it:**
+  - any of the checks above, on a read right before sending. The proposal goes stale when the replica flags slots it does not cover, no longer flags them, or follows another primary. While the `replica_slot_state` check does not report the replica, for example right after BetterDB restarts, it waits instead;
+  - when the cluster's members change, the next pass replaces the open proposal with one for the cluster as it is;
+  - a refused command, a primary that does not answer, or a primary that started a migration meanwhile stops the run there; the result says which slots it was sent for before it. BetterDB never retries.
+- **Verifies:** it reads the replica's own line right after, and it is done when none of the slots is flagged.
+- **Revert:** none. Marking a slot as migrating again on a replica has no use.
+- **Highest mode:** Auto.
+- **Install flag:** `BETTERDB_TOPOLOGY_ACTIONS=true`.
+- **Server:** Valkey 8.0 or later on every primary. Redis and older Valkey do not pass `SETSLOT` on to replicas, so it stops at Observe there.
+- It needs a signed-in admin. On a connection through a read-only agent it stops at Observe, and on a managed service it stops at Observe.
 
 ### Apply a recommended config change
 
@@ -100,13 +166,50 @@ The nodes of a cluster each keep their own configuration, and they drift apart: 
   - a node that does not answer after the command was sent: BetterDB records it as **maybe sent**, never as done or failed, and stops.
 - **Also run CONFIG REWRITE.** The box is unticked by default. This writes the node's whole running configuration to its config file, not only this change. It fails when the node has no config file or the file is read-only. Where an operator or a Helm chart owns the configuration, change it there instead; a restart will otherwise undo this. A failed `CONFIG REWRITE` is a warning, not a failure.
 - **Verifies:** every node that differed reads back the new value.
-- **Revert:** within 24 hours of the end, the **Revert** button sets each node that was changed back to the value it had before. A node that may have been changed (the command was sent and got no answer, or the new value could not be read back) is included, and the confirmation lists it: the revert reads it first and sets it back only if it holds the new value. A drift fix that was reverted is not proposed again for 7 days on the same nodes, like a rejected one.
+- **Revert:** within 24 hours of the end, the **Revert** button sets each node that was changed back to the value it had before. A node that may have been changed (the command was sent and got no answer, or the new value could not be read back) is included, and the confirmation lists it: the revert reads it first and sets it back only if it holds the new value. BetterDB records whether each node's config file was written, so a revert that does not write the file says which nodes go back to the undone value on restart: those whose file the change was written to. A revert that writes the file also rewrites a node it skipped whose file the change was written to. A drift fix that was reverted is not proposed again for 7 days on the same nodes, like a rejected one.
 - **Stop proposing this.** Rejecting a proposal offers **Stop proposing this for `<parameter>` on this cluster**. The choice is lasting, per parameter and per cluster, and also stops an open proposal for it. After a revert, the History row offers the same with **Stop proposing this**. The Settings tab lists the parameters under **Not proposed on this cluster**, where **Remove** lets BetterDB propose them again at once, unless a rejection or revert from the last 7 days still holds one back. A parameter that was reverted, or rejected without this choice, waits 7 days after that revert or rejection ended. If the proposal closed just before the reject (it expired, or someone else rejected it), the choice is still stored and the reject answers with the proposal as it is.
 - **When it comes back.** A node that restarts with its old config file drifts again. The difference is proposed again, and when a fix that still stands set that node to the same value within the last 30 days, and the node holds the value it had before that fix, the proposal says when the value was set and that it changed back.
 - **The `config_drift` event** of [Anomaly Detection](anomaly-detection.md#config_drift) is separate. It compares the nodes of one replication group over its own list of parameters and does not propose anything.
 - **No hazard fix is listed in this release.** The kind can also apply a fix for a confirmed config hazard. The first one planned was `cluster-crc-enabled yes` for the cluster-bus CRC check (valkey#4201). That config is not in any released Valkey, and the open change in Valkey now makes the check always on with no config, so there is nothing to set.
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`.
+- **Highest mode:** Auto. On Auto, `CONFIG REWRITE` is not run.
 - It needs a signed-in admin. An install without sign-in can see the proposals but not approve them.
+
+### Raise a limit a detector names
+
+Some detectors find a limit set too low for the load the cluster has. This kind raises such a limit to a value BetterDB works out from a fixed formula, on every node of the cluster, so the nodes stay alike. It never lowers a limit, and it never sets `maxmemory` (see [Not handled](#not-handled)).
+
+- **Replica output buffer limit.** When a replica's output buffer sits near `client-output-buffer-limit replica`, the primary cuts the replica off during a full sync and the sync starts again, in a loop. The [`repl_buffer_pressure`](anomaly-detection.md) event reports it.
+  - **Detects:** the full-sync loop itself: a replica that the detector reads at CRITICAL, or over the soft limit itself, again and again for 10 minutes, with no gap longer than 5 minutes before the first cut-off is seen and no gap longer than 15 minutes after it, since on a large primary one full sync can take that long, and seen cut off at least twice in that time (a pressured replica that vanished while `sync_full` rose). A burst over the limit that never gets a replica cut off does not count. It is measured against the limit the nodes hold now, on a primary of a cluster of three nodes or more where every node runs the same server version and holds the same replica limit. A replica the detector only remembers, neither read in the latest poll nor seen cut off, does not count as pressure; one that vanished while `sync_full` rose counts as a cut-off. BetterDB does not propose a fix for nodes that hold different limits: set them alike first.
+  - **The value:** the hard and soft limits doubled, each at most 1 GiB, the soft limit never above the hard one; the seconds stay. A limit already over 1 GiB, or a soft limit already over the new hard one, stays as it is. An unlimited replica limit (hard 0) is left alone.
+  - **Room:** each primary needs room under `maxmemory` for the raised hard limit on every replica it has (when only the soft limit rises, for the raised soft limit), counting the replicas the cluster lists for it as well as those connected now. A primary with no `maxmemory` is not judged, so nothing is proposed. The proposal shows the numbers.
+  - **Sends:** `CONFIG SET client-output-buffer-limit "replica <hard> <soft> <seconds>"`, in bytes, which sets only the replica class.
+- **Large-reply log threshold.** When a busy command keeps returning replies over `commandlog-reply-larger-than`, each of those replies takes the large-reply logging path, which costs throughput (valkey#2926). The [`large_reply_pressure`](anomaly-detection.md) event reports it.
+  - **Detects:** a command logged in `COMMANDLOG GET large-reply` at least 5 times in the last hour at or over the threshold the nodes hold now, on Valkey 8.1 or later. A one-off large reply does not count, nor do entries from longer ago that the log still holds.
+  - **The value:** the smallest power of two above the largest of those replies, at most 64 MiB. A log that is switched off (`-1`) is left alone: turning it on or off is your call. Replies under the new threshold are no longer logged.
+  - **Sends:** `CONFIG SET commandlog-reply-larger-than <bytes>`.
+- **Client limit (`maxclients`).** When connections are refused at `maxclients`, admin sessions can be locked out with them. The [`client_lockout_risk`](anomaly-detection.md) event reports it.
+  - **Detects:** new `rejected_connections` on a node of the cluster in the last hour, at the `maxclients` the nodes hold now. Connections near the limit without a refusal do not count.
+  - **The value:** half again, rounded up to a hundred, at most twice the value `maxclients` had before BetterDB first raised it on this connection. Each raise that ran, or failed part way, carries that value on to the next; a proposal that was rejected or expired sets nothing, and after a raise is reverted the one before it counts. At that cap nothing more is proposed.
+  - **Sends:** `CONFIG SET maxclients <n>`. A node whose open file limit (`ulimit -n`) is too low refuses it, and the run stops there. Each client also uses memory on the node.
+- **Sends, stops and verifies** like [Apply a recommended config change](#apply-a-recommended-config-change): node by node, primaries first, reading each node before and after, stopping at the first refusal or at a node whose limit is no longer the one proposed, recording a node that does not answer as **maybe sent**, with the same **Also run CONFIG REWRITE** box. Values are compared as the server reports them, in bytes. A run that stops part way leaves the nodes with different limits: revert it within 24 hours, or set them alike by hand.
+- **Stops it:** the event's cause is gone, a node's limit changed since the proposal, the nodes of the cluster changed, the formula now gives another value (for example a larger reply since), or a primary no longer has the room for the replica buffers. For the replica buffers it waits while the pressure has come back for less than 10 minutes.
+- **After it ran:** the same limit is not proposed again for 24 hours, whether the raise succeeded or failed, so the buffers can settle on the next full sync. The other limits are not held back by it.
+- **Revert:** within 24 hours, like a config change, back to the limit each node had.
+- **Stop proposing this.** Rejecting a proposal offers to stop proposing that limit on this cluster, listed in the Settings tab like the drift parameters.
+- **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`, the same as config changes. It needs a signed-in admin.
+- **Highest mode:** Approve. A raised limit never runs on Auto: it spends memory on every node, so an admin decides each one.
+
+## Not handled
+
+Some events in [Anomaly Detection](anomaly-detection.md) name a fix that changes the database, and Actions does not propose it, on purpose. The events still say what to do. This list covers the ones whose fix you might expect here; an event that names no command is not listed. The CLI page refuses these commands unless `BETTERDB_UNSAFE_CLI=true` is set. On a connection through an agent, the agent must allow them as well (`--unsafe-cli true`, or `BETTERDB_UNSAFE_CLI=true` in its environment), a read-only agent refuses them whatever is set, and an agent never sends `CONFIG SET`: it runs every `CONFIG` command as `CONFIG GET`. On a self-hosted install with sign-in, a workspace member with read-only access cannot send them either.
+
+- **ACL drift.** The `acl_drift` event reports nodes whose ACL rules differ, or a node whose rules changed. Actions never proposes `ACL LOAD` or `ACL SETUSER`: which rules are right is a security decision, and when two nodes differ BetterDB cannot be sure which one is behind, even where the event calls one of them lagging. BetterDB reads each node's rules with `ACL LIST`, which includes password hashes, except through a read-only agent, which redacts them first. The drift check keeps only a digest of them; the config-change webhooks keep the rule lines in memory to notice when a user's rules change (see [Minimum ACL](minimum-acl.md#acl-auditing)).
+- **`maxmemory`.** The `memory_overhead` event names the largest part of the memory overhead when the server reports a breakdown, suggests how to shrink it (such as a smaller `repl-backlog-size`, a tighter `client-output-buffer-limit` or `SCRIPT FLUSH`), and suggests raising `maxmemory`. Actions proposes none of these. BetterDB sees the host's total memory, but not what else runs there or the limits of its container, and a wrong `maxmemory` makes writes fail with OOM errors (with the default `noeviction` policy), evicts keys, or gets the server killed.
+- **Sentinel endpoint drift.** Actions does not cover Sentinel or primary-and-replica setups without cluster mode. The `sentinel_endpoint_drift` event gives the fix for each case: set `replica-announce-ip`, or announce by hostname, consistently across the group when Sentinel records a node by IP, announce the primary by hostname when replicas point at it by IP, or point a replica that follows itself at the real primary with `REPLICAOF`. Each case ends with reconciling the Sentinel config. Actions sends Sentinel nothing; what BetterDB reads from it is listed under [Minimum ACL](minimum-acl.md#sentinel).
+- **Endpoint collisions and loopback addresses.** When `ghost_membership` reports two live node ids on one address, the event's fix is to pin each of those nodes' address with `cluster-announce-ip` and restart the node that discovered the wrong address. For a node announcing a loopback address, it is to set its `cluster-announce-ip` to its routable address and restart it. `cluster-announce-ip` is set per node on purpose, which Actions never changes, and choosing which node to restart needs the host's own view. `CLUSTER FORGET` would remove a live node here, so Actions does not propose it either.
+
+Other config parameters with side effects are covered under **Never touched** in [Apply a recommended config change](#apply-a-recommended-config-change).
 
 ## Safety rules
 
@@ -126,13 +229,14 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 
 ## Requirements
 
-| | Cancel a stuck slot migration | Apply a recommended config change |
-| --- | --- | --- |
-| Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_CONFIG_ACTIONS=true` |
-| Storage | sqlite, turso or postgres | sqlite, turso or postgres |
-| Sign-in | Not needed (needed in cloud mode) | Needed |
-| Server | Valkey 9.0+ cluster | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version |
-| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
+| | Cancel a stuck slot migration | Forget a ghost node | Clear stale slot flags on a replica | Apply a recommended config change | Raise a limit a detector names |
+| --- | --- | --- | --- | --- | --- |
+| Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` |
+| Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
+| Sign-in | Not needed (needed in cloud mode, and for Auto) | Needed | Needed | Needed | Needed |
+| Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A Valkey 8.0+ cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version | A cluster of three nodes or more, every node on the same version |
+| Auto | `BETTERDB_ACTIONS_AUTO=true`, an Enterprise licence, and an admin signed in to the web app to turn it on | The same | The same | The same | Never: it stops at Approve |
+| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+cluster\|setslot`, `+cluster\|nodes`, `+info`](minimum-acl.md#actions-clear-stale-slot-flags-on-a-replica) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) | [The same, with `+info` for memory](minimum-acl.md#actions-raise-a-limit-a-detector-names) |
 
 An approved action that has not started can be cancelled with **Cancel this action** on its card. It ends **Rejected**, and like a rejected proposal it is not proposed again for 7 days. An action that is already running cannot be cancelled.
 
@@ -142,11 +246,11 @@ A revert does not depend on the kind's mode: a change that already ran can be un
 
 A mode can always be lowered. Support only limits how far it can be raised, so a kind can go from Approve to Recommend while a temporary limit holds it at Observe.
 
-With `STORAGE_TYPE=memory`, or on a connection through a read-only agent, a kind stops at Recommend. On a managed service, or when the server or ACL does not allow the command, it stops at Observe. After a refused command BetterDB tries again 10 minutes later, so a fixed ACL is picked up without a restart.
+With `STORAGE_TYPE=memory`, or on a connection through a read-only agent, a kind stops at Recommend; on a read-only agent, forgetting a ghost node stops at Observe. On a managed service, on a cluster that uses Raft (for forgetting a ghost node), or when the server or ACL does not allow the command, it stops at Observe. After a refused command BetterDB tries again 10 minutes later, so a fixed ACL is picked up without a restart.
 
 ## Activity log
 
-Each approval, rejection, revert and mode change is recorded with who made it, including refused requests with their status code. Stopping proposals for a parameter is recorded as `action.ignore.add`, and proposing it again as `action.ignore.remove`. The runner records `action.start` and `action.end` with the system actor `system:actions`.
+Each approval, rejection, revert and mode change is recorded with who made it, including refused requests with their status code. An approval Auto made is recorded as `action.approve` by `system:actions`, with `startedBy: auto`, and a drop from Auto as `action.mode` by the same actor. Stopping proposals for a parameter is recorded as `action.ignore.add`, and proposing it again as `action.ignore.remove`. The runner records `action.start` and `action.end` with the system actor `system:actions`.
 
 ## API
 
@@ -154,8 +258,8 @@ All routes take the `x-connection-id` header. Changes need the admin role.
 
 | Route | Body or query | Returns |
 | --- | --- | --- |
-| `GET /actions/kinds` | | Each kind with its mode, the modes you can pick, and its support issues |
-| `PUT /actions/kinds/:kind/mode` | `{ "mode": "observe" \| "recommend" \| "approve" }` | The kind. `400` for an unknown mode or Auto, `409` with `blockedBy` when the connection does not allow it |
+| `GET /actions/kinds` | | Each kind with its mode, the modes you can pick, its support issues, its highest mode (`modeCeiling`), the Auto opt-in (`autoOptIn`) and drop (`autoDrop`), and what Auto is confirmed with: the connection name to type (`connectionName`) and the address it would be tied to (`connectionAddress`, `host:port`). On a node connection of a cluster, both are the cluster's seed connection's |
+| `PUT /actions/kinds/:kind/mode` | `{ "mode": "observe" \| "recommend" \| "approve" \| "auto", "confirmName": "...", "confirmAddress": "host:port" }` (`confirmName` and `confirmAddress` only for Auto: the `connectionName` and `connectionAddress` from `GET /actions/kinds`) | The kind. Auto is checked in this order: `409` with `blockedBy` `mode_ceiling` for a kind that never runs on Auto; `409` with the kind's own support reason when its own support limits it; `409` `auto_flag_off` when the install flag is off; `402` when the licence does not include Auto; `409` `auto_no_sign_in` on an install without sign-in; `409` `no_sign_in` for a request that is not from a signed-in web session, such as an API token; then `400` for a `confirmName` or `confirmAddress` that does not match. `400` for an unknown mode. Slot moves are turned to Auto on the Cluster page, through `PUT /anomaly/placement/mode`. Through this route, Auto for slot moves answers `402` when the licence does not include placement Auto, `409` with `blockedBy` when placement support blocks it, and otherwise `400`, since this route does not pass the signed-in session on |
 | `GET /actions/inbox` | `open` (`true` by default), `kind` (comma list), `cursor`, `limit` (up to 200) | `{ items, nextCursor, openCount }` |
 | `GET /actions/:id` | | The action, with a fresh safety check while it is open |
 | `POST /actions/:id/approve` | `{ "persist": true \| false }` | The approved action. `403` with the blockers, `409` when it is not proposed or its problem is gone |

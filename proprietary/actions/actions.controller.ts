@@ -88,6 +88,33 @@ function parseMode(body: unknown): ActionMode {
   return mode as ActionMode;
 }
 
+// The connection's name, typed to turn on Auto.
+function parseConfirmName(body: unknown): string | undefined {
+  const name =
+    typeof body === 'object' && body !== null
+      ? (body as { confirmName?: unknown }).confirmName
+      : undefined;
+  return typeof name === 'string' ? name : undefined;
+}
+
+// The host:port the admin was shown, sent back to turn on Auto for it.
+function parseConfirmAddress(body: unknown): string | undefined {
+  const address =
+    typeof body === 'object' && body !== null
+      ? (body as { confirmAddress?: unknown }).confirmAddress
+      : undefined;
+  return typeof address === 'string' ? address : undefined;
+}
+
+// Only an admin sees who turned on Auto by email.
+function kindShownTo(
+  request: Pick<RequestWithActor, 'actor'>,
+  status: ActionKindStatus,
+): ActionKindStatus {
+  if (!status.autoOptIn || request.actor?.role === 'admin' || !request.actor) return status;
+  return { ...status, autoOptIn: { ...status.autoOptIn, email: null } };
+}
+
 function parseKind(kind: string): ActionKind {
   if (!ACTION_KINDS.includes(kind as ActionKind)) {
     throw new BadRequestException(`kind must be one of: ${ACTION_KINDS.join(', ')}`);
@@ -191,8 +218,12 @@ export class ActionsController {
   @Get('kinds')
   @ApiOperation({ summary: 'Each kind of action with its mode and support on this connection' })
   @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
-  kinds(@ConnectionId({ required: true }) connectionId: string): Promise<ActionKindStatus[]> {
-    return this.actions.kinds(connectionId);
+  async kinds(
+    @ConnectionId({ required: true }) connectionId: string,
+    @Req() request: HttpRequest,
+  ): Promise<ActionKindStatus[]> {
+    const kinds = await this.actions.kinds(connectionId);
+    return kinds.map((status) => kindShownTo(request, status));
   }
 
   @Put('kinds/:kind/mode')
@@ -216,6 +247,8 @@ export class ActionsController {
         parseKind(kind),
         parseMode(body),
         this.requestOf(request),
+        parseConfirmName(body),
+        parseConfirmAddress(body),
       );
       if ('status' in result) throw actionRefusal(result);
       return result;

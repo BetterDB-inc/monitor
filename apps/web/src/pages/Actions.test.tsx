@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import type { ActionKindStatus, ActionView, InboxItem, InboxPage } from '@betterdb/shared';
@@ -128,6 +128,12 @@ function kind(overrides: Partial<ActionKindStatus> = {}): ActionKindStatus {
     selectableModes: ['observe', 'recommend', 'approve'],
     support: { issues: [], maxMode: 'approve' },
     settingsLink: null,
+    modeCeiling: 'auto',
+    autoOptIn: null,
+    autoDrop: null,
+    connectionName: 'prod',
+    connectionAddress: '10.0.0.1:6379',
+    autoPaceHold: null,
     ...overrides,
   };
 }
@@ -140,13 +146,14 @@ const page = (items: InboxItem[]): InboxPage => ({
 
 function renderPage(url = '/actions') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const rendered = render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[url]}>
         <Actions />
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...rendered, client };
 }
 
 describe('Actions page', () => {
@@ -291,6 +298,62 @@ describe('Actions page', () => {
         'A slot move is proposed or running on these nodes.',
       );
       expect(screen.getAllByText('Waiting to run').length).toBeGreaterThan(0);
+    });
+
+    it('says when Auto approved an action', async () => {
+      const started = view({ state: 'running', approvedAt: Date.now(), startedBy: 'auto' });
+      api.inbox.mockResolvedValue({ items: [actionItem(started)], nextCursor: null, openCount: 1 });
+      api.get.mockResolvedValue(started);
+      renderPage();
+      expect((await screen.findAllByText('Approved by Auto')).length).toBeGreaterThan(0);
+    });
+
+    it('says Auto starts a proposal of a kind in Auto', async () => {
+      api.kinds.mockResolvedValue([kind({ mode: 'auto', effectiveMode: 'auto' })]);
+      renderPage();
+      expect(await screen.findByTestId('action-auto-note')).toHaveTextContent(
+        'Auto starts this on its next check.',
+      );
+    });
+
+    it('says what holds Auto from starting a proposal', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          mode: 'auto',
+          effectiveMode: 'auto',
+          autoPaceHold: 'Another action Auto started on this cluster has not ended yet.',
+        }),
+      ]);
+      renderPage();
+      expect(await screen.findByTestId('action-auto-note')).toHaveTextContent(
+        'Auto holds this: Another action Auto started on this cluster has not ended yet.',
+      );
+    });
+
+    it('says nothing about Auto for a kind in Approve', async () => {
+      renderPage();
+      await screen.findByRole('button', { name: 'Approve' });
+      expect(screen.queryByTestId('action-auto-note')).not.toBeInTheDocument();
+    });
+
+    it('says an action Auto approved ends Blocked 10 minutes after the approval', async () => {
+      const held = view({
+        state: 'approved',
+        approvedAt: Date.now(),
+        startedBy: 'auto',
+        gate: {
+          allowed: false,
+          blockers: [{ kind: 'placement_open', detail: 'A slot move is running.' }],
+          warnings: [],
+          checkedAt: 1,
+        },
+      });
+      api.inbox.mockResolvedValue({ items: [actionItem(held)], nextCursor: null, openCount: 1 });
+      api.get.mockResolvedValue(held);
+      renderPage();
+      expect(await screen.findByTestId('action-held')).toHaveTextContent(
+        '10 minutes after Auto approved it',
+      );
     });
 
     it('loads the next page of the open inbox', async () => {
@@ -523,6 +586,31 @@ describe('Actions page', () => {
       expect(detail).toHaveTextContent('Done and verified.');
     });
 
+    it('shows Auto as who approved an action', async () => {
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(
+          params.open
+            ? page([])
+            : page([
+                actionItem({
+                  ...done,
+                  startedBy: 'auto',
+                  approvedBy: {
+                    source: 'system',
+                    userId: 'system:actions',
+                    email: 'actions',
+                    via: 'system',
+                    tokenId: null,
+                  },
+                }),
+              ]),
+        ),
+      );
+      renderPage('/actions?tab=history');
+      expect(await screen.findByText('Approved by Auto')).toBeInTheDocument();
+      expect(screen.queryByText('actions')).toBeNull();
+    });
+
     it('filters by kind', async () => {
       renderPage('/actions?tab=history');
       await screen.findByText('Set p to yes on every node');
@@ -667,7 +755,7 @@ describe('Actions page', () => {
       expect(within(select).queryByRole('option', { name: 'Approve' })).toBeNull();
       fireEvent.change(select, { target: { value: 'observe' } });
       await waitFor(() =>
-        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'observe'),
+        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'observe', undefined),
       );
     });
 
@@ -713,6 +801,291 @@ describe('Actions page', () => {
       ]);
       fireEvent.click(within(failed).getByRole('button', { name: 'Retry' }));
       expect(await screen.findByTestId('ignores-config_set')).toHaveTextContent('loglevel');
+    });
+
+    it('asks for the connection name before turning on Auto, and sends it', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+          support: { issues: [], maxMode: 'auto' },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      const select = await screen.findByLabelText('Mode for Apply a recommended config change');
+      fireEvent.change(select, { target: { value: 'auto' } });
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('CONFIG SET of the value the rest of the cluster agrees on');
+      expect(dialog).toHaveTextContent('Turn on Auto: Apply a recommended config change');
+      expect(dialog).toHaveTextContent('at most 6 in an hour');
+      expect(dialog).toHaveTextContent('Auto starts it once the limit allows');
+      expect(dialog).toHaveTextContent('held back for 7 days');
+      expect(dialog).toHaveTextContent('includes the rejected nodes again');
+      expect(dialog).toHaveTextContent('Stop proposing this');
+      expect(dialog).toHaveTextContent('set it back to Approve');
+      expect(dialog).toHaveTextContent('Auto is tied to 10.0.0.1:6379');
+      const confirm = within(dialog).getByRole('button', { name: 'Turn on Auto' });
+      expect(confirm).toBeDisabled();
+      const input = within(dialog).getByLabelText('Type prod to confirm');
+      for (const nearMiss of ['Prod', 'prod ', 'pro']) {
+        fireEvent.change(input, { target: { value: nearMiss } });
+        expect(confirm).toBeDisabled();
+      }
+      fireEvent.change(input, { target: { value: 'prod' } });
+      fireEvent.click(confirm);
+      await waitFor(() =>
+        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'auto', {
+          name: 'prod',
+          address: '10.0.0.1:6379',
+        }),
+      );
+    });
+
+    it('sends the address the dialog showed, even when the connection is pointed elsewhere meanwhile', async () => {
+      const auto = {
+        selectableModes: [
+          'observe',
+          'recommend',
+          'approve',
+          'auto',
+        ] as ActionKindStatus['selectableModes'],
+        support: { issues: [], maxMode: 'auto' as const },
+      };
+      api.kinds.mockResolvedValue([kind(auto)]);
+      const { client } = renderPage('/actions?tab=settings');
+      fireEvent.change(await screen.findByLabelText('Mode for Apply a recommended config change'), {
+        target: { value: 'auto' },
+      });
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('Auto is tied to 10.0.0.1:6379');
+      api.kinds.mockResolvedValue([kind({ ...auto, connectionAddress: '10.0.0.9:6379' })]);
+      await act(() => client.refetchQueries());
+      expect(api.kinds).toHaveBeenCalledTimes(2);
+      const after = await screen.findByRole('dialog');
+      expect(after).toHaveTextContent('Auto is tied to 10.0.0.1:6379');
+      fireEvent.change(within(after).getByLabelText('Type prod to confirm'), {
+        target: { value: 'prod' },
+      });
+      fireEvent.click(within(after).getByRole('button', { name: 'Turn on Auto' }));
+      await waitFor(() =>
+        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'auto', {
+          name: 'prod',
+          address: '10.0.0.1:6379',
+        }),
+      );
+    });
+
+    it('shows why Auto was refused in the kind row', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+          support: { issues: [], maxMode: 'auto' },
+        }),
+      ]);
+      api.setMode.mockRejectedValueOnce(
+        new ApiError('Bad Request', 400, {
+          message:
+            'This connection now points at 10.0.0.9:6379, not 10.0.0.1:6379. Turn on Auto again to confirm the new address.',
+        }),
+      );
+      renderPage('/actions?tab=settings');
+      fireEvent.change(await screen.findByLabelText('Mode for Apply a recommended config change'), {
+        target: { value: 'auto' },
+      });
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.change(within(dialog).getByLabelText('Type prod to confirm'), {
+        target: { value: 'prod' },
+      });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Turn on Auto' }));
+      expect(
+        await within(screen.getByTestId('kind-config_set')).findByText(
+          /now points at 10.0.0.9:6379/,
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it('does not turn on Auto when the dialog is closed', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+          support: { issues: [], maxMode: 'auto' },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      fireEvent.change(await screen.findByLabelText('Mode for Apply a recommended config change'), {
+        target: { value: 'auto' },
+      });
+      fireEvent.click(await screen.findByRole('button', { name: 'Keep it off' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(api.setMode).not.toHaveBeenCalled();
+      expect(screen.getByLabelText('Mode for Apply a recommended config change')).toHaveValue(
+        'approve',
+      );
+    });
+
+    it('says who turned on Auto, and for which address', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          mode: 'auto',
+          effectiveMode: 'auto',
+          autoOptIn: {
+            userId: 'u1',
+            email: 'admin@example.com',
+            at: 1,
+            host: '10.0.0.1',
+            port: 6379,
+          },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      expect(await screen.findByText(/Auto turned on by admin@example.com/)).toHaveTextContent(
+        '10.0.0.1:6379',
+      );
+      expect(screen.queryByRole('button', { name: /Turn on Auto again/ })).toBeNull();
+    });
+
+    it('says when the breaker set Auto back to Approve, and that Auto can be chosen again', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+          support: { issues: [], maxMode: 'auto' },
+          autoDrop: {
+            reason: 'circuit_breaker',
+            detail: '2 actions Auto started ended Failed, Blocked or maybe sent within 24 hours.',
+            at: 1,
+          },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      const notice = await screen.findByTestId('auto-drop-config_set');
+      expect(notice).toHaveTextContent('Auto was set back to Approve');
+      expect(notice).toHaveTextContent('ended Failed');
+      expect(notice).toHaveTextContent('Choose Auto again');
+    });
+
+    it('does not say to choose Auto again when it cannot be chosen', async () => {
+      const dropped = {
+        autoDrop: {
+          reason: 'circuit_breaker' as const,
+          detail: '2 actions Auto started ended Failed.',
+          at: 1,
+        },
+      };
+      // The install flag went off after the drop: Auto is no longer offered.
+      api.kinds.mockResolvedValue([kind(dropped)]);
+      const { unmount } = renderPage('/actions?tab=settings');
+      expect(await screen.findByTestId('auto-drop-config_set')).not.toHaveTextContent(
+        'Choose Auto again',
+      );
+      unmount();
+      // A member cannot choose it either.
+      access.canMutate = false;
+      api.kinds.mockResolvedValue([
+        kind({
+          ...dropped,
+          selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+          support: { issues: [], maxMode: 'auto' },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      expect(await screen.findByTestId('auto-drop-config_set')).not.toHaveTextContent(
+        'Choose Auto again',
+      );
+    });
+
+    it('offers to turn Auto on again once the connection points elsewhere', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          mode: 'auto',
+          effectiveMode: 'approve',
+          autoOptIn: { userId: 'u1', email: null, at: 1, host: '10.0.0.1', port: 6379 },
+          connectionAddress: '10.0.0.9:6379',
+          support: {
+            issues: [{ reason: 'host_changed', detail: 'Auto was turned on for 10.0.0.1:6379.' }],
+            maxMode: 'approve',
+          },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: 'Turn on Auto again for Apply a recommended config change',
+        }),
+      );
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('Turn on Auto again: Apply a recommended config change');
+      expect(dialog).toHaveTextContent('Auto is tied to 10.0.0.9:6379');
+      expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+      fireEvent.change(within(dialog).getByLabelText('Type prod to confirm'), {
+        target: { value: 'prod' },
+      });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Turn on Auto' }));
+      await waitFor(() =>
+        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'auto', {
+          name: 'prod',
+          address: '10.0.0.9:6379',
+        }),
+      );
+    });
+
+    it('offers to turn Auto on again when it is stored without an opt-in', async () => {
+      api.kinds.mockResolvedValue([kind({ mode: 'auto', effectiveMode: 'approve' })]);
+      renderPage('/actions?tab=settings');
+      expect(
+        await screen.findByRole('button', {
+          name: 'Turn on Auto again for Apply a recommended config change',
+        }),
+      ).toBeInTheDocument();
+    });
+
+    it('offers no renewal to a member or on the slot move row', async () => {
+      const elsewhere = {
+        mode: 'auto' as const,
+        effectiveMode: 'approve' as const,
+        autoOptIn: null,
+        support: {
+          issues: [{ reason: 'host_changed' as const, detail: 'Pointed elsewhere.' }],
+          maxMode: 'approve' as const,
+        },
+      };
+      api.kinds.mockResolvedValue([
+        kind({
+          ...elsewhere,
+          kind: 'slot_move',
+          label: 'Slot move',
+          backedBy: 'placement',
+          settingsLink: '/cluster',
+        }),
+      ]);
+      const { unmount } = renderPage('/actions?tab=settings');
+      expect(await screen.findByText('Pointed elsewhere.')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Turn on Auto again/ })).toBeNull();
+      unmount();
+      access.canMutate = false;
+      api.kinds.mockResolvedValue([kind(elsewhere)]);
+      renderPage('/actions?tab=settings');
+      expect(await screen.findByText('Pointed elsewhere.')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Turn on Auto again/ })).toBeNull();
+    });
+
+    it('does not offer it again while the install keeps Auto off', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          mode: 'auto',
+          effectiveMode: 'approve',
+          autoOptIn: { userId: 'u1', email: null, at: 1, host: '10.0.0.1', port: 6379 },
+          support: {
+            issues: [
+              { reason: 'auto_flag_off', detail: 'Auto for actions is off on this install.' },
+            ],
+            maxMode: 'approve',
+          },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      expect(
+        await screen.findByText('Auto for actions is off on this install.'),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Turn on Auto again/ })).toBeNull();
     });
 
     it('does not let a member change modes', async () => {

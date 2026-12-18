@@ -202,6 +202,26 @@ describe('ScalingReadinessProService', () => {
     expect(points.filter((p) => p.score === 10).length).toBeGreaterThan(points.length * 0.9);
   });
 
+  it('buckets straight to a smaller budget keeping every dip and reports the raw row count', async () => {
+    const { service, storage } = setup(55);
+    // One dip every 100 rows; 3000 rows into 150 buckets of 20 rows each.
+    const rows = Array.from({ length: 3000 }, (_, i) => row(i, i % 100 === 50 ? 5 : 80));
+    serve(storage, rows);
+    const { history, rawPoints } = await service.getHistoryWithin('conn-1', 0, 3000 * 60_000 - 1, 150);
+    expect(rawPoints).toBe(3000);
+    expect(history.points.length).toBeLessThanOrEqual(150);
+    expect(history.points.filter((p) => p.score === 5)).toHaveLength(30);
+  });
+
+  it('returns rows unchanged when they fit the smaller budget', async () => {
+    const { service, storage } = setup(55);
+    const rows = Array.from({ length: 100 }, (_, i) => row(i, 70));
+    serve(storage, rows);
+    const { history, rawPoints } = await service.getHistoryWithin('conn-1', 0, 100 * 60_000, 150);
+    expect(rawPoints).toBe(100);
+    expect(history.points).toHaveLength(100);
+  });
+
   it('keeps the earliest row on equal scores within a bucket', async () => {
     const { service, storage } = setup(55);
     const rows = Array.from({ length: 2000 }, (_, i) => row(i, 60));

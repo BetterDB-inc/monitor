@@ -68,6 +68,8 @@ export interface ReplicaSlotAnomaly {
   shardId?: string;
   /** Authoritative slot ranges owned by that shard, if known from CLUSTER SHARDS. */
   shardSlots?: number[][];
+  /** Address of the replica's primary in CLUSTER NODES, if listed. */
+  primaryAddress?: string;
 }
 
 /** A node is a replica if it carries the replica/slave flag. */
@@ -121,6 +123,7 @@ export function detectReplicaSlotState(
     : { roleByNode: new Map<string, string>(), shardByNode: new Map<string, ShardInfo>() };
 
   const anomalies: ReplicaSlotAnomaly[] = [];
+  const addressById = new Map(nodes.map((node) => [node.id, node.address]));
 
   for (const node of nodes) {
     if (!isReplica(node)) continue;
@@ -130,9 +133,11 @@ export function detectReplicaSlotState(
     if (hasShards && roleByNode.get(node.id) === 'master') continue;
 
     const shardInfo = shardByNode.get(node.id);
-    const attribution = shardInfo
-      ? { shardId: shardInfo.shardId, shardSlots: shardInfo.shardSlots }
-      : {};
+    const primaryAddress = addressById.get(node.master);
+    const attribution = {
+      ...(shardInfo ? { shardId: shardInfo.shardId, shardSlots: shardInfo.shardSlots } : {}),
+      ...(primaryAddress ? { primaryAddress } : {}),
+    };
 
     if (node.migratingSlots && node.migratingSlots.length > 0) {
       anomalies.push({

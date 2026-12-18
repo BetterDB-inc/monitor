@@ -9,6 +9,7 @@ const ENTERPRISE_ONLY_FEATURES = [
   Feature.RBAC,
   Feature.AI_CLOUD,
   Feature.PLACEMENT_AUTO,
+  Feature.ACTIONS_AUTO,
 ];
 
 @Injectable()

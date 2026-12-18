@@ -4,6 +4,7 @@ import {
   Controller,
   Delete,
   Get,
+  HttpStatus,
   Inject,
   NotFoundException,
   Param,
@@ -201,11 +202,22 @@ export class MonitorController {
     return session;
   }
 
+  /**
+   * Stop a session. Returns 202 with `stopPending: true` when MONITOR is still
+   * opening: the stop is recorded and applied as soon as the open completes.
+   */
   @Delete('sessions/:id')
-  async stopSession(@Param('id') id: string): Promise<StoredCaptureSession> {
-    const session = await this.captureService.stopSession(id);
+  async stopSession(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ): Promise<StoredCaptureSession | (StoredCaptureSession & { stopPending: true })> {
+    const { session, stopPending } = await this.captureService.stopSession(id);
     if (!session) {
       throw new NotFoundException(`Session ${id} not found`);
+    }
+    if (stopPending) {
+      reply.status(HttpStatus.ACCEPTED);
+      return { ...session, stopPending: true };
     }
     return session;
   }
@@ -225,7 +237,11 @@ export class MonitorController {
     if (!session) {
       throw new NotFoundException(`Session ${id} not found`);
     }
-    return this.crossReferenceEngine.compute({ sessionId: id, baseline: window });
+    return this.crossReferenceEngine.compute({
+      sessionId: id,
+      baseline: window,
+      session,
+    });
   }
 
   @Get('sessions/:id/diff')
@@ -251,7 +267,10 @@ export class MonitorController {
     if (!baselineSession) {
       throw new NotFoundException(`Baseline session ${vs} not found`);
     }
-    return this.crossReferenceEngine.computeCaptureDiff(id, vs);
+    return this.crossReferenceEngine.computeCaptureDiff(id, vs, {
+      session,
+      baselineSession,
+    });
   }
 
   @Get('sessions/:id/export')

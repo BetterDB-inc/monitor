@@ -56,6 +56,117 @@ function action(overrides: Partial<Action> = {}): Action {
 }
 
 describe('actionOutcomeOf', () => {
+  describe('node_forget', () => {
+    const forget = (overrides: Partial<Action> = {}) =>
+      action({
+        kind: 'node_forget',
+        findingKey: 'forget:ghost000aaaa',
+        title: 'Forget ghost node ghost000 at 10.0.0.1:6379',
+        payload: {
+          ghostId: 'ghost000aaaa',
+          ghostIds: ['ghost000aaaa'],
+          endpoint: '10.0.0.1:6379',
+          liveId: 'live0000bbbb',
+          nodes: [
+            { nodeId: 'n2', address: '10.0.0.2:6379' },
+            { nodeId: 'n3', address: '10.0.0.3:6379' },
+          ],
+        },
+        result: {
+          nodes: [
+            { ...node('n2', 'done'), before: null, after: null },
+            { ...node('n3', 'skipped'), before: null, after: null },
+          ],
+          verified: true,
+          warnings: [],
+        },
+        ...overrides,
+      });
+
+    it('counts a verified forget as improved: no node listed the ghost right after', () => {
+      expect(actionOutcomeOf(forget())).toMatchObject({
+        kind: 'node_forget',
+        verdict: 'improved',
+        detail: 'Forgot ghost000 on 1 node; no node listed it right after.',
+        verifiedAt: NOW - 30_000,
+      });
+    });
+
+    it('does not credit a forget where every node had already forgotten the ghost', () => {
+      const skipped = { ...node('n2', 'skipped'), before: null, after: null };
+      expect(
+        actionOutcomeOf(forget({ result: { nodes: [skipped], verified: true, warnings: [] } })),
+      ).toMatchObject({
+        verdict: 'not_measured',
+        detail: 'Every node had already forgotten ghost000; nothing was changed.',
+      });
+    });
+
+    it('does not credit a forget found in place after a restart, without its own check', () => {
+      const done = { ...node('n2', 'done'), before: null, after: null };
+      expect(
+        actionOutcomeOf(forget({ result: { nodes: [done], verified: false, warnings: [] } })),
+      ).toMatchObject({ verdict: 'not_measured' });
+    });
+
+    it('reports a failed forget as failed', () => {
+      expect(
+        actionOutcomeOf(forget({ state: 'failed', message: 'The ghost came back.' })),
+      ).toMatchObject({ verdict: 'failed', detail: 'The ghost came back.' });
+    });
+  });
+
+  describe('slot_state_reset', () => {
+    const reset = (overrides: Partial<Action> = {}) =>
+      action({
+        kind: 'slot_state_reset',
+        findingKey: 'slotreset:r1:p1:a:b',
+        title: 'Clear stale slot flags on 10.0.0.2:6379',
+        payload: {
+          replicaId: 'r1',
+          replicaAddress: '10.0.0.2:6379',
+          primaryId: 'p1',
+          primaryAddress: '10.0.0.1:6379',
+          slots: [42],
+        },
+        result: {
+          nodes: [{ ...node('n1', 'done'), before: '42', after: null }],
+          verified: true,
+          warnings: [],
+        },
+        ...overrides,
+      });
+
+    it('counts a verified reset as improved: no flags were left right after', () => {
+      expect(actionOutcomeOf(reset())).toMatchObject({
+        kind: 'slot_state_reset',
+        verdict: 'improved',
+        detail: 'Cleared the stale slot flags on 10.0.0.2:6379; none were left right after.',
+      });
+    });
+
+    it('does not credit a reset found in place after a restart, without its own check', () => {
+      expect(
+        actionOutcomeOf(reset({ result: { nodes: [], verified: false, warnings: [] } })),
+      ).toMatchObject({
+        verdict: 'not_measured',
+        detail:
+          "The run was finished after an interruption: 10.0.0.2:6379 no longer flags the slots, but the run's own check did not run.",
+      });
+    });
+
+    it('reports a failed reset as failed', () => {
+      expect(
+        actionOutcomeOf(
+          reset({ state: 'failed', message: 'NOREPLICAS Not enough good replicas to write.' }),
+        ),
+      ).toMatchObject({
+        verdict: 'failed',
+        detail: 'NOREPLICAS Not enough good replicas to write.',
+      });
+    });
+  });
+
   it('maps every field of a config change that ran, never as improved', () => {
     expect(actionOutcomeOf(action())).toEqual({
       id: 'action:act:1',

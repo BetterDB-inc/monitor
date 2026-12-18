@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
-import type { DatabaseAuthMode, SshTunnelStatus, TlsConfigStatus, TopologyMembership } from '@betterdb/shared';
+import type { AgentIdentity, DatabaseAuthMode, SshTunnelStatus, TlsConfigStatus, TopologyMembership } from '@betterdb/shared';
 import { setCurrentConnectionId, fetchApi } from '../api/client';
 import { isUnavailableMember } from '../utils/connectionType';
 import { CONNECTION_PARAM } from '../lib/connectionParam';
@@ -38,11 +38,13 @@ export interface Connection {
     version: string;
     clusterEnabled?: boolean;
     isSentinel?: boolean;
+    isProxy?: boolean;
   };
   connectionType?: 'direct' | 'agent' | 'external';
   dialsDataNodes?: boolean;
   autoRegisterNodes?: boolean;
   membership?: TopologyMembership;
+  agentIdentity?: AgentIdentity;
   nodeAvailabilityZones?: Record<string, string>;
   /** Redacted tunnel summary; present when the connection is reached through SSH. */
   sshTunnel?: SshTunnelStatus;
@@ -192,13 +194,15 @@ export function useConnectionState(): ConnectionContextValue {
     latestFetch.current = fetchConnections;
   }, [fetchConnections]);
 
-  const followsTopology =
+  const pollsConnections =
     autoRegisterNodesDefault ||
     autoRegisterSentinelNodesDefault ||
-    connections.some((c) => c.autoRegisterNodes === true || c.membership !== undefined);
+    connections.some(
+      (c) => c.autoRegisterNodes === true || c.membership !== undefined || c.agentIdentity !== undefined,
+    );
 
   useEffect(() => {
-    if (!followsTopology) {
+    if (!pollsConnections) {
       return;
     }
     const timer = setInterval(() => {
@@ -207,7 +211,7 @@ export function useConnectionState(): ConnectionContextValue {
       }
     }, CONNECTIONS_REFRESH_MS);
     return () => clearInterval(timer);
-  }, [followsTopology]);
+  }, [pollsConnections]);
 
   return {
     currentConnection,

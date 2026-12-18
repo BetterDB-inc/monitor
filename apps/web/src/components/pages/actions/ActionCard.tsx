@@ -26,10 +26,13 @@ export const PERSIST_LABEL = 'Also run CONFIG REWRITE.';
 export const PERSIST_NOTE =
   "This writes the node's whole running configuration to its config file, not only this change. It fails when the node has no config file or the file is read-only. Where an operator or a Helm chart owns the configuration, change it there instead; a restart will otherwise undo this.";
 
+// Config kinds set every node and can write the config file.
+const isConfigKind = (kind: ActionView['kind']) => kind === 'config_set' || kind === 'config_tune';
+
 // A drift fix or a revert sets each node from the value recorded for it, so it goes on past a
 // node that no longer holds that value.
 function perNodeRun(action: Pick<ActionView, 'kind' | 'payload'>): boolean {
-  if (action.kind !== 'config_set') return false;
+  if (!isConfigKind(action.kind)) return false;
   const payload = action.payload as { source?: string; targets?: unknown };
   return payload.source === 'drift' || payload.targets !== undefined;
 }
@@ -108,6 +111,15 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
       : gate && !gate.allowed
         ? `Waits for: ${gate.blockers[0]?.detail ?? 'a safety check'}`
         : null;
+  // A proposal of a kind in Auto starts without an approval; say when, or what holds it.
+  const autoNote =
+    action.state !== 'proposed' || action.revertOf !== null || effective !== 'auto'
+      ? null
+      : kind?.autoPaceHold
+        ? `Auto holds this: ${kind.autoPaceHold}`
+        : gate && !gate.allowed
+          ? 'Auto starts this once the checks below clear.'
+          : 'Auto starts this on its next check.';
   const refused = refusalBlockers(error);
   const nodes = nodeCountOf(action);
 
@@ -116,7 +128,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
     try {
       await approve.mutateAsync({
         id: action.id,
-        ...(action.kind === 'config_set' && action.revertOf === null ? { persist } : {}),
+        ...(isConfigKind(action.kind) && action.revertOf === null ? { persist } : {}),
       });
       setConfirming(false);
     } catch (err) {
@@ -155,6 +167,11 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
         </div>
         <p className="text-sm">{action.reason}</p>
         <CommandBlock action={action} />
+        {autoNote && (
+          <p className="text-sm text-muted-foreground" data-testid="action-auto-note">
+            {autoNote}
+          </p>
+        )}
         {gate && action.state === 'proposed' && (
           <BlockerList blockers={gate.blockers} warnings={gate.warnings} />
         )}
@@ -172,11 +189,15 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
             <p className="text-sm font-medium">
               {action.state === 'approved' ? 'Waiting to run' : 'Running'}
             </p>
+            {action.startedBy === 'auto' && (
+              <p className="text-sm text-muted-foreground">Approved by Auto</p>
+            )}
             {action.state === 'approved' && gate && gate.blockers.length > 0 && (
               <div data-testid="action-held">
                 <p className="text-sm text-muted-foreground">
-                  It runs once this clears, and ends Blocked if it has not 10 minutes after the
-                  approval:
+                  {action.startedBy === 'auto'
+                    ? 'It runs once this clears, and ends Blocked if it has not 10 minutes after Auto approved it:'
+                    : 'It runs once this clears, and ends Blocked if it has not 10 minutes after the approval:'}
                 </p>
                 <BlockerList blockers={gate.blockers} warnings={gate.warnings} />
               </div>
@@ -196,7 +217,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
         )}
         {action.state === 'proposed' && (
           <>
-            {action.kind === 'config_set' && action.revertOf === null && (
+            {isConfigKind(action.kind) && action.revertOf === null && (
               <label className="flex items-start gap-2 text-sm">
                 <input
                   type="checkbox"
@@ -289,14 +310,16 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
             </DialogDescription>
           </DialogHeader>
           <CommandBlock action={action} />
-          {action.kind === 'config_set' && (
+          {isConfigKind(action.kind) && (
             <p className="text-sm">
               {(
                 action.revertOf === null
                   ? persist
                   : (action.payload as { persist?: boolean }).persist
               )
-                ? 'It will also run CONFIG REWRITE on each changed node.'
+                ? action.revertOf === null
+                  ? 'It will also run CONFIG REWRITE on each changed node.'
+                  : 'It will also run CONFIG REWRITE on each node it sets back, and on a node it skips whose config file the undone change was, or may have been, written to.'
                 : 'It will not write the config file.'}
             </p>
           )}

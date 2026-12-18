@@ -282,11 +282,11 @@ export class ConnectionsController {
   @Delete(':id')
   @ApiOperation({
     summary: 'Remove a database connection',
-    description: 'Removes a connection. The default environment connection cannot be removed.',
+    description: 'Removes a connection. The connection from the environment cannot be removed while DB_HOST is set.',
   })
   @ApiParam({ name: 'id', description: 'Connection ID to remove' })
   @ApiResponse({ status: 200, description: 'Connection removed successfully', type: SuccessResponseDto })
-  @ApiResponse({ status: 400, description: 'Cannot remove connection (e.g., default env connection)' })
+  @ApiResponse({ status: 400, description: 'Cannot remove connection (e.g., the environment connection while DB_HOST is set)' })
   @ApiResponse({ status: 404, description: 'Connection not found' })
   async remove(@Param('id') id: string): Promise<SuccessResponseDto> {
     try {

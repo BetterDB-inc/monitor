@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import type { ActionSupportIssue } from '@betterdb/shared';
 import { isAclRefusal } from '../../placement/placement-support';
 
@@ -65,6 +66,14 @@ export class SupportCache<T> {
   clear(key: string): void {
     this.entries.delete(key);
   }
+}
+
+// A short, order-free key for a set of ids, for proposal keys that change with the set.
+export function idsKey(ids: readonly string[]): string {
+  return createHash('sha1')
+    .update([...ids].sort().join(','))
+    .digest('hex')
+    .slice(0, 12);
 }
 
 export function parseSlotRanges(slots: string): [number, number][] {
