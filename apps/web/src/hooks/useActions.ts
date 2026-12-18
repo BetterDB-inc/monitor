@@ -181,9 +181,10 @@ export function useActionMutations(connectionId: string | undefined) {
   const setMode = useMutation<
     ActionKindStatus,
     Error,
-    { connectionId: string; kind: ActionKind; mode: ActionMode }
+    { connectionId: string; kind: ActionKind; mode: ActionMode; confirmName?: string }
   >({
-    mutationFn: ({ connectionId: target, kind, mode }) => actionsApi.setMode(target, kind, mode),
+    mutationFn: ({ connectionId: target, kind, mode, confirmName }) =>
+      actionsApi.setMode(target, kind, mode, confirmName),
     onSettled: (_data, _error, variables) => settledFor(variables.connectionId),
   });
   return { approve, reject, revert, setMode, ignore, removeIgnore };

@@ -1,9 +1,19 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { ActionKindStatus, ActionMode } from '@betterdb/shared';
+import type { ActionKind, ActionKindStatus, ActionMode } from '@betterdb/shared';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { useActionIgnores, useActionMutations } from '../../../hooks/useActions';
+import { formatDateTime } from '../../../lib/formatters';
 import { errorMessage } from './action-text';
 
 const MODE_LABELS: Record<ActionMode, string> = {
@@ -12,6 +22,106 @@ const MODE_LABELS: Record<ActionMode, string> = {
   approve: 'Approve',
   auto: 'Auto',
 };
+
+// What a kind sends when Auto starts it. A kind not listed here falls back to its description.
+const AUTO_SENDS: Partial<Record<ActionKind, string>> = {
+  config_set:
+    'CONFIG SET of the value the rest of the cluster agrees on, on each node that drifted. It does not write the config file.',
+  migration_cancel: 'CLUSTER CANCELSLOTMIGRATIONS on the source node of a stuck slot migration.',
+  node_forget: 'CLUSTER FORGET of a ghost node id, on every node that still lists it.',
+};
+
+const AUTO_RULES = [
+  'Every safety check an approval runs is run again before Auto starts an action, and before each command.',
+  'Auto starts at most one action at a time on this cluster, and at most 6 in an hour. Over that, a proposal waits for an admin.',
+  'Two actions of this kind that Auto started and that end Failed, Blocked or with a node maybe sent within 24 hours set it back to Approve.',
+  'Proposals already open when you turn it on are started too.',
+  'It holds only while this connection points at the address it points at now.',
+  'Reverts stay manual. A rejected proposal, or a parameter that is no longer proposed, is not started.',
+];
+
+function AutoDialog({
+  status,
+  saving,
+  onClose,
+  onConfirm,
+}: {
+  status: ActionKindStatus;
+  saving: boolean;
+  onClose: () => void;
+  onConfirm: (confirmName: string) => void;
+}) {
+  const [typed, setTyped] = useState('');
+  const label = `Type ${status.connectionName} to confirm`;
+  return (
+    <Dialog open onOpenChange={(next) => !saving && !next && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Turn on Auto for {status.label.toLowerCase()}</DialogTitle>
+          <DialogDescription>
+            Auto runs these actions on this connection without an approval. It sends:{' '}
+            {AUTO_SENDS[status.kind] ?? status.description}
+          </DialogDescription>
+        </DialogHeader>
+        <ul aria-label="Auto rules" className="list-disc pl-5 text-sm text-muted-foreground">
+          {AUTO_RULES.map((rule) => (
+            <li key={rule}>{rule}</li>
+          ))}
+        </ul>
+        <label className="space-y-1 text-sm">
+          <span>{label}</span>
+          <Input
+            aria-label={label}
+            autoComplete="off"
+            value={typed}
+            onChange={(event) => setTyped(event.target.value)}
+          />
+        </label>
+        <DialogFooter>
+          <Button variant="outline" disabled={saving} onClick={onClose}>
+            Keep it off
+          </Button>
+          <Button
+            disabled={saving || typed !== status.connectionName}
+            onClick={() => onConfirm(typed)}
+          >
+            Turn on Auto
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function AutoState({ status }: { status: ActionKindStatus }) {
+  const optIn = status.autoOptIn;
+  if (status.mode === 'auto' && optIn) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {`Auto turned on by ${optIn.email ?? 'an admin'} at ${formatDateTime(optIn.at)}, for ${optIn.host}:${optIn.port}.`}
+      </p>
+    );
+  }
+  const drop = status.autoDrop;
+  if (status.mode === 'auto' || !drop) return null;
+  return (
+    <p
+      className="text-sm text-yellow-600 dark:text-yellow-500"
+      data-testid={`auto-drop-${status.kind}`}
+    >
+      {`Auto was set back to Approve at ${formatDateTime(drop.at)}: ${drop.detail} Choose Auto again to turn it back on.`}
+    </p>
+  );
+}
+
+// Auto is stored but not in force because its opt-in is missing or was made for another
+// address. Choosing it again renews the opt-in; the select cannot, since Auto is already picked.
+function autoNeedsRenewal(status: ActionKindStatus): boolean {
+  if (status.mode !== 'auto' || status.effectiveMode === 'auto') return false;
+  const issues = status.support.issues;
+  if (issues.some((issue) => issue.reason !== 'host_changed')) return false;
+  return status.autoOptIn === null || issues.length > 0;
+}
 
 interface SettingsPanelProps {
   connectionId: string;
@@ -88,18 +198,23 @@ function KindRow({
 }) {
   const { setMode } = useActionMutations(connectionId);
   const [error, setError] = useState<unknown>(null);
+  const [autoOpen, setAutoOpen] = useState(false);
   const placement = status.backedBy === 'placement';
   const options = status.selectableModes.includes(status.mode)
     ? status.selectableModes
     : [status.mode, ...status.selectableModes];
 
-  const onChange = async (mode: ActionMode) => {
+  const save = async (mode: ActionMode, confirmName?: string) => {
     setError(null);
     try {
-      await setMode.mutateAsync({ connectionId, kind: status.kind, mode });
+      await setMode.mutateAsync({ connectionId, kind: status.kind, mode, confirmName });
     } catch (err) {
       setError(err);
     }
+  };
+  const onChange = (mode: ActionMode) => {
+    if (mode === 'auto') setAutoOpen(true);
+    else void save(mode);
   };
 
   return (
@@ -137,6 +252,28 @@ function KindRow({
         </div>
         {status.effectiveMode !== status.mode && (
           <p className="text-sm">Running as {MODE_LABELS[status.effectiveMode]} here.</p>
+        )}
+        {!placement && <AutoState status={status} />}
+        {!placement && canMutate && autoNeedsRenewal(status) && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setAutoOpen(true)}
+            disabled={setMode.isPending}
+          >
+            Turn on Auto again
+          </Button>
+        )}
+        {autoOpen && (
+          <AutoDialog
+            status={status}
+            saving={setMode.isPending}
+            onClose={() => setAutoOpen(false)}
+            onConfirm={(confirmName) => {
+              setAutoOpen(false);
+              void save('auto', confirmName);
+            }}
+          />
         )}
         {status.support.issues.map((issue) => (
           <p key={issue.reason} className="text-sm text-muted-foreground">

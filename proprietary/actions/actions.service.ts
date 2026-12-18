@@ -336,6 +336,7 @@ export class ActionsService {
         modeCeiling: 'auto',
         autoOptIn: null,
         autoDrop: null,
+        connectionName: status.connectionName,
       };
     }
     const handler = this.handlers.get(kind);
@@ -357,6 +358,7 @@ export class ActionsService {
       modeCeiling: handler.modeCeiling,
       autoOptIn: record.autoOptIn,
       autoDrop: record.autoDrop,
+      connectionName: this.supportReader.connectionOf(seedId).name,
     };
   }
 

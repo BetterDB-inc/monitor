@@ -5,7 +5,7 @@ nav_order: 4.1
 
 # Actions
 
-BetterDB can propose changes to a database, and with your approval make them. The **Actions** page lists every change waiting for a decision, whichever part of BetterDB it comes from, and keeps a history of what was decided and what happened.
+BetterDB can propose changes to a database, and with your approval make them. For some kinds you can let it make them without an approval, on [Auto](#auto-for-actions). The **Actions** page lists every change waiting for a decision, whichever part of BetterDB it comes from, and keeps a history of what was decided and what happened.
 
 Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-detection.md)).
 
@@ -13,6 +13,7 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
 
 - [The inbox](#the-inbox)
 - [Modes](#modes)
+- [Auto for actions](#auto-for-actions)
 - [Kinds of action](#kinds-of-action)
   - [Slot move](#slot-move)
   - [Cancel a stuck slot migration](#cancel-a-stuck-slot-migration)
@@ -34,9 +35,9 @@ The page has three tabs.
   - pending [cache proposals](ai-features.md), which you review on the Cache Proposals page;
   - open [scaling recommendations](scaling-recommendation), which you review on the Cluster page. BetterDB does not change the shard count, so there is nothing to approve; a snoozed recommendation is left out. A recommendation to add shards has the kind `scale_out`, one to remove a shard `scale_in`.
 
-  A generic action shows the exact commands it will send, one per node, and the result of its safety checks. Approve opens a confirmation that repeats the commands and the number of nodes. Once approved, the card shows **Waiting to run**, then **Running** with each node's result as it arrives.
-- **History** lists closed items, newest first, with a kind filter. Expand a row to see each node's result, the warnings, the message and every safety check that was run. A config change can be reverted from here.
-- **Settings** sets the mode of each kind on this connection, and lists the config parameters BetterDB no longer proposes on this cluster.
+  A generic action shows the exact commands it will send, one per node, and the result of its safety checks. Approve opens a confirmation that repeats the commands and the number of nodes. Once approved, the card shows **Waiting to run**, then **Running** with each node's result as it arrives. An action that Auto started says **Started by Auto**.
+- **History** lists closed items, newest first, with a kind filter. The **By** column shows who approved an action, or **Started by Auto**. Expand a row to see each node's result, the warnings, the message and every safety check that was run. A config change can be reverted from here.
+- **Settings** sets the mode of each kind on this connection, says who turned on Auto and when, or why Auto was set back to Approve, and lists the config parameters BetterDB no longer proposes on this cluster.
 
 The sidebar shows the number of open items next to **Actions**. A link of the form `/actions?id=<action id>` opens the tab that holds that action.
 
@@ -49,9 +50,21 @@ Each kind of action has its own mode on each connection.
 | Observe | Nothing is proposed and nothing runs. Setting a kind to Observe expires its open proposals and any approved action that has not started. Reverts are kept. |
 | Recommend | Proposals are stored and shown with their exact commands. Approving is refused. This is the default. |
 | Approve | An admin can approve a proposal, and BetterDB then runs it within seconds. |
-| Auto | Not available for the kinds below yet. |
+| Auto | BetterDB runs a proposal without an approval, under the same safety checks, a pace limit and a breaker. Only some kinds, and off by default; see [Auto for actions](#auto-for-actions). Slot moves have their own Auto on the Cluster page. |
 
 A connection can be limited to a lower mode than the one you pick, for example when the install flag is off or the connection runs on a managed service. The Settings tab says why. An action that is already approved or running is not stopped by a mode change.
+
+## Auto for actions
+
+On Auto, BetterDB approves a proposal itself, as soon as every safety check an approval runs passes, and runs it as it runs an approved one. The kinds that can run on Auto are [cancelling a stuck slot migration](#cancel-a-stuck-slot-migration), [forgetting a ghost node](#forget-a-ghost-node) and [applying a recommended config change](#apply-a-recommended-config-change). Every other kind stops at Approve, through the page and the API alike.
+
+- **Switches.** Auto needs the install flag `BETTERDB_ACTIONS_AUTO=true` (see [Configuration](configuration.md)), an Enterprise licence, and sign-in. Without any of them every kind stops at Approve, and the Settings tab says which is missing. The kind's own install flag and support still apply.
+- **Opt-in.** An admin signed in to the web app picks Auto for a kind on the Settings tab and types the connection's name to confirm. An API token or the CLI cannot turn it on. The opt-in records who made it and when, and the host and port the connection points at. When the connection is later pointed at another address, the kind runs as Approve and an action Auto approved but not yet started expires; **Turn on Auto again** renews the opt-in for the new address. Picking any other mode clears the opt-in.
+- **What it starts.** Proposals made after the opt-in, and proposals that were already open when it was made. A rejected proposal, or a parameter that is no longer proposed on the cluster, is not proposed again, so Auto never starts it. Reverts always need an admin.
+- **Pace.** Auto runs at most one action at a time on a cluster, and starts at most 6 in an hour. Over that, a proposal waits as a normal proposal, and an admin can still approve it.
+- **Checks.** Before it approves, Auto reads the safety checks once more, and the runner checks again before each command, as for an approved action. An action Auto approved that has not started expires when the kind is lowered from Auto, the opt-in is renewed, the connection is pointed at another address, or the install flag, the licence or sign-in goes away. A short loss of the connection does not expire it; the action waits for its checks as an approved one does.
+- **Breaker.** When two actions of the same kind that Auto started on the same connection end **Failed**, **Blocked**, or with a node **maybe sent**, within 24 hours, the kind goes back to Approve on that connection. Only actions approved after the opt-in count, and a run that a restart stopped before it sent anything does not. Auto is also dropped when the connection moves to a read-only agent or storage becomes `memory`. The drop is recorded in the activity log as `action.mode` by `system:actions`, sent as the `action.auto.dropped` webhook, and shown on the Settings tab with its reason and time. Auto stays off until an admin turns it on again.
+- **Config changes on Auto** do not run `CONFIG REWRITE`: a change Auto made is not written to the config file.
 
 ## Kinds of action
 
@@ -67,6 +80,7 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
 - **Verifies:** it reads the node's migrations once a second for up to 30 seconds and is done when the stuck jobs are gone. The source node's own listing decides whether a job still runs, also when the target already lists its import as failed.
 - **A node that does not answer** does not switch the kind off. The server version is judged on the primaries that answered, since a stuck migration often has one that doesn't.
 - **Revert:** none. Start the migration again if it is still wanted.
+- **Highest mode:** Auto.
 - **Install flag:** `BETTERDB_SLOT_MIGRATION=true`.
 - An install without sign-in may approve it, as it can already run the same command from a slot rebalance. The activity log records an anonymous actor with the request IP. In cloud mode, where workspace roles are not checked yet, it needs sign-in like the other kind.
 - When the stuck jobs on a node change, the open proposal for that node is replaced by one for the new set. A proposal goes stale as soon as the detector sees one of its jobs making progress again, since the command would stop that job too.
@@ -92,6 +106,7 @@ When a cluster node is replaced, for example a Kubernetes pod that comes back wi
   - a node that answers `Unknown node` had already forgotten the id and is skipped. Any other error, or a node that does not answer, is recorded for that node, and the run is not verified. BetterDB never retries.
 - **Verifies:** after the commands, it reads `CLUSTER NODES` on every node, and it is done when no node lists the id. A node that still knew the id can gossip it back once the bans run out; the `ghost_membership` check then reports it again, and a new proposal follows. After a run that did not reach every node, check `CLUSTER NODES` on the nodes it did not reach: a node that shows the id without an address does not pass it on, and the `ghost_membership` check, which reads one node, may not report it again.
 - **Revert:** none. A node that was forgotten but is in fact alive rejoins with `CLUSTER MEET`.
+- **Highest mode:** Auto. The check right after the commands is the only one: a node that gossips the id back once the bans end is reported again by `ghost_membership`, and a new proposal follows.
 - **Install flag:** `BETTERDB_TOPOLOGY_ACTIONS=true`.
 - It needs a signed-in admin. It reads every node to find what to propose, so on a connection through a read-only agent it stops at Observe, and on a managed service it stops at Observe.
 
@@ -132,6 +147,7 @@ The nodes of a cluster each keep their own configuration, and they drift apart: 
 - **The `config_drift` event** of [Anomaly Detection](anomaly-detection.md#config_drift) is separate. It compares the nodes of one replication group over its own list of parameters and does not propose anything.
 - **No hazard fix is listed in this release.** The kind can also apply a fix for a confirmed config hazard. The first one planned was `cluster-crc-enabled yes` for the cluster-bus CRC check (valkey#4201). That config is not in any released Valkey, and the open change in Valkey now makes the check always on with no config, so there is nothing to set.
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`.
+- **Highest mode:** Auto. On Auto, `CONFIG REWRITE` is not run.
 - It needs a signed-in admin. An install without sign-in can see the proposals but not approve them.
 
 ## Not handled
@@ -183,7 +199,7 @@ With `STORAGE_TYPE=memory`, or on a connection through a read-only agent, a kind
 
 ## Activity log
 
-Each approval, rejection, revert and mode change is recorded with who made it, including refused requests with their status code. Stopping proposals for a parameter is recorded as `action.ignore.add`, and proposing it again as `action.ignore.remove`. The runner records `action.start` and `action.end` with the system actor `system:actions`.
+Each approval, rejection, revert and mode change is recorded with who made it, including refused requests with their status code. An approval Auto made is recorded as `action.approve` by `system:actions`, with `startedBy: auto`, and a drop from Auto as `action.mode` by the same actor. Stopping proposals for a parameter is recorded as `action.ignore.add`, and proposing it again as `action.ignore.remove`. The runner records `action.start` and `action.end` with the system actor `system:actions`.
 
 ## API
 
@@ -191,8 +207,8 @@ All routes take the `x-connection-id` header. Changes need the admin role.
 
 | Route | Body or query | Returns |
 | --- | --- | --- |
-| `GET /actions/kinds` | | Each kind with its mode, the modes you can pick, and its support issues |
-| `PUT /actions/kinds/:kind/mode` | `{ "mode": "observe" \| "recommend" \| "approve" }` | The kind. `400` for an unknown mode or Auto, `409` with `blockedBy` when the connection does not allow it |
+| `GET /actions/kinds` | | Each kind with its mode, the modes you can pick, its support issues, its highest mode (`modeCeiling`), the Auto opt-in (`autoOptIn`) and drop (`autoDrop`), and the connection name to type for Auto (`connectionName`) |
+| `PUT /actions/kinds/:kind/mode` | `{ "mode": "observe" \| "recommend" \| "approve" \| "auto", "confirmName": "..." }` (`confirmName` only for Auto: the connection's name) | The kind. `400` for an unknown mode, or Auto without the right `confirmName`. `402` when the licence does not include Auto. `409` with `blockedBy` when the connection, the install or the kind does not allow it (`mode_ceiling` for a kind that never runs on Auto, `no_sign_in` for a request that is not from a signed-in session) |
 | `GET /actions/inbox` | `open` (`true` by default), `kind` (comma list), `cursor`, `limit` (up to 200) | `{ items, nextCursor, openCount }` |
 | `GET /actions/:id` | | The action, with a fresh safety check while it is open |
 | `POST /actions/:id/approve` | `{ "persist": true \| false }` | The approved action. `403` with the blockers, `409` when it is not proposed or its problem is gone |

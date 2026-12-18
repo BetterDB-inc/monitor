@@ -67,6 +67,7 @@ describe('ActionsService', () => {
         backedBy: 'actions',
         selectableModes: ['observe', 'recommend', 'approve'],
         settingsLink: null,
+        connectionName: 'prod',
       });
     });
 
