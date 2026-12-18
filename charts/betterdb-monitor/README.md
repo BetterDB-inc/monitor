@@ -159,16 +159,25 @@ exposed install:
 
 ```bash
 kubectl create namespace betterdb
-kubectl create secret generic betterdb-owner -n betterdb \
-  --from-literal=email=ops@example.com \
-  --from-literal=password='<at least 8 characters>'
+read -rsp 'Owner password (8 to 128 characters): ' PASSWORD; echo
+printf '%s' "$PASSWORD" | kubectl create secret generic betterdb-owner -n betterdb \
+  --from-literal=email=ops@example.com --from-file=password=/dev/stdin
+unset PASSWORD
 
 helm install betterdb-monitor betterdb/betterdb-monitor -n betterdb \
   --set auth.bootstrapAdmin.existingSecret=betterdb-owner
 ```
 
+Reading the password with `read` keeps it out of the shell history and the
+process list.
+
 For a release that is already installed, keep its other values; this only
-takes effect while the workspace has no users:
+takes effect while the workspace has no users. The upgrade restarts the pod, so
+with the default `memory` storage it drops the users and sessions the pod held
+and starts again with only the owner from the Secret. If `image.tag` is pinned,
+set it to 0.62.0 or later in the same upgrade: older images ignore the Secret,
+and with `memory` storage the restarted pod would open registration to the first
+visitor.
 
 ```bash
 helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb \

@@ -361,7 +361,7 @@ describe('BootstrapOwnerSeeder', () => {
     // still in progress, so it fails again.
     const restarted = await buildAuth(handle);
     await expect(seederFor(restarted, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
-      `Bootstrap owner ${OWNER.email} has no password yet; another process may still be creating it. The next start checks again`,
+      /^Bootstrap owner owner@example\.com has no password yet: a sign-up failed part-way, or another process is still finishing one\. The first start after \d{4}-\d\d-\d\dT[\d:.]+Z removes it and creates it again$/,
     );
 
     afterGracePeriod();
@@ -437,6 +437,25 @@ describe('BootstrapOwnerSeeder', () => {
 
     expect((await users(auth)).map((user) => user.id).sort()).toEqual([owner.id, member.id].sort());
     expect(log).toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
+  });
+
+  it('fails startup when the only user is an owner without a password and another email', async () => {
+    // A failed seed under an earlier AUTH_BOOTSTRAP_EMAIL: registration is
+    // closed and nobody can sign in, so starting would serve a dead workspace.
+    const auth = await buildAuth();
+    const context = await auth.$context;
+    const earlier = await context.internalAdapter.createUser(
+      { email: 'earlier@example.com', name: 'Earlier', role: 'admin', isOwner: true },
+      { method: 'email-password' },
+    );
+    afterGracePeriod();
+
+    await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
+      'Workspace owner earlier@example.com is the only user and has no password, so nobody can sign in. ' +
+        'It is not AUTH_BOOTSTRAP_EMAIL, so it is not replaced: set AUTH_BOOTSTRAP_EMAIL to ' +
+        'earlier@example.com to have it created again, or remove it from the database',
+    );
+    expect((await users(auth)).map((user) => user.id)).toEqual([earlier.id]);
   });
 
   it('keeps a user with the bootstrap email who is not the owner', async () => {

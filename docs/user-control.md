@@ -57,6 +57,24 @@ AUTH_BOOTSTRAP_EMAIL_FILE=/run/secrets/betterdb-bootstrap/email
 AUTH_BOOTSTRAP_PASSWORD_FILE=/run/secrets/betterdb-bootstrap/password
 ```
 
+With Docker Compose, keep the two values in files next to the compose file and
+mount them as secrets:
+
+```yaml
+services:
+  monitor:
+    image: betterdb/monitor
+    environment:
+      AUTH_BOOTSTRAP_EMAIL_FILE: /run/secrets/bootstrap_email
+      AUTH_BOOTSTRAP_PASSWORD_FILE: /run/secrets/bootstrap_password
+    secrets: [bootstrap_email, bootstrap_password]
+secrets:
+  bootstrap_email:
+    file: ./bootstrap-email.txt
+  bootstrap_password:
+    file: ./bootstrap-password.txt
+```
+
 When the workspace has no users, the monitor creates this account as the
 owner, with the `admin` role, before it starts accepting requests. The register
 screen is then closed from the first request. The name shown in the app is
@@ -68,8 +86,10 @@ screen is then closed from the first request. The name shown in the app is
   half-created, without a password (possible with `turso` storage, which has no
   transactions): when it is the only user and at least a minute old, it is
   removed and created again, and the log says `Removed half-created bootstrap
-  owner`. Until then startup fails with `has no password yet`, which a restart
-  clears.
+  owner`. Until then startup fails with `has no password yet` and the time
+  after which a restart clears it; Docker and Kubernetes restart policies get
+  there on their own. If such an owner has a different email (the variable was
+  changed after the failed start), startup fails and names it instead.
 - **Prefer the `_FILE` forms.** They read the value from a file, such as a
   mounted Kubernetes or Docker secret, so the password is not in the process
   environment. `AUTH_BOOTSTRAP_EMAIL` and `AUTH_BOOTSTRAP_PASSWORD` take the
@@ -94,7 +114,10 @@ API: sign in, then call `change-password` with the session cookie. Use the
 address the browser uses (`AUTH_PUBLIC_URL` when it is set; requests from any
 other origin are refused). In production the auth routes are under `/api/auth`.
 This reads both passwords without echoing them, and keeps them out of the shell
-history and out of command lines other users can see. It needs `jq`:
+history and out of command lines other users can see. Run it in `bash` (not
+`zsh`, whose `read` takes different options); it needs `jq`. A `401` means the
+current password is wrong, a `403` that `URL` is not the browser's address, and
+a `400` that the new password is not 8 to 128 characters long:
 
 ```bash
 URL=https://monitor.example.com
@@ -103,10 +126,10 @@ read -rsp 'Current password: ' CURRENT; echo
 read -rsp 'New password: ' NEW; echo
 export EMAIL CURRENT NEW
 jq -n '{email: env.EMAIL, password: env.CURRENT}' |
-  curl -sS --fail-with-body -o /dev/null -c cookies.txt -H "Origin: $URL" \
+  curl -sSf -o /dev/null -c cookies.txt -H "Origin: $URL" \
     -H 'Content-Type: application/json' -d @- "$URL/api/auth/sign-in/email" &&
 jq -n '{currentPassword: env.CURRENT, newPassword: env.NEW, revokeOtherSessions: true}' |
-  curl -sS --fail-with-body -o /dev/null -b cookies.txt -H "Origin: $URL" \
+  curl -sSf -o /dev/null -b cookies.txt -H "Origin: $URL" \
     -H 'Content-Type: application/json' -d @- "$URL/api/auth/change-password" &&
 echo 'Password changed'
 rm -f cookies.txt; unset EMAIL CURRENT NEW

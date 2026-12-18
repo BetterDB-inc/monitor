@@ -78,8 +78,7 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
   }
 
   private async seed(owner: BootstrapOwner): Promise<void> {
-    await this.removeHalfCreatedOwner(owner);
-    if ((await countUsers(this.auth)) > 0) {
+    if ((await countUsers(this.auth)) > 0 && (await this.removeHalfCreatedOwner(owner)) === false) {
       this.logSkipped();
       return;
     }
@@ -89,7 +88,7 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
         body: { email: owner.email, password: owner.password, name: owner.name },
       });
     } catch (error) {
-      if (await this.lostRace(error, owner)) {
+      if (await this.lostRace(error)) {
         this.logger.warn(`Bootstrap owner not created: ${errorMessage(error)}`);
         this.logSkipped();
         return;
@@ -125,16 +124,16 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
    * Another process sharing the database may create the first user between
    * our count and our sign-up. Its sign-up hook then refuses ours, or the
    * email turns out to be taken. Only those refusals count, and only when the
-   * bootstrap owner they left is complete: a half-created one (ours, or one
-   * another process is still writing) fails startup, and a later start sorts
-   * it out. Any other error fails startup too.
+   * owner they left is complete: a half-created one (ours, or one another
+   * process is still writing) fails startup, and a later start sorts it out.
+   * Any other error fails startup too.
    */
-  private async lostRace(error: unknown, owner: BootstrapOwner): Promise<boolean> {
+  private async lostRace(error: unknown): Promise<boolean> {
     if (isRaceRefusal(error) === false) {
       return false;
     }
     try {
-      if ((await this.findHalfCreatedOwner(owner)) !== null) {
+      if ((await this.soleOwnerWithoutPassword()) !== null) {
         return false;
       }
       return (await countUsers(this.auth)) > 0;
@@ -147,20 +146,31 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
    * Sign-up stores the user and then its password. On storage without
    * transactions (Turso) the second write can fail, or an insert can land
    * although it reported an error, leaving an owner nobody can sign in as who
-   * still closes registration. Such an owner is the only user, and has no
-   * account row. Once it is old enough not to be another process's sign-up
-   * still in progress, remove it so seeding runs again; until then, fail
-   * startup so the restart looks again. Anything else is left alone.
+   * still closes registration. A workspace whose only user is such an owner
+   * never counts as seeded. When it is the bootstrap owner and old enough not
+   * to be another process's sign-up still in progress, it is removed so
+   * seeding runs again (returns true); otherwise startup fails and says why.
+   * An owner next to other users is left alone.
    */
-  private async removeHalfCreatedOwner(owner: BootstrapOwner): Promise<void> {
-    const found = await this.findHalfCreatedOwner(owner);
-    if (found === null || (await countUsers(this.auth)) !== 1) {
-      return;
+  private async removeHalfCreatedOwner(owner: BootstrapOwner): Promise<boolean> {
+    const found = await this.soleOwnerWithoutPassword();
+    if (found === null) {
+      return false;
     }
-    if (Date.now() - new Date(found.createdAt).getTime() < HALF_CREATED_GRACE_MS) {
+    if (found.email !== owner.email.toLowerCase()) {
       throw new Error(
-        `Bootstrap owner ${found.email} has no password yet; another process may still be ` +
-          'creating it. The next start checks again',
+        `Workspace owner ${found.email} is the only user and has no password, so nobody can ` +
+          'sign in. It is not AUTH_BOOTSTRAP_EMAIL, so it is not replaced: set ' +
+          `AUTH_BOOTSTRAP_EMAIL to ${found.email} to have it created again, or remove it from ` +
+          'the database',
+      );
+    }
+    const removableAt = new Date(found.createdAt).getTime() + HALF_CREATED_GRACE_MS;
+    if (Date.now() < removableAt) {
+      throw new Error(
+        `Bootstrap owner ${found.email} has no password yet: a sign-up failed part-way, or ` +
+          'another process is still finishing one. The first start after ' +
+          `${new Date(removableAt).toISOString()} removes it and creates it again`,
       );
     }
     const context = await this.auth.$context;
@@ -168,20 +178,17 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
     this.logger.warn(
       `Removed half-created bootstrap owner ${found.email}: it had no password, so nobody could sign in`,
     );
+    return true;
   }
 
-  private async findHalfCreatedOwner(owner: BootstrapOwner): Promise<StoredUser | null> {
+  private async soleOwnerWithoutPassword(): Promise<StoredUser | null> {
     const context = await this.auth.$context;
-    const found = await context.internalAdapter.findUserByEmail(owner.email);
-    if (found === null) {
+    const users = await context.adapter.findMany<StoredUser>({ model: 'user', limit: 2 });
+    if (users.length !== 1 || users[0].isOwner !== true) {
       return null;
     }
-    const user = found.user as StoredUser;
-    if (user.isOwner !== true) {
-      return null;
-    }
-    const accounts = await context.internalAdapter.findAccountByUserId(user.id);
-    return accounts.length === 0 ? user : null;
+    const accounts = await context.internalAdapter.findAccountByUserId(users[0].id);
+    return accounts.length === 0 ? users[0] : null;
   }
 
   private logSkipped(): void {
