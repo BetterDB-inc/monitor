@@ -327,6 +327,9 @@ export interface ActionKindStatus {
   connectionName: string;
   // The host:port Auto would be tied to if it were turned on now; sent back to turn it on.
   connectionAddress: string;
+  // While the kind is in Auto: why Auto starts no action on the cluster now (one is still
+  // running, or the hour's allowance is used up), or null when it may.
+  autoPaceHold: string | null;
 }
 
 export type InboxItemSource = 'action' | 'placement' | 'cache_proposal' | 'scale_recommendation';

@@ -825,6 +825,14 @@ export interface CobHeld {
 // full sync, which can take minutes: pressure seen again within this long still counts as one
 // hold.
 export const COB_HOLD_GAP_MS = 5 * 60_000;
+// Once a hold has seen a cut-off, the gap may be this long instead: on a large primary one fork
+// and RDB transfer can take longer than COB_HOLD_GAP_MS, and the pressure only shows again near
+// the end of each sync.
+export const COB_LOOP_GAP_MS = 15 * 60_000;
+
+function cobHoldGap(held: CobHeld): number {
+  return held.cutOffs > 0 ? COB_LOOP_GAP_MS : COB_HOLD_GAP_MS;
+}
 
 interface LegacyReplicaSlotEvent {
   id: string;
@@ -3609,7 +3617,7 @@ export class AnomalyService
     if (!legacy) return;
     const eventIds = this.replicaSlotEventIds.get(connectionId) ?? new Map<string, string>();
     const signatures = new Map(
-      findings.map((a) => [this.buildReplicaSlotMessage(a), replicaSlotSignature(a)]),
+      findings.map((a) => [this.legacyReplicaSlotMessage(a), replicaSlotSignature(a)]),
     );
     const unclaimed: LegacyReplicaSlotEvent[] = [];
     for (const event of legacy) {
@@ -6086,7 +6094,10 @@ export class AnomalyService
     this.cobState.set(key, state);
 
     if (connectedSlaves === 0 && state.replicas.size === 0 && syncFullDelta === 0) {
-      this.cobHeld.delete(key);
+      // A replica cut off in the loop may stay away for minutes before its next sync: the hold
+      // goes only once its gap has passed.
+      const held = this.cobHeld.get(key);
+      if (held && timestamp - held.lastAt > cobHoldGap(held)) this.cobHeld.delete(key);
       return;
     }
 
@@ -6201,8 +6212,8 @@ export class AnomalyService
   // pressured replica cut off, shows the pressure config_tune is for; config_tune also needs
   // the cut-offs themselves, so short bursts that never get a replica cut off do not count. The server cuts such a replica off within the soft
   // seconds and it syncs again, so the hold lasts while the pressure is seen again within
-  // COB_HOLD_GAP_MS, not only while one replica stays over. It starts again when the limit it
-  // is judged against changes.
+  // COB_HOLD_GAP_MS, or COB_LOOP_GAP_MS once a cut-off was seen, not only while one replica
+  // stays over. It starts again when the limit it is judged against changes.
   private noteCobHeld(
     key: string,
     nodeAddr: string,
@@ -6221,13 +6232,13 @@ export class AnomalyService
             (replica.ackedLevel === 'critical' || replica.softOverSince != null),
         ));
     if (!pressured) {
-      if (previous && timestamp - previous.lastAt > COB_HOLD_GAP_MS) this.cobHeld.delete(key);
+      if (previous && timestamp - previous.lastAt > cobHoldGap(previous)) this.cobHeld.delete(key);
       return;
     }
     const judged = { hard: limit.hardBytes, soft: limit.softBytes, seconds: limit.softSeconds };
     const going =
       previous !== undefined &&
-      timestamp - previous.lastAt <= COB_HOLD_GAP_MS &&
+      timestamp - previous.lastAt <= cobHoldGap(previous) &&
       previous.limit.hard === judged.hard &&
       previous.limit.soft === judged.soft &&
       previous.limit.seconds === judged.seconds;
@@ -6251,7 +6262,7 @@ export class AnomalyService
     // ago, holds nothing.
     const now = Date.now();
     return [...this.cobHeld]
-      .filter(([key, held]) => peers.has(connectionOfStateKey(key)) && now - held.lastAt <= COB_HOLD_GAP_MS)
+      .filter(([key, held]) => peers.has(connectionOfStateKey(key)) && now - held.lastAt <= cobHoldGap(held))
       .map(([, held]) => ({ ...held, limit: { ...held.limit } }));
   }
 
@@ -11232,13 +11243,46 @@ export class AnomalyService
       );
     }
 
-    const state = a.reason === 'replica_migrating' ? 'MIGRATING' : 'IMPORTING';
-    const slotList = this.formatSlotList(a.affectedSlots);
-    // Every stuck slot needs its own SETSLOT STABLE, not just the first.
+    // A replica refuses CLUSTER SETSLOT from a client; a primary of Valkey 8.0 or later passes
+    // every SETSLOT on to its replicas, MIGRATING and IMPORTING too, so a replica also shows the
+    // flag while a slot move runs. STABLE on the primary then would abort that move. Every stuck
+    // slot needs its own SETSLOT STABLE, not just the first.
+    const primary = a.primaryAddress
+      ? `its primary ${this.clientAddress(a.primaryAddress)}`
+      : 'its primary';
     return (
-      `WARNING: Replica ${replica} is reporting slot(s) ${slotList} in ${state} state — replicas must ` +
-      `never carry slot-migration state, so this is a stuck, inconsistent cluster state (valkey#1664).${shard} ` +
-      `Run \`CLUSTER SETSLOT <slot> STABLE\` on ${addr} for each affected slot (${slotList}) to clear it.`
+      `${this.replicaSlotStateText(a, replica, shard)} ` +
+      `Only once ${primary} shows no migrating or importing flag for those slots and no slot move is running, ` +
+      `run \`CLUSTER SETSLOT <slot> STABLE\` on it for each affected slot ` +
+      `(${this.formatSlotList(a.affectedSlots)}); a primary of Valkey 8.0 or later passes it on to its replicas. ` +
+      `While the primary still flags a slot, the move is still running, and STABLE would abort it.`
+    );
+  }
+
+  /**
+   * The message a replica slot-state finding had before rows carried dedupe keys, to claim
+   * those rows by. Their text never changes.
+   */
+  private legacyReplicaSlotMessage(a: ReplicaSlotAnomaly): string {
+    if (a.reason === 'slot_view_divergence') return this.buildReplicaSlotMessage(a);
+    const addr = this.clientAddress(a.replicaAddress);
+    const replica = `${addr} (${a.replicaId.substring(0, 8)})`;
+    const shard =
+      a.shardId && a.shardSlots && a.shardSlots.length > 0
+        ? ` Its shard (${a.shardId.substring(0, 8)}) authoritatively owns slots ${this.formatSlotRanges(a.shardSlots)}.`
+        : '';
+    return (
+      `${this.replicaSlotStateText(a, replica, shard)} ` +
+      `Run \`CLUSTER SETSLOT <slot> STABLE\` on ${addr} for each affected slot ` +
+      `(${this.formatSlotList(a.affectedSlots)}) to clear it.`
+    );
+  }
+
+  private replicaSlotStateText(a: ReplicaSlotAnomaly, replica: string, shard: string): string {
+    const state = a.reason === 'replica_migrating' ? 'MIGRATING' : 'IMPORTING';
+    return (
+      `WARNING: Replica ${replica} is reporting slot(s) ${this.formatSlotList(a.affectedSlots)} in ${state} state — replicas must ` +
+      `never carry slot-migration state, so this is a stuck, inconsistent cluster state (valkey#1664).${shard}`
     );
   }
 

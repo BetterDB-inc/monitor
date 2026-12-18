@@ -133,6 +133,7 @@ function kind(overrides: Partial<ActionKindStatus> = {}): ActionKindStatus {
     autoDrop: null,
     connectionName: 'prod',
     connectionAddress: '10.0.0.1:6379',
+    autoPaceHold: null,
     ...overrides,
   };
 }
@@ -305,6 +306,34 @@ describe('Actions page', () => {
       api.get.mockResolvedValue(started);
       renderPage();
       expect((await screen.findAllByText('Approved by Auto')).length).toBeGreaterThan(0);
+    });
+
+    it('says Auto starts a proposal of a kind in Auto', async () => {
+      api.kinds.mockResolvedValue([kind({ mode: 'auto', effectiveMode: 'auto' })]);
+      renderPage();
+      expect(await screen.findByTestId('action-auto-note')).toHaveTextContent(
+        'Auto starts this on its next check.',
+      );
+    });
+
+    it('says what holds Auto from starting a proposal', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          mode: 'auto',
+          effectiveMode: 'auto',
+          autoPaceHold: 'Another action Auto started on this cluster has not ended yet.',
+        }),
+      ]);
+      renderPage();
+      expect(await screen.findByTestId('action-auto-note')).toHaveTextContent(
+        'Auto holds this: Another action Auto started on this cluster has not ended yet.',
+      );
+    });
+
+    it('says nothing about Auto for a kind in Approve', async () => {
+      renderPage();
+      await screen.findByRole('button', { name: 'Approve' });
+      expect(screen.queryByTestId('action-auto-note')).not.toBeInTheDocument();
     });
 
     it('says an action Auto approved ends Blocked 10 minutes after the approval', async () => {

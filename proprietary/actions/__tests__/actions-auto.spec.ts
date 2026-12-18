@@ -391,6 +391,24 @@ describe('Auto in the proposer', () => {
     );
   });
 
+  it("shows Auto's pace hold on the kind while it is in Auto", async () => {
+    const k = await autoKit();
+    expect((await k.service.kinds('seed'))[1].autoPaceHold).toBeNull();
+    await turnOn(k);
+    expect((await k.service.kinds('seed'))[1].autoPaceHold).toBeNull();
+    const now = Date.now();
+    const run = newAction('seed', 'config_set', draft('config:run'), 'auto', now);
+    await k.storage.createActionIfNoneOpen(run);
+    await k.storage.transitionAction(run.id, ['proposed'], {
+      state: 'approved',
+      approvedAt: now,
+      startedBy: 'auto',
+    });
+    expect((await k.service.kinds('seed'))[1].autoPaceHold).toBe(
+      'Another action Auto started on this cluster has not ended yet.',
+    );
+  });
+
   it('also starts a proposal that was open before the opt-in', async () => {
     const k = await autoKit();
     k.handlers[0].discover.mockResolvedValue([draft('config:p')]);

@@ -11140,6 +11140,12 @@ describe('AnomalyService', () => {
       expect(events[0].message).toContain('1664');
       expect(events[0].message).toContain('CLUSTER SETSLOT');
       expect(events[0].message).toContain('IMPORTING');
+      // A replica refuses SETSLOT from a client: the advice names its primary.
+      expect(events[0].message).toContain(
+        'Only once its primary 10.0.0.1:6379 shows no migrating or importing flag for those slots and no slot move is running, ' +
+          'run `CLUSTER SETSLOT <slot> STABLE` on it for each affected slot (42); a primary of Valkey 8.0 or later passes it on to its replicas. ' +
+          'While the primary still flags a slot, the move is still running, and STABLE would abort it.',
+      );
     });
 
     it('raises the state again when the outbox drops its unsaved event', async () => {
@@ -19658,6 +19664,78 @@ describe('AnomalyService', () => {
         await poll();
       }
       expect(service.cobPressure('conn-1')).toEqual([expect.objectContaining({ cutOffs: 0 })]);
+    });
+
+    it('keeps a hold that saw a cut-off through a sync longer than the short gap', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      now += 5_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      await poll();
+      const since = now - 5_000;
+      // A large primary: the next sync takes 12 minutes before the buffer fills again.
+      now += 12 * 60_000;
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since, cutOffs: 1 }),
+      ]);
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since, lastAt: now, cutOffs: 1 }),
+      ]);
+
+      now += 15 * 60_000 + 1;
+      expect(service.cobPressure('conn-1')).toEqual([]);
+    });
+
+    it('keeps a hold that saw a cut-off while the primary has no replica for a while', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      const since = now;
+      now += 5_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      await poll();
+      // The replica stays away for minutes before its next sync.
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '0', sync_full: '2' },
+      });
+      for (const minutes of [3, 6, 9]) {
+        now = since + minutes * 60_000;
+        await poll();
+      }
+      now = since + 12 * 60_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since, lastAt: now, cutOffs: 1 }),
+      ]);
+    });
+
+    it('does not let a hold without a cut-off span more than the short gap', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(0));
+      now += 6 * 60_000;
+      await poll();
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      now += 5_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since: now, cutOffs: 0 }),
+      ]);
     });
 
     it('holds for config_tune over the soft limit itself, not over 60% of it', async () => {
