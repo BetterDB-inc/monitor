@@ -92,9 +92,10 @@ screen is then closed from the first request. The name shown in the app is
   after which a restart clears it; Kubernetes, and Docker with a restart policy
   such as `unless-stopped`, get there on their own. If such an owner has a different email (the variable was
   changed after the failed start), startup fails and names it instead. Startup
-  also fails, naming them, when there are several users and none of them can sign
-  in (for example two instances with different emails that both failed part-way);
-  nothing is deleted for you then.
+  also fails, naming them, when no user can sign in and they are not that one
+  half-created owner: several users (for example two instances with different
+  emails that both failed part-way), or a single user who is not the owner.
+  Nothing is deleted for you then.
 - **Prefer the `_FILE` forms.** They read the value from a file, such as a
   mounted Kubernetes or Docker secret, so the password is not in the process
   environment. `AUTH_BOOTSTRAP_EMAIL` and `AUTH_BOOTSTRAP_PASSWORD` take the

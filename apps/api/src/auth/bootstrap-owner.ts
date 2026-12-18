@@ -96,7 +96,7 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
     if (workspace.kind === 'locked') {
       throw new Error(
         'The workspace has users but none of them has a password or another way to sign in ' +
-          `(${workspace.users.map((user) => user.email).join(', ')}). Once no other process is ` +
+          `(${listUsers(workspace.users)}). Once no other process is ` +
           'still starting, remove them from the database and start again',
       );
     }
@@ -234,6 +234,11 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
   private logSkipped(): void {
     this.logger.log('Bootstrap owner skipped: workspace already has users');
   }
+}
+
+function listUsers(users: StoredUser[]): string {
+  const emails = users.map((user) => user.email).join(', ');
+  return users.length < LISTED_USERS ? emails : `${emails}, and possibly others`;
 }
 
 function errorMessage(error: unknown): string {

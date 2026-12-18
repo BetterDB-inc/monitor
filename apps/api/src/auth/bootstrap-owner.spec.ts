@@ -548,6 +548,21 @@ describe('BootstrapOwnerSeeder', () => {
     ]);
   });
 
+  it('says there may be more users when it lists the most it reads', async () => {
+    const auth = await buildAuth();
+    const context = await auth.$context;
+    for (const email of ['a@example.com', 'b@example.com', 'c@example.com', 'd@example.com']) {
+      await context.internalAdapter.createUser(
+        { email, name: email },
+        { method: 'email-password' },
+      );
+    }
+
+    await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
+      /\((?:[a-d]@example\.com, ){3}and possibly others\)/,
+    );
+  });
+
   it('fails startup, keeping the user, when the only user is not an owner and cannot sign in', async () => {
     const auth = await buildAuth();
     const context = await auth.$context;
