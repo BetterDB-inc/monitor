@@ -168,8 +168,18 @@ helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb --reuse-valu
 
 The Secret is mounted as files, so the password is not in the container's
 environment. It only seeds an empty workspace: once any user exists, changing
-the Secret does nothing. Change the password in the app, then delete the
-Secret. See [docs/user-control.md](../../docs/user-control.md#creating-the-owner-at-startup).
+the Secret does nothing.
+
+- **With `sqlite`, `postgres` or `turso` storage**, change the owner's password
+  after the first start, then unset `auth.bootstrapAdmin.existingSecret` and
+  only then delete the Secret. A pod whose Secret is gone never starts.
+- **With the default `memory` storage**, every pod start has no users, so the
+  owner is created again from the Secret each time, and a changed password lasts
+  only until the next restart. Keep the Secret and the value set: without them a
+  restarted pod goes back to the register screen.
+
+See [docs/user-control.md](../../docs/user-control.md#creating-the-owner-at-startup),
+which also shows how to change the password.
 
 ## Air-gapped licensing
 

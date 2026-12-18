@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import { mkdtempSync, writeFileSync } from 'fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { ActivityInput, ActivityService } from '../activity/activity.service';
@@ -18,11 +18,21 @@ const OWNER: BootstrapOwner = {
   name: 'Owner',
 };
 
+const dirs: string[] = [];
+
 function secretFile(content: string): string {
-  const path = join(mkdtempSync(join(tmpdir(), 'bootstrap-owner-')), 'secret');
+  const dir = mkdtempSync(join(tmpdir(), 'bootstrap-owner-'));
+  dirs.push(dir);
+  const path = join(dir, 'secret');
   writeFileSync(path, content);
   return path;
 }
+
+afterAll(() => {
+  for (const dir of dirs) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function buildAuth(): Promise<BetterAuthInstance> {
   return createBetterAuth({
@@ -62,7 +72,13 @@ function httpSignIn(auth: BetterAuthInstance, email: string, password: string): 
 
 async function users(auth: BetterAuthInstance) {
   const context = await auth.$context;
-  return context.adapter.findMany<{ id: string; email: string; role: string; isOwner: boolean }>({
+  return context.adapter.findMany<{
+    id: string;
+    email: string;
+    name: string;
+    role: string;
+    isOwner: boolean;
+  }>({
     model: 'user',
   });
 }
@@ -123,19 +139,22 @@ describe('resolveBootstrapOwner', () => {
         AUTH_BOOTSTRAP_EMAIL: 'ops@example.com',
         AUTH_BOOTSTRAP_PASSWORD_FILE: '/nonexistent/password',
       }),
-    ).toThrow(/^AUTH_BOOTSTRAP_PASSWORD_FILE: cannot read \/nonexistent\/password: /);
+    ).toThrow('AUTH_BOOTSTRAP_PASSWORD_FILE: cannot read the file it names (ENOENT)');
   });
 });
 
 describe('BootstrapOwnerSeeder', () => {
   let log: jest.SpyInstance;
+  let warn: jest.SpyInstance;
 
   beforeEach(() => {
     log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
   });
 
   afterEach(() => {
     log.mockRestore();
+    warn.mockRestore();
   });
 
   it('creates the owner as an admin in an empty workspace, and the owner can sign in', async () => {
@@ -143,7 +162,7 @@ describe('BootstrapOwnerSeeder', () => {
     await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
 
     expect(await users(auth)).toEqual([
-      expect.objectContaining({ email: OWNER.email, role: 'admin', isOwner: true }),
+      expect.objectContaining({ email: OWNER.email, name: 'Owner', role: 'admin', isOwner: true }),
     ]);
     expect((await httpSignIn(auth, OWNER.email, OWNER.password)).status).toBe(200);
     expect(log).toHaveBeenCalledWith(`Bootstrap owner created: ${OWNER.email}`);
@@ -182,6 +201,32 @@ describe('BootstrapOwnerSeeder', () => {
     expect(firstRegisters).toEqual([{ method: 'bootstrap' }]);
   });
 
+  it('reports the email as Better Auth stored it, lowercased', async () => {
+    const auth = await buildAuth();
+    const { seeder, activity } = seederFor(auth, { ...OWNER, email: 'Owner@Example.COM' });
+    await seeder.onApplicationBootstrap();
+
+    expect((await users(auth)).map((user) => user.email)).toEqual(['owner@example.com']);
+    expect(activity[0].actor.email).toBe('owner@example.com');
+    expect(log).toHaveBeenCalledWith('Bootstrap owner created: owner@example.com');
+  });
+
+  it('keeps the owner and starts when the sign-up session cannot be deleted', async () => {
+    const auth = await buildAuth();
+    const context = await auth.$context;
+    jest
+      .spyOn(context.internalAdapter, 'deleteSession')
+      .mockRejectedValueOnce(new Error('connection reset'));
+    const { seeder, activity } = seederFor(auth, OWNER);
+    await seeder.onApplicationBootstrap();
+
+    expect((await users(auth)).map((user) => user.email)).toEqual([OWNER.email]);
+    expect(activity).toHaveLength(1);
+    expect(warn).toHaveBeenCalledWith(
+      "Bootstrap owner's sign-up session not deleted: connection reset",
+    );
+  });
+
   it('does nothing when the workspace already has users', async () => {
     const auth = await buildAuth();
     expect((await httpSignUp(auth, 'first@example.com')).status).toBe(200);
@@ -205,8 +250,27 @@ describe('BootstrapOwnerSeeder', () => {
     const auth = await buildAuth();
     const seeder = seederFor(auth, { ...OWNER, password: 'short' }).seeder;
 
-    await expect(seeder.onApplicationBootstrap()).rejects.toThrow(/Bootstrap owner not created: /);
+    await expect(seeder.onApplicationBootstrap()).rejects.toThrow(
+      /^Bootstrap owner not created from AUTH_BOOTSTRAP_EMAIL and AUTH_BOOTSTRAP_PASSWORD: .*Password too short/,
+    );
     expect(await countUsers(auth)).toBe(0);
+  });
+
+  it('fails startup when the user was stored but its password was not', async () => {
+    // Storage without transactions (Turso, memory) keeps the user row when
+    // saving the credential fails. That user cannot sign in, so it must not
+    // count as "already seeded".
+    const auth = await buildAuth();
+    const context = await auth.$context;
+    jest
+      .spyOn(context.internalAdapter, 'linkAccount')
+      .mockRejectedValueOnce(new Error('connection reset'));
+    const { seeder } = seederFor(auth, OWNER);
+
+    await expect(seeder.onApplicationBootstrap()).rejects.toThrow(
+      /^Bootstrap owner not created from .*: connection reset$/,
+    );
+    expect(log).not.toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
   });
 
   it('treats a user created by another process mid-seed as already seeded', async () => {
@@ -220,6 +284,28 @@ describe('BootstrapOwnerSeeder', () => {
     await seeder.onApplicationBootstrap();
 
     expect((await users(auth)).map((user) => user.email)).toEqual(['other-process@example.com']);
+    expect(activity).toEqual([]);
+    expect(log).toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
+  });
+
+  it('treats a duplicate email from another process as already seeded', async () => {
+    // Two processes that both pass the sign-up hook: the loser hits the
+    // unique email instead of "Registration is closed".
+    const auth = await buildAuth();
+    jest.spyOn(auth.api, 'signUpEmail').mockImplementationOnce(async () => {
+      const context = await auth.$context;
+      await context.internalAdapter.createUser(
+        { email: OWNER.email, name: 'Other process' },
+        { method: 'email-password' },
+      );
+      throw Object.assign(new Error('User already exists. Use another email.'), {
+        body: { code: 'USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL' },
+      });
+    });
+    const { seeder, activity } = seederFor(auth, OWNER);
+    await seeder.onApplicationBootstrap();
+
+    expect(await countUsers(auth)).toBe(1);
     expect(activity).toEqual([]);
     expect(log).toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
   });

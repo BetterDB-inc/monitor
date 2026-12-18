@@ -69,7 +69,10 @@ auth:
   # A Secret with the owner's email and password, mounted read-only and wired
   # up via AUTH_BOOTSTRAP_EMAIL_FILE / AUTH_BOOTSTRAP_PASSWORD_FILE. It only
   # seeds an empty workspace: once any user exists it does nothing, so changing
-  # the Secret later does not change the owner's password. Change it in the UI.
+  # the Secret later does not change the owner's password. With memory storage
+  # every start is empty, so the owner is re-created from it on each start.
+  # Unset this before deleting the Secret: a pod whose Secret is gone never
+  # starts. See docs/user-control.md.
   bootstrapAdmin:
     existingSecret: ""
     emailKey: email

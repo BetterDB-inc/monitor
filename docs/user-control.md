@@ -35,7 +35,9 @@ then closes — everyone else joins by invitation.
 
 Existing installs that upgrade with the default setting see the same register
 screen on first load; whoever registers first claims ownership, so do this step
-yourself right after upgrading.
+yourself right after upgrading. To skip this screen and have the owner created
+when the monitor starts, see
+[Creating the owner at startup](#creating-the-owner-at-startup).
 
 Set a real `AUTH_SECRET` (at least 32 characters) before going to production,
 especially when running more than one replica — otherwise sessions are
@@ -62,19 +64,46 @@ screen is then closed from the first request. The name shown in the app is
 
 - **It seeds, it does not sync.** Once any user exists, the variables do
   nothing. Changing them later does not change the owner's password or create
-  another account; change the password in the app. After you have changed it,
-  delete the secret or take the variables out, so the old password stops
-  sitting next to the install.
+  another account.
 - **Prefer the `_FILE` forms.** They read the value from a file, such as a
   mounted Kubernetes or Docker secret, so the password is not in the process
   environment. `AUTH_BOOTSTRAP_EMAIL` and `AUTH_BOOTSTRAP_PASSWORD` take the
   value directly. One trailing line ending is removed from the file and nothing
   else.
-- **With `STORAGE_TYPE=memory`** every start has no users, so the owner is
-  created again on every start with these credentials.
-- **Startup fails** when only the email or only the password is set, when both
-  `X` and `X_FILE` are set, when a file cannot be read, when the password is not
-  8 to 128 characters long, or when user control is off (`WORKSPACE_DISABLED`).
+- **Startup fails** when only the email or only the password is set (or only
+  `AUTH_BOOTSTRAP_NAME`), when both `X` and `X_FILE` are set, when a file cannot
+  be read or is empty, when the email is not a valid address, when the password
+  is not 8 to 128 characters long, or when user control is off
+  (`WORKSPACE_DISABLED`). This holds on every start, also once the owner exists.
+
+### After the first start
+
+With `sqlite`, `postgres` or `turso` storage the seeded password stays valid
+until you change it. There is no screen for this yet, so change it through the
+API: sign in, then call `change-password` with the session cookie. In
+production the auth routes are under `/api/auth`:
+
+```bash
+URL=https://monitor.example.com
+curl -c cookies.txt -H "Origin: $URL" -H 'Content-Type: application/json' \
+  -d '{"email":"ops@example.com","password":"<seeded password>"}' \
+  "$URL/api/auth/sign-in/email"
+curl -b cookies.txt -H "Origin: $URL" -H 'Content-Type: application/json' \
+  -d '{"currentPassword":"<seeded password>","newPassword":"<new password>","revokeOtherSessions":true}' \
+  "$URL/api/auth/change-password"
+rm cookies.txt
+```
+
+Then remove the variables (or `auth.bootstrapAdmin.existingSecret` in the Helm
+chart) first, and only then delete the secret. A `_FILE` variable that points at
+a deleted file stops the next start, and a Kubernetes pod whose Secret is gone
+never starts.
+
+With `STORAGE_TYPE=memory` every start has no users, so the owner is created
+again on every start with the secret's password, and a password changed through
+the API lasts only until the next restart. Keep the variables and the secret in
+place: without them, a restart goes back to the register screen and the first
+visitor claims the workspace.
 
 The Helm chart sets this up from an existing Secret with
 `auth.bootstrapAdmin.existingSecret`.

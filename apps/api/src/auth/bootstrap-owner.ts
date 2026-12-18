@@ -3,10 +3,18 @@ import { ActivityService } from '../activity/activity.service';
 import { readEnvOrFile } from '../config/env-file';
 import { UsageTelemetryService } from '../telemetry/usage-telemetry.service';
 import { BootstrapLock } from './bootstrap-lock';
-import { BETTER_AUTH, countUsers } from './better-auth.factory';
+import { BETTER_AUTH, countUsers, REGISTRATION_CLOSED } from './better-auth.factory';
 import type { BetterAuthInstance } from './better-auth.factory';
 
 export const BOOTSTRAP_OWNER = 'BOOTSTRAP_OWNER';
+
+// The refusals sign-up gives when the first user already exists: the
+// factory's sign-up hook, a duplicate email, or the unique index on email
+// when both processes passed the hook at once.
+const RACE_REFUSAL_CODES = new Set([
+  'USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL',
+  'FAILED_TO_CREATE_USER',
+]);
 
 export interface BootstrapOwner {
   email: string;
@@ -63,29 +71,37 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
       this.logSkipped();
       return;
     }
-    let created: { token: string | null; user: { id: string } };
+    let created: { token: string | null; user: { id: string; email: string } };
     try {
       created = await this.auth.api.signUpEmail({
         body: { email: owner.email, password: owner.password, name: owner.name },
       });
     } catch (error) {
-      // Another process sharing the database may have created the first user
-      // between the count and the sign-up; its sign-up hook then refuses ours.
-      if ((await countUsers(this.auth)) > 0) {
+      if (await this.lostRace(error)) {
+        this.logger.warn(`Bootstrap owner not created: ${errorMessage(error)}`);
         this.logSkipped();
         return;
       }
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`Bootstrap owner not created: ${message}`, { cause: error });
+      throw new Error(
+        `Bootstrap owner not created from AUTH_BOOTSTRAP_EMAIL and AUTH_BOOTSTRAP_PASSWORD: ${errorMessage(error)}`,
+        { cause: error },
+      );
     }
+    // Better Auth stores the email lowercased; report what it stored.
+    const email = created.user.email;
     // Sign-up signs the new user in; nobody holds that session, so drop it.
+    // The owner exists by now, so a failure here must not fail startup.
     if (created.token !== null) {
-      const context = await this.auth.$context;
-      await context.internalAdapter.deleteSession(created.token);
+      try {
+        const context = await this.auth.$context;
+        await context.internalAdapter.deleteSession(created.token);
+      } catch (error) {
+        this.logger.warn(`Bootstrap owner's sign-up session not deleted: ${errorMessage(error)}`);
+      }
     }
-    this.logger.log(`Bootstrap owner created: ${owner.email}`);
+    this.logger.log(`Bootstrap owner created: ${email}`);
     await this.activity.record({
-      actor: { userId: created.user.id, email: owner.email, via: 'system', tokenId: null },
+      actor: { userId: created.user.id, email, via: 'system', tokenId: null },
       action: 'auth.bootstrap',
       statusCode: 201,
       ip: '',
@@ -93,7 +109,42 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
     void this.telemetry.trackWorkspaceFirstRegister({ method: 'bootstrap' });
   }
 
+  /**
+   * Another process sharing the database may create the first user between
+   * our count and our sign-up. Its sign-up hook then refuses ours, or the
+   * email turns out to be taken. Only those refusals count: any other error
+   * (a credential that failed to save after the user row did, on storage
+   * without transactions) leaves a user nobody can sign in as, and must fail.
+   */
+  private async lostRace(error: unknown): Promise<boolean> {
+    if (isRaceRefusal(error) === false) {
+      return false;
+    }
+    try {
+      return (await countUsers(this.auth)) > 0;
+    } catch {
+      return false;
+    }
+  }
+
   private logSkipped(): void {
     this.logger.log('Bootstrap owner skipped: workspace already has users');
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// Better Auth's APIError comes from its ESM build, so check its shape rather
+// than its class.
+function isRaceRefusal(error: unknown): boolean {
+  const body = (error as { body?: { code?: unknown; message?: unknown } } | null)?.body;
+  if (body === undefined || body === null) {
+    return false;
+  }
+  if (typeof body.code === 'string' && RACE_REFUSAL_CODES.has(body.code)) {
+    return true;
+  }
+  return body.message === REGISTRATION_CLOSED;
 }

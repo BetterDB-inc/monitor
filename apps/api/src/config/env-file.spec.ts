@@ -1,15 +1,25 @@
-import { mkdtempSync, writeFileSync } from 'fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { readEnvOrFile } from './env-file';
 
+const dirs: string[] = [];
+
 function secretFile(content: string): string {
-  const path = join(mkdtempSync(join(tmpdir(), 'env-file-')), 'secret');
+  const dir = mkdtempSync(join(tmpdir(), 'env-file-'));
+  dirs.push(dir);
+  const path = join(dir, 'secret');
   writeFileSync(path, content);
   return path;
 }
 
 describe('readEnvOrFile', () => {
+  afterAll(() => {
+    for (const dir of dirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('returns undefined when neither form is set', () => {
     expect(readEnvOrFile({}, 'SECRET')).toBeUndefined();
   });
@@ -40,9 +50,19 @@ describe('readEnvOrFile', () => {
     ).toThrow('Set either SECRET or SECRET_FILE, not both');
   });
 
-  it('names the variable and the path when the file cannot be read', () => {
-    expect(() => readEnvOrFile({ SECRET_FILE: '/nonexistent/secret' }, 'SECRET')).toThrow(
-      /^SECRET_FILE: cannot read \/nonexistent\/secret: /,
+  it('names the variable but not the path when the file cannot be read', () => {
+    // A secret put in the _FILE variable by mistake must not reach the logs.
+    expect(() => readEnvOrFile({ SECRET_FILE: 'hunter2-not-a-path' }, 'SECRET')).toThrow(
+      'SECRET_FILE: cannot read the file it names (ENOENT)',
+    );
+  });
+
+  it('refuses an empty file, even after stripping the line ending', () => {
+    expect(() => readEnvOrFile({ SECRET_FILE: secretFile('') }, 'SECRET')).toThrow(
+      'SECRET_FILE: the file it names is empty',
+    );
+    expect(() => readEnvOrFile({ SECRET_FILE: secretFile('\n') }, 'SECRET')).toThrow(
+      'SECRET_FILE: the file it names is empty',
     );
   });
 });

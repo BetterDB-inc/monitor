@@ -68,10 +68,13 @@
     },
     "auth": {
       "type": "object",
+      "description": "Unknown keys are rejected so a typo fails instead of leaving the install open to the first visitor.",
+      "additionalProperties": false,
       "properties": {
         "bootstrapAdmin": {
           "type": "object",
           "description": "A Secret with the workspace owner's email and password, seeded at first start.",
+          "additionalProperties": false,
           "properties": {
             "existingSecret": { "type": "string" },
             "emailKey": { "type": "string" },

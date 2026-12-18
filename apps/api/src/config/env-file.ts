@@ -7,8 +7,10 @@ const TRAILING_LINE_ENDING = /\r?\n$/;
  * (a mounted Kubernetes or Docker secret), so it need not sit in the process
  * environment. Empty values count as unset. The file loses one trailing line
  * ending, which `echo` and most secret stores add, and nothing else: a value
- * may legitimately end in a space. Setting both forms, or naming a file that
- * cannot be read, throws so startup fails instead of running without it.
+ * may legitimately end in a space. Setting both forms, naming a file that
+ * cannot be read, or an empty file throws so startup fails instead of running
+ * without it. Errors name the variable, never the path: a secret put in the
+ * _FILE variable by mistake would otherwise be printed.
  */
 export function readEnvOrFile(env: NodeJS.ProcessEnv, name: string): string | undefined {
   const fileName = `${name}_FILE`;
@@ -24,10 +26,14 @@ export function readEnvOrFile(env: NodeJS.ProcessEnv, name: string): string | un
   try {
     content = readFileSync(filePath, 'utf8');
   } catch (error) {
-    throw new Error(
-      `${fileName}: cannot read ${filePath}: ${error instanceof Error ? error.message : error}`,
-      { cause: error },
-    );
+    const code = (error as NodeJS.ErrnoException).code ?? 'unknown error';
+    // No cause: Node's error message carries the path.
+    // eslint-disable-next-line preserve-caught-error
+    throw new Error(`${fileName}: cannot read the file it names (${code})`);
   }
-  return content.replace(TRAILING_LINE_ENDING, '');
+  const trimmed = content.replace(TRAILING_LINE_ENDING, '');
+  if (trimmed === '') {
+    throw new Error(`${fileName}: the file it names is empty`);
+  }
+  return trimmed;
 }
