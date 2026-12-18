@@ -184,11 +184,19 @@ Some detectors find a limit set too low for the load the cluster has. This kind 
   - **The value:** the hard and soft limits doubled, each at most 1 GiB, the soft limit never above the hard one; the seconds stay. A limit already over 1 GiB, or a soft limit already over the new hard one, stays as it is. An unlimited replica limit (hard 0) is left alone.
   - **Room:** each primary needs room under `maxmemory` for the raised hard limit on every replica it has (when only the soft limit rises, for the raised soft limit), counting the replicas the cluster lists for it as well as those connected now. A primary with no `maxmemory` is not judged, so nothing is proposed. The proposal shows the numbers.
   - **Sends:** `CONFIG SET client-output-buffer-limit "replica <hard> <soft> <seconds>"`, in bytes, which sets only the replica class.
+- **Large-reply log threshold.** When a busy command keeps returning replies over `commandlog-reply-larger-than`, each of those replies takes the large-reply logging path, which costs throughput (valkey#2926). The [`large_reply_pressure`](anomaly-detection.md) event reports it.
+  - **Detects:** a command logged in `COMMANDLOG GET large-reply` at least 5 times at or over the threshold the nodes hold now, on Valkey 8.1 or later. A one-off large reply does not count.
+  - **The value:** the smallest power of two above the largest of those replies, at most 64 MiB. A log that is switched off (`-1`) is left alone: turning it on or off is your call. Replies under the new threshold are no longer logged.
+  - **Sends:** `CONFIG SET commandlog-reply-larger-than <bytes>`.
+- **Client limit (`maxclients`).** When connections are refused at `maxclients`, admin sessions can be locked out with them. The [`client_lockout_risk`](anomaly-detection.md) event reports it.
+  - **Detects:** new `rejected_connections` on a node of the cluster in the last hour, at the `maxclients` the nodes hold now. Connections near the limit without a refusal do not count.
+  - **The value:** half again, rounded up to a hundred, at most twice the value `maxclients` had when BetterDB first proposed raising it on this connection. At that cap nothing more is proposed.
+  - **Sends:** `CONFIG SET maxclients <n>`. A node whose open file limit (`ulimit -n`) is too low refuses it, and the run stops there. Each client also uses memory on the node.
 - **Sends, stops and verifies** like [Apply a recommended config change](#apply-a-recommended-config-change): node by node, primaries first, reading each node before and after, stopping at the first refusal or at a node whose limit is no longer the one proposed, recording a node that does not answer as **maybe sent**, with the same **Also run CONFIG REWRITE** box. Values are compared as the server reports them, in bytes. A run that stops part way leaves the nodes with different limits: revert it within 24 hours, or set them alike by hand.
-- **Stops it:** the pressure is gone, a node's limit changed since the proposal, the nodes of the cluster changed, or a primary no longer has the room. It waits while the pressure has come back for less than 10 minutes.
-- **After it ran:** the same limit is not proposed again for 24 hours, whether the raise succeeded or failed, so the buffers can settle on the next full sync.
+- **Stops it:** the event's cause is gone, a node's limit changed since the proposal, the nodes of the cluster changed, the formula now gives another value (for example a larger reply since), or a primary no longer has the room for the replica buffers. For the replica buffers it waits while the pressure has come back for less than 10 minutes.
+- **After it ran:** the same limit is not proposed again for 24 hours, whether the raise succeeded or failed, so the buffers can settle on the next full sync. The other limits are not held back by it.
 - **Revert:** within 24 hours, like a config change, back to the limit each node had.
-- **Stop proposing this.** Rejecting a proposal offers to stop proposing the replica output buffer limit on this cluster, listed in the Settings tab like the drift parameters.
+- **Stop proposing this.** Rejecting a proposal offers to stop proposing that limit on this cluster, listed in the Settings tab like the drift parameters.
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`, the same as config changes. It needs a signed-in admin.
 - **Highest mode:** Approve. A raised limit never runs on Auto: it spends memory on every node, so an admin decides each one.
 

@@ -7,7 +7,9 @@ import {
   COB_LIMIT_CAP_BYTES,
   CONFIG_TUNE_HOLD_MS,
   ConfigTuneKind,
+  raisedMaxclients,
   raisedReplicaLimit,
+  raisedReplyThreshold,
   replicaBufferParameter,
   replicaLimitOf,
 } from '../kinds/config-tune.kind';
@@ -113,6 +115,8 @@ function setup(
             },
           ],
     ),
+    largeReplyPressure: jest.fn((_connectionId: string) => []),
+    clientRefusals: jest.fn((_connectionId: string) => []),
   };
   const storage = {
     listActions: jest.fn(async () => ({ items: options.actions ?? [], nextCursor: null })),
@@ -326,6 +330,14 @@ describe('ConfigTuneKind', () => {
         state: 'succeeded',
         endedAt: NOW - 1000,
         revertOf: null,
+        payload: {
+          tuneId: 'cob_replica',
+          parameter: 'client-output-buffer-limit',
+          target: '',
+          persist: false,
+          nodes: [],
+          evidence: {},
+        },
       });
       const { kind } = setup({ actions: [ran] });
       expect(await kind.discover('conn-1')).toEqual([]);
@@ -451,5 +463,323 @@ describe('ConfigTuneKind', () => {
     const action = await proposed(kind);
     expect(kind.ignoreKeyOf(action)).toBe('cob_replica');
     expect(kind.ignoreLabelOf('cob_replica')).toBe('Replica output buffer limit');
+  });
+});
+
+describe('formulas for the large-reply threshold and maxclients', () => {
+  it.each([
+    ['the smallest power of two above the largest reply', 1 * MIB, 300_011, null],
+    ['the smallest power of two above the largest reply', 128 * 1024, 300_011, 512 * 1024],
+    ['strictly above a reply that is a power of two', 128 * 1024, 512 * 1024, 1 * MIB],
+    ['at most 64 MiB', 1 * MIB, 200 * MIB, 64 * MIB],
+    ['nothing once at the cap', 64 * MIB, 200 * MIB, null],
+    ['nothing while the log is off', -1, 300_011, null],
+  ])('raises the threshold to %s', (_name, current, worst, raised) => {
+    expect(raisedReplyThreshold(current, worst)).toBe(raised);
+  });
+
+  it.each([
+    ['half again, rounded up to a hundred', 10_000, 10_000, 15_000],
+    ['rounded up to a hundred', 1_001, 1_001, 1_600],
+    ['at most twice the baseline', 15_000, 10_000, 20_000],
+    ['nothing at twice the baseline', 20_000, 10_000, null],
+  ])('raises maxclients %s', (_name, current, baseline, raised) => {
+    expect(raisedMaxclients(current, baseline)).toBe(raised);
+  });
+});
+
+describe('ConfigTuneKind, plain limits', () => {
+  function plainSetup(
+    options: {
+      values?: Record<string, Record<string, string>>;
+      reply?: { thresholdBytes?: number; worstBytes?: number } | null;
+      refusals?: { maxClients?: number; refused?: number } | null;
+      actions?: Action[];
+      ignores?: string[];
+    } = {},
+  ) {
+    const values: Record<string, Record<string, string>> = {
+      n1: { 'commandlog-reply-larger-than': String(128 * 1024), maxclients: '10000' },
+      n2: { 'commandlog-reply-larger-than': String(128 * 1024), maxclients: '10000' },
+      n3: { 'commandlog-reply-larger-than': String(128 * 1024), maxclients: '10000' },
+      ...options.values,
+    };
+    const sent: Array<[string, string]> = [];
+    const cluster: jest.Mocked<ConfigClusterPort> = {
+      readSlotMoves: jest
+        .fn()
+        .mockResolvedValue({
+          report: { jobViews: [], finishedJobs: [], failed: [] },
+          nodes: NODES,
+        }),
+      callNode: jest.fn(async (_connectionId, target, args): Promise<NodeCommandCall> => {
+        sent.push([target.id, args.join(' ')]);
+        if (args[0] === 'INFO') {
+          return { status: 'replied', reply: '# Server\r\nvalkey_version:9.1.0\r\n' };
+        }
+        if (args[1] === 'GET') {
+          const value = values[target.id][args[2]];
+          return { status: 'replied', reply: value === undefined ? [] : [args[2], value] };
+        }
+        if (args[1] === 'SET') {
+          values[target.id][args[2]] = args[3];
+          return { status: 'replied', reply: 'OK' };
+        }
+        return { status: 'replied', reply: 'OK' };
+      }),
+    };
+    const support: ActionSupportSource = {
+      shared: () => ({
+        connected: true,
+        managedProvider: null,
+        agent: false,
+        memoryStorage: false,
+        signIn: true,
+      }),
+      clusterEnabled: () => true,
+      flag: () => true,
+    };
+    const findings = {
+      cobPressure: jest.fn((_connectionId: string) => []),
+      largeReplyPressure: jest.fn((_connectionId: string) =>
+        options.reply === null
+          ? []
+          : [
+              {
+                nodeAddr: '10.0.0.1:6379',
+                thresholdBytes: options.reply?.thresholdBytes ?? 128 * 1024,
+                worstBytes: options.reply?.worstBytes ?? 300_011,
+                commands: ['GET'],
+                at: NOW,
+              },
+            ],
+      ),
+      clientRefusals: jest.fn((_connectionId: string) =>
+        options.refusals === undefined || options.refusals === null
+          ? []
+          : [
+              {
+                nodeAddr: '10.0.0.2:6379',
+                maxClients: options.refusals.maxClients ?? 10_000,
+                refused: options.refusals.refused ?? 12,
+                lastAt: NOW,
+              },
+            ],
+      ),
+    };
+    const storage = {
+      listActions: jest.fn(async () => ({ items: options.actions ?? [], nextCursor: null })),
+      listActionIgnores: jest.fn(async () =>
+        (options.ignores ?? []).map((key) => ({
+          connectionId: 'conn-1',
+          kind: 'config_tune' as const,
+          key,
+          createdAt: 0,
+          createdBy: null,
+        })),
+      ),
+    };
+    const kind = new ConfigTuneKind({ cluster, findings, support, storage, now: () => NOW });
+    const notes: ActionNodeResult[] = [];
+    const context = {
+      now: () => NOW,
+      note: async (result: ActionNodeResult) => {
+        notes.push(result);
+      },
+    };
+    return { kind, sent, values, findings, storage, context };
+  }
+
+  const tuneAction = (
+    tuneId: ConfigTunePayload['tuneId'],
+    current: string,
+    overrides: Partial<Action> = {},
+  ) =>
+    migrationCancelAction({
+      connectionId: 'conn-1',
+      kind: 'config_tune',
+      payload: {
+        tuneId,
+        parameter: tuneId === 'maxclients' ? 'maxclients' : 'commandlog-reply-larger-than',
+        target: '0',
+        persist: false,
+        nodes: NODES.map((each) => ({ nodeId: each.id, address: each.address, current })),
+        evidence: {},
+      } satisfies ConfigTunePayload,
+      ...overrides,
+    });
+
+  describe('large-reply log threshold', () => {
+    it('proposes the next power of two above the largest reply on every node', async () => {
+      const { kind } = plainSetup();
+      const [draft] = await kind.discover('conn-1');
+      expect(draft.title).toBe('Raise commandlog-reply-larger-than to 512 KiB on 3 nodes');
+      expect(draft.payload).toMatchObject({
+        tuneId: 'commandlog_reply',
+        parameter: 'commandlog-reply-larger-than',
+        target: String(512 * 1024),
+        evidence: { threshold: 128 * 1024, worstReply: 300_011, raised: 512 * 1024 },
+      });
+      expect(draft.commands.map((each) => each.command)).toEqual(
+        Array(3).fill(`CONFIG SET commandlog-reply-larger-than ${512 * 1024}`),
+      );
+      expect(draft.reason).toContain('GET keeps returning replies over');
+      expect(draft.reason).toContain('Replies under the new threshold are no longer logged.');
+    });
+
+    it('proposes nothing for replies judged against another threshold', async () => {
+      const { kind } = plainSetup({ reply: { thresholdBytes: 64 * 1024 } });
+      expect(await kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('proposes nothing while the nodes disagree', async () => {
+      const { kind } = plainSetup({
+        values: {
+          n3: { 'commandlog-reply-larger-than': String(256 * 1024), maxclients: '10000' },
+        },
+      });
+      expect(await kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('proposes nothing on a server without the parameter', async () => {
+      const { kind } = plainSetup({ values: { n2: { maxclients: '10000' } } });
+      expect(await kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('goes stale when larger replies give another target', async () => {
+      const { kind, findings } = plainSetup();
+      const [draft] = await kind.discover('conn-1');
+      const action = tuneAction('commandlog_reply', String(128 * 1024), {
+        payload: draft.payload,
+      });
+      expect(await kind.validate(action)).toEqual([]);
+      findings.largeReplyPressure.mockReturnValue([
+        {
+          nodeAddr: '10.0.0.1:6379',
+          thresholdBytes: 128 * 1024,
+          worstBytes: 600_000,
+          commands: ['GET'],
+          at: NOW,
+        },
+      ]);
+      expect(await kind.validate(action)).toEqual([
+        {
+          kind: 'stale',
+          detail: `The formula now gives ${1 * MIB} for commandlog-reply-larger-than, not ${512 * 1024}.`,
+        },
+      ]);
+      findings.largeReplyPressure.mockReturnValue([]);
+      expect(await kind.validate(action)).toEqual([
+        {
+          kind: 'stale',
+          detail: 'No command keeps crossing commandlog-reply-larger-than any more.',
+        },
+      ]);
+    });
+
+    it('sets the threshold on every node and reads it back', async () => {
+      const { kind, values, context } = plainSetup();
+      const [draft] = await kind.discover('conn-1');
+      const result = await kind.execute(
+        tuneAction('commandlog_reply', String(128 * 1024), { payload: draft.payload }),
+        context,
+      );
+      expect(result.nodes.map((each) => each.status)).toEqual(['done', 'done', 'done']);
+      expect(Object.values(values).map((each) => each['commandlog-reply-larger-than'])).toEqual(
+        Array(3).fill(String(512 * 1024)),
+      );
+    });
+  });
+
+  describe('maxclients', () => {
+    it('proposes half again only once connections were refused', async () => {
+      expect(await plainSetup({ reply: null }).kind.discover('conn-1')).toEqual([]);
+      const { kind } = plainSetup({ reply: null, refusals: {} });
+      const [draft] = await kind.discover('conn-1');
+      expect(draft.title).toBe('Raise maxclients to 15000 on 3 nodes');
+      expect(draft.payload).toMatchObject({
+        tuneId: 'maxclients',
+        target: '15000',
+        evidence: { maxclients: 10_000, baseline: 10_000, raised: 15_000, refused: 12 },
+      });
+      expect(draft.reason).toContain(
+        '10.0.0.2:6379 refused 12 connections at maxclients 10000 in the last hour',
+      );
+      expect(draft.reason).toContain('ulimit -n');
+    });
+
+    it('caps the raise at twice the value before the first proposal', async () => {
+      const earlier = tuneAction('maxclients', '10000', { createdAt: NOW - 3 * 86_400_000 });
+      const { kind } = plainSetup({
+        reply: null,
+        refusals: { maxClients: 15_000 },
+        values: {
+          n1: { maxclients: '15000' },
+          n2: { maxclients: '15000' },
+          n3: { maxclients: '15000' },
+        },
+        actions: [earlier],
+      });
+      const [draft] = await kind.discover('conn-1');
+      expect(draft.payload).toMatchObject({ target: '20000' });
+      expect(draft.reason).toContain(
+        'at most twice 10000, the value before BetterDB first proposed raising it',
+      );
+    });
+
+    it('proposes nothing more at the cap', async () => {
+      const { kind } = plainSetup({
+        reply: null,
+        refusals: { maxClients: 20_000 },
+        values: {
+          n1: { maxclients: '20000' },
+          n2: { maxclients: '20000' },
+          n3: { maxclients: '20000' },
+        },
+        actions: [tuneAction('maxclients', '10000')],
+      });
+      expect(await kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('proposes nothing for refusals at another maxclients', async () => {
+      const { kind } = plainSetup({ reply: null, refusals: { maxClients: 8_000 } });
+      expect(await kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('is switched off on its own, and waits a day after its own raise only', async () => {
+      expect(
+        await plainSetup({ refusals: {}, ignores: ['maxclients'] })
+          .kind.discover('conn-1')
+          .then((drafts) => drafts.map((each) => (each.payload as ConfigTunePayload).tuneId)),
+      ).toEqual(['commandlog_reply']);
+      const ran = tuneAction('maxclients', '5000', {
+        state: 'succeeded',
+        endedAt: NOW - 60_000,
+        createdAt: NOW - 120_000,
+      });
+      expect(
+        await plainSetup({ refusals: {}, actions: [ran] })
+          .kind.discover('conn-1')
+          .then((drafts) => drafts.map((each) => (each.payload as ConfigTunePayload).tuneId)),
+      ).toEqual(['commandlog_reply']);
+    });
+
+    it('labels each limit for Stop proposing this', () => {
+      const { kind } = plainSetup();
+      expect(kind.ignoreLabelOf('commandlog_reply')).toBe('Large-reply log threshold');
+      expect(kind.ignoreLabelOf('maxclients')).toBe('Client limit (maxclients)');
+      expect(kind.ignoreLabelOf('cob_replica')).toBe('Replica output buffer limit');
+    });
+
+    it('reverts each node to the value it had', async () => {
+      const { kind, context } = plainSetup({ reply: null, refusals: {} });
+      const [draft] = await kind.discover('conn-1');
+      const action = tuneAction('maxclients', '10000', { payload: draft.payload });
+      const result = await kind.execute(action, context);
+      const revert = kind.revert({ ...action, state: 'succeeded', result } as Action);
+      expect(revert?.commands.map((each) => each.command)).toEqual(
+        Array(3).fill('CONFIG SET maxclients 10000'),
+      );
+    });
   });
 });

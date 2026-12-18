@@ -144,7 +144,7 @@ ACLs can't limit `CONFIG SET` to one parameter. This grant lets the BetterDB use
 
 ### Actions: raise a limit a detector names
 
-The `config_tune` action reads `client-output-buffer-limit` with `CONFIG GET`, the server version and the memory of each primary with `INFO`, and sends `CONFIG SET client-output-buffer-limit "replica ..."` to every node, and `CONFIG REWRITE` when you tick **Also run CONFIG REWRITE**, only with `BETTERDB_CONFIG_ACTIONS=true`. It needs the same rules as a config change:
+The `config_tune` action reads `client-output-buffer-limit`, `commandlog-reply-larger-than` or `maxclients` with `CONFIG GET`, the server version and the memory of each primary with `INFO`, and sends `CONFIG SET` with the raised value to every node, and `CONFIG REWRITE` when you tick **Also run CONFIG REWRITE**, only with `BETTERDB_CONFIG_ACTIONS=true`. It needs the same rules as a config change:
 
 ```
 +info +config|get +config|set +config|rewrite

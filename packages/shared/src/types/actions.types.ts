@@ -194,7 +194,7 @@ export interface ActionIgnoreView extends ActionIgnore {
 
 // A limit a detector names, raised to a value BetterDB works out from a fixed formula and set
 // on every node of the cluster. Values are stored as the server reports them (bytes).
-export type ConfigTuneId = 'cob_replica';
+export type ConfigTuneId = 'cob_replica' | 'commandlog_reply' | 'maxclients';
 
 export interface ConfigTunePayload {
   tuneId: ConfigTuneId;
