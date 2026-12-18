@@ -4,6 +4,9 @@ import type { SlowLogEntry } from '../../common/interfaces/database-port.interfa
 
 const POLL_BATCH = 128;
 
+// *-max-len of the mocked server; tests that need a longer log raise it.
+let serverMaxLen = 128;
+
 function range(first: number, last: number): number[] {
   return Array.from({ length: last - first + 1 }, (_, i) => first + i);
 }
@@ -35,7 +38,8 @@ describe('SlowLogAnalyticsService lost entries', () => {
     port: 6379,
     client: {
       // SLOWLOG GET <count> answers with the newest entries only.
-      getSlowLog: jest.fn(async (count: number) => log.slice(-count)),
+      // The server keeps only its newest `serverMaxLen` entries (slowlog-max-len).
+      getSlowLog: jest.fn(async (count: number) => log.slice(-Math.min(count, serverMaxLen))),
       getServingEndpoint: () => ({ host: '10.0.0.1', port: 6379 }),
       getConnectionGeneration: () => 1,
       getInfo: jest.fn(async () => {
@@ -52,6 +56,7 @@ describe('SlowLogAnalyticsService lost entries', () => {
       .sort((a, b) => a - b);
 
   beforeEach(() => {
+    serverMaxLen = 128;
     runId = 'run-a';
     log = [];
     saveError = null;
@@ -155,6 +160,18 @@ describe('SlowLogAnalyticsService lost entries', () => {
       log = entries(range(0, 20), 1000);
       await poll();
 
+      expect(lost()).toBe(0);
+    });
+
+    it('reads back past the regular batch when the server still holds the entries', async () => {
+      serverMaxLen = 1024;
+      log = entries(range(0, 9), 1000);
+      await poll();
+
+      log = entries(range(0, 209), 1000);
+      await poll();
+
+      expect(await storedIds()).toEqual(range(0, 209));
       expect(lost()).toBe(0);
     });
 
