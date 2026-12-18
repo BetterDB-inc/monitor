@@ -9,6 +9,7 @@ import { readFileSync } from 'fs';
 import fastifyStatic from '@fastify/static';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { validateEnv } from './config/env.schema';
+import { resolveBootstrapOwner } from './auth/bootstrap-owner';
 import { fastifyAdapterOptions } from './config/fastify-options';
 import { categorizeError } from './common/utils/error-categorizer';
 import { CliGateway } from './cli/cli.gateway';
@@ -22,6 +23,14 @@ import { SLOT_STATS_FAILED_NODES_HEADER } from './metrics/metrics.service';
 async function bootstrap(): Promise<void> {
   // Validate environment variables before anything else
   validateEnv();
+  // Read the AUTH_BOOTSTRAP_*_FILE secrets now, so a missing file fails here
+  // rather than halfway through building the app. The seeder reads them again.
+  try {
+    resolveBootstrapOwner(process.env);
+  } catch (error) {
+    console.error(`\n❌ ${error instanceof Error ? error.message : error}\n`);
+    process.exit(1);
+  }
 
   if (process.env.BETTERDB_UNSAFE_CLI === 'true') {
     new Logger('CLI').warn(

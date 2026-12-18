@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, realpathSync } from 'fs';
+import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Logger } from '@nestjs/common';
@@ -9,6 +9,8 @@ describe('WorkspaceAuthModule', () => {
   afterEach(() => {
     delete process.env.WORKSPACE_DISABLED;
     delete process.env.CLOUD_MODE;
+    delete process.env.AUTH_BOOTSTRAP_EMAIL_FILE;
+    delete process.env.AUTH_BOOTSTRAP_PASSWORD_FILE;
   });
 
   it('mounts nothing but the guard when disabled', async () => {
@@ -120,6 +122,39 @@ describe('WorkspaceAuthModule', () => {
       headers: { cookie: cookieHeader ?? '' },
     });
     expect(me.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it('starts already bootstrapped from AUTH_BOOTSTRAP_*_FILE, with sign-up closed', async () => {
+    const secrets = mkdtempSync(join(tmpdir(), 'bootstrap-owner-'));
+    writeFileSync(join(secrets, 'email'), 'owner@example.com\n');
+    writeFileSync(join(secrets, 'password'), 'correct horse battery\n');
+    const app = await boot({
+      WORKSPACE_DISABLED: undefined,
+      STORAGE_TYPE: 'memory',
+      AUTH_SECRET: 's'.repeat(40),
+      AUTH_BOOTSTRAP_EMAIL_FILE: join(secrets, 'email'),
+      AUTH_BOOTSTRAP_PASSWORD_FILE: join(secrets, 'password'),
+    });
+    const headers = { 'content-type': 'application/json', origin: 'http://localhost:5173' };
+
+    const status = await app.inject({ method: 'GET', url: '/system/workspace' });
+    expect(status.json()).toMatchObject({ mode: 'self-hosted', bootstrapped: true });
+    const signUp = await app.inject({
+      method: 'POST',
+      url: '/auth/sign-up/email',
+      headers,
+      payload: { email: 'stranger@example.com', password: 'correct horse battery', name: 'X' },
+    });
+    expect(signUp.statusCode).toBe(403);
+    expect(signUp.body).toContain('Registration is closed');
+    const signIn = await app.inject({
+      method: 'POST',
+      url: '/auth/sign-in/email',
+      headers,
+      payload: { email: 'owner@example.com', password: 'correct horse battery' },
+    });
+    expect(signIn.statusCode).toBe(200);
     await app.close();
   });
 

@@ -16,6 +16,7 @@ variables mentioned here, see the
 ## Contents
 
 - [First run: claiming the workspace](#first-run-claiming-the-workspace)
+- [Creating the owner at startup](#creating-the-owner-at-startup)
 - [Roles and what each can do](#roles-and-what-each-can-do)
 - [Inviting people](#inviting-people)
 - [Managing members](#managing-members)
@@ -41,6 +42,42 @@ especially when running more than one replica — otherwise sessions are
 invalidated whenever the process that generated the secret restarts. See the
 [Configuration Reference](configuration#security) for
 details.
+
+## Creating the owner at startup
+
+An install that is reachable before anyone registers, such as one behind an
+ingress, on a public host, or created by automation, can have its owner created
+at startup instead. Then no visitor can claim it, and nobody has to register by
+hand:
+
+```bash
+AUTH_BOOTSTRAP_EMAIL_FILE=/run/secrets/betterdb-bootstrap/email
+AUTH_BOOTSTRAP_PASSWORD_FILE=/run/secrets/betterdb-bootstrap/password
+```
+
+When the workspace has no users, the monitor creates this account as the
+owner, with the `admin` role, before it starts accepting requests. The register
+screen is then closed from the first request. The name shown in the app is
+`AUTH_BOOTSTRAP_NAME`, or the part of the email before the `@`.
+
+- **It seeds, it does not sync.** Once any user exists, the variables do
+  nothing. Changing them later does not change the owner's password or create
+  another account; change the password in the app. After you have changed it,
+  delete the secret or take the variables out, so the old password stops
+  sitting next to the install.
+- **Prefer the `_FILE` forms.** They read the value from a file, such as a
+  mounted Kubernetes or Docker secret, so the password is not in the process
+  environment. `AUTH_BOOTSTRAP_EMAIL` and `AUTH_BOOTSTRAP_PASSWORD` take the
+  value directly. One trailing line ending is removed from the file and nothing
+  else.
+- **With `STORAGE_TYPE=memory`** every start has no users, so the owner is
+  created again on every start with these credentials.
+- **Startup fails** when only the email or only the password is set, when both
+  `X` and `X_FILE` are set, when a file cannot be read, when the password is not
+  8 to 128 characters long, or when user control is off (`WORKSPACE_DISABLED`).
+
+The Helm chart sets this up from an existing Secret with
+`auth.bootstrapAdmin.existingSecret`.
 
 ## Roles and what each can do
 

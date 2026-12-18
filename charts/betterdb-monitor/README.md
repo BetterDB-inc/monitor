@@ -49,6 +49,8 @@ The full annotated reference is [values.yaml](values.yaml). The ones that matter
 | `service.loadBalancerSourceRanges` | `[]` | `LoadBalancer` only. Client CIDRs allowed through, e.g. `["203.0.113.0/24"]`. Empty = no restriction. |
 | `service.externalTrafficPolicy` | `""` | `NodePort`/`LoadBalancer` only. `Cluster` or `Local` (keeps the client source IP). Empty = Kubernetes default (`Cluster`). |
 | `ingress.enabled` | `false` | Standard Ingress block (`className`, `hosts`, `tls`). |
+| `auth.bootstrapAdmin.existingSecret` | `""` | Secret with the workspace owner's email and password, created at first start (see below). |
+| `auth.bootstrapAdmin.emailKey` / `passwordKey` | `email` / `password` | Keys within that Secret. |
 | `persistence.enabled` | `false` | PVC at `/app/data` for license state (see below). |
 | `license.key` | `""` | Online Pro/Enterprise license key. |
 | `license.offline.existingSecret` | `""` | Secret with an offline `.jwt` token for air-gapped installs. |
@@ -148,6 +150,26 @@ Two different kinds of state, two different knobs:
   disk under `/app/data`. `persistence.enabled=true` gives it a PVC so paid
   tiers survive pod rescheduling. The pod runs as UID 1001 and the chart sets
   `fsGroup: 1001`, so the volume is writable out of the box.
+
+## Creating the owner at startup
+
+By default the first person to open the dashboard registers and becomes the
+owner. To create the owner at first start instead, so nobody can claim an
+exposed install:
+
+```bash
+kubectl create secret generic betterdb-owner -n betterdb \
+  --from-literal=email=ops@example.com \
+  --from-literal=password='<at least 8 characters>'
+
+helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb --reuse-values \
+  --set auth.bootstrapAdmin.existingSecret=betterdb-owner
+```
+
+The Secret is mounted as files, so the password is not in the container's
+environment. It only seeds an empty workspace: once any user exists, changing
+the Secret does nothing. Change the password in the app, then delete the
+Secret. See [docs/user-control.md](../../docs/user-control.md#creating-the-owner-at-startup).
 
 ## Air-gapped licensing
 

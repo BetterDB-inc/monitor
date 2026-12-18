@@ -5,7 +5,7 @@ import { LicenseService } from '@proprietary/licenses';
 import type { WorkspaceRole } from '@betterdb/shared';
 import { TelemetryPort } from '../common/interfaces/telemetry-port.interface';
 
-export type AuthMethod = 'password' | 'broker';
+export type AuthMethod = 'password' | 'broker' | 'bootstrap';
 
 @Injectable()
 export class UsageTelemetryService implements OnModuleInit {

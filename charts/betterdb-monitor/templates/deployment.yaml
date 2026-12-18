@@ -9,6 +9,9 @@ STORAGE_TYPE is a case-sensitive enum, and sqlite is not in the image build.
 {{- if and (or (eq .Values.storage.type "postgres") (eq .Values.storage.type "postgresql")) (not .Values.storage.url) (not .Values.storage.existingSecret) -}}
 {{- fail "storage.type is postgres but no connection URL is set. Set storage.url or storage.existingSecret (see values.yaml)." -}}
 {{- end -}}
+{{- /* default dict: a release upgraded with --reuse-values has no auth block */}}
+{{- $bootstrapAdmin := (.Values.auth | default dict).bootstrapAdmin | default dict -}}
+{{- $bootstrapSecret := $bootstrapAdmin.existingSecret -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -105,6 +108,12 @@ spec:
             - name: BETTERDB_OFFLINE_LICENSE_FILE
               value: /run/secrets/betterdb/{{ .Values.license.offline.existingSecretKey }}
             {{- end }}
+            {{- if $bootstrapSecret }}
+            - name: AUTH_BOOTSTRAP_EMAIL_FILE
+              value: /run/secrets/betterdb-bootstrap/{{ $bootstrapAdmin.emailKey | default "email" }}
+            - name: AUTH_BOOTSTRAP_PASSWORD_FILE
+              value: /run/secrets/betterdb-bootstrap/{{ $bootstrapAdmin.passwordKey | default "password" }}
+            {{- end }}
             {{- if not .Values.telemetry }}
             - name: BETTERDB_TELEMETRY
               value: "false"
@@ -136,7 +145,7 @@ spec:
             {{- toYaml .Values.readinessProbe | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if or .Values.persistence.enabled .Values.license.offline.existingSecret }}
+          {{- if or .Values.persistence.enabled .Values.license.offline.existingSecret $bootstrapSecret }}
           volumeMounts:
             {{- if .Values.persistence.enabled }}
             - name: data
@@ -147,8 +156,13 @@ spec:
               mountPath: /run/secrets/betterdb
               readOnly: true
             {{- end }}
+            {{- if $bootstrapSecret }}
+            - name: bootstrap-owner
+              mountPath: /run/secrets/betterdb-bootstrap
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if or .Values.persistence.enabled .Values.license.offline.existingSecret }}
+      {{- if or .Values.persistence.enabled .Values.license.offline.existingSecret $bootstrapSecret }}
       volumes:
         {{- if .Values.persistence.enabled }}
         - name: data
@@ -159,6 +173,11 @@ spec:
         - name: offline-license
           secret:
             secretName: {{ .Values.license.offline.existingSecret }}
+        {{- end }}
+        {{- if $bootstrapSecret }}
+        - name: bootstrap-owner
+          secret:
+            secretName: {{ $bootstrapSecret }}
         {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}

@@ -63,6 +63,18 @@ license:
     existingSecret: ""
     existingSecretKey: license.jwt
 
+auth:
+  # Creates the workspace owner (an admin) at first start, so nobody has to
+  # sign up through the UI and no visitor can claim an exposed install first.
+  # A Secret with the owner's email and password, mounted read-only and wired
+  # up via AUTH_BOOTSTRAP_EMAIL_FILE / AUTH_BOOTSTRAP_PASSWORD_FILE. It only
+  # seeds an empty workspace: once any user exists it does nothing, so changing
+  # the Secret later does not change the owner's password. Change it in the UI.
+  bootstrapAdmin:
+    existingSecret: ""
+    emailKey: email
+    passwordKey: password
+
 # Set false to disable anonymous telemetry (BETTERDB_TELEMETRY).
 telemetry: true
 

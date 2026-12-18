@@ -66,6 +66,20 @@
         }
       }
     },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "bootstrapAdmin": {
+          "type": "object",
+          "description": "A Secret with the workspace owner's email and password, seeded at first start.",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "emailKey": { "type": "string" },
+            "passwordKey": { "type": "string" }
+          }
+        }
+      }
+    },
     "telemetry": { "type": "boolean" },
     "webhooks": {
       "type": "object",

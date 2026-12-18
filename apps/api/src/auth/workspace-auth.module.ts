@@ -16,6 +16,7 @@ import { WORKSPACE_STATUS, WorkspaceStatusService } from '../workspace/workspace
 import { ActorResolver } from './actor-resolver';
 import { resolveAuthSecret } from './auth-secret';
 import { BootstrapLock } from './bootstrap-lock';
+import { BOOTSTRAP_OWNER, BootstrapOwnerSeeder, resolveBootstrapOwner } from './bootstrap-owner';
 import { BetterAuthController } from './better-auth.controller';
 import { BrokerStateStore } from './broker/broker-state.store';
 import { BrokerController } from './broker/broker.controller';
@@ -94,6 +95,12 @@ export class WorkspaceAuthModule {
         inject: ['STORAGE_CLIENT'],
       });
       providers.push({ provide: WORKSPACE_STATUS, useClass: WorkspaceStatusService });
+      providers.push({
+        provide: BOOTSTRAP_OWNER,
+        useFactory: () => {
+          return resolveBootstrapOwner(process.env);
+        },
+      });
       providers.push(
         BootstrapLock,
         MemberService,
@@ -101,6 +108,7 @@ export class WorkspaceAuthModule {
         PersonalTokenService,
         BrokerStateStore,
         BrokerUserResolver,
+        BootstrapOwnerSeeder,
       );
       controllers.push(
         BrokerController,
