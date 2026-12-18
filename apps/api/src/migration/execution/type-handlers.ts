@@ -181,7 +181,7 @@ async function migrateList(source: Valkey, target: Valkey, key: string): Promise
       const end = Math.min(start + LIST_CHUNK - 1, len - 1);
       const items = await source.lrangeBuffer(key, start, end);
       if (items.length === 0) break;
-      await target.call('RPUSH', writeKey, ...items);
+      await target.call('rpush', writeKey, ...items);
     }
     const pttl = await source.pttl(key);
     if (tmp) {
@@ -214,14 +214,14 @@ async function migrateSet(source: Valkey, target: Valkey, key: string): Promise<
         if (tmp) { try { await target.del(tmp); } catch { /* best-effort cleanup */ } }
         return false; // key expired between SCARD and SMEMBERS
       }
-      await target.call('SADD', writeKey, ...members);
+      await target.call('sadd', writeKey, ...members);
     } else {
       let cursor = '0';
       do {
         const [next, members] = await source.sscanBuffer(key, cursor, 'COUNT', SCAN_BATCH);
         cursor = String(next);
         if (members.length === 0) continue;
-        await target.call('SADD', writeKey, ...members);
+        await target.call('sadd', writeKey, ...members);
       } while (cursor !== '0');
     }
     const pttl = await source.pttl(key);
@@ -323,7 +323,7 @@ async function migrateStream(
         // entry[0] = stream ID (always ASCII), entry[1] = [field, value, field, value, ...]
         const id = entry[0].toString();
         const fields = entry[1] as unknown as Buffer[];
-        await target.callBuffer('XADD', writeKey, id, ...fields);
+        await target.callBuffer('xadd', writeKey, id, ...fields);
         lastId = id;
         wrote = true;
       }
@@ -398,7 +398,8 @@ async function atomicRenameWithTtl(
   pttl: number,
 ): Promise<void> {
   try {
-    await target.call('EVAL', RENAME_WITH_TTL_LUA, '2', tmp, key, String(pttl));
+    // Lowercase so a cluster client routes it by KEYS (see pipeline-results.ts).
+    await target.call('eval', RENAME_WITH_TTL_LUA, '2', tmp, key, String(pttl));
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     // Only fall back for NOSCRIPT / unknown-command / ACL-denied errors.
