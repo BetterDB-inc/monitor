@@ -176,7 +176,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
               {action.state === 'approved' ? 'Waiting to run' : 'Running'}
             </p>
             {action.startedBy === 'auto' && (
-              <p className="text-sm text-muted-foreground">Started by Auto</p>
+              <p className="text-sm text-muted-foreground">Approved by Auto</p>
             )}
             {action.state === 'approved' && gate && gate.blockers.length > 0 && (
               <div data-testid="action-held">

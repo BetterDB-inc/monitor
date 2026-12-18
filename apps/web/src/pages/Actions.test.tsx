@@ -299,12 +299,12 @@ describe('Actions page', () => {
       expect(screen.getAllByText('Waiting to run').length).toBeGreaterThan(0);
     });
 
-    it('says when Auto started an action', async () => {
+    it('says when Auto approved an action', async () => {
       const started = view({ state: 'running', approvedAt: Date.now(), startedBy: 'auto' });
       api.inbox.mockResolvedValue({ items: [actionItem(started)], nextCursor: null, openCount: 1 });
       api.get.mockResolvedValue(started);
       renderPage();
-      expect((await screen.findAllByText('Started by Auto')).length).toBeGreaterThan(0);
+      expect((await screen.findAllByText('Approved by Auto')).length).toBeGreaterThan(0);
     });
 
     it('says an action Auto approved ends Blocked 10 minutes after the approval', async () => {
@@ -557,7 +557,7 @@ describe('Actions page', () => {
       expect(detail).toHaveTextContent('Done and verified.');
     });
 
-    it('shows Auto as who started an action', async () => {
+    it('shows Auto as who approved an action', async () => {
       api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
         Promise.resolve(
           params.open
@@ -578,7 +578,7 @@ describe('Actions page', () => {
         ),
       );
       renderPage('/actions?tab=history');
-      expect(await screen.findByText('Started by Auto')).toBeInTheDocument();
+      expect(await screen.findByText('Approved by Auto')).toBeInTheDocument();
       expect(screen.queryByText('actions')).toBeNull();
     });
 

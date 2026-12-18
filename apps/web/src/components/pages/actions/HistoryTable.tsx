@@ -47,7 +47,7 @@ interface HistoryTableProps {
 }
 
 function byOf(item: InboxItem): string {
-  if (item.action?.startedBy === 'auto') return 'Started by Auto';
+  if (item.action?.startedBy === 'auto') return 'Approved by Auto';
   const approver = item.action?.approvedBy;
   if (approver) return approver.email ?? approver.userId;
   return item.action?.proposedBy ?? '—';
