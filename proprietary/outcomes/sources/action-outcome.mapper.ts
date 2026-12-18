@@ -14,6 +14,7 @@ const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
   config_set: 'config_change',
   migration_cancel: 'migration_cancel',
   node_forget: 'node_forget',
+  config_tune: 'config_change',
   slot_state_reset: 'slot_state_reset',
 };
 
