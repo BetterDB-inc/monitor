@@ -40,9 +40,17 @@ const HEALTHY = [
   cnode('nodeBBBBBBBB', '10.0.0.2', { slots: [[5461, 10922]] }),
   cnode('nodeCCCCCCCC', '10.0.0.3', { slots: [[10923, 16383]] }),
 ];
-const SPLIT = [
-  ...HEALTHY,
-  cnode('nodeDDDDDDDD', '10.0.0.4', { slots: [[0, 5460]], configEpoch: 9 }),
+// nodeD gave up its slots to nodeA and stayed a primary in nodeA's shard (valkey#2261).
+const SPLIT = [...HEALTHY, cnode('nodeDDDDDDDD', '10.0.0.4', { configEpoch: 0 })];
+const SPLIT_SHARDS = [
+  {
+    shardId: 'shard-a',
+    slots: [[0, 5460]],
+    nodes: [
+      { id: 'nodeAAAAAAAA', role: 'master' },
+      { id: 'nodeDDDDDDDD', role: 'master' },
+    ],
+  },
 ];
 
 // A prometheus stub that accepts any call: this spec is only about webhooks.
@@ -89,6 +97,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
         getClusterInfo: jest.fn(async () => ({
           cluster_state: clusterState[connectionId] ?? 'ok',
         })),
+        getClusterShards: jest.fn(async () => SPLIT_SHARDS),
         getClusterNodes: jest.fn(async () => {
           if (unreadable.has(connectionId)) throw new Error('CLUSTER NODES failed');
           return topology.map((node) =>
@@ -225,7 +234,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
 
   afterEach(() => jest.restoreAllMocks());
 
-  it('names the other members for a split brain filed under the seed', async () => {
+  it('names the other members for an empty primary filed under the seed', async () => {
     await build(threeFromASeed());
 
     await splitTheCluster();

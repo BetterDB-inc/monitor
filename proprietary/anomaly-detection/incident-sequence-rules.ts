@@ -30,11 +30,11 @@ const DISAGREEMENT_MAX_MIN_AGE_MS = Math.max(
   PARTIAL_MEMBERSHIP_MIN_AGE_MS,
   TOPOLOGY_DIVERGENCE_NODE_TIMEOUT_FALLBACK_MS,
 );
-/** Room for the poll that raises the duplicate primary and the poll that confirms the disagreement. */
+/** Room for the poll that raises the topology event and the poll that confirms the disagreement. */
 const SPLIT_BRAIN_LEAD_MARGIN_MS = MIN;
 
 /**
- * How long before the disagreement a duplicate primary may be stamped: it is raised on the first
+ * How long before the disagreement a critical topology event may be stamped: it is raised on the first
  * poll that sees it, while a disagreement is raised only once confirmed (its minimum age, after
  * minRounds rounds of the divergence poll).
  */
@@ -172,10 +172,12 @@ registerSequenceRule({
   ],
   optionalMetrics: [MetricType.REPLICATION_ROLE, MetricType.FAILOVER_CHURN, MetricType.ERROR_REPLIES],
   directions: { [MetricType.ERROR_REPLIES]: 'rise' },
-  // A stuck replica is also a cluster_topology event, as a warning. A duplicate primary is critical.
+  // Only a critical cluster_topology event counts: two primaries that own the same slots. A stuck
+  // replica and an empty primary beside its shard's owner (valkey#2261) are warnings: no data is
+  // at risk in either, and neither is a split brain.
   minSeverity: { [MetricType.CLUSTER_TOPOLOGY]: AnomalySeverity.CRITICAL },
   maxSpanMs: SPLIT_BRAIN_MAX_SPAN_MS,
-  // A duplicate primary is raised on the first poll that sees it, a disagreement only once confirmed.
+  // A topology event is raised on the first poll that sees it, a disagreement only once confirmed.
   leadMs: { 1: SPLIT_BRAIN_TOPOLOGY_LEAD_MS },
   // The two rules give opposite CLUSTER FORGET advice, so one incident never lists both.
   supersedesInIncident: [AnomalyPattern.MEMBERSHIP_FAILOVER],
@@ -184,8 +186,8 @@ registerSequenceRule({
     'Writes accepted by the primary that loses will be dropped when the cluster converges.',
   recommendations: [
     'Check the network between the nodes on each side of the disagreement before you touch the cluster',
-    'Compare the configEpoch of the two primaries: the lower one is the stale side',
-    'Stop writes to the stale primary or fail it over by hand; do not run CLUSTER FORGET until both sides agree',
+    'Compare the configEpoch of the two primaries: the lower one is the stale side, and the writes it took since the split are dropped when it hears from the cluster again',
+    'Stop writes to the stale primary until it rejoins as a replica; do not run CLUSTER FORGET until both sides agree',
   ],
 });
 

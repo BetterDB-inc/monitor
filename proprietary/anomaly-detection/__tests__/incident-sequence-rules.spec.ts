@@ -611,7 +611,7 @@ describe('incident sequence rules', () => {
     });
 
     it.each([MetricType.PARTIAL_MEMBERSHIP, MetricType.TOPOLOGY_DIVERGENCE])(
-      'does not match %s followed by a stuck replica warning',
+      'does not match %s followed by a stuck replica or an empty primary, both warnings',
       (first) => {
         const events = [event(first, 0), topology(MIN, AnomalySeverity.WARNING)];
 

@@ -219,7 +219,11 @@ import {
   observeResyncEscalation,
   stepBacklogCoverage,
 } from './recovery-amplification-detector';
-import { detectDuplicatePrimaries, conflictSignature } from './duplicate-primary-detector';
+import {
+  detectEmptyShardPrimaries,
+  emptyShardPrimarySignature,
+  type EmptyShardPrimary,
+} from './empty-shard-primary-detector';
 import {
   DEFAULT_CONFIG_DRIFT_KEYS,
   ENCODING_THRESHOLD_CONFIG_DRIFT_KEYS,
@@ -256,7 +260,7 @@ import {
   isStuckFailingImport,
   withAdoptedSlotMigrations,
 } from './slot-migration-detector';
-import { GhostMember, detectGhostMembers, ghostMemberSignature } from './ghost-membership-detector';
+import { GhostMember, canonicalEndpoint, detectGhostMembers, ghostMemberSignature } from './ghost-membership-detector';
 import { ForgetRejoin, GhostMembershipHistory } from './ghost-membership-history';
 import {
   ClientLockoutFinding,
@@ -1112,9 +1116,13 @@ export class AnomalyService
   private lastClusterState = new Map<string, string>();
   private clusterStateChangedAt = new Map<string, number>();
   private lastPersistenceState = new Map<string, ConnectionPersistenceState>();
-  // Per-connection set of active duplicate-primary conflict signatures, so each
-  // distinct conflict is alerted once rather than on every poll tick.
+  // Per-cluster set of alerted empty-primary signatures (valkey#2261), so each
+  // empty primary is alerted once rather than on every poll tick.
   private activeTopologyConflicts = new Map<string, Set<string>>();
+  // The empty primaries of the latest read, by signature, for the action that fixes them, and
+  // when each was first seen.
+  private emptyShardPrimaryFindings = new Map<string, Map<string, EmptyShardPrimary>>();
+  private emptyShardPrimaryFirstSeen = new Map<string, Map<string, number>>();
   // Stuck-replica (valkey#2090) state. `firstSeen` records when a given orphaned
   // (replica, primary) pair was first observed so we can require it to persist —
   // a brief orphaned window is normal during a healthy failover. `active` dedupes
@@ -2038,6 +2046,8 @@ export class AnomalyService
     this.sentinelMastersConsumedAt.delete(connectionId);
     this.replicaSlotFirstSeen.delete(connectionId);
     this.replicaSlotFindings.delete(connectionId);
+    this.emptyShardPrimaryFindings.delete(connectionId);
+    this.emptyShardPrimaryFirstSeen.delete(connectionId);
     this.activeReplicaSlotAnomalies.delete(connectionId);
     this.replicaSlotEventIds.delete(connectionId);
     this.replicaSlotEventOwners.delete(connectionId);
@@ -2751,7 +2761,7 @@ export class AnomalyService
           );
         }
 
-        // Gossip-era topology detectors — two primaries per shard (#2261),
+        // Gossip-era topology detectors — an empty primary in another's shard (#2261),
         // orphaned/stuck replicas (#2090), and stale/inconsistent hostname
         // gossip (#304). Under Raft, topology is consensus-managed, so these
         // gossip-race detectors are skipped; Raft health is
@@ -2766,7 +2776,7 @@ export class AnomalyService
         // single observation gap: skip the detectors this poll WITHOUT
         // clearing the WARNING detectors' dedupe/grace state (so a transient
         // blip can't re-fire a duplicate), while preserving the
-        // duplicate-primary detector's deliberate re-alert-after-gap behavior.
+        // empty-primary detector's deliberate re-alert-after-gap behavior.
         // For failover churn the skip also carries the window state — churn
         // evidence must survive a probe blip or a flapping shard could never
         // accumulate enough observations to fire.
@@ -2782,7 +2792,9 @@ export class AnomalyService
           }
         } catch (topologyErr) {
           if (this.clusterIdentity?.isReader(ctx.connectionId) ?? true) {
-            this.activeTopologyConflicts.delete(this.clusterScopeOf(ctx.connectionId));
+            const failedScope = this.clusterScopeOf(ctx.connectionId);
+            this.activeTopologyConflicts.delete(failedScope);
+            this.emptyShardPrimaryFindings.delete(failedScope);
           }
           this.logger.debug(
             `Failed to fetch cluster topology for ${ctx.connectionName}: ${topologyErr instanceof Error ? topologyErr.message : topologyErr}`,
@@ -2808,7 +2820,7 @@ export class AnomalyService
         const scope = this.clusterScopes.get(ctx.connectionId) ?? ctx.connectionId;
         const filed = this.clusterEventContext(ctx);
         if (nodes && readsForCluster) {
-          await this.detectDuplicatePrimaries(filed, scope, timestamp, nodes);
+          await this.detectEmptyShardPrimaries(filed, scope, timestamp, nodes, shards);
           await this.detectStuckReplicas(filed, scope, timestamp, nodes);
           await this.detectHostnameStaleness(filed, scope, timestamp, nodes, shards);
           await this.detectGhostMembers(filed, scope, timestamp, nodes);
@@ -5852,7 +5864,7 @@ export class AnomalyService
    * never produces large replies costs nothing beyond the free cache read.
    *
    * State-based with per-offending-command dedupe (mirrors
-   * detectDuplicatePrimaries' activeTopologyConflicts): each distinct
+   * detectEmptyShardPrimaries' activeTopologyConflicts): each distinct
    * offending command is alerted once, and dropping out of the current
    * offender set (recovery, or threshold raised past its replies) clears its
    * signature so a later recurrence alerts again.
@@ -7431,55 +7443,66 @@ export class AnomalyService
   }
 
   /**
-   * Detects two primaries claiming overlapping slots (the topology fault behind
-   * valkey-io/valkey#2261) from this connection's `CLUSTER NODES` view. Emits one
-   * CRITICAL anomaly per distinct conflict and clears the dedupe entry once the
-   * conflict resolves, so recovery re-arms alerting.
+   * Detects a primary that owns no slots in the same shard as the primary that owns the shard's
+   * slots (valkey-io/valkey#2261), from this connection's `CLUSTER SHARDS` and `CLUSTER NODES`.
+   * Emits one WARNING per empty primary and clears the dedupe entry once it is gone, so a
+   * recurrence alerts again. Without `CLUSTER SHARDS` this poll judges nothing and keeps the
+   * state as it was. The findings are kept, with when each was first seen, for primary_demote.
    */
-  private async detectDuplicatePrimaries(
+  private async detectEmptyShardPrimaries(
     ctx: ConnectionContext,
     scope: string,
     timestamp: number,
     nodes: ClusterNode[],
+    shards: ClusterShard[] | undefined,
   ): Promise<void> {
+    if (!shards) return;
     try {
-      const conflicts = detectDuplicatePrimaries(nodes);
+      const findings = detectEmptyShardPrimaries(nodes, shards);
 
       const active = this.connectionClaims(this.activeTopologyConflicts, scope, () => new Set<string>());
       const activeAtStart = [...active];
-      const currentSignatures = new Set(conflicts.map((c) => conflictSignature(c)));
+      const currentSignatures = new Set(findings.map((f) => emptyShardPrimarySignature(f)));
+      const held = this.liveScopeState(
+        this.connectionClaims(this.emptyShardPrimaryFindings, scope, () => new Map<string, EmptyShardPrimary>()),
+      );
+      const firstSeen = this.liveScopeState(
+        this.connectionClaims(this.emptyShardPrimaryFirstSeen, scope, () => new Map<string, number>()),
+      );
+      held.clear();
+      for (const signature of [...firstSeen.keys()]) {
+        if (!currentSignatures.has(signature)) firstSeen.delete(signature);
+      }
 
-      for (const conflict of conflicts) {
-        const signature = conflictSignature(conflict);
+      for (const finding of findings) {
+        const signature = emptyShardPrimarySignature(finding);
+        held.set(signature, finding);
+        if (!firstSeen.has(signature)) firstSeen.set(signature, timestamp);
         const alerted = this.liveScopeState(active);
         if (alerted.has(signature)) continue;
         alerted.add(signature);
 
-        const [authoritative, phantom] = conflict.masters;
-        const slotLabel =
-          conflict.slotStart === conflict.slotEnd
-            ? `slot ${conflict.slotStart}`
-            : `slots ${conflict.slotStart}-${conflict.slotEnd}`;
-
+        const node = canonicalEndpoint(finding.address) || finding.address;
+        const owner = canonicalEndpoint(finding.ownerAddress) || finding.ownerAddress;
         const event: AnomalyEvent = {
           id: randomUUID(),
           timestamp,
           metricType: MetricType.CLUSTER_TOPOLOGY,
           anomalyType: AnomalyType.SPIKE,
-          severity: AnomalySeverity.CRITICAL,
+          severity: AnomalySeverity.WARNING,
           value: 2,
           baseline: 1,
           zScore: 0,
           stdDev: 0,
           threshold: 1,
           message:
-            `CRITICAL: Two primaries claim ${slotLabel} in the same shard — split-brain topology. ` +
-            `${phantom.address} (${phantom.id.substring(0, 8)}, configEpoch ${phantom.configEpoch}) ` +
-            `is the suspected stale primary and should be a replica of ` +
-            `${authoritative.address} (${authoritative.id.substring(0, 8)}, configEpoch ${authoritative.configEpoch}).`,
+            `WARNING: ${node} (${finding.nodeId.substring(0, 8)}) is a primary with no slots in the same shard as ` +
+            `${owner} (${finding.ownerId.substring(0, 8)}), which owns the shard's slots ` +
+            '(valkey#2261, seen with `cluster-allow-replica-migration no`). ' +
+            `It stays that way until it is made a replica: run \`CLUSTER REPLICATE ${finding.ownerId}\` on ${node}.`,
           resolved: false,
           connectionId: ctx.connectionId,
-          nodeSubject: { nodeId: phantom.id, address: phantom.address },
+          nodeSubject: { nodeId: finding.nodeId, address: finding.address },
         };
 
         this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
@@ -7488,9 +7511,9 @@ export class AnomalyService
         });
       }
 
-      // Keep only signatures still in conflict so a resolved-then-recurring
-      // conflict alerts again. (A CLUSTER NODES observation gap is handled at the
-      // poll level, which clears this set so a missed heal re-alerts.)
+      // Keep only signatures still present so one that goes and comes back alerts again. (A
+      // CLUSTER NODES observation gap is handled at the poll level, which clears this set so a
+      // missed recovery alerts again.)
       const stillActive = this.liveScopeState(active);
       for (const signature of activeAtStart) {
         if (!currentSignatures.has(signature)) stillActive.delete(signature);
@@ -12371,6 +12394,8 @@ export class AnomalyService
   private clusterScopedState(): Array<Map<string, unknown>> {
     return [
       this.activeTopologyConflicts,
+      this.emptyShardPrimaryFindings,
+      this.emptyShardPrimaryFirstSeen,
       this.stuckReplicaFirstSeen,
       this.activeStuckReplicas,
       this.hostnameStalenessFirstSeen,
@@ -12395,6 +12420,7 @@ export class AnomalyService
 
   private clusterFirstSeenState(): Array<Map<string, Map<string, number>>> {
     return [
+      this.emptyShardPrimaryFirstSeen,
       this.stuckReplicaFirstSeen,
       this.hostnameStalenessFirstSeen,
       this.ghostMemberFirstSeen,
@@ -13948,6 +13974,22 @@ export class AnomalyService
     const discovery = this.clusterDiscovery;
     if (!discovery) throw new Error('the monitor does not connect to the cluster nodes directly');
     return discovery.discoverNodesIsolated(connectionId, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS);
+  }
+
+  /**
+   * Primaries of this connection's cluster that own no slots in the same shard as the primary
+   * that owns its slots (valkey#2261) and have been alerted, with when each was first seen.
+   */
+  emptyShardPrimaries(connectionId: string): (EmptyShardPrimary & { since: number })[] {
+    const scope = this.clusterScopes.get(connectionId) ?? this.clusterScopeOf(connectionId);
+    const held = this.emptyShardPrimaryFindings.get(scope);
+    const active = this.activeTopologyConflicts.get(scope);
+    const firstSeen = this.emptyShardPrimaryFirstSeen.get(scope);
+    if (!held || !active || !firstSeen) return [];
+    return [...held].flatMap(([signature, finding]) => {
+      const since = firstSeen.get(signature);
+      return active.has(signature) && since !== undefined ? [{ ...finding, since }] : [];
+    });
   }
 
   /**
