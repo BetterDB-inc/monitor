@@ -35,6 +35,8 @@ function setup(
   options: {
     values?: Record<string, string>;
     since?: number | null;
+    // The last poll that saw the pressure.
+    lastAt?: number;
     versions?: Record<string, string>;
     memory?: { maxmemory: number; used: number; replicas: number };
     actions?: Action[];
@@ -109,7 +111,7 @@ function setup(
             {
               nodeAddr: '10.0.0.1:6379',
               since,
-              lastAt: NOW,
+              lastAt: options.lastAt ?? NOW,
               cutOffs: options.cutOffs ?? 2,
               limit: options.heldLimit ?? { hard: 256 * MIB, soft: 64 * MIB, seconds: 60 },
             },
@@ -277,6 +279,10 @@ describe('ConfigTuneKind', () => {
 
     it.each([
       ['pressure not held for 10 minutes', { since: NOW - CONFIG_TUNE_HOLD_MS + 1 }],
+      [
+        'pressure that stopped before 10 minutes, still listed after',
+        { since: NOW - CONFIG_TUNE_HOLD_MS - 60_000, lastAt: NOW - CONFIG_TUNE_HOLD_MS + 60_000 },
+      ],
       ['no pressure', { since: null }],
       ['nodes that disagree', { values: { n2: cobValue(128 * MIB, 64 * MIB) } }],
       [
