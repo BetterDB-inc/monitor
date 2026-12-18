@@ -398,19 +398,29 @@ during validation is followed rather than reported as missing keys.
 
 ### Slot moves and failovers on a cluster source
 
-**Command mode** follows them. While it scans a node it asks that node, at least
-every 5 seconds and whenever a key is answered with `MOVED` or `ASK`, which slots
-it still serves. A slot counts as copied only when one node served it from before
-its scan started until after it ended. Slots that moved, or whose shard failed
-over, are read again from the node that owns them now, up to 5 times with a
-growing wait in between, and the job says so in a notice. A source node that dies
-is treated the same way once its replica takes over. Each key is counted once in
-the totals, however often its slot was read.
+**Command mode** follows them. While it scans a node it asks that node which slots
+it still serves: before it starts, after it ends, between SCAN pages once 5 seconds
+have passed since it last asked, and before the next page whenever a key is
+answered with `MOVED` or `ASK`. A page of big keys can take longer than 5 seconds,
+so the gap between two looks can be longer too. A slot counts as copied only when
+the node served it at every look from before its scan started until after it
+ended. A slot that left the node and came back between two looks is not seen to
+have moved, so do not move slots back and forth on the source while a migration
+runs.
+
+Slots that moved, or whose shard failed over, are read again, slot by slot, from
+the node that owns them now (with `CLUSTER GETKEYSINSLOT`, or a SCAN of that node
+when an ACL rule refuses it), up to 5 times with a growing wait in between, and the
+job says so in a notice. A slot one node has already copied is not copied again
+when a node read later serves it. A source node that dies is treated the same way
+once its replica takes over; while slots have no live owner, the job waits up to
+twice the source's `cluster-node-timeout` for a replica to take over. Each key is
+counted once in the totals, however often its slot was read.
 
 When slots cannot be confirmed (a slot left half migrated by a stopped
 `CLUSTER SETSLOT` reshard, or a shard that died without a replica), the job ends
-**Failed** and names them. Everything else has been copied; finish or cancel the
-reshard and start the migration again.
+**Failed**, names them and gives the last error a source node returned. Everything
+else has been copied; finish or cancel the reshard and start the migration again.
 
 A key whose type cannot be read for another reason, such as an ACL rule, is
 counted as skipped and logged.

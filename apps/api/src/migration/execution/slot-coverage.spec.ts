@@ -93,6 +93,7 @@ describe('SlotCoverage', () => {
     expect([...coverage.finish('a', slots(1, 2))]).toEqual([1, 2]);
     coverage.begin('c', slots(2, 3));
     expect([...coverage.finish('c', slots(2, 3))]).toEqual([3]);
+    expect([1, 2, 3, 4].map((slot) => coverage.isCovered(slot))).toEqual([true, true, true, false]);
   });
 
   it('does not cover a slot that moved to a node scanned earlier', () => {

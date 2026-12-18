@@ -134,6 +134,10 @@ export class SlotCoverage {
     this.scanning.delete(node);
   }
 
+  isCovered(slot: number): boolean {
+    return this.covered.has(slot);
+  }
+
   uncovered(slots: Iterable<number>): Set<number> {
     const missing = new Set<number>();
     for (const slot of slots) if (!this.covered.has(slot)) missing.add(slot);

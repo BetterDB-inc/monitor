@@ -18,6 +18,7 @@ interface FakeNode {
 const mockNodes = new Map<string, FakeNode>();
 const mockTarget = new Map<string, string>();
 const mockOpened: string[] = [];
+const mockScans: string[] = [];
 let mockOnScan: (host: string, cursor: string) => void = () => undefined;
 let mockOnDbsize: (host: string) => void = () => undefined;
 let mockTypeError: ((host: string, key: string) => string | undefined) | undefined;
@@ -78,8 +79,11 @@ jest.mock('iovalkey', () => {
       },
       quit: async () => 'OK',
       disconnect: jest.fn(),
-      call: async () => {
+      call: async (...args: string[]) => {
         if (node().down) throw new Error('Connection is closed.');
+        const inSlot = () => [...node().keys.keys()].filter((key) => mockSlot(key) === Number(args[2]));
+        if (args[1] === 'COUNTKEYSINSLOT') return inSlot().length;
+        if (args[1] === 'GETKEYSINSLOT') return inSlot().slice(0, Number(args[3]));
         return mockNodesRaw(opts.host);
       },
       dbsize: async () => {
@@ -87,6 +91,7 @@ jest.mock('iovalkey', () => {
         return node().keys.size;
       },
       scan: async (cursor: string) => {
+        mockScans.push(`${opts.host}:${cursor}`);
         mockOnScan(opts.host, cursor);
         if (node().down) throw new Error('Connection is closed.');
         const all = [...node().keys.keys()].sort();
@@ -183,6 +188,7 @@ const run = (job: ExecutionJob, sourceIsCluster = true) =>
     job,
     maxLogLines: 200,
     catchUpWaitMs: 0,
+    failoverWaitMs: 0,
   });
 
 /** Runs `change` the first time `host` is asked for a SCAN page after its first. */
@@ -199,6 +205,7 @@ beforeEach(() => {
   mockNodes.clear();
   mockTarget.clear();
   mockOpened.length = 0;
+  mockScans.length = 0;
   mockOnScan = () => undefined;
   mockOnDbsize = () => undefined;
   mockTypeError = undefined;
@@ -230,6 +237,8 @@ describe('a command-mode copy while the source cluster changes', () => {
     expect(job.notices).toEqual([
       '4 slots changed owner during the copy (a slot move or a failover). BetterDB read them again from the node that owns them now.',
     ]);
+    // The catch-up reads the four slots with GETKEYSINSLOT, not a second SCAN of a.
+    expect(mockScans.filter((scan) => scan === 'a:0')).toHaveLength(1);
   });
 
   it('counts each key once when its slots move to a node not read yet', async () => {
@@ -238,6 +247,23 @@ describe('a command-mode copy while the source cluster changes', () => {
     await run(job);
     expect(mockTarget.size).toBe(24);
     expect(job).toMatchObject({ keysTransferred: 24, keysSkipped: 0, progress: 100, notices: [] });
+  });
+
+  it('does not read again, on a later full scan, a slot an earlier scan covered', async () => {
+    const job = makeJob();
+    const fromA = new Set([...nodeOf('a').keys.keys()]);
+    const readOnC: string[] = [];
+    // c fails every read of a key it took over from a: a second copy would overwrite a good one.
+    mockTypeError = (host, key) => {
+      if (host !== 'c' || !fromA.has(key)) return undefined;
+      readOnC.push(key);
+      return 'Command timed out';
+    };
+    during('b', () => moveSlots('a', 'c', [...nodeOf('a').slots]));
+    await run(job);
+    expect(readOnC).toEqual([]);
+    expect(mockTarget.size).toBe(24);
+    expect(job).toMatchObject({ keysTransferred: 24, keysSkipped: 0, progress: 100 });
   });
 
   it('copies a slot that moves away and back while the two nodes are read', async () => {
@@ -302,6 +328,36 @@ describe('a command-mode copy while the source cluster changes', () => {
     await expect(run(job)).rejects.toThrow(`${lost} slots kept moving or could not be read`);
   });
 
+  it('names the last node error when it gives up', async () => {
+    const job = makeJob();
+    during('c', () => {
+      nodeOf('c').down = true;
+    });
+    await expect(run(job)).rejects.toThrow(
+      'The last error from a source node was c:6379: Connection is closed.',
+    );
+  });
+
+  it('waits past its catch-up reads for a replica to take over slots that have no owner', async () => {
+    const job = makeJob();
+    during('c', () => {
+      nodeOf('c').down = true;
+      setTimeout(() => failOver('c', 'c2'), 150);
+    });
+    await runCommandMigration({
+      sourceConfig: source,
+      targetConfig: target,
+      sourceIsCluster: true,
+      targetIsCluster: false,
+      job,
+      maxLogLines: 200,
+      catchUpWaitMs: 1,
+      failoverWaitMs: 10_000,
+    });
+    expect(mockTarget.size).toBe(24);
+    expect(job).toMatchObject({ keysTransferred: 24, keysSkipped: 0, progress: 100 });
+  });
+
   it('fails when a primary dies without a replica before its scan starts', async () => {
     const job = makeJob();
     const lost = nodeOf('c').slots.size;
@@ -361,6 +417,7 @@ describe('a command-mode copy while the source cluster changes', () => {
       job,
       maxLogLines: 200,
       catchUpWaitMs: 60_000,
+      failoverWaitMs: 0,
     });
 
     expect(job.progress).not.toBe(100);
