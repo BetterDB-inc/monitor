@@ -861,6 +861,9 @@ export interface ClientRefusalHeld {
 export const CLIENT_REFUSAL_HOLD_MS = 60 * 60_000;
 // A large-reply finding counts for config_tune only while polls keep reading it.
 export const LARGE_REPLY_HELD_MS = 5 * 60_000;
+// config_tune counts only large replies logged this recently: the log keeps old entries until
+// newer ones push them out, so a burst long past would otherwise read as a hot command.
+export const LARGE_REPLY_RECENT_MS = 60 * 60_000;
 
 interface LegacyReplicaSlotEvent {
   id: string;
@@ -5919,12 +5922,17 @@ export class AnomalyService
       });
 
       const offenders = detectLargeReplyPressure(entries, thresholdBytes);
-      if (offenders.length > 0) {
+      // Log timestamps are in seconds.
+      const recent = detectLargeReplyPressure(
+        entries.filter((entry) => entry.timestamp * 1000 >= timestamp - LARGE_REPLY_RECENT_MS),
+        thresholdBytes,
+      );
+      if (recent.length > 0) {
         this.largeReplyHeld.set(ctx.connectionId, {
           nodeAddr: `${ctx.host}:${ctx.port}`,
           thresholdBytes,
-          worstBytes: Math.max(...offenders.map((offender) => offender.worstBytes)),
-          commands: offenders.map((offender) => offender.command),
+          worstBytes: Math.max(...recent.map((offender) => offender.worstBytes)),
+          commands: recent.map((offender) => offender.command),
           at: timestamp,
         });
       } else {

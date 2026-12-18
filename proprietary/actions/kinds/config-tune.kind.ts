@@ -26,7 +26,6 @@ import type {
   ActionRunContext,
 } from '../action-kind';
 import { judgeActionSupport } from '../action-support';
-import { listAllActions } from '../list-all-actions';
 import type { ActionSupportSource } from './migration-cancel.kind';
 import { idsKey, RefusedCommands, SupportCache } from './kind-support';
 import { configServerOf, sameServer, type ConfigServer } from './config-drift';
@@ -290,6 +289,7 @@ export class ConfigTuneKind implements ActionKindHandler {
     const drafts: ActionDraft[] = [];
     for (const tuneId of due) {
       if (ignores.some((each) => each.key === tuneId)) continue;
+      if (tuneId !== 'cob_replica' && !(await this.mayRaise(connectionId, tuneId))) continue;
       if (await this.settling(connectionId, tuneId, now)) continue;
       const draft =
         tuneId === 'cob_replica'
@@ -313,6 +313,25 @@ export class ConfigTuneKind implements ActionKindHandler {
     const short = this.roomShort(read.rooms, read.limit, raised);
     if (short) return null;
     return this.draftOf(read, raised, addressesOf(held));
+  }
+
+  // Whether the finding's own numbers give a raise at all, before every node is read: a limit
+  // already at its cap is not read again on every pass.
+  private async mayRaise(
+    connectionId: string,
+    tuneId: Exclude<ConfigTuneId, 'cob_replica'>,
+  ): Promise<boolean> {
+    const { findings } = this.deps;
+    if (tuneId === 'commandlog_reply') {
+      return findings
+        .largeReplyPressure(connectionId)
+        .some((each) => raisedReplyThreshold(each.thresholdBytes, each.worstBytes) !== null);
+    }
+    for (const each of findings.clientRefusals(connectionId)) {
+      const baseline = await this.maxclientsBaseline(connectionId, each.maxClients);
+      if (raisedMaxclients(each.maxClients, baseline) !== null) return true;
+    }
+    return false;
   }
 
   private async discoverPlain(
@@ -418,7 +437,7 @@ export class ConfigTuneKind implements ActionKindHandler {
       return {
         ok: false,
         blocker: stale(
-          `${MAXCLIENTS_PARAMETER} is already at ${MAXCLIENTS_CAP_FACTOR} times ${baseline}, the most BetterDB raises it to.`,
+          `${MAXCLIENTS_PARAMETER} is already at or above ${MAXCLIENTS_CAP_FACTOR} times ${baseline}, the most BetterDB raises it to.`,
         )[0],
       };
     }
@@ -426,7 +445,7 @@ export class ConfigTuneKind implements ActionKindHandler {
     const cap =
       baseline === current
         ? `at most twice the current value`
-        : `at most twice ${baseline}, the value before BetterDB first proposed raising it`;
+        : `at most twice ${baseline}, the value before BetterDB first raised it`;
     return {
       ok: true,
       target,
@@ -440,17 +459,27 @@ export class ConfigTuneKind implements ActionKindHandler {
     };
   }
 
-  // The value maxclients had when BetterDB first proposed raising it on this connection, or
-  // the current value when it never did.
+  // The value maxclients had before BetterDB first raised it: each raise that ran carries the
+  // baseline it was worked out from, so the latest one that ran and was not reverted holds it,
+  // also after older ones are pruned. The current value when none did. Proposals that were
+  // rejected or expired change nothing and set no baseline.
   private async maxclientsBaseline(connectionId: string, current: number): Promise<number> {
-    const earlier = (await listAllActions(this.deps.storage, connectionId, { kinds: [this.kind] }))
+    const { items } = await this.deps.storage.listActions(connectionId, {
+      kinds: [this.kind],
+      states: ['succeeded'],
+      limit: 50,
+    });
+    const raised = items
       .filter(
         (action) =>
-          action.revertOf === null && (action.payload as ConfigTunePayload).tuneId === 'maxclients',
+          action.revertOf === null &&
+          action.revertedBy === null &&
+          (action.payload as ConfigTunePayload).tuneId === 'maxclients',
       )
-      .sort((a, b) => a.createdAt - b.createdAt);
-    const first = Number((earlier[0]?.payload as ConfigTunePayload | undefined)?.nodes[0]?.current);
-    return Number.isInteger(first) && first > 0 ? first : current;
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
+    const payload = raised?.payload as ConfigTunePayload | undefined;
+    const baseline = Number(payload?.evidence.baseline ?? payload?.nodes[0]?.current);
+    return Number.isInteger(baseline) && baseline > 0 ? baseline : current;
   }
 
   // A raise that ran or failed in the last day holds the next one of the same limit back: the

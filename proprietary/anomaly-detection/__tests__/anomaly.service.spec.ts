@@ -1395,14 +1395,23 @@ describe('AnomalyService', () => {
 
     it('holds the hot commands for config_tune, with the threshold and the largest reply', async () => {
       dbClient.getConfigValue = jest.fn().mockResolvedValue('8192');
+      const recently = Math.floor(Date.now() / 1000) - 60;
       const entries = Array.from({ length: 5 }, (_, i) =>
-        largeReplyEntry(['GET', `k${i}`], 20000 + i, i + 1),
+        largeReplyEntry(['GET', `k${i}`], 20000 + i, i + 1, recently),
       );
       commandLogAnalytics.getCachedEntries.mockReturnValue(entries);
       await poll();
       expect(service.largeReplyPressure('conn-1')).toEqual([
         expect.objectContaining({ thresholdBytes: 8192, worstBytes: 20004, commands: ['GET'] }),
       ]);
+
+      // The same replies logged two hours ago still alert, but hold nothing for config_tune.
+      const twoHoursAgo = Math.floor(Date.now() / 1000) - 2 * 3600;
+      commandLogAnalytics.getCachedEntries.mockReturnValue(
+        entries.map((entry) => ({ ...entry, timestamp: twoHoursAgo })),
+      );
+      await poll();
+      expect(service.largeReplyPressure('conn-1')).toEqual([]);
 
       // The offenders cleared: nothing is held.
       commandLogAnalytics.getCachedEntries.mockReturnValue([]);

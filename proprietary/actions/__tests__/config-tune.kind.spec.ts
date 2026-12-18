@@ -506,12 +506,10 @@ describe('ConfigTuneKind, plain limits', () => {
     };
     const sent: Array<[string, string]> = [];
     const cluster: jest.Mocked<ConfigClusterPort> = {
-      readSlotMoves: jest
-        .fn()
-        .mockResolvedValue({
-          report: { jobViews: [], finishedJobs: [], failed: [] },
-          nodes: NODES,
-        }),
+      readSlotMoves: jest.fn().mockResolvedValue({
+        report: { jobViews: [], finishedJobs: [], failed: [] },
+        nodes: NODES,
+      }),
       callNode: jest.fn(async (_connectionId, target, args): Promise<NodeCommandCall> => {
         sent.push([target.id, args.join(' ')]);
         if (args[0] === 'INFO') {
@@ -568,7 +566,12 @@ describe('ConfigTuneKind, plain limits', () => {
       ),
     };
     const storage = {
-      listActions: jest.fn(async () => ({ items: options.actions ?? [], nextCursor: null })),
+      listActions: jest.fn(async (_connectionId: string, params: { states?: string[] }) => ({
+        items: (options.actions ?? []).filter(
+          (action) => !params.states || params.states.includes(action.state),
+        ),
+        nextCursor: null,
+      })),
       listActionIgnores: jest.fn(async () =>
         (options.ignores ?? []).map((key) => ({
           connectionId: 'conn-1',
@@ -708,8 +711,14 @@ describe('ConfigTuneKind, plain limits', () => {
       expect(draft.reason).toContain('ulimit -n');
     });
 
-    it('caps the raise at twice the value before the first proposal', async () => {
-      const earlier = tuneAction('maxclients', '10000', { createdAt: NOW - 3 * 86_400_000 });
+    it('caps the raise at twice the value before the first raise that ran', async () => {
+      // The raise from 10000 to 15000 ran three days ago, worked out from that baseline.
+      const earlier = tuneAction('maxclients', '10000', {
+        state: 'succeeded',
+        createdAt: NOW - 3 * 86_400_000,
+        endedAt: NOW - 3 * 86_400_000,
+      });
+      (earlier.payload as ConfigTunePayload).evidence = { baseline: 10_000 };
       const { kind } = plainSetup({
         reply: null,
         refusals: { maxClients: 15_000 },
@@ -723,8 +732,22 @@ describe('ConfigTuneKind, plain limits', () => {
       const [draft] = await kind.discover('conn-1');
       expect(draft.payload).toMatchObject({ target: '20000' });
       expect(draft.reason).toContain(
-        'at most twice 10000, the value before BetterDB first proposed raising it',
+        'at most twice 10000, the value before BetterDB first raised it',
       );
+      expect(draft.payload).toMatchObject({ evidence: { baseline: 10_000 } });
+    });
+
+    it('takes no baseline from a proposal that was rejected, nor from a reverted raise', async () => {
+      const rejected = tuneAction('maxclients', '5000', { state: 'rejected' });
+      const reverted = tuneAction('maxclients', '4000', {
+        state: 'succeeded',
+        revertedBy: 'act:undo',
+        createdAt: NOW - 3 * 86_400_000,
+        endedAt: NOW - 3 * 86_400_000,
+      });
+      const { kind } = plainSetup({ reply: null, refusals: {}, actions: [rejected, reverted] });
+      const [draft] = await kind.discover('conn-1');
+      expect(draft.payload).toMatchObject({ target: '15000', evidence: { baseline: 10_000 } });
     });
 
     it('proposes nothing more at the cap', async () => {
@@ -736,9 +759,31 @@ describe('ConfigTuneKind, plain limits', () => {
           n2: { maxclients: '20000' },
           n3: { maxclients: '20000' },
         },
-        actions: [tuneAction('maxclients', '10000')],
+        actions: [
+          tuneAction('maxclients', '10000', {
+            state: 'succeeded',
+            createdAt: NOW - 3 * 86_400_000,
+            endedAt: NOW - 3 * 86_400_000,
+          }),
+        ],
       });
       expect(await kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('reads no node while the refusals are at the cap', async () => {
+      const { kind, sent } = plainSetup({
+        reply: null,
+        refusals: { maxClients: 20_000 },
+        actions: [
+          tuneAction('maxclients', '10000', {
+            state: 'succeeded',
+            createdAt: NOW - 3 * 86_400_000,
+            endedAt: NOW - 3 * 86_400_000,
+          }),
+        ],
+      });
+      expect(await kind.discover('conn-1')).toEqual([]);
+      expect(sent).toEqual([]);
     });
 
     it('proposes nothing for refusals at another maxclients', async () => {
@@ -752,16 +797,15 @@ describe('ConfigTuneKind, plain limits', () => {
           .kind.discover('conn-1')
           .then((drafts) => drafts.map((each) => (each.payload as ConfigTunePayload).tuneId)),
       ).toEqual(['commandlog_reply']);
-      const ran = tuneAction('maxclients', '5000', {
-        state: 'succeeded',
-        endedAt: NOW - 60_000,
-        createdAt: NOW - 120_000,
-      });
-      expect(
-        await plainSetup({ refusals: {}, actions: [ran] })
+      // A raise from 7000 ran: its cap of 14000 still leaves room at 10000.
+      const ran = (endedAt: number) =>
+        tuneAction('maxclients', '7000', { state: 'succeeded', endedAt, createdAt: endedAt });
+      const tunes = (endedAt: number) =>
+        plainSetup({ refusals: {}, actions: [ran(endedAt)] })
           .kind.discover('conn-1')
-          .then((drafts) => drafts.map((each) => (each.payload as ConfigTunePayload).tuneId)),
-      ).toEqual(['commandlog_reply']);
+          .then((drafts) => drafts.map((each) => (each.payload as ConfigTunePayload).tuneId));
+      expect(await tunes(NOW - 60_000)).toEqual(['commandlog_reply']);
+      expect(await tunes(NOW - 2 * 86_400_000)).toEqual(['commandlog_reply', 'maxclients']);
     });
 
     it('labels each limit for Stop proposing this', () => {
