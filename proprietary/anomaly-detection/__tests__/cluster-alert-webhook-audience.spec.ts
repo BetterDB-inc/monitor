@@ -205,12 +205,17 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
     for (const id of Object.keys(ctxs)) await poll(id);
   }
 
+  // The empty primary is raised once it has lasted 30 seconds.
+  const EMPTY_PRIMARY_GATE_MS = 31_000;
+
   async function splitTheCluster(): Promise<void> {
     await pollAll();
     topology = SPLIT;
     now += 1000;
     await pollAll();
     now += 1000;
+    await pollAll();
+    now += EMPTY_PRIMARY_GATE_MS;
     await pollAll();
   }
 
@@ -299,7 +304,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
     saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
     now += 1000;
     await pollAll();
-    now += 1000;
+    now += EMPTY_PRIMARY_GATE_MS;
     await pollAll();
     expect(webhookCalls(MetricType.CLUSTER_TOPOLOGY)).toHaveLength(0);
 

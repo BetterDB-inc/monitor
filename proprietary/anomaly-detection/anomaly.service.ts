@@ -778,6 +778,8 @@ const SLOT_MIGRATION_BUSY_CHECK_MS = 5_000;
 const SLOT_MIGRATION_DIAL_RETRY_MS = 10 * 60_000;
 const SLOT_MIGRATION_DIAL_MISS_MS = 60_000;
 const STUCK_SLOT_MIGRATION_KEY = 'stuck:';
+/** The dedupeKey prefix of an empty primary's cluster_topology event; the signature follows it. */
+const EMPTY_SHARD_PRIMARY_KEY = 'empty-primary:';
 
 /** A shard no connection has observed for this long has its open events closed. */
 const PRIMARY_REPLICA_UNOBSERVED_MS = 5 * 60_000;
@@ -1125,6 +1127,11 @@ export class AnomalyService
   private emptyShardPrimaryFirstSeen = new Map<string, Map<string, number>>();
   // The open event of each empty primary, by signature, so it closes once the node is fixed.
   private emptyShardPrimaryEventIds = new Map<string, Map<string, string>>();
+  // Open empty primary events picked up after a restart, by the connection they are stored under
+  // and signature, until the reader of their cluster takes them over.
+  private adoptedEmptyShardPrimaryEvents = new Map<string, Map<string, string>>();
+  // The connection each tracked empty primary event is stored under.
+  private emptyShardPrimaryEventOwners = new Map<string, string>();
   // Stuck-replica (valkey#2090) state. `firstSeen` records when a given orphaned
   // (replica, primary) pair was first observed so we can require it to persist —
   // a brief orphaned window is normal during a healthy failover. `active` dedupes
@@ -2051,6 +2058,7 @@ export class AnomalyService
     this.emptyShardPrimaryFindings.delete(connectionId);
     this.emptyShardPrimaryFirstSeen.delete(connectionId);
     this.emptyShardPrimaryEventIds.delete(connectionId);
+    this.adoptedEmptyShardPrimaryEvents.delete(connectionId);
     this.activeReplicaSlotAnomalies.delete(connectionId);
     this.replicaSlotEventIds.delete(connectionId);
     this.replicaSlotEventOwners.delete(connectionId);
@@ -2778,8 +2786,9 @@ export class AnomalyService
         // (optional refinement — never rejects). A CLUSTER NODES failure is a
         // single observation gap: skip the detectors this poll WITHOUT
         // clearing the WARNING detectors' dedupe/grace state (so a transient
-        // blip can't re-fire a duplicate), while preserving the
-        // empty-primary detector's deliberate re-alert-after-gap behavior.
+        // blip can't re-fire a duplicate). The empty-primary detector drops
+        // its findings, and keeps its open events so the next read does not
+        // raise them again.
         // For failover churn the skip also carries the window state — churn
         // evidence must survive a probe blip or a flapping shard could never
         // accumulate enough observations to fire.
@@ -2823,7 +2832,7 @@ export class AnomalyService
         const scope = this.clusterScopes.get(ctx.connectionId) ?? ctx.connectionId;
         const filed = this.clusterEventContext(ctx);
         if (nodes && readsForCluster) {
-          await this.detectEmptyShardPrimaries(filed, scope, timestamp, nodes, shards);
+          await this.detectEmptyShardPrimaries(filed, ctx.connectionId, scope, timestamp, nodes, shards);
           await this.detectStuckReplicas(filed, scope, timestamp, nodes);
           await this.detectHostnameStaleness(filed, scope, timestamp, nodes, shards);
           await this.detectGhostMembers(filed, scope, timestamp, nodes);
@@ -3241,6 +3250,11 @@ export class AnomalyService
       for (const metricType of [...ADOPTED_METRICS, ...NODE_ADOPTED_METRICS]) {
         open.set(metricType, await this.readOpenEvents(connectionId, metricType));
       }
+      // Read apart from ADOPTED_METRICS: only the empty primary rows are picked up, and a removed
+      // connection's other cluster_topology rows are not closed by the removal sweep.
+      const emptyPrimaryRows = (await this.readOpenEvents(connectionId, MetricType.CLUSTER_TOPOLOGY)).filter(
+        (event) => event.dedupeKey?.startsWith(EMPTY_SHARD_PRIMARY_KEY),
+      );
       if (!this.connectionRegistry.getConfig(connectionId)) return;
       const rows = (metricType: MetricType) => open.get(metricType) ?? [];
 
@@ -3297,6 +3311,7 @@ export class AnomalyService
         rows(MetricType.PRIMARY_WITHOUT_REPLICAS),
         timestamp,
       );
+      this.adoptEmptyShardPrimaryEvents(connectionId, emptyPrimaryRows);
       this.openEventsAdopted.add(connectionId);
       this.openEventsRetry.delete(connectionId);
     } catch (err) {
@@ -3492,6 +3507,50 @@ export class AnomalyService
     if (eventIds.has(signature)) this.closeLater(id);
     else eventIds.set(signature, id);
     this.reshardSkewEventIds.set(connectionId, eventIds);
+  }
+
+  /**
+   * Holds the open empty primary events of a connection, newest per signature, until the reader
+   * of its cluster takes them over; the older ones are closed.
+   */
+  private adoptEmptyShardPrimaryEvents(connectionId: string, open: StoredAnomalyEvent[]): void {
+    const tracked = new Set([...this.emptyShardPrimaryEventOwners.keys()]);
+    const adopted = this.adoptedEmptyShardPrimaryEvents.get(connectionId) ?? new Map<string, string>();
+    for (const event of [...open].sort((a, b) => b.timestamp - a.timestamp)) {
+      if (tracked.has(event.id)) continue;
+      const signature = event.dedupeKey!.slice(EMPTY_SHARD_PRIMARY_KEY.length);
+      const kept = adopted.get(signature);
+      if (kept === event.id) continue;
+      if (kept !== undefined) {
+        this.closeLater(event.id);
+        continue;
+      }
+      adopted.set(signature, event.id);
+      this.emptyShardPrimaryEventOwners.set(event.id, connectionId);
+    }
+    if (adopted.size > 0) this.adoptedEmptyShardPrimaryEvents.set(connectionId, adopted);
+  }
+
+  /**
+   * Moves the open empty primary events picked up by the connections of the reader's cluster into
+   * the cluster's events. One event is kept per signature; another one is closed.
+   */
+  private takeOverEmptyShardPrimaryEvents(readerId: string, filedUnder: string, eventIds: Map<string, string>): void {
+    if (this.adoptedEmptyShardPrimaryEvents.size === 0) return;
+    const members = new Set([filedUnder, readerId, ...(this.clusterIdentity?.clusterConnectionIds(readerId) ?? [])]);
+    for (const member of members) {
+      const adopted = this.adoptedEmptyShardPrimaryEvents.get(member);
+      if (!adopted) continue;
+      this.adoptedEmptyShardPrimaryEvents.delete(member);
+      for (const [signature, id] of adopted) {
+        const kept = eventIds.get(signature);
+        if (kept === undefined) eventIds.set(signature, id);
+        else if (kept !== id) {
+          this.closeLater(id);
+          this.emptyShardPrimaryEventOwners.delete(id);
+        }
+      }
+    }
   }
 
   private adoptReplicaSlotEvents(connectionId: string, open: StoredAnomalyEvent[]): void {
@@ -7448,12 +7507,15 @@ export class AnomalyService
   /**
    * Detects a primary that owns no slots in the same shard as the primary that owns the shard's
    * slots (valkey-io/valkey#2261), from this connection's `CLUSTER SHARDS` and `CLUSTER NODES`.
-   * Emits one WARNING per empty primary and clears the dedupe entry once it is gone, so a
-   * recurrence alerts again. Without `CLUSTER SHARDS` this poll judges nothing and keeps the
-   * state as it was. The findings are kept, with when each was first seen, for primary_demote.
+   * Emits one WARNING per empty primary once it has lasted EMPTY_SHARD_PRIMARY_MIN_PERSIST_MS, and
+   * closes it on the first read without it, so a recurrence alerts again. While its event is open
+   * no second one is raised, also across a missed read or a restart; an event resolved by hand is
+   * raised again. Without `CLUSTER SHARDS` this poll judges nothing and keeps the state as it was.
+   * The findings are kept, with when each was first seen, for primary_demote.
    */
   private async detectEmptyShardPrimaries(
     ctx: ConnectionContext,
+    readerId: string,
     scope: string,
     timestamp: number,
     nodes: ClusterNode[],
@@ -7473,6 +7535,7 @@ export class AnomalyService
         this.connectionClaims(this.emptyShardPrimaryFirstSeen, scope, () => new Map<string, number>()),
       );
       const eventIds = this.connectionClaims(this.emptyShardPrimaryEventIds, scope, () => new Map<string, string>());
+      this.takeOverEmptyShardPrimaryEvents(readerId, ctx.connectionId, this.liveScopeState(eventIds));
       held.clear();
       for (const signature of [...firstSeen.keys()]) {
         if (!currentSignatures.has(signature)) firstSeen.delete(signature);
@@ -7482,8 +7545,28 @@ export class AnomalyService
         const signature = emptyShardPrimarySignature(finding);
         held.set(signature, finding);
         if (!firstSeen.has(signature)) firstSeen.set(signature, timestamp);
+
+        // One open event per node: a tracked event that is still open is kept, also after a
+        // missed read or a restart. One resolved by hand, or whose save was dropped, is let go so
+        // the node is raised again.
+        const trackedId = this.liveScopeState(eventIds).get(signature);
+        if (trackedId !== undefined) {
+          const owner = this.emptyShardPrimaryEventOwners.get(trackedId) ?? ctx.connectionId;
+          if (await this.isTrackedEventOpen(trackedId, owner, MetricType.CLUSTER_TOPOLOGY)) {
+            this.liveScopeState(active).add(signature);
+            continue;
+          }
+          const tracked = this.liveScopeState(eventIds);
+          if (tracked.get(signature) === trackedId) tracked.delete(signature);
+          this.emptyShardPrimaryEventOwners.delete(trackedId);
+          this.liveScopeState(active).delete(signature);
+        }
         const alerted = this.liveScopeState(active);
         if (alerted.has(signature)) continue;
+        // A normal failover recovery can show the old primary empty beside the new one for a
+        // poll or two, until it takes the update and becomes a replica.
+        const seenAt = this.liveScopeState(firstSeen).get(signature) ?? timestamp;
+        if (timestamp - seenAt < AnomalyService.EMPTY_SHARD_PRIMARY_MIN_PERSIST_MS) continue;
         alerted.add(signature);
 
         const node = canonicalEndpoint(finding.address) || finding.address;
@@ -7504,6 +7587,7 @@ export class AnomalyService
             `${owner} (${finding.ownerId.substring(0, 8)}), which owns the shard's slots ` +
             '(valkey#2261, seen with `cluster-allow-replica-migration no`). ' +
             `It stays that way until it is made a replica: run \`CLUSTER REPLICATE ${finding.ownerId}\` on ${node}.`,
+          dedupeKey: `${EMPTY_SHARD_PRIMARY_KEY}${signature}`,
           resolved: false,
           connectionId: ctx.connectionId,
           nodeSubject: { nodeId: finding.nodeId, address: finding.address },
@@ -7511,8 +7595,12 @@ export class AnomalyService
 
         this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
         this.liveScopeState(eventIds).set(signature, event.id);
+        this.emptyShardPrimaryEventOwners.set(event.id, ctx.connectionId);
         await this.addLatchedAnomaly(event, ctx, `${scope}:${signature}`, () => {
           this.liveScopeState(active).delete(signature);
+          const tracked = this.liveScopeState(eventIds);
+          if (tracked.get(signature) === event.id) tracked.delete(signature);
+          this.emptyShardPrimaryEventOwners.delete(event.id);
         });
       }
 
@@ -7532,11 +7620,10 @@ export class AnomalyService
         if (event) this.releaseLatch(event);
         const tracked = this.liveScopeState(eventIds);
         if (tracked.get(signature) === id) tracked.delete(signature);
+        this.emptyShardPrimaryEventOwners.delete(id);
       }
 
-      // Keep only signatures still present so one that goes and comes back alerts again. (A
-      // CLUSTER NODES observation gap is handled at the poll level, which clears this set so a
-      // missed recovery alerts again.)
+      // Keep only signatures still present so one that goes and comes back alerts again.
       const stillActive = this.liveScopeState(active);
       for (const signature of activeAtStart) {
         if (!currentSignatures.has(signature)) stillActive.delete(signature);
@@ -7547,6 +7634,13 @@ export class AnomalyService
       );
     }
   }
+
+  /**
+   * How long an empty primary beside its shard's owner must persist before it is alerted. A
+   * normal failover recovery can show the old primary that way until it takes the update and
+   * becomes a replica; valkey#2261 stays that way for good.
+   */
+  private static readonly EMPTY_SHARD_PRIMARY_MIN_PERSIST_MS = 30_000;
 
   /**
    * How long an orphaned (replica, primary) pair must persist before it is
@@ -12410,6 +12504,9 @@ export class AnomalyService
   }
 
   private forgetClusterScope(scope: string): void {
+    for (const id of this.emptyShardPrimaryEventIds.get(scope)?.values() ?? []) {
+      this.emptyShardPrimaryEventOwners.delete(id);
+    }
     this.clusterScopedState().forEach((state) => state.delete(scope));
     this.replicaSlotRotation.forget(scope);
   }
