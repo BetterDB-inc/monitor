@@ -64,7 +64,12 @@ screen is then closed from the first request. The name shown in the app is
 
 - **It seeds, it does not sync.** Once any user exists, the variables do
   nothing. Changing them later does not change the owner's password or create
-  another account.
+  another account. The one exception is an owner that a failed start left
+  half-created, without a password (possible with `turso` storage, which has no
+  transactions): when it is the only user and at least a minute old, it is
+  removed and created again, and the log says `Removed half-created bootstrap
+  owner`. Until then startup fails with `has no password yet`, which a restart
+  clears.
 - **Prefer the `_FILE` forms.** They read the value from a file, such as a
   mounted Kubernetes or Docker secret, so the password is not in the process
   environment. `AUTH_BOOTSTRAP_EMAIL` and `AUTH_BOOTSTRAP_PASSWORD` take the
@@ -88,22 +93,23 @@ until you change it. There is no screen for this yet, so change it through the
 API: sign in, then call `change-password` with the session cookie. Use the
 address the browser uses (`AUTH_PUBLIC_URL` when it is set; requests from any
 other origin are refused). In production the auth routes are under `/api/auth`.
-This reads both passwords without echoing them or leaving them in the shell
-history, and needs `jq`:
+This reads both passwords without echoing them, and keeps them out of the shell
+history and out of command lines other users can see. It needs `jq`:
 
 ```bash
 URL=https://monitor.example.com
 read -rp 'Email: ' EMAIL
 read -rsp 'Current password: ' CURRENT; echo
 read -rsp 'New password: ' NEW; echo
-jq -n --arg email "$EMAIL" --arg password "$CURRENT" '{email: $email, password: $password}' |
-  curl -sf -c cookies.txt -H "Origin: $URL" -H 'Content-Type: application/json' -d @- \
-    "$URL/api/auth/sign-in/email" >/dev/null
-jq -n --arg current "$CURRENT" --arg new "$NEW" \
-  '{currentPassword: $current, newPassword: $new, revokeOtherSessions: true}' |
-  curl -sf -b cookies.txt -H "Origin: $URL" -H 'Content-Type: application/json' -d @- \
-    "$URL/api/auth/change-password" >/dev/null && echo 'Password changed'
-rm -f cookies.txt; unset CURRENT NEW
+export EMAIL CURRENT NEW
+jq -n '{email: env.EMAIL, password: env.CURRENT}' |
+  curl -sS --fail-with-body -o /dev/null -c cookies.txt -H "Origin: $URL" \
+    -H 'Content-Type: application/json' -d @- "$URL/api/auth/sign-in/email" &&
+jq -n '{currentPassword: env.CURRENT, newPassword: env.NEW, revokeOtherSessions: true}' |
+  curl -sS --fail-with-body -o /dev/null -b cookies.txt -H "Origin: $URL" \
+    -H 'Content-Type: application/json' -d @- "$URL/api/auth/change-password" &&
+echo 'Password changed'
+rm -f cookies.txt; unset EMAIL CURRENT NEW
 ```
 
 Then remove the variables (or `auth.bootstrapAdmin.existingSecret` in the Helm

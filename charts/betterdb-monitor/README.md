@@ -163,12 +163,17 @@ kubectl create secret generic betterdb-owner -n betterdb \
   --from-literal=email=ops@example.com \
   --from-literal=password='<at least 8 characters>'
 
-helm upgrade --install betterdb-monitor betterdb/betterdb-monitor -n betterdb \
+helm install betterdb-monitor betterdb/betterdb-monitor -n betterdb \
   --set auth.bootstrapAdmin.existingSecret=betterdb-owner
 ```
 
-For a release that is already installed, add `--reset-then-reuse-values` to keep
-its other values. It only takes effect while the workspace has no users.
+For a release that is already installed, keep its other values; this only
+takes effect while the workspace has no users:
+
+```bash
+helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb \
+  --reset-then-reuse-values --set auth.bootstrapAdmin.existingSecret=betterdb-owner
+```
 
 The Secret is mounted as files, so the password is not in the container's
 environment. It only seeds an empty workspace: once any user exists, changing

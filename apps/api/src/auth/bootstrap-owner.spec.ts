@@ -115,6 +115,23 @@ async function sessionCount(auth: BetterAuthInstance): Promise<number> {
   return context.adapter.count({ model: 'session' });
 }
 
+// An owner whose password was never stored, as a sign-up on Turso leaves
+// when its second write fails.
+async function halfCreatedOwner(auth: BetterAuthInstance): Promise<{ id: string }> {
+  const context = await auth.$context;
+  return context.internalAdapter.createUser(
+    { email: OWNER.email, name: OWNER.name, role: 'admin', isOwner: true },
+    { method: 'email-password' },
+  );
+}
+
+// Moves the clock past the grace period in which a half-created owner may
+// still be another process's sign-up in progress.
+function afterGracePeriod(): void {
+  const now = Date.now();
+  jest.spyOn(Date, 'now').mockReturnValue(now + 2 * 60_000);
+}
+
 function seederFor(auth: BetterAuthInstance, owner: BootstrapOwner | null) {
   const activity: ActivityInput[] = [];
   const firstRegisters: unknown[] = [];
@@ -182,6 +199,7 @@ describe('BootstrapOwnerSeeder', () => {
   afterEach(() => {
     log.mockRestore();
     warn.mockRestore();
+    jest.restoreAllMocks();
   });
 
   it('creates the owner as an admin in an empty workspace, and the owner can sign in', async () => {
@@ -266,6 +284,17 @@ describe('BootstrapOwnerSeeder', () => {
     expect(log).toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
   });
 
+  it('keeps the seeded owner on every later start', async () => {
+    const auth = await buildAuth();
+    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
+    const [seeded] = await users(auth);
+    afterGracePeriod();
+    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
+
+    expect((await users(auth)).map((user) => user.id)).toEqual([seeded.id]);
+    expect(log).toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
+  });
+
   it('does nothing when no bootstrap owner is configured', async () => {
     const auth = await buildAuth();
     await seederFor(auth, null).seeder.onApplicationBootstrap();
@@ -290,7 +319,7 @@ describe('BootstrapOwnerSeeder', () => {
     const context = await auth.$context;
     jest.spyOn(auth.api, 'signUpEmail').mockImplementationOnce(async () => {
       await context.internalAdapter.createUser(
-        { email: OWNER.email, name: OWNER.name },
+        { email: OWNER.email, name: OWNER.name, role: 'admin', isOwner: true },
         { method: 'email-password' },
       );
       throw new Error('connection reset');
@@ -301,7 +330,6 @@ describe('BootstrapOwnerSeeder', () => {
       /^Bootstrap owner not created from .*: connection reset$/,
     );
     expect(log).not.toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
-    expect(await countUsers(auth)).toBe(0);
   });
 
   it('fails startup on an error that is not a race refusal, even when a user now exists', async () => {
@@ -316,7 +344,7 @@ describe('BootstrapOwnerSeeder', () => {
     );
   });
 
-  it('on Turso, removes an owner whose password failed to save, and seeds on the next start', async () => {
+  it('on Turso, keeps registration closed when the password fails to save, and seeds once the leftover is old enough', async () => {
     const handle = await libsqlHandle();
     const auth = await buildAuth(handle);
     const context = await auth.$context;
@@ -326,10 +354,21 @@ describe('BootstrapOwnerSeeder', () => {
     await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
       /connection reset/,
     );
-    expect(await countUsers(auth)).toBe(0);
+    // The half-created owner stays, so nobody can register in the meantime.
+    expect((await httpSignUp(auth, 'stranger@example.com')).status).toBe(403);
 
+    // An immediate restart cannot tell it from another process's sign-up
+    // still in progress, so it fails again.
     const restarted = await buildAuth(handle);
+    await expect(seederFor(restarted, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
+      `Bootstrap owner ${OWNER.email} has no password yet; another process may still be creating it. The next start checks again`,
+    );
+
+    afterGracePeriod();
     await seederFor(restarted, OWNER).seeder.onApplicationBootstrap();
+    expect(warn).toHaveBeenCalledWith(
+      `Removed half-created bootstrap owner ${OWNER.email}: it had no password, so nobody could sign in`,
+    );
     expect((await httpSignIn(restarted, OWNER.email, OWNER.password)).status).toBe(200);
   });
 
@@ -349,22 +388,85 @@ describe('BootstrapOwnerSeeder', () => {
       /Failed to create user/,
     );
     expect(log).not.toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
-    expect(await countUsers(auth)).toBe(0);
+  });
+
+  it('treats a refusal as a lost race only when the owner it left is complete', async () => {
+    // Another process is between storing its owner and storing the password.
+    const auth = await buildAuth();
+    jest.spyOn(auth.api, 'signUpEmail').mockImplementationOnce(async () => {
+      await halfCreatedOwner(auth);
+      throw Object.assign(new Error(REGISTRATION_CLOSED), {
+        body: { message: REGISTRATION_CLOSED },
+      });
+    });
+
+    await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
+      /Registration is closed/,
+    );
+    // Not removed: it may still be completed by the other process.
+    expect(await countUsers(auth)).toBe(1);
   });
 
   it('removes a half-created owner left by an earlier start, and seeds', async () => {
     const auth = await buildAuth();
-    const context = await auth.$context;
-    await context.internalAdapter.createUser(
-      { email: OWNER.email, name: OWNER.name },
-      { method: 'email-password' },
-    );
+    await halfCreatedOwner(auth);
+    afterGracePeriod();
     await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
 
     expect((await httpSignIn(auth, OWNER.email, OWNER.password)).status).toBe(200);
     expect(warn).toHaveBeenCalledWith(
       `Removed half-created bootstrap owner ${OWNER.email}: it had no password, so nobody could sign in`,
     );
+  });
+
+  it('keeps an owner without a sign-in method when other users exist', async () => {
+    const auth = await buildAuth();
+    const owner = await halfCreatedOwner(auth);
+    const context = await auth.$context;
+    const member = await context.internalAdapter.createUser(
+      { email: 'member@example.com', name: 'Member' },
+      { method: 'email-password' },
+    );
+    await context.internalAdapter.linkAccount({
+      userId: member.id,
+      providerId: 'credential',
+      accountId: member.id,
+    });
+    afterGracePeriod();
+    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
+
+    expect((await users(auth)).map((user) => user.id).sort()).toEqual([owner.id, member.id].sort());
+    expect(log).toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
+  });
+
+  it('keeps a user with the bootstrap email who is not the owner', async () => {
+    const auth = await buildAuth();
+    const context = await auth.$context;
+    const user = await context.internalAdapter.createUser(
+      { email: OWNER.email, name: OWNER.name },
+      { method: 'email-password' },
+    );
+    afterGracePeriod();
+    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
+
+    expect((await users(auth)).map((stored) => stored.id)).toEqual([user.id]);
+  });
+
+  it('keeps the owner on restart, also one who signs in only with Google or GitHub', async () => {
+    const auth = await buildAuth();
+    const owner = await halfCreatedOwner(auth);
+    const context = await auth.$context;
+    await context.internalAdapter.linkAccount({
+      userId: owner.id,
+      providerId: 'google',
+      accountId: 'g-owner',
+    });
+    afterGracePeriod();
+    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
+    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
+
+    expect((await users(auth)).map((user) => user.id)).toEqual([owner.id]);
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it('reports the sign-up error when the recount after it fails', async () => {

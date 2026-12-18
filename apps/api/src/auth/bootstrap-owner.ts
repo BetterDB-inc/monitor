@@ -16,6 +16,17 @@ const RACE_REFUSAL_CODES = new Set([
   'FAILED_TO_CREATE_USER',
 ]);
 
+// A half-created owner younger than this may be another process's sign-up
+// between its two writes, so it is not removed yet.
+const HALF_CREATED_GRACE_MS = 60_000;
+
+interface StoredUser {
+  id: string;
+  email: string;
+  isOwner?: boolean;
+  createdAt: Date | string;
+}
+
 export interface BootstrapOwner {
   email: string;
   password: string;
@@ -83,11 +94,6 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
         this.logSkipped();
         return;
       }
-      try {
-        await this.removeHalfCreatedOwner(owner);
-      } catch {
-        // The next start looks for it again.
-      }
       throw new Error(
         `Bootstrap owner not created from AUTH_BOOTSTRAP_EMAIL and AUTH_BOOTSTRAP_PASSWORD: ${errorMessage(error)}`,
         { cause: error },
@@ -118,16 +124,17 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
   /**
    * Another process sharing the database may create the first user between
    * our count and our sign-up. Its sign-up hook then refuses ours, or the
-   * email turns out to be taken. Only those refusals count, and only when
-   * what they left is not our own half-created owner: any other error must
-   * fail startup.
+   * email turns out to be taken. Only those refusals count, and only when the
+   * bootstrap owner they left is complete: a half-created one (ours, or one
+   * another process is still writing) fails startup, and a later start sorts
+   * it out. Any other error fails startup too.
    */
   private async lostRace(error: unknown, owner: BootstrapOwner): Promise<boolean> {
     if (isRaceRefusal(error) === false) {
       return false;
     }
     try {
-      if (await this.removeHalfCreatedOwner(owner)) {
+      if ((await this.findHalfCreatedOwner(owner)) !== null) {
         return false;
       }
       return (await countUsers(this.auth)) > 0;
@@ -140,25 +147,41 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
    * Sign-up stores the user and then its password. On storage without
    * transactions (Turso) the second write can fail, or an insert can land
    * although it reported an error, leaving an owner nobody can sign in as who
-   * still closes registration. Remove such a user, as MemberService.createSocial
-   * does, so seeding runs again. Every user that sign-up, an invitation or the
-   * broker completes has an account row, so a user without one is never real.
+   * still closes registration. Such an owner is the only user, and has no
+   * account row. Once it is old enough not to be another process's sign-up
+   * still in progress, remove it so seeding runs again; until then, fail
+   * startup so the restart looks again. Anything else is left alone.
    */
-  private async removeHalfCreatedOwner(owner: BootstrapOwner): Promise<boolean> {
+  private async removeHalfCreatedOwner(owner: BootstrapOwner): Promise<void> {
+    const found = await this.findHalfCreatedOwner(owner);
+    if (found === null || (await countUsers(this.auth)) !== 1) {
+      return;
+    }
+    if (Date.now() - new Date(found.createdAt).getTime() < HALF_CREATED_GRACE_MS) {
+      throw new Error(
+        `Bootstrap owner ${found.email} has no password yet; another process may still be ` +
+          'creating it. The next start checks again',
+      );
+    }
+    const context = await this.auth.$context;
+    await context.internalAdapter.deleteUser(found.id);
+    this.logger.warn(
+      `Removed half-created bootstrap owner ${found.email}: it had no password, so nobody could sign in`,
+    );
+  }
+
+  private async findHalfCreatedOwner(owner: BootstrapOwner): Promise<StoredUser | null> {
     const context = await this.auth.$context;
     const found = await context.internalAdapter.findUserByEmail(owner.email);
     if (found === null) {
-      return false;
+      return null;
     }
-    const accounts = await context.internalAdapter.findAccountByUserId(found.user.id);
-    if (accounts.length > 0) {
-      return false;
+    const user = found.user as StoredUser;
+    if (user.isOwner !== true) {
+      return null;
     }
-    await context.internalAdapter.deleteUser(found.user.id);
-    this.logger.warn(
-      `Removed half-created bootstrap owner ${found.user.email}: it had no password, so nobody could sign in`,
-    );
-    return true;
+    const accounts = await context.internalAdapter.findAccountByUserId(user.id);
+    return accounts.length === 0 ? user : null;
   }
 
   private logSkipped(): void {
