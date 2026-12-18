@@ -1,0 +1,58 @@
+suite: metrics token
+templates:
+  - templates/deployment.yaml
+  - templates/secret.yaml
+release:
+  name: bdb
+  namespace: betterdb
+tests:
+  - it: sets no PROMETHEUS_METRICS_TOKEN by default
+    template: templates/deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PROMETHEUS_METRICS_TOKEN
+          any: true
+
+  - it: stores an inline token in the chart Secret
+    template: templates/secret.yaml
+    set:
+      metrics.token: ci-token
+    asserts:
+      - equal:
+          path: stringData.metrics-token
+          value: ci-token
+
+  - it: feeds the pod the token from the chart Secret
+    template: templates/deployment.yaml
+    set:
+      metrics.token: ci-token
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PROMETHEUS_METRICS_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: bdb-betterdb-monitor
+                key: metrics-token
+
+  - it: reads an existing Secret and leaves the token out of the chart Secret
+    set:
+      metrics.existingSecret: betterdb-scrape
+      metrics.existingSecretKey: token
+      db.password: pw
+    asserts:
+      - template: templates/deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PROMETHEUS_METRICS_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: betterdb-scrape
+                key: token
+      - template: templates/secret.yaml
+        notExists:
+          path: stringData.metrics-token
