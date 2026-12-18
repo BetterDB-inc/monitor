@@ -243,6 +243,32 @@ describe('ConfigTuneKind', () => {
       });
       expect(draft.reason).toContain('10.0.0.1:6379');
       expect(draft.reason).toContain('256 MiB hard and 64 MiB soft for 60 s');
+      expect(draft.reason).toContain('raises it to 512 MiB hard and 128 MiB soft');
+    });
+
+    it('names only the soft limit, and needs room only for it, when the hard one is at the cap', async () => {
+      const cap = COB_LIMIT_CAP_BYTES;
+      const { kind } = setup({
+        values: Object.fromEntries(NODES.map((each) => [each.id, cobValue(cap, 128 * MIB)])),
+        heldLimit: { hard: cap, soft: 128 * MIB, seconds: 60 },
+        // 512 MiB free: short of the 1 GiB hard limit, enough for a 256 MiB soft one.
+        memory: { maxmemory: 2048 * MIB, used: 1536 * MIB, replicas: 1 },
+      });
+      const [draft] = await kind.discover('conn-1');
+      expect(draft.title).toBe('Raise the replica soft output buffer limit to 256 MiB on 3 nodes');
+      expect(draft.reason).toContain('raises the soft limit to 256 MiB');
+      expect(draft.reason).toContain('the hard limit stays');
+      expect(draft.payload).toMatchObject({ target: `${cap} ${256 * MIB} 60` });
+    });
+
+    it('needs room for the soft limit held on every replica when only it rises', async () => {
+      const cap = COB_LIMIT_CAP_BYTES;
+      const { kind } = setup({
+        values: Object.fromEntries(NODES.map((each) => [each.id, cobValue(cap, 128 * MIB)])),
+        heldLimit: { hard: cap, soft: 128 * MIB, seconds: 60 },
+        memory: { maxmemory: 2048 * MIB, used: 1900 * MIB, replicas: 1 },
+      });
+      expect(await kind.discover('conn-1')).toEqual([]);
     });
 
     it.each([

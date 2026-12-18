@@ -211,7 +211,7 @@ export class ConfigTuneKind implements ActionKindHandler {
     if (held.length === 0) return [];
     const raised = raisedReplicaLimit(read.limit);
     if (!raised) return [];
-    const short = this.roomShort(read.rooms, raised);
+    const short = this.roomShort(read.rooms, read.limit, raised);
     if (short) return [];
     return [
       this.draftOf(read, raised, [
@@ -350,13 +350,20 @@ export class ConfigTuneKind implements ActionKindHandler {
   }
 
   // Why a primary has no room for the raised limit on each of its replicas, or null. Without a
-  // maxmemory the room cannot be judged, so nothing is proposed.
-  private roomShort(rooms: readonly PrimaryRoom[], raised: ReplicaBufferLimit): string | null {
+  // maxmemory the room cannot be judged, so nothing is proposed. A buffer can reach the hard
+  // limit; when only the soft limit rises, the hard one already bounded it, and what is new is
+  // a buffer held at the raised soft limit, so that is the room each replica needs.
+  private roomShort(
+    rooms: readonly PrimaryRoom[],
+    current: ReplicaBufferLimit,
+    raised: ReplicaBufferLimit,
+  ): string | null {
+    const perReplica = raised.hard > current.hard ? raised.hard : raised.soft;
     for (const room of rooms) {
       if (room.maxmemory === 0) {
         return `${room.address} has no maxmemory, so its room for the buffers cannot be judged.`;
       }
-      const needed = raised.hard * room.replicas;
+      const needed = perReplica * room.replicas;
       if (room.maxmemory - room.used < needed) {
         return `${room.address} has ${sizeText(room.maxmemory - room.used)} free under maxmemory, less than the ${sizeText(needed)} its ${room.replicas} replica buffer${room.replicas === 1 ? '' : 's'} could reach.`;
       }
@@ -394,9 +401,17 @@ export class ConfigTuneKind implements ActionKindHandler {
         ...(tightest ? { leastFree: tightest.maxmemory - tightest.used } : {}),
       },
     };
+    const hardRises = raised.hard > read.limit.hard;
+    const softRises = raised.soft > read.limit.soft;
+    const raisedText =
+      hardRises && softRises
+        ? `this raises it to ${sizeText(raised.hard)} hard and ${sizeText(raised.soft)} soft, each at most 1 GiB.`
+        : hardRises
+          ? `this raises the hard limit to ${sizeText(raised.hard)}, at most 1 GiB; the soft limit stays.`
+          : `this raises the soft limit to ${sizeText(raised.soft)}, at most 1 GiB and never above the hard one; the hard limit stays.`;
     const reason = [
       `A replica of ${pressured.join(', ')} has been cut off at the output buffer limit and synced again, over and over, for at least 10 minutes: a full-sync loop.`,
-      `The replica limit is ${sizeText(read.limit.hard)} hard and ${sizeText(read.limit.soft)} soft for ${read.limit.seconds} s on every node; this doubles it to ${sizeText(raised.hard)} and ${sizeText(raised.soft)}, at most 1 GiB.`,
+      `The replica limit is ${sizeText(read.limit.hard)} hard and ${sizeText(read.limit.soft)} soft for ${read.limit.seconds} s on every node; ${raisedText}`,
       tightest
         ? `The primary with the least room, ${tightest.address}, has ${sizeText(tightest.maxmemory - tightest.used)} free under maxmemory for ${tightest.replicas} replica buffer${tightest.replicas === 1 ? '' : 's'}.`
         : null,
@@ -406,7 +421,9 @@ export class ConfigTuneKind implements ActionKindHandler {
       .join(' ');
     return {
       findingKey: `tune:cob_replica:${idsKey(read.nodes.map((node) => node.id))}:${target}`,
-      title: `Raise the replica output buffer limit to ${sizeText(raised.hard)} on ${read.nodes.length} nodes`,
+      title: hardRises
+        ? `Raise the replica output buffer limit to ${sizeText(raised.hard)} on ${read.nodes.length} nodes`
+        : `Raise the replica soft output buffer limit to ${sizeText(raised.soft)} on ${read.nodes.length} nodes`,
       reason,
       nodeIds: read.nodes.map((node) => node.id),
       commands: read.nodes.map((node) => ({
@@ -460,7 +477,7 @@ export class ConfigTuneKind implements ActionKindHandler {
       );
     }
     const raised = raisedReplicaLimit(read.limit);
-    const short = raised ? this.roomShort(read.rooms, raised) : null;
+    const short = raised ? this.roomShort(read.rooms, read.limit, raised) : null;
     if (short) return stale(short);
     return [];
   }
