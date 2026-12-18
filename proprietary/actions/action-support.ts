@@ -29,6 +29,7 @@ const ISSUE_MAX_MODE: Readonly<Record<ActionSupportReason, ActionMode>> = {
   auto_flag_off: 'approve',
   tier: 'approve',
   auto_no_sign_in: 'approve',
+  host_changed: 'approve',
 };
 
 export function supportIssueMaxMode(reason: ActionSupportReason): ActionMode {

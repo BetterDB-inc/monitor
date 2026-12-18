@@ -87,7 +87,9 @@ export type ActionSupportReason =
   | 'auto_flag_off'
   | 'tier'
   // Auto needs sign-in, even for a kind an install without sign-in may approve.
-  | 'auto_no_sign_in';
+  | 'auto_no_sign_in'
+  // Auto was turned on for another address than the one this connection points at now.
+  | 'host_changed';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;
@@ -214,6 +216,10 @@ export interface ActionAutoOptIn {
   userId: string;
   email: string | null;
   at: number;
+  // The address the connection pointed at when Auto was turned on. Auto holds only while the
+  // monitor still connects there.
+  host: string;
+  port: number;
 }
 
 // Why the monitor dropped a kind from Auto to Approve. It stays until an admin picks a mode.

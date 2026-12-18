@@ -76,11 +76,13 @@ export const ACTION_MODES_ADDED_COLUMNS: ReadonlyArray<[string, string]> = [
   ['auto_drop_reason', 'TEXT'],
   ['auto_drop_detail', 'TEXT'],
   ['auto_drop_at', 'BIGINT'],
+  ['auto_opt_in_host', 'TEXT'],
+  ['auto_opt_in_port', 'INTEGER'],
 ];
 export const ACTIONS_ADDED_COLUMNS: ReadonlyArray<[string, string]> = [['started_by', 'TEXT']];
 
 const ACTION_MODE_SELECT = `SELECT kind, mode, updated_at, auto_opt_in_at, auto_opt_in_user, auto_opt_in_email,
-  auto_drop_reason, auto_drop_detail, auto_drop_at FROM action_modes`;
+  auto_opt_in_host, auto_opt_in_port, auto_drop_reason, auto_drop_detail, auto_drop_at FROM action_modes`;
 export const ACTION_MODES_OF_CONNECTION = (param: string) =>
   `${ACTION_MODE_SELECT} WHERE connection_id = ${param} ORDER BY kind`;
 
@@ -89,14 +91,18 @@ const nullableNumber = (value: unknown) =>
 
 export function actionModeFromRow(row: Record<string, unknown>): ActionModeRecord {
   const optInAt = nullableNumber(row.auto_opt_in_at);
+  const optInPort = nullableNumber(row.auto_opt_in_port);
+  const optInHost = row.auto_opt_in_host;
   const dropAt = nullableNumber(row.auto_drop_at);
   const dropReason = row.auto_drop_reason;
   return {
     kind: String(row.kind),
     mode: String(row.mode) as ActionModeRecord['mode'],
     updatedAt: Number(row.updated_at),
+    // An opt-in stored without the address it was made for reads as none, as for slot moves:
+    // the kind waits in Approve until an admin turns Auto on again.
     autoOptIn:
-      optInAt === null
+      optInAt === null || optInPort === null || typeof optInHost !== 'string'
         ? null
         : {
             at: optInAt,
@@ -105,6 +111,8 @@ export function actionModeFromRow(row: Record<string, unknown>): ActionModeRecor
               row.auto_opt_in_email === null || row.auto_opt_in_email === undefined
                 ? null
                 : String(row.auto_opt_in_email),
+            host: optInHost,
+            port: optInPort,
           },
     autoDrop:
       dropAt === null || (dropReason !== 'circuit_breaker' && dropReason !== 'unsupported')

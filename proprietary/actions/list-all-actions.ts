@@ -6,7 +6,8 @@ export interface ActionLister {
 
 const PAGE_SIZE = 200;
 
-// Every page of a listing. Callers bound it with createdFrom, so it stays small.
+// Every page of a listing. Callers bound it with createdFrom or to open states, so it stays
+// small.
 export async function listAllActions(
   storage: ActionLister,
   connectionId: string,

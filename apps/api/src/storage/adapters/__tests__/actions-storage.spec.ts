@@ -16,11 +16,41 @@ import {
   ActionLockTaken,
   ACTION_UNREADABLE_GRACE_MS,
   actionColumns,
+  actionModeFromRow,
   actionRowCursor,
   actionsFromRows,
   unreadableActionsToEnd,
   lostActionStart,
 } from '../action-rows';
+
+describe('actionModeFromRow', () => {
+  const row = {
+    kind: 'config_set',
+    mode: 'auto',
+    updated_at: 10,
+    auto_opt_in_at: 10,
+    auto_opt_in_user: 'u1',
+    auto_opt_in_email: null,
+    auto_opt_in_host: '10.0.0.1',
+    auto_opt_in_port: 6379,
+  };
+
+  it('reads the address an opt-in was made for', () => {
+    expect(actionModeFromRow(row).autoOptIn).toEqual({
+      userId: 'u1',
+      email: null,
+      at: 10,
+      host: '10.0.0.1',
+      port: 6379,
+    });
+  });
+
+  it('reads an opt-in stored without its address as none', () => {
+    expect(
+      actionModeFromRow({ ...row, auto_opt_in_host: null, auto_opt_in_port: null }).autoOptIn,
+    ).toBeNull();
+  });
+});
 
 describe('actionsFromRows', () => {
   const rowOf = (value: Action): Record<string, unknown> => {
@@ -531,7 +561,13 @@ describe.each([
   });
 
   it('stores an Auto opt-in, and a drop only under that opt-in', async () => {
-    const optIn = { userId: 'u1', email: 'ops@example.com', at: 10 };
+    const optIn = {
+      userId: 'u1',
+      email: 'ops@example.com',
+      at: 10,
+      host: '10.0.0.1',
+      port: 6379,
+    };
     await storage.saveActionMode('conn-a', 'config_set', 'auto', 10, optIn);
     expect(await storage.getActionModes('conn-a')).toEqual([
       { kind: 'config_set', mode: 'auto', updatedAt: 10, autoOptIn: optIn, autoDrop: null },

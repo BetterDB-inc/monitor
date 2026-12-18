@@ -6066,15 +6066,17 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     this.db
       .prepare(
         `INSERT INTO action_modes (connection_id, kind, mode, updated_at,
-           auto_opt_in_at, auto_opt_in_user, auto_opt_in_email,
+           auto_opt_in_at, auto_opt_in_user, auto_opt_in_email, auto_opt_in_host, auto_opt_in_port,
            auto_drop_reason, auto_drop_detail, auto_drop_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
          ON CONFLICT(connection_id, kind) DO UPDATE SET
            mode = excluded.mode,
            updated_at = excluded.updated_at,
            auto_opt_in_at = excluded.auto_opt_in_at,
            auto_opt_in_user = excluded.auto_opt_in_user,
            auto_opt_in_email = excluded.auto_opt_in_email,
+           auto_opt_in_host = excluded.auto_opt_in_host,
+           auto_opt_in_port = excluded.auto_opt_in_port,
            auto_drop_reason = NULL,
            auto_drop_detail = NULL,
            auto_drop_at = NULL`,
@@ -6087,6 +6089,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         autoOptIn?.at ?? null,
         autoOptIn?.userId ?? null,
         autoOptIn?.email ?? null,
+        autoOptIn?.host ?? null,
+        autoOptIn?.port ?? null,
       );
   }
 
@@ -6101,6 +6105,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       .prepare(
         `UPDATE action_modes SET mode = 'approve', updated_at = ?,
            auto_opt_in_at = NULL, auto_opt_in_user = NULL, auto_opt_in_email = NULL,
+           auto_opt_in_host = NULL, auto_opt_in_port = NULL,
            auto_drop_reason = ?, auto_drop_detail = ?, auto_drop_at = ?
          WHERE connection_id = ? AND kind = ? AND mode = 'auto' AND auto_opt_in_at = ?`,
       )

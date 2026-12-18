@@ -63,6 +63,7 @@ import {
 import { listAllActions } from './list-all-actions';
 import {
   ACTION_HTTP_STATUS,
+  actionRefusalStatus,
   type ActionApproveResult,
   type ActionIgnoreResult,
   type ActionRefusal,
@@ -260,6 +261,33 @@ export class ActionsService {
       : support;
   }
 
+  // Auto holds only while the connection points where it did when Auto was turned on, as for
+  // slot moves: an admin who repoints the connection at another database turns Auto on there.
+  private autoSupportHere(
+    seedId: string,
+    record: ActionModeRecord,
+    support: ActionKindSupport,
+  ): ActionKindSupport {
+    const changed = this.hostChange(seedId, record);
+    if (record.mode !== 'auto' || !changed) return support;
+    return {
+      issues: [...support.issues, changed],
+      maxMode:
+        actionModeRank(support.maxMode) > actionModeRank('approve') ? 'approve' : support.maxMode,
+    };
+  }
+
+  private hostChange(seedId: string, record: ActionModeRecord): ActionSupportIssue | null {
+    const optIn = record.autoOptIn;
+    if (!optIn) return null;
+    const { host, port } = this.supportReader.connectionOf(seedId);
+    if (optIn.host === host && optIn.port === port) return null;
+    return {
+      reason: 'host_changed',
+      detail: `Auto was turned on for ${optIn.host}:${optIn.port}, and this connection now points at ${host}:${port}.`,
+    };
+  }
+
   async effectiveMode(
     seedId: string,
     handler: ActionKindHandler,
@@ -273,7 +301,11 @@ export class ActionsService {
       this.modeRecord(seedId, handler.kind),
       handler.support(seedId),
     ]);
-    const support = this.supportWithAuto(handler, own, record.mode);
+    const support = this.autoSupportHere(
+      seedId,
+      record,
+      this.supportWithAuto(handler, own, record.mode),
+    );
     let effective = effectiveActionMode(record.mode, support);
     // A stored Auto runs only under an admin's typed opt-in.
     if (effective === 'auto' && !record.autoOptIn) effective = 'approve';
@@ -339,7 +371,7 @@ export class ActionsService {
     const result = await this.applyMode(seedId, kind, mode, request, confirmName);
     this.record(request, {
       action: 'action.mode',
-      statusCode: 'status' in result ? ACTION_HTTP_STATUS[result.status] : 200,
+      statusCode: 'status' in result ? actionRefusalStatus(result) : 200,
       connectionId: seedId,
       targetType: 'action_kind',
       targetId: kind,
@@ -432,10 +464,13 @@ export class ActionsService {
     }
     const now = Date.now();
     const { actor } = request;
+    const { host, port } = this.supportReader.connectionOf(seedId);
     await this.storage.saveActionMode(seedId, handler.kind, 'auto', now, {
       userId: actor.userId,
       email: actor.via === 'anonymous' ? null : actor.email,
       at: now,
+      host,
+      port,
     });
     return this.kindStatus(seedId, handler.kind);
   }
@@ -443,10 +478,16 @@ export class ActionsService {
   // Why Auto may not start another action on the cluster now, or null. The caller checks it
   // once before it tries its proposals.
   async autoPace(seedId: string, now: number): Promise<string | null> {
-    const recent = await listAllActions(this.storage, seedId, {
-      createdFrom: now - ACTION_PROPOSAL_TTL_MS - ACTION_AUTO_PACE_WINDOW_MS,
-    });
-    return autoPaceHold(recent, now);
+    // Those approved in the last hour, and every one still waiting or running, however long
+    // ago it was proposed: a run can outlast its proposal's window.
+    const [recent, open] = await Promise.all([
+      listAllActions(this.storage, seedId, {
+        createdFrom: now - ACTION_PROPOSAL_TTL_MS - ACTION_AUTO_PACE_WINDOW_MS,
+      }),
+      listAllActions(this.storage, seedId, { states: ['approved', 'running'] }),
+    ]);
+    const seen = new Set(recent.map((action) => action.id));
+    return autoPaceHold([...recent, ...open.filter((action) => !seen.has(action.id))], now);
   }
 
   // Whether Auto still holds for a kind under the opt-in made at optInAt: the kind in Auto
@@ -459,8 +500,9 @@ export class ActionsService {
 
   // Whether the grant an Auto-started action was approved under still holds: the kind is
   // stored in Auto under the opt-in it was approved under, and the install still allows Auto.
-  // Lowering the mode, a new opt-in, the flag, the licence or sign-in going away end it. A
-  // passing support cap, such as a dropped connection, does not: the gate holds the action.
+  // Lowering the mode, a new opt-in, the flag, the licence or sign-in going away, or the
+  // connection pointing elsewhere end it. A passing support cap, such as a dropped connection,
+  // does not: the gate holds the action.
   async autoGrantHolds(action: Action, handler: ActionKindHandler): Promise<boolean> {
     const record = await this.modeRecord(action.connectionId, handler.kind);
     return (
@@ -469,7 +511,8 @@ export class ActionsService {
       action.approvedAt !== null &&
       record.autoOptIn.at <= action.approvedAt &&
       handler.modeCeiling === 'auto' &&
-      this.autoSwitchIssues().length === 0
+      this.autoSwitchIssues().length === 0 &&
+      this.hostChange(action.connectionId, record) === null
     );
   }
 
@@ -541,6 +584,8 @@ export class ActionsService {
     const record = await this.modeRecord(seedId, handler.kind);
     const optIn = record.autoOptIn;
     if (record.mode !== 'auto' || !optIn) return false;
+    // A monitor pointed elsewhere does not judge the grant, as for slot moves.
+    if (this.hostChange(seedId, record)) return false;
     const support = this.supportWithAuto(handler, await handler.support(seedId), record.mode);
     // Every action of the kind since the opt-in, up to a month back: an action can end long
     // after it was made, when it is recovered after a restart.

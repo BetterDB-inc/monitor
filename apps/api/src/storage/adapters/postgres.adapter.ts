@@ -5992,15 +5992,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!this.pool) throw new Error('Database not initialized');
     await this.pool.query(
       `INSERT INTO action_modes (connection_id, kind, mode, updated_at,
-         auto_opt_in_at, auto_opt_in_user, auto_opt_in_email,
+         auto_opt_in_at, auto_opt_in_user, auto_opt_in_email, auto_opt_in_host, auto_opt_in_port,
          auto_drop_reason, auto_drop_detail, auto_drop_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, NULL)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, NULL, NULL)
        ON CONFLICT (connection_id, kind) DO UPDATE SET
          mode = EXCLUDED.mode,
          updated_at = EXCLUDED.updated_at,
          auto_opt_in_at = EXCLUDED.auto_opt_in_at,
          auto_opt_in_user = EXCLUDED.auto_opt_in_user,
          auto_opt_in_email = EXCLUDED.auto_opt_in_email,
+         auto_opt_in_host = EXCLUDED.auto_opt_in_host,
+         auto_opt_in_port = EXCLUDED.auto_opt_in_port,
          auto_drop_reason = NULL,
          auto_drop_detail = NULL,
          auto_drop_at = NULL`,
@@ -6012,6 +6014,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         autoOptIn?.at ?? null,
         autoOptIn?.userId ?? null,
         autoOptIn?.email ?? null,
+        autoOptIn?.host ?? null,
+        autoOptIn?.port ?? null,
       ],
     );
   }
@@ -6026,6 +6030,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const result = await this.pool.query(
       `UPDATE action_modes SET mode = 'approve', updated_at = $1,
          auto_opt_in_at = NULL, auto_opt_in_user = NULL, auto_opt_in_email = NULL,
+         auto_opt_in_host = NULL, auto_opt_in_port = NULL,
          auto_drop_reason = $2, auto_drop_detail = $3, auto_drop_at = $1
        WHERE connection_id = $4 AND kind = $5 AND mode = 'auto' AND auto_opt_in_at = $6`,
       [drop.at, drop.reason, drop.detail, connectionId, kind, optInAt],

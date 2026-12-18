@@ -202,7 +202,13 @@ describe('choosing Auto', () => {
       mode: 'auto',
       effectiveMode: 'auto',
       selectableModes: ['observe', 'recommend', 'approve', 'auto'],
-      autoOptIn: { userId: 'u1', email: 'admin@example.com', at: expect.any(Number) },
+      autoOptIn: {
+        userId: 'u1',
+        email: 'admin@example.com',
+        at: expect.any(Number),
+        host: '10.0.0.1',
+        port: 6379,
+      },
       autoDrop: null,
     });
     expect(await k.service.setMode('seed', 'config_set', 'approve', adminRequest())).toMatchObject({
@@ -218,6 +224,23 @@ describe('choosing Auto', () => {
     const [, status] = await k.service.kinds('seed');
     expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'approve' });
     expect(status.support.issues.map((issue) => issue.reason)).toEqual(['auto_flag_off']);
+  });
+
+  it('runs a stored Auto as Approve once the connection points at another address', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.support.connectionOf.mockReturnValue({ name: 'prod', host: '10.0.0.9', port: 6379 });
+    const [, status] = await k.service.kinds('seed');
+    expect(status).toMatchObject({ mode: 'auto', effectiveMode: 'approve' });
+    expect(status.support.issues).toEqual([
+      {
+        reason: 'host_changed',
+        detail:
+          'Auto was turned on for 10.0.0.1:6379, and this connection now points at 10.0.0.9:6379.',
+      },
+    ]);
+    // An admin may still approve.
+    expect(status.support.maxMode).toBe('approve');
   });
 
   it('runs a stored Auto without an opt-in as Approve', async () => {
@@ -289,6 +312,22 @@ describe('Auto in the proposer', () => {
     await proposer(k).tick(later());
     const states = (await stored(k)).map((each) => each.state).sort();
     expect(states).toEqual(['approved', 'proposed']);
+  });
+
+  it('sees an Auto-started run that was proposed more than a week ago', async () => {
+    const k = await autoKit();
+    const now = Date.now();
+    const old = newAction('seed', 'config_set', draft('config:old'), 'auto', now - 8 * 24 * HOUR);
+    await k.storage.createActionIfNoneOpen(old);
+    await k.storage.transitionAction(old.id, ['proposed'], {
+      state: 'approved',
+      approvedAt: now - 8 * 24 * HOUR,
+      startedBy: 'auto',
+    });
+    await k.storage.transitionAction(old.id, ['approved'], { state: 'running' });
+    expect(await k.service.autoPace('seed', now)).toBe(
+      'Another action Auto started on this cluster has not ended yet.',
+    );
   });
 
   it('also starts a proposal that was open before the opt-in', async () => {
@@ -376,6 +415,36 @@ describe('an action Auto approved', () => {
       message: 'Auto was turned off for this kind before it started.',
     });
     expect(k.handlers[0].execute).not.toHaveBeenCalled();
+  });
+});
+
+describe('an action Auto approved, after the connection was pointed elsewhere', () => {
+  it('does not run, and the proposer starts nothing', async () => {
+    const k = await autoKit();
+    await turnOn(k);
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    const proposer = new ActionProposerService(k.storage, k.service, {
+      list: () => [{ id: 'seed', isConnected: true }],
+    });
+    await proposer.tick(later());
+    expect((await k.storage.listActions('seed', {})).items[0].state).toBe('approved');
+    k.support.connectionOf.mockReturnValue({ name: 'prod', host: '10.0.0.9', port: 6379 });
+    await new ActionRunnerService(
+      k.storage,
+      k.service,
+      k.activity as unknown as ActivityService,
+    ).tick(Date.now());
+    expect((await k.storage.listActions('seed', {})).items[0].state).toBe('expired');
+    expect(k.handlers[0].execute).not.toHaveBeenCalled();
+    k.handlers[0].discover.mockResolvedValue([draft('config:q', { nodeIds: ['n3'] })]);
+    await proposer.tick(later());
+    const states = (await k.storage.listActions('seed', {})).items.map((each) => each.state);
+    expect(states.sort()).toEqual(['expired', 'proposed']);
+    // The monitor pointed elsewhere leaves the grant as it is.
+    expect((await k.storage.getActionModes('seed'))[0]).toMatchObject({
+      mode: 'auto',
+      autoDrop: null,
+    });
   });
 });
 
