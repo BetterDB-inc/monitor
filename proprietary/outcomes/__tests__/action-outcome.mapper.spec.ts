@@ -167,6 +167,71 @@ describe('actionOutcomeOf', () => {
     });
   });
 
+  describe('primary_demote', () => {
+    const demote = (message: string, overrides: Partial<Action> = {}) =>
+      action({
+        kind: 'primary_demote',
+        findingKey: 'demote:e1:o1:a',
+        title: 'Make 10.0.0.2:6379 a replica of 10.0.0.8:6379',
+        payload: {
+          nodeId: 'e1',
+          address: '10.0.0.2:6379',
+          ownerId: 'o1',
+          ownerAddress: '10.0.0.8:6379',
+          shardId: 'shard-1',
+          nodeEpoch: 1,
+          ownerEpoch: 8,
+        },
+        result: {
+          nodes: [
+            {
+              ...node('e1', 'done'),
+              message,
+              before: 'primary with no slots',
+              after: 'replica of 10.0.0.8:6379',
+            },
+          ],
+          verified: true,
+          warnings: [],
+        },
+        ...overrides,
+      });
+
+    it('counts a node verified as a replica of the owner as improved', () => {
+      expect(actionOutcomeOf(demote('Following 10.0.0.8:6379, in sync.'))).toMatchObject({
+        kind: 'primary_demote',
+        verdict: 'improved',
+        detail: 'Made 10.0.0.2:6379 a replica of 10.0.0.8:6379; it was in sync right after.',
+      });
+    });
+
+    it('counts a replica still syncing a minute later as improved too', () => {
+      expect(actionOutcomeOf(demote('Following 10.0.0.8:6379, still syncing.'))).toMatchObject({
+        verdict: 'improved',
+        detail:
+          'Made 10.0.0.2:6379 a replica of 10.0.0.8:6379; it was still syncing a minute later.',
+      });
+    });
+
+    it('does not credit a run that did not see the node follow the owner', () => {
+      expect(
+        actionOutcomeOf(demote('', { result: { nodes: [], verified: false, warnings: [] } })),
+      ).toMatchObject({
+        verdict: 'not_measured',
+        detail:
+          'The run did not confirm that 10.0.0.2:6379 follows 10.0.0.8:6379: it was finished after an interruption, or the node did not show as a replica within a minute.',
+      });
+    });
+
+    it('reports a refused command as failed with the server message', () => {
+      const refusal = 'ERR To set a master the node must be empty and without assigned slots.';
+      expect(actionOutcomeOf(demote('', { state: 'failed', message: refusal }))).toMatchObject({
+        verdict: 'failed',
+        detail: refusal,
+      });
+    });
+  });
+
   it('maps every field of a config change that ran, never as improved', () => {
     expect(actionOutcomeOf(action())).toEqual({
       id: 'action:act:1',

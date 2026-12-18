@@ -9,6 +9,7 @@ import type {
   MigrationCancelPayload,
   NativeActionKind,
   NodeForgetPayload,
+  PrimaryDemotePayload,
   SlotStateResetPayload,
 } from '../types/actions.types';
 
@@ -72,6 +73,16 @@ export const SlotStateResetPayloadSchema = z.object({
   slots: z.array(z.number().int().min(0)),
 });
 
+export const PrimaryDemotePayloadSchema = z.object({
+  nodeId: z.string().min(1),
+  address: z.string(),
+  ownerId: z.string().min(1),
+  ownerAddress: z.string(),
+  shardId: z.string(),
+  nodeEpoch: z.number().int(),
+  ownerEpoch: z.number().int(),
+});
+
 export const ActionNodeResultSchema = z.object({
   nodeId: z.string(),
   address: z.string(),
@@ -97,6 +108,9 @@ export function parseActionPayload(kind: NativeActionKind, value: unknown): Acti
   if (kind === 'config_tune') return ConfigTunePayloadSchema.parse(value) as ConfigTunePayload;
   if (kind === 'slot_state_reset') {
     return SlotStateResetPayloadSchema.parse(value) as SlotStateResetPayload;
+  }
+  if (kind === 'primary_demote') {
+    return PrimaryDemotePayloadSchema.parse(value) as PrimaryDemotePayload;
   }
   return ConfigSetPayloadSchema.parse(value) as ConfigSetPayload;
 }
