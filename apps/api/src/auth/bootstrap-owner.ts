@@ -16,6 +16,10 @@ const RACE_REFUSAL_CODES = new Set([
   'FAILED_TO_CREATE_USER',
 ]);
 
+// Users read to decide; the error for a workspace nobody can sign in to
+// lists at most this many.
+const LISTED_USERS = 3;
+
 // A half-created owner younger than this may be another process's sign-up
 // between its two writes, so it is not removed yet.
 const HALF_CREATED_GRACE_MS = 60_000;
@@ -92,8 +96,8 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
     if (workspace.kind === 'locked') {
       throw new Error(
         'The workspace has users but none of them has a password or another way to sign in ' +
-          `(${workspace.users.map((user) => user.email).join(', ')}), so nobody can enter it. ` +
-          'Once no other process is still starting, remove them from the database and start again',
+          `(${workspace.users.map((user) => user.email).join(', ')}). Once no other process is ` +
+          'still starting, remove them from the database and start again',
       );
     }
     if (workspace.kind === 'half-created') {
@@ -170,11 +174,23 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
    */
   private async inspectUsers(): Promise<UsersState> {
     const context = await this.auth.$context;
-    const users = await context.adapter.findMany<StoredUser>({ model: 'user', limit: 3 });
+    const users = await context.adapter.findMany<StoredUser>({
+      model: 'user',
+      limit: LISTED_USERS,
+    });
     if (users.length === 0) {
       return { kind: 'empty' };
     }
-    if ((await context.adapter.count({ model: 'account' })) > 0) {
+    // When the read holds every user, count only their accounts, so rows left
+    // behind by deleted users do not make a dead workspace look seeded.
+    const accounts = await context.adapter.count({
+      model: 'account',
+      where:
+        users.length < LISTED_USERS
+          ? [{ field: 'userId', operator: 'in', value: users.map((user) => user.id) }]
+          : undefined,
+    });
+    if (accounts > 0) {
       return { kind: 'seeded' };
     }
     if (users.length === 1 && users[0].isOwner === true) {
@@ -206,6 +222,11 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
       );
     }
     const context = await this.auth.$context;
+    // Another replica may have stored the password since the read; then its
+    // sign-up stands, ours is refused, and the race fallback skips.
+    if ((await context.internalAdapter.findAccountByUserId(found.id)).length > 0) {
+      return;
+    }
     await context.internalAdapter.deleteUser(found.id);
     this.logger.warn(`Removed half-created bootstrap owner ${found.email}: it had no password`);
   }

@@ -481,6 +481,48 @@ describe('BootstrapOwnerSeeder', () => {
     expect((await users(auth)).map((user) => user.id)).toEqual([earlier.id]);
   });
 
+  it('does not count account rows left behind by deleted users', async () => {
+    // Only SQL run outside the app, with foreign keys off, leaves these.
+    const auth = await buildAuth();
+    await halfCreatedOwner(auth);
+    const context = await auth.$context;
+    await context.internalAdapter.linkAccount({
+      userId: 'deleted-user',
+      providerId: 'credential',
+      accountId: 'deleted-user',
+    });
+    afterGracePeriod();
+    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
+
+    expect(log).not.toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
+    expect((await httpSignIn(auth, OWNER.email, OWNER.password)).status).toBe(200);
+  });
+
+  it('does not remove a half-created owner that gets its password while being checked', async () => {
+    // Another replica finishes its sign-up between our read and our delete.
+    const auth = await buildAuth();
+    const leftover = await halfCreatedOwner(auth);
+    afterGracePeriod();
+    const context = await auth.$context;
+    const findAccountByUserId = context.internalAdapter.findAccountByUserId.bind(
+      context.internalAdapter,
+    );
+    jest
+      .spyOn(context.internalAdapter, 'findAccountByUserId')
+      .mockImplementationOnce(async (userId: string) => {
+        await context.internalAdapter.linkAccount({
+          userId: leftover.id,
+          providerId: 'credential',
+          accountId: leftover.id,
+        });
+        return findAccountByUserId(userId);
+      });
+    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
+
+    expect((await users(auth)).map((user) => user.id)).toEqual([leftover.id]);
+    expect(log).toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
+  });
+
   it('fails startup, keeping the users, when no user can sign in', async () => {
     // Two processes with different bootstrap emails on Turso both stopped
     // between storing the user and storing its password. Registration is
@@ -497,8 +539,8 @@ describe('BootstrapOwnerSeeder', () => {
 
     await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
       'The workspace has users but none of them has a password or another way to sign in ' +
-        '(a@example.com, b@example.com), so nobody can enter it. Once no other process is still ' +
-        'starting, remove them from the database and start again',
+        '(a@example.com, b@example.com). Once no other process is still starting, remove them ' +
+        'from the database and start again',
     );
     expect((await users(auth)).map((user) => user.email).sort()).toEqual([
       'a@example.com',
