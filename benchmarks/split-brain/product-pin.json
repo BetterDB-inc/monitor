@@ -1,5 +1,5 @@
 {
-  "commit": "2b073095",
+  "commit": "81d4c1ec",
   "files": {
     "proprietary/anomaly-detection/topology-divergence.ts": "c8e135c171032b246a4cacb89d3c0fad6bf8004d0b4bf01241534260a2db72bf",
     "proprietary/anomaly-detection/topology-divergence-monitor.ts": "1b7f9805cc1fb2cf7aac432e6fc9cd75687798f109186278417cc0c01b5fc729",
@@ -8,7 +8,7 @@
     "proprietary/anomaly-detection/partial-membership.ts": "a96a58960f1def41f487d31c5341e898f134c478db388b5e04e20ee2daad3d51",
     "proprietary/anomaly-detection/topology-targets.ts": "70b2d6e20828ecb40ca4657bfcb1cd737407c086df66a08f2e0c519f590420a0",
     "proprietary/anomaly-detection/types.ts": "5a813c3618b538808102927479da50195c1996c42baec8d2629d3d683c636ba6",
-    "proprietary/anomaly-detection/anomaly.service.ts": "dc9de138af8314ff22d9bcc409f217f6697dd0daf57c1afa49cd90ec02b99ba6",
+    "proprietary/anomaly-detection/anomaly.service.ts": "c3151628222415af8a09141b8e7b826f2ca74455f2724b06b0d6510de091edf3",
     "apps/api/src/cluster/cluster-metrics.service.ts": "e7088b9edfb1c9e53fc8468d304aff5e65c63ececd2d1b437c47eb5b98c26e2e",
     "apps/api/src/common/types/metrics.types.ts": "0159bae2fedcd91969141f53ce8fd9d322bc4fde5ff758d339c76c1d2623ac5a",
     "apps/api/src/database/parsers/metrics.parser.ts": "3ba306d0cfe5c5124379ab23778f3af702f22d0b29f5c2b68e66568a1b0907dd",
