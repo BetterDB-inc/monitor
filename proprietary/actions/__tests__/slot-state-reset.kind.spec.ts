@@ -292,6 +292,20 @@ describe('SlotStateResetKind', () => {
       expect((await kind.support('conn-1')).issues.map((issue) => issue.reason)).toEqual(['acl']);
     });
 
+    it('remembers a refused INFO server on the replica as an ACL issue', async () => {
+      const { kind } = setup({
+        script: (args, id) =>
+          id === REPLICA && args[0] === 'INFO' && args[1] === 'server'
+            ? {
+                status: 'reply_error',
+                message: "NOPERM this user has no permissions to run the 'info' command",
+              }
+            : undefined,
+      });
+      expect(await kind.discover('conn-1')).toEqual([]);
+      expect((await kind.support('conn-1')).issues.map((issue) => issue.reason)).toEqual(['acl']);
+    });
+
     it('stops at Observe where a primary does not pass SETSLOT on to its replicas', async () => {
       const primary = (serverInfo: Record<string, string>) =>
         ({ serverInfo }) as unknown as PlacementPrimaryRead;

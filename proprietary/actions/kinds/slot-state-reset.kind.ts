@@ -293,10 +293,7 @@ export class SlotStateResetKind implements ActionKindHandler {
       );
     }
     // The primary passes it on only to a replica of Valkey 8.0 or later as well.
-    const replicaServer = await this.deps.cluster.callNode(connectionId, replica, [
-      'INFO',
-      'server',
-    ]);
+    const replicaServer = await this.infoOf(connectionId, replica, 'server');
     const replicaValkey =
       replicaServer.status === 'replied' ? infoField(replicaServer.reply, 'valkey_version') : null;
     if (replicaValkey === null || !setSlotReachesReplicas({ valkey_version: replicaValkey })) {
