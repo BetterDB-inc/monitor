@@ -18,6 +18,7 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
   - [Slot move](#slot-move)
   - [Cancel a stuck slot migration](#cancel-a-stuck-slot-migration)
   - [Forget a ghost node](#forget-a-ghost-node)
+  - [Clear stale slot flags on a replica](#clear-stale-slot-flags-on-a-replica)
   - [Apply a recommended config change](#apply-a-recommended-config-change)
 - [Not handled](#not-handled)
 - [Safety rules](#safety-rules)
@@ -56,7 +57,7 @@ A connection can be limited to a lower mode than the one you pick, for example w
 
 ## Auto for actions
 
-On Auto, BetterDB approves a proposal itself, as soon as every safety check an approval runs passes, and runs it as it runs an approved one. The kinds that can run on Auto are [cancelling a stuck slot migration](#cancel-a-stuck-slot-migration), [forgetting a ghost node](#forget-a-ghost-node) and [applying a recommended config change](#apply-a-recommended-config-change). Every other kind stops at Approve, through the page and the API alike.
+On Auto, BetterDB approves a proposal itself, as soon as every safety check an approval runs passes, and runs it as it runs an approved one. The kinds that can run on Auto are [cancelling a stuck slot migration](#cancel-a-stuck-slot-migration), [forgetting a ghost node](#forget-a-ghost-node), [clearing stale slot flags on a replica](#clear-stale-slot-flags-on-a-replica) and [applying a recommended config change](#apply-a-recommended-config-change). Every other kind stops at Approve, through the page and the API alike.
 
 - **Switches.** Auto needs the install flag `BETTERDB_ACTIONS_AUTO=true` (see [Configuration](configuration.md)), an Enterprise licence, and sign-in. Without any of them, Auto is not offered and every kind stops at Approve. The Settings tab says which is missing only for a kind already set to Auto, for example after the flag was turned off; an install that never turned Auto on sees nothing new. The kind's own install flag and support still apply.
 - **Opt-in.** An admin signed in to the web app picks Auto for a kind on the Settings tab. The dialog shows the host and port the connection points at, and the admin types the connection's name to confirm. An API token or the CLI cannot turn it on. The opt-in records who made it and when, and the host and port that were confirmed; if the connection was pointed elsewhere after the dialog showed its address, turning it on is refused. When the connection is later pointed at another address, the kind runs as Approve and an action Auto approved but not yet started expires; **Turn on Auto again** renews the opt-in for the new address. Picking any other mode clears the opt-in.
@@ -109,6 +110,29 @@ When a cluster node is replaced, for example a Kubernetes pod that comes back wi
 - **Highest mode:** Auto. The check right after the commands is the only one: a node that gossips the id back once the bans end is reported again by `ghost_membership`, and a new proposal follows. On Auto that proposal runs again, within the pace limit, and since each run ends **Done** the breaker does not stop a ghost that keeps coming back. If the same id is forgotten again and again, find the node that still gossips it, such as one BetterDB cannot read.
 - **Install flag:** `BETTERDB_TOPOLOGY_ACTIONS=true`.
 - It needs a signed-in admin. It reads every node to find what to propose, so on a connection through a read-only agent it stops at Observe, and on a managed service it stops at Observe.
+
+### Clear stale slot flags on a replica
+
+After slots move between primaries, a replica can keep reporting some of them as migrating or importing on its own line of `CLUSTER NODES` (valkey#1664), long after its primary finished the move, for example after the replica restarted with the flag still in its `nodes.conf`. The flag is stale. A replica refuses `CLUSTER SETSLOT` from a client, so `CLUSTER SETSLOT <slot> STABLE` goes to its primary: a primary of Valkey 8.0 or later passes every `SETSLOT` on to its replicas before it runs it, which clears the flag on them. On a primary that has no flag for that slot it changes nothing.
+
+- **Detects:** the migrating or importing case of the `replica_slot_state` event, on a replica's own line. The case of a replica that owns slots is never proposed: `SETSLOT STABLE` is not its fix. Cluster mode only, not under Raft.
+- **Proposes,** for each such replica, when fresh reads show that:
+  - the replica answers as itself and is still a replica, and its primary answers as itself; neither is marked `fail` in the cluster's node list or in their own replies;
+  - the primary's own line shows no slot migrating or importing, and the slot migrations of the primary were read and none is running;
+  - the primary and the replica run Valkey 8.0 or later, and the replica is in sync with it (`master_link_status:up`): a primary passes `SETSLOT` only to such replicas.
+
+  The primary need not own the slots: the replica of the old owner keeps the migrating flag of a slot its primary gave away.
+- **Sends:** `CLUSTER SETSLOT <slot> STABLE TIMEOUT 1000` to the primary, one command per flagged slot, recording each, and reads the primary's own line again before each one. The primary passes each one on to every replica in sync with it and waits up to a second for them, so all of them lose a flag for that slot; none of them should have one while the primary has none. A primary that answers `NOREPLICAS` had already passed the command on, so the run records it as **maybe sent**. The action holds the replica and its primary for its few seconds.
+- **Stops it:**
+  - any of the checks above, on a read right before sending. The proposal goes stale when the replica flags slots it does not cover, no longer flags them, or follows another primary. While the `replica_slot_state` check does not report the replica, for example right after BetterDB restarts, it waits instead;
+  - when the cluster's members change, the next pass replaces the open proposal with one for the cluster as it is;
+  - a refused command, a primary that does not answer, or a primary that started a migration meanwhile stops the run there; the result says which slots it was sent for before it. BetterDB never retries.
+- **Verifies:** it reads the replica's own line right after, and it is done when none of the slots is flagged.
+- **Revert:** none. Marking a slot as migrating again on a replica has no use.
+- **Highest mode:** Auto.
+- **Install flag:** `BETTERDB_TOPOLOGY_ACTIONS=true`.
+- **Server:** Valkey 8.0 or later on every primary. Redis and older Valkey do not pass `SETSLOT` on to replicas, so it stops at Observe there.
+- It needs a signed-in admin. On a connection through a read-only agent it stops at Observe, and on a managed service it stops at Observe.
 
 ### Apply a recommended config change
 
@@ -179,14 +203,14 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 
 ## Requirements
 
-| | Cancel a stuck slot migration | Forget a ghost node | Apply a recommended config change |
-| --- | --- | --- | --- |
-| Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` |
-| Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
-| Sign-in | Not needed (needed in cloud mode, and for Auto) | Needed | Needed |
-| Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version |
-| Auto | `BETTERDB_ACTIONS_AUTO=true`, an Enterprise licence, and an admin signed in to the web app to turn it on | The same | The same |
-| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
+| | Cancel a stuck slot migration | Forget a ghost node | Clear stale slot flags on a replica | Apply a recommended config change |
+| --- | --- | --- | --- | --- |
+| Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` |
+| Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
+| Sign-in | Not needed (needed in cloud mode, and for Auto) | Needed | Needed | Needed |
+| Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A Valkey 8.0+ cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version |
+| Auto | `BETTERDB_ACTIONS_AUTO=true`, an Enterprise licence, and an admin signed in to the web app to turn it on | The same | The same | The same |
+| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+cluster\|setslot`, `+cluster\|nodes`, `+info`](minimum-acl.md#actions-clear-stale-slot-flags-on-a-replica) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) |
 
 An approved action that has not started can be cancelled with **Cancel this action** on its card. It ends **Rejected**, and like a rejected proposal it is not proposed again for 7 days. An action that is already running cannot be cancelled.
 

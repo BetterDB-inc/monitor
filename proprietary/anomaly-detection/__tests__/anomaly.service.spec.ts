@@ -11089,6 +11089,33 @@ describe('AnomalyService', () => {
     const slotEvents = () =>
       service.getRecentEvents().filter((e) => e.metricType === MetricType.REPLICA_SLOT_STATE);
 
+    it('reports replica slot flags for slot_state_reset once alerted, but not slot-view divergence', async () => {
+      // repC owns slots without migration markers: a divergence, which SETSLOT STABLE does not fix.
+      const divergentReplica = {
+        ...badReplicaNodes[1],
+        id: 'repC',
+        address: '10.0.0.3:6380@16380',
+        slots: [[100, 101]],
+        importingSlots: undefined,
+      };
+      dbClient.getClusterNodes = jest
+        .fn()
+        .mockResolvedValue([...badReplicaNodes, divergentReplica]);
+      dbClient.getClusterShards = jest.fn().mockResolvedValue([
+        { slots: [[0, 16383]], nodes: [...shards[0].nodes, { id: 'repC', role: 'replica' }] },
+      ]);
+      const firstPoll = now;
+      await poll();
+      expect(service.replicaSlotFlags(mockCtx.connectionId)).toEqual([]);
+
+      now += 31_000;
+      await poll();
+      expect(slotEvents()).toHaveLength(2);
+      expect(service.replicaSlotFlags(mockCtx.connectionId)).toEqual([
+        { replicaId: 'repB', replicaAddress: '10.0.0.2:6380@16380', slots: [42], since: firstPoll },
+      ]);
+    });
+
     it('does not alert within the persistence grace window', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(badReplicaNodes);
       dbClient.getClusterShards = jest.fn().mockResolvedValue(shards);

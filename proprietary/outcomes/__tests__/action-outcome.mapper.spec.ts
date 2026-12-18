@@ -116,6 +116,57 @@ describe('actionOutcomeOf', () => {
     });
   });
 
+  describe('slot_state_reset', () => {
+    const reset = (overrides: Partial<Action> = {}) =>
+      action({
+        kind: 'slot_state_reset',
+        findingKey: 'slotreset:r1:p1:a:b',
+        title: 'Clear stale slot flags on 10.0.0.2:6379',
+        payload: {
+          replicaId: 'r1',
+          replicaAddress: '10.0.0.2:6379',
+          primaryId: 'p1',
+          primaryAddress: '10.0.0.1:6379',
+          slots: [42],
+        },
+        result: {
+          nodes: [{ ...node('n1', 'done'), before: '42', after: null }],
+          verified: true,
+          warnings: [],
+        },
+        ...overrides,
+      });
+
+    it('counts a verified reset as improved: no flags were left right after', () => {
+      expect(actionOutcomeOf(reset())).toMatchObject({
+        kind: 'slot_state_reset',
+        verdict: 'improved',
+        detail: 'Cleared the stale slot flags on 10.0.0.2:6379; none were left right after.',
+      });
+    });
+
+    it('does not credit a reset found in place after a restart, without its own check', () => {
+      expect(
+        actionOutcomeOf(reset({ result: { nodes: [], verified: false, warnings: [] } })),
+      ).toMatchObject({
+        verdict: 'not_measured',
+        detail:
+          "The run was finished after an interruption: 10.0.0.2:6379 no longer flags the slots, but the run's own check did not run.",
+      });
+    });
+
+    it('reports a failed reset as failed', () => {
+      expect(
+        actionOutcomeOf(
+          reset({ state: 'failed', message: 'NOREPLICAS Not enough good replicas to write.' }),
+        ),
+      ).toMatchObject({
+        verdict: 'failed',
+        detail: 'NOREPLICAS Not enough good replicas to write.',
+      });
+    });
+  });
+
   it('maps every field of a config change that ran, never as improved', () => {
     expect(actionOutcomeOf(action())).toEqual({
       id: 'action:act:1',

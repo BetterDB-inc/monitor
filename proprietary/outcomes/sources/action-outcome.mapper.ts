@@ -2,6 +2,7 @@ import type {
   Action,
   NativeActionKind,
   NodeForgetPayload,
+  SlotStateResetPayload,
   OutcomeActionKind,
   OutcomeRecord,
   OutcomeVerdict,
@@ -13,6 +14,7 @@ const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
   config_set: 'config_change',
   migration_cancel: 'migration_cancel',
   node_forget: 'node_forget',
+  slot_state_reset: 'slot_state_reset',
 };
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
@@ -29,6 +31,12 @@ function succeededDetail(action: Action): string {
     if (sent === 0) return `Every node had already forgotten ${ghost}; nothing was changed.`;
     return `Forgot ${ghost} on ${plural(sent, 'node')}; no node listed it right after.`;
   }
+  if (action.kind === 'slot_state_reset') {
+    const replica = (action.payload as SlotStateResetPayload).replicaAddress;
+    return action.result?.verified === true
+      ? `Cleared the stale slot flags on ${replica}; none were left right after.`
+      : `The run was finished after an interruption: ${replica} no longer flags the slots, but the run's own check did not run.`;
+  }
   const nodes = action.result?.nodes ?? [];
   // A run found in place after a restart can hold a node that was sent the command but whose
   // answer was never stored: it counts as set.
@@ -44,6 +52,10 @@ function succeededDetail(action: Action): string {
 // node afterwards. A run found in place after a restart, or one where every node had already
 // forgotten the id, is not measured.
 function verdictOfSucceeded(action: Action): OutcomeVerdict {
+  // Cleared flags are improved when the run read the replica again and found none left.
+  if (action.kind === 'slot_state_reset') {
+    return action.result?.verified === true ? 'improved' : 'not_measured';
+  }
   if (action.kind !== 'node_forget') return 'not_measured';
   const sent = (action.result?.nodes ?? []).some((node) => node.status === 'done');
   return sent && action.result?.verified === true ? 'improved' : 'not_measured';

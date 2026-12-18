@@ -29,6 +29,8 @@ const AUTO_SENDS: Partial<Record<ActionKind, string>> = {
     'CONFIG SET of the value the rest of the cluster agrees on, on each node that drifted. It does not write the config file.',
   migration_cancel: 'CLUSTER CANCELSLOTMIGRATIONS on the source node of a stuck slot migration.',
   node_forget: 'CLUSTER FORGET of a ghost node id, on every node that still lists it.',
+  slot_state_reset:
+    'CLUSTER SETSLOT <slot> STABLE to the primary of a replica that still flags slots after a move; the primary passes it on to its replicas.',
 };
 
 function autoRules(status: ActionKindStatus): string[] {
