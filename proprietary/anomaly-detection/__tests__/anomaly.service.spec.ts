@@ -19611,6 +19611,26 @@ describe('AnomalyService', () => {
       expect(service.cobPressure('conn-1')).toEqual([expect.objectContaining({ cutOffs: 1 })]);
     });
 
+    it('counts no cut-off while CLIENT LIST cannot be read, however often sync_full rises', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      dbClient.getClients = jest.fn().mockRejectedValue(new Error('NOPERM'));
+      for (const syncFull of ['2', '3', '4']) {
+        now += 60_000;
+        (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+          ...replicatedInfo(),
+          memory: {
+            used_memory: '1000000',
+            allocator_frag_ratio: '1.1',
+            mem_clients_slaves: String(Math.round(HARD * 0.95)),
+          },
+          replication: { connected_slaves: '1', sync_full: syncFull },
+        });
+        await poll();
+      }
+      expect(service.cobPressure('conn-1')).toEqual([expect.objectContaining({ cutOffs: 0 })]);
+    });
+
     it('holds for config_tune over the soft limit itself, not over 60% of it', async () => {
       dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 0.8)));
       await poll();

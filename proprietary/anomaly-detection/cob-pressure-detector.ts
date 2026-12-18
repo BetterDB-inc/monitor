@@ -58,7 +58,8 @@ interface ReplicaPressureState {
 export interface CobConnectionState {
   replicas: Map<string, ReplicaPressureState>;
   syncFullTimes: number[];
-  // The last poll that saw a pressured replica cut off: it vanished while sync_full rose.
+  // The last poll that saw a pressured replica cut off: it vanished from CLIENT LIST while
+  // sync_full rose. A poll without CLIENT LIST never records one.
   lastCutOffAt?: number;
   /** connected_slaves from the previous evaluation, for explaining sync_full increments. */
   lastConnectedSlaves: number | null;
@@ -381,7 +382,9 @@ export function evaluateCobPressure(
         }
         return replicaState.lastSeenAt !== timestamp;
       });
-      if (overflowCandidates.length > 0) state.lastCutOffAt = timestamp;
+      // A cut-off is recorded only when CLIENT LIST showed the replica gone. Without the list,
+      // every remembered replica counts for the resync-loop alert, but none was seen cut off.
+      if (input.replicas !== null && overflowCandidates.length > 0) state.lastCutOffAt = timestamp;
       if (overflowCandidates.length > 0 && resyncRefireOpen(state, timestamp)) {
         const [addr] = overflowCandidates[0];
         findings.push({
