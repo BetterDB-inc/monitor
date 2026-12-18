@@ -439,6 +439,28 @@ describe('BootstrapOwnerSeeder', () => {
     expect(log).toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
   });
 
+  it('seeds instead of skipping when another replica removes the half-created owner mid-check', async () => {
+    // Both replicas restart after the grace minute; the other one removes the
+    // half-created owner while this one is looking at the users. Skipping
+    // would bind the port on an empty workspace with registration open.
+    const auth = await buildAuth();
+    const leftover = await halfCreatedOwner(auth);
+    afterGracePeriod();
+    const context = await auth.$context;
+    const findMany = context.adapter.findMany.bind(context.adapter);
+    jest
+      .spyOn(context.adapter, 'findMany')
+      .mockImplementationOnce(async (...args: Parameters<typeof findMany>) => {
+        await context.internalAdapter.deleteUser(leftover.id);
+        return findMany(...args);
+      });
+    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
+
+    expect(log).not.toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
+    expect((await httpSignIn(auth, OWNER.email, OWNER.password)).status).toBe(200);
+    expect((await httpSignUp(auth, 'visitor@example.com')).status).toBe(403);
+  });
+
   it('fails startup when the only user is an owner without a password and another email', async () => {
     // A failed seed under an earlier AUTH_BOOTSTRAP_EMAIL: registration is
     // closed and nobody can sign in, so starting would serve a dead workspace.
@@ -488,12 +510,13 @@ describe('BootstrapOwnerSeeder', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it('reports the sign-up error when the recount after it fails', async () => {
+  it('reports the sign-up error when reading the users after it fails', async () => {
     const auth = await buildAuth();
     const context = await auth.$context;
+    const findMany = context.adapter.findMany.bind(context.adapter);
     jest
-      .spyOn(context.adapter, 'count')
-      .mockResolvedValueOnce(0)
+      .spyOn(context.adapter, 'findMany')
+      .mockImplementationOnce(findMany)
       .mockRejectedValueOnce(new Error('database down'));
     jest
       .spyOn(auth.api, 'signUpEmail')

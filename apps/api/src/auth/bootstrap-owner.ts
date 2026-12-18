@@ -3,7 +3,7 @@ import { ActivityService } from '../activity/activity.service';
 import { readEnvOrFile } from '../config/env-file';
 import { UsageTelemetryService } from '../telemetry/usage-telemetry.service';
 import { BootstrapLock } from './bootstrap-lock';
-import { BETTER_AUTH, countUsers, REGISTRATION_CLOSED } from './better-auth.factory';
+import { BETTER_AUTH, REGISTRATION_CLOSED } from './better-auth.factory';
 import type { BetterAuthInstance } from './better-auth.factory';
 
 export const BOOTSTRAP_OWNER = 'BOOTSTRAP_OWNER';
@@ -19,6 +19,11 @@ const RACE_REFUSAL_CODES = new Set([
 // A half-created owner younger than this may be another process's sign-up
 // between its two writes, so it is not removed yet.
 const HALF_CREATED_GRACE_MS = 60_000;
+
+type UsersState =
+  | { kind: 'empty' }
+  | { kind: 'seeded' }
+  | { kind: 'half-created'; owner: StoredUser };
 
 interface StoredUser {
   id: string;
@@ -78,9 +83,13 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
   }
 
   private async seed(owner: BootstrapOwner): Promise<void> {
-    if ((await countUsers(this.auth)) > 0 && (await this.removeHalfCreatedOwner(owner)) === false) {
+    const workspace = await this.inspectUsers();
+    if (workspace.kind === 'seeded') {
       this.logSkipped();
       return;
+    }
+    if (workspace.kind === 'half-created') {
+      await this.removeHalfCreatedOwner(owner, workspace.owner);
     }
     let created: { token: string | null; user: { id: string; email: string } };
     try {
@@ -133,30 +142,40 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
       return false;
     }
     try {
-      if ((await this.soleOwnerWithoutPassword()) !== null) {
-        return false;
-      }
-      return (await countUsers(this.auth)) > 0;
+      return (await this.inspectUsers()).kind === 'seeded';
     } catch {
       return false;
     }
   }
 
   /**
-   * Sign-up stores the user and then its password. On storage without
-   * transactions (Turso) the second write can fail, or an insert can land
-   * although it reported an error, leaving an owner nobody can sign in as who
-   * still closes registration. A workspace whose only user is such an owner
-   * never counts as seeded. When it is the bootstrap owner and old enough not
-   * to be another process's sign-up still in progress, it is removed so
-   * seeding runs again (returns true); otherwise startup fails and says why.
-   * An owner next to other users is left alone.
+   * Whether the workspace already has a user who can sign in, decided from a
+   * single read of the users so a concurrent change cannot make it skip on an
+   * empty workspace. Sign-up stores the user and then its password; on storage
+   * without transactions (Turso) the second write can fail, or an insert can
+   * land although it reported an error, leaving an owner nobody can sign in as
+   * who still closes registration. A workspace whose only user is such an
+   * owner is not seeded. An owner next to other users is left alone.
    */
-  private async removeHalfCreatedOwner(owner: BootstrapOwner): Promise<boolean> {
-    const found = await this.soleOwnerWithoutPassword();
-    if (found === null) {
-      return false;
+  private async inspectUsers(): Promise<UsersState> {
+    const context = await this.auth.$context;
+    const users = await context.adapter.findMany<StoredUser>({ model: 'user', limit: 2 });
+    if (users.length === 0) {
+      return { kind: 'empty' };
     }
+    if (users.length > 1 || users[0].isOwner !== true) {
+      return { kind: 'seeded' };
+    }
+    const accounts = await context.internalAdapter.findAccountByUserId(users[0].id);
+    return accounts.length === 0 ? { kind: 'half-created', owner: users[0] } : { kind: 'seeded' };
+  }
+
+  /**
+   * Removes the bootstrap owner a failed start left half-created, once it is
+   * old enough not to be another process's sign-up still in progress, so
+   * seeding runs again. Otherwise startup fails and says why.
+   */
+  private async removeHalfCreatedOwner(owner: BootstrapOwner, found: StoredUser): Promise<void> {
     if (found.email !== owner.email.toLowerCase()) {
       throw new Error(
         `Workspace owner ${found.email} is the only user and has no password, so nobody can ` +
@@ -178,17 +197,6 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
     this.logger.warn(
       `Removed half-created bootstrap owner ${found.email}: it had no password, so nobody could sign in`,
     );
-    return true;
-  }
-
-  private async soleOwnerWithoutPassword(): Promise<StoredUser | null> {
-    const context = await this.auth.$context;
-    const users = await context.adapter.findMany<StoredUser>({ model: 'user', limit: 2 });
-    if (users.length !== 1 || users[0].isOwner !== true) {
-      return null;
-    }
-    const accounts = await context.internalAdapter.findAccountByUserId(users[0].id);
-    return accounts.length === 0 ? users[0] : null;
   }
 
   private logSkipped(): void {

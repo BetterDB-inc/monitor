@@ -161,12 +161,14 @@ exposed install:
 kubectl create namespace betterdb
 read -rsp 'Owner password (8 to 128 characters): ' PASSWORD; echo
 printf '%s' "$PASSWORD" | kubectl create secret generic betterdb-owner -n betterdb \
-  --from-literal=email=ops@example.com --from-file=password=/dev/stdin
+  --from-literal=email=ops@example.com --from-file=password=/dev/stdin &&
+  helm install betterdb-monitor betterdb/betterdb-monitor -n betterdb \
+    --set auth.bootstrapAdmin.existingSecret=betterdb-owner
 unset PASSWORD
-
-helm install betterdb-monitor betterdb/betterdb-monitor -n betterdb \
-  --set auth.bootstrapAdmin.existingSecret=betterdb-owner
 ```
+
+If the Secret already exists from an earlier attempt, `kubectl create` fails and
+nothing is installed; delete it first so the password you just typed is used.
 
 Reading the password with `read` keeps it out of the shell history and the
 process list.
