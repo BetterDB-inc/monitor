@@ -220,6 +220,29 @@ describe('detectFailureDomainRisks', () => {
       const [host] = risks(nodes);
       expect(host).toMatchObject({ failovers: [{ replica: { id: 'a2' } }] });
     });
+    it('picks the one failover that fixes both the host and the zone', () => {
+      // As above, and b has a replica b3 on h5 in z3. Promoting a2 fixes h1 and leaves z1
+      // crowded; promoting b3 fixes both, so it wins over the primary that comes first by id.
+      const nodes = cluster(
+        ['a', 'h1', 'master', 'z1'],
+        ['b', 'h1', 'master', 'z1'],
+        ['c', 'h2', 'master', 'z2'],
+        ['a2', 'h3', 'a', 'z1'],
+        ['b2', 'h2', 'b', 'z2'],
+        ['b3', 'h5', 'b', 'z3'],
+        ['c2', 'h4', 'c', 'z3'],
+      );
+      const [risk] = risks(nodes);
+      expect(risk).toMatchObject({
+        kind: 'quorum',
+        level: 'host',
+        domain: 'h1',
+        failovers: [{ replica: { id: 'b3' }, primary: { id: 'b' } }],
+        failoversSuffice: true,
+      });
+      // The zone quorum is covered by the host advice; the shard of a is still in z1 alone.
+      expect(quorumSignatures(nodes)).toEqual(['quorum|host|h1']);
+    });
     it('keeps the zone warning when the host advice fixes too little of the zone', () => {
       // Five primaries: three on H1 and one on H2, all in z1, and one on H3 in z2. Fixing H1
       // with the replica on H2 leaves four primaries in z1, where two is the most.
@@ -315,9 +338,10 @@ describe('detectFailureDomainRisks', () => {
     const [risk] = risks(nodes);
     // Five primaries need three votes, so a host may hold two.
     expect(risk).toMatchObject({ failoversSuffice: true, votesNeeded: 3 });
+    // b2 goes to .3, which has no primary yet, before a2 goes to .2, which has e.
     expect(risk.kind === 'quorum' && risk.failovers.map(({ replica }) => replica.id)).toEqual([
-      'a2',
       'b2',
+      'a2',
     ]);
   });
 

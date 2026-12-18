@@ -1228,6 +1228,8 @@ export class AnomalyService
   private failureDomainEventOwners = new Map<string, Map<string, string>>();
   /** Per cluster scope: the connections whose open events were read from storage since the monitor started. */
   private failureDomainAdopted = new Map<string, Set<string>>();
+  /** Per cluster scope: true once a read gave every node a zone. */
+  private failureDomainZonesSeen = new Map<string, boolean>();
   private activeHostnameStaleness = new Map<string, Set<string>>();
   // Ghost-membership (valkey#1757) state, same discipline as stuck-replica:
   // `firstSeen` gates on persistence so a transient re-MEET/handshake window
@@ -10512,17 +10514,33 @@ export class AnomalyService
       // the zones on this poll. Their findings are an observation gap, not a recovery, so the
       // open zone events stay open and their clocks keep running until the zones are read again.
       const zonesUnread = !read.zonesKnown && shards === undefined;
+      if (read.zonesKnown) this.failureDomainZonesSeen.set(scope, true);
+      // Without the zones a host finding's advice skips the zone check, and could promote a
+      // replica into a zone it would then crowd. When the zones were known before, a host event
+      // that is not open yet waits for them, and its clock keeps running; open ones stay open.
+      const holdNewHosts = zonesUnread && this.failureDomainZonesSeen.get(scope) === true;
+      const trackedIds = this.liveScopeState(
+        this.failureDomainEventIds.get(scope) ?? new Map<string, string>(),
+      );
+      const heldBack = new Set(
+        holdNewHosts
+          ? read.risks
+              .map(failureDomainSignature)
+              .filter((signature) => failureDomainLevelOf(signature) === 'host' && !trackedIds.has(signature))
+          : [],
+      );
       const owners = this.connectionClaims(this.failureDomainEventOwners, scope, () => new Map<string, string>());
       await this.applyTopologyPersistenceGate<FailureDomainRisk>({
         ctx,
         timestamp,
-        findings: read.risks,
+        findings: read.risks.filter((risk) => !heldBack.has(failureDomainSignature(risk))),
         signatureOf: failureDomainSignature,
         scope,
         firstSeenByConn: this.failureDomainFirstSeen,
         activeByConn: this.activeFailureDomains,
         eventIdsByConn: this.failureDomainEventIds,
-        preserveSignature: (signature) => zonesUnread && failureDomainLevelOf(signature) === 'zone',
+        preserveSignature: (signature) =>
+          heldBack.has(signature) || (zonesUnread && failureDomainLevelOf(signature) === 'zone'),
         // The connection the event was filed under, which a reader handoff does not change.
         ownerOf: (eventId) => this.liveScopeState(owners).get(eventId) ?? ctx.connectionId,
         minPersistMs: AnomalyService.FAILURE_DOMAIN_MIN_PERSIST_MS,
@@ -12528,6 +12546,7 @@ export class AnomalyService
       this.failureDomainEventIds,
       this.failureDomainEventOwners,
       this.failureDomainAdopted,
+      this.failureDomainZonesSeen,
       this.ghostMemberFirstSeen,
       this.activeGhostMembers,
       this.ghostMemberFindings,

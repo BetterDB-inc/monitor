@@ -38539,6 +38539,82 @@ describe('AnomalyService', () => {
         });
       });
 
+      describe('a host warning while CLUSTER SHARDS fails', () => {
+        // A and B on 10.0.0.1 in z1. A has a replica on .5 in z2, which already holds C, and one
+        // on .4 in z3. Without the zones the advice would promote the one on .5 and crowd z2.
+        const B_ON_A = cnode(NODE_B.id, '10.0.0.1', ['master'], {
+          slots: [[5461, 10922]],
+          address: '10.0.0.1:6380@16380',
+        });
+        const LAYOUT = [
+          NODE_A,
+          B_ON_A,
+          NODE_C,
+          replica('replicaA2zzz', '10.0.0.5', NODE_A.id),
+          replica('replicaA3zzz', '10.0.0.4', NODE_A.id),
+          cnode('replicaB2zzz', '10.0.0.3', ['slave'], { master: NODE_B.id, address: '10.0.0.3:6380@16380' }),
+          cnode('replicaC2zzz', '10.0.0.4', ['slave'], { master: NODE_C.id, address: '10.0.0.4:6380@16380' }),
+        ];
+        const ZONES: Record<string, string> = {
+          [NODE_A.id]: 'z1',
+          [NODE_B.id]: 'z1',
+          [NODE_C.id]: 'z2',
+          replicaA2zzz: 'z2',
+          replicaA3zzz: 'z3',
+          replicaB2zzz: 'z2',
+          replicaC2zzz: 'z3',
+        };
+        const shards = () =>
+          LAYOUT.filter((node) => node.flags.includes('master')).map((primary) => ({
+            slots: primary.slots,
+            nodes: [primary, ...LAYOUT.filter((node) => node.master === primary.id)].map((node) => ({
+              id: node.id,
+              role: node === primary ? 'master' : 'replica',
+              availabilityZone: ZONES[node.id],
+            })),
+          }));
+        let shardsFail: boolean;
+        const hostEvents = () =>
+          eventsOf(MetricType.FAILURE_DOMAIN_RISK).filter((e) => e.dedupeKey === 'quorum|host|10.0.0.1');
+
+        beforeEach(() => {
+          shardsFail = false;
+          for (const ctx of Object.values(ctxs)) {
+            (ctx.client as any).getClusterShards = jest.fn(async () => {
+              if (shardsFail) throw new Error('CLUSTER SHARDS timed out');
+              return shards();
+            });
+          }
+          topology = LAYOUT;
+        });
+
+        it('waits for the zones before raising it, and keeps its clock', async () => {
+          await pollAll();
+          await pollAfter(9 * MINUTE);
+          shardsFail = true;
+          await pollAfter(MINUTE);
+          expect(hostEvents()).toEqual([]);
+
+          shardsFail = false;
+          await pollAfter(MINUTE);
+          const [event, ...others] = hostEvents();
+          expect(others).toEqual([]);
+          expect(event.message).toContain('Run CLUSTER FAILOVER on 10.0.0.4:6379');
+          expect(event.message).not.toContain('10.0.0.5');
+        });
+
+        it('keeps a host warning that is already open', async () => {
+          await pollAll();
+          await pollAfter(10 * MINUTE);
+          expect(hostEvents().filter((e) => !e.resolved)).toHaveLength(1);
+
+          shardsFail = true;
+          await pollAfter(MINUTE);
+          expect(hostEvents()).toHaveLength(1);
+          expect(hostEvents()[0].resolved).toBe(false);
+        });
+      });
+
       describe('with two connections added by hand', () => {
         beforeEach(() => {
           configs['conn-b'] = { id: 'conn-b' };

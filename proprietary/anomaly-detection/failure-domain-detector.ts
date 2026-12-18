@@ -174,25 +174,35 @@ function quorumRisks(
     const primaries = voters.filter((voter) => own.domainOf(voter) === domain);
     if (primaries.length <= most) continue;
     const failovers: FailureDomainFailover[] = [];
-    for (const primary of primaries) {
-      if (count(domain) <= most) break;
-      const [replica] = (replicasOf.get(primary.id) ?? [])
-        .filter(
-          (each) =>
-            own.domainOf(each) !== domain &&
-            count(own.domainOf(each)) < most &&
-            fitsOther(each, primary),
+    const moved = new Set<string>();
+    while (count(domain) > most) {
+      // Every replica of every primary still here competes, so a promotion that also takes a
+      // primary out of a crowded domain of the other level wins over one that does not.
+      const [best] = primaries
+        .filter((primary) => !moved.has(primary.id))
+        .flatMap((primary) =>
+          (replicasOf.get(primary.id) ?? [])
+            .filter(
+              (each) =>
+                own.domainOf(each) !== domain &&
+                count(own.domainOf(each)) < most &&
+                fitsOther(each, primary),
+            )
+            .map((replica) => ({ primary, replica })),
         )
         .sort(
           (a, b) =>
-            Number(relievesOther(b, primary)) - Number(relievesOther(a, primary)) ||
-            count(own.domainOf(a)) - count(own.domainOf(b)) ||
+            Number(relievesOther(b.replica, b.primary)) - Number(relievesOther(a.replica, a.primary)) ||
+            count(own.domainOf(a.replica)) - count(own.domainOf(b.replica)) ||
             (cross
-              ? otherCount(cross.level.domainOf(a)) - otherCount(cross.level.domainOf(b))
+              ? otherCount(cross.level.domainOf(a.replica)) - otherCount(cross.level.domainOf(b.replica))
               : 0) ||
-            compare(a.id, b.id),
+            compare(a.primary.id, b.primary.id) ||
+            compare(a.replica.id, b.replica.id),
         );
-      if (!replica) continue;
+      if (!best) break;
+      const { primary, replica } = best;
+      moved.add(primary.id);
       failovers.push({ replica: named(replica), primary: named(primary) });
       counts.set(domain, count(domain) - 1);
       counts.set(own.domainOf(replica), count(own.domainOf(replica)) + 1);
