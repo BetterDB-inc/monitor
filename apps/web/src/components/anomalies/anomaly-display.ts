@@ -141,6 +141,7 @@ export const METRIC_LABELS: Record<string, string> = {
   orphaned_slot_keys: 'Orphaned Slot Keys',
   failover_churn: 'Failover Churn',
   primary_without_replicas: 'Primary Without Replicas',
+  failure_domain_risk: 'Failure Domain Risk',
   repl_buffer_pressure: 'Replica Buffer Pressure',
   memory_overhead: 'Memory Overhead',
   load_saturation: 'Load Saturation',

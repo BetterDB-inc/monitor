@@ -182,6 +182,7 @@ export const RESOLVER_BACKED_METRICS: ReadonlySet<MetricType> = new Set([
   MetricType.RESHARD_SHARD_SKEW,
   MetricType.HOT_SHARD,
   MetricType.PRIMARY_WITHOUT_REPLICAS,
+  MetricType.FAILURE_DOMAIN_RISK,
   MetricType.TOPOLOGY_DIVERGENCE,
   MetricType.PARTIAL_MEMBERSHIP,
   MetricType.REPLICA_SLOT_STATE,
