@@ -6,9 +6,6 @@ import { join } from 'node:path';
 export type { ClusterNode } from '../../../apps/api/src/common/types/metrics.types';
 export { MetricsParser } from '../../../apps/api/src/database/parsers/metrics.parser';
 export {
-  detectDuplicatePrimaries,
-} from '../../../proprietary/anomaly-detection/duplicate-primary-detector';
-export {
   type DivergenceGroup,
   type DivergenceKind,
   type OpenDivergence,
@@ -52,7 +49,6 @@ export const PINNED_FILES = [
   'proprietary/anomaly-detection/topology-divergence-report.ts',
   'proprietary/anomaly-detection/partial-membership.ts',
   'proprietary/anomaly-detection/topology-targets.ts',
-  'proprietary/anomaly-detection/duplicate-primary-detector.ts',
   'proprietary/anomaly-detection/types.ts',
   'proprietary/anomaly-detection/anomaly.service.ts',
   'apps/api/src/cluster/cluster-metrics.service.ts',

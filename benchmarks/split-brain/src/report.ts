@@ -299,11 +299,16 @@ function firstEventTable(results: Results, scenarios: string[]): string {
             .join(', ') || '–'
         );
       };
+      const criticalMedians = cells
+        .map((cell) => cell.criticalTtd)
+        .filter((value): value is NonNullable<Cell['criticalTtd']> => !!value)
+        .map((value) => value.p50);
       rows.push([
         scenario,
         STRATEGY_LABELS[strategy],
         share(raised, replays),
         share(total((cell) => cell.critical), raised),
+        criticalMedians.length ? seconds(quantile(criticalMedians, 0.5)) : '–',
         share(total((cell) => cell.late), replays),
         share(total((cell) => cell.blame.faulted), blamed),
         tally((cell) => cell.types),
@@ -317,6 +322,7 @@ function firstEventTable(results: Results, scenarios: string[]): string {
       'coverage',
       'raised',
       'critical (of raised)',
+      'first critical after',
       'only after the window',
       'dissenters all on the faulted side',
       'first event type',
@@ -364,15 +370,13 @@ function seedOnlyTable(results: Results): string {
     return [
       scenario,
       results.of(scenario)[0].kind,
-      share((cell) => cell.duplicatePrimary),
-      ttd((cell) => cell.duplicatePrimaryTtd),
       share((cell) => cell.clusterStateFail),
       ttd((cell) => cell.clusterStateFailTtd),
       share((cell) => cell.silent),
     ];
   });
   return table(
-    ['scenario', 'kind', 'two primaries for one slot', 'after', 'cluster state turns fail', 'after', 'seed stops answering'],
+    ['scenario', 'kind', 'cluster state turns fail', 'after', 'seed stops answering'],
     rows,
   );
 }
@@ -599,13 +603,13 @@ export function buildReport(input: {
     'Views and events side by side. A view difference means the views of two answering nodes differed at some sampled second (flags, primary, config epoch or slots, read once a second without the detector). "At any setting" covers every coverage, every N and, for the clean join, every join variant. Controls cut no link, so they are replayed with the monitor outside only. An event in a trial with identical views did not come from a disagreement the one-second samples could see.',
     controlViewsTable(results, controls),
     '## 7. What the first event says',
-    'N = 3. "Only after the window" counts replays whose first event came after the fault was healed. "First event type" says which event fired first: a cluster view divergence (`topology_divergence`) or a partly joined node (`partial_membership`). Either one counts as raised.',
+    'N = 3. "Only after the window" counts replays whose first event came after the fault was healed. "First event type" says which event fired first: a cluster view divergence (`topology_divergence`) or a partly joined node (`partial_membership`). Either one counts as raised. An event is critical when it holds a slot owner dispute: some nodes name one owner for a slot range and others another, or none. That is what a split brain looks like from outside, and the product\'s `split_brain` incident rule starts from it. "First critical after" is the median over trials of the median time from the start of the window to the first critical event, which need not be the first event; results collected before it was measured show –.',
     firstEventTable(results, [...faults, ...controls]),
     '## 8. Faults: time from the heal until the events close',
     'zone 1. Replays that raised an event inside the fault window. The time runs from the heal to the moment the events raised in the window are closed, together with any event raised while one of them was still open, because the cluster can regroup a dispute into a new event while it heals. An event that replaced an earlier one with a higher severity counts as the same event. Events raised before the window, or after those events closed, are not counted. Replays whose events all closed before the heal are counted in their own column and are not in the times.',
     closeTable(results, faults),
-    '## 9. Seed only: what today\'s single-view signals see',
-    'These are different signals from the ones above. They read only the seed node\'s own view: the duplicate-primary detector fires on the first poll that shows two live primaries claiming the same slot, and the cluster state signal fires when the seed\'s `cluster_state` goes from ok to fail. The last column is the share of seeds that did not answer ' +
+    '## 9. Seed only: what the seed\'s own view sees',
+    'This is a different signal from the ones above. It reads only the seed node\'s own view: it fires when the seed\'s `cluster_state` goes from ok to fail. The last column is the share of seeds that did not answer ' +
       `${SILENT_TICKS} or more samples in a row, which the product reports as a connection problem, not as a split.`,
     seedOnlyTable(results),
     '## 10. Joining nodes: what is counted',

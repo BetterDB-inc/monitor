@@ -37,6 +37,8 @@ export interface Cell {
   replays: number;
   raised: number;
   critical: number;
+  /** Time to the first critical event, a slot owner dispute. Trials collected before it was added lack it. */
+  criticalTtd?: Spread | null;
   early: number;
   late: number;
   ttd: Spread | null;
@@ -57,8 +59,6 @@ export interface Cell {
 export interface SeedOnlyCell {
   side: Side;
   seeds: number;
-  duplicatePrimary: number;
-  duplicatePrimaryTtd: Spread | null;
   clusterStateFail: number;
   clusterStateFailTtd: Spread | null;
   silent: number;
@@ -187,6 +187,7 @@ export function cellOf(
     replays: outcomes.length,
     raised: 0,
     critical: 0,
+    criticalTtd: null as Spread | null,
     early: 0,
     late: 0,
     ttd: null as Spread | null,
@@ -204,6 +205,7 @@ export function cellOf(
     migrationChecks: 0,
   };
   const ttd: number[] = [];
+  const criticalTtd: number[] = [];
   const closed: number[] = [];
   for (const { result } of outcomes) {
     cell.rounds += result.rounds;
@@ -219,7 +221,11 @@ export function cellOf(
       continue;
     }
     cell.raised += 1;
-    if (inside.some((event) => event.severity === 'critical')) cell.critical += 1;
+    const critical = inside.find((event) => event.severity === 'critical');
+    if (critical) {
+      cell.critical += 1;
+      criticalTtd.push(critical.t - window.from);
+    }
     const first = inside.filter((event) => event.t === inside[0].t);
     ttd.push(inside[0].t - window.from);
     const kinds = [...new Set(first.flatMap((event) => event.kinds))].sort().join('+');
@@ -239,6 +245,7 @@ export function cellOf(
     else closed.push(closedAt - (window.healedAt ?? window.from));
   }
   cell.ttd = spread(ttd);
+  cell.criticalTtd = spread(criticalTtd);
   cell.closed = spread(closed);
   return cell;
 }
@@ -297,13 +304,10 @@ export async function collectTrial(trace: Trace, product: ProductStamp): Promise
     const results = seeds.map((seed) => seedOnly(prepared, seed, window.from, window.to));
     const times = (pick: (result: (typeof results)[number]) => number | null) =>
       results.map(pick).filter((t): t is number => t !== null).map((t) => t - window.from);
-    const duplicate = times((result) => result.duplicatePrimaryAt);
     const stateFail = times((result) => result.clusterStateFailAt);
     return {
       side,
       seeds: seeds.length,
-      duplicatePrimary: duplicate.length,
-      duplicatePrimaryTtd: spread(duplicate),
       clusterStateFail: stateFail.length,
       clusterStateFailTtd: spread(stateFail),
       silent: results.filter((result) => result.longestSilentTicks >= SILENT_TICKS).length,

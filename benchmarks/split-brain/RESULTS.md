@@ -311,6 +311,8 @@ zone 1. Replays that raised an event inside the fault window. The time runs from
 
 ## 9. Seed only: what today's single-view signals see
 
+> Note, 2026-12-18: the duplicate-primary detector is no longer in the product. One node's view never lists a slot under two primaries, so it could not fire, as the column below shows. The bench no longer replays it; a live split brain shows only across views, as the slot owner disputes of the divergence detector (sections 1 and 7). The column stays as it was measured.
+
 These are different signals from the ones above. They read only the seed node's own view: the duplicate-primary detector fires on the first poll that shows two live primaries claiming the same slot, and the cluster state signal fires when the seed's `cluster_state` goes from ok to fail. The last column is the share of seeds that did not answer 3 or more samples in a row, which the product reports as a connection problem, not as a split.
 
 | scenario | kind | two primaries for one slot | after | cluster state turns fail | after | seed stops answering |
