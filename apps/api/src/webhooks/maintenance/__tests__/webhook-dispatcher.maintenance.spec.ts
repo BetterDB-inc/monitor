@@ -7,7 +7,7 @@ import { WebhookDispatcherService } from '../../webhook-dispatcher.service';
 import type { WebhooksService } from '../../webhooks.service';
 import type { ConnectionRegistry } from '../../../connections/connection-registry.service';
 import { MemoryAdapter } from '../../../storage/adapters/memory.adapter';
-import { MaintenanceWindowService } from '../maintenance-window.service';
+import { MAINTENANCE_REPLAY_SETTLE_MS, MaintenanceWindowService } from '../maintenance-window.service';
 
 const HOUR = 60 * 60 * 1000;
 
@@ -169,6 +169,11 @@ describe('WebhookDispatcherService with maintenance windows', () => {
     expect(received).toHaveLength(0);
 
     now += HOUR;
+    const endedAt = now;
+    await maintenance.replayEnded(now);
+    expect(received).toHaveLength(0); // settling: a late recovery would cancel it
+
+    now += MAINTENANCE_REPLAY_SETTLE_MS;
     await maintenance.replayEnded(now);
 
     expect(received).toHaveLength(1);
@@ -177,7 +182,7 @@ describe('WebhookDispatcherService with maintenance windows', () => {
       data: {
         message: 'down',
         replayedAfterMaintenance: true,
-        maintenanceWindow: { id: window.id, name: 'Upgrade', endedAt: now },
+        maintenanceWindow: { id: window.id, name: 'Upgrade', endedAt },
       },
     });
   });
@@ -465,9 +470,11 @@ describe('storage retry buffer', () => {
       await dispatcher.dispatchEvent(WebhookEventType.MEMORY_CRITICAL, { message: 'memory' }, 'conn-1');
       // The buffer is not empty, so this one is queued without a delivery attempt.
       await dispatcher.dispatchEvent(WebhookEventType.ANOMALY_DETECTED, { message: 'spike' }, 'conn-1');
+      expect(dispatcher.getStorageRetryBufferStats().bufferedEvents).toBe(2);
 
       await maintenance.delete(window.id);
       await flush();
+      expect(dispatcher.getStorageRetryBufferStats().bufferedEvents).toBe(0);
 
       expect(received).toHaveLength(0);
       expect((await deliveries()).map((d) => d.status)).toEqual([
@@ -499,7 +506,9 @@ describe('storage retry buffer', () => {
         });
 
       await dispatcher.dispatchEvent(WebhookEventType.INSTANCE_DOWN, { message: 'down' }, 'conn-1');
+      expect(dispatcher.getStorageRetryBufferStats().bufferedEvents).toBe(1);
       await flush();
+      expect(dispatcher.getStorageRetryBufferStats().bufferedEvents).toBe(0);
 
       const rows = await deliveries();
       expect(rows).toHaveLength(1);

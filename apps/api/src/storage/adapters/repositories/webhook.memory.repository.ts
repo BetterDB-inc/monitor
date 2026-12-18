@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { DeliveryStatus } from '@betterdb/shared';
+import { DeliveryStatus, lifecycleSubject } from '@betterdb/shared';
 import {
   Webhook,
   WebhookDelivery,
@@ -188,12 +188,14 @@ export class WebhookMemoryRepository {
     const latest = new Map<string, WebhookDelivery>();
     for (const d of this.deliveries.values()) {
       if (!wanted.has(d.eventType)) continue;
-      const key = `${d.connectionId ?? ''}|${d.eventType}|${lifecycleStatusClass(d.status)}`;
+      const subject = lifecycleSubject(d.eventType, d.payload.data);
+      const key = `${d.connectionId ?? ''}|${d.eventType}|${subject}|${lifecycleStatusClass(d.status)}`;
       const held = latest.get(key);
       if (
         !held ||
-        d.createdAt > held.createdAt ||
-        (d.createdAt === held.createdAt && d.id > held.id)
+        eventTime(d) > eventTime(held) ||
+        (eventTime(d) === eventTime(held) &&
+          (d.createdAt > held.createdAt || (d.createdAt === held.createdAt && d.id > held.id)))
       ) {
         latest.set(key, d);
       }
@@ -211,6 +213,10 @@ export class WebhookMemoryRepository {
       .forEach(([id]) => this.deliveries.delete(id));
     return before - this.deliveries.size;
   }
+}
+
+function eventTime(d: WebhookDelivery): number {
+  return typeof d.payload.timestamp === 'number' ? d.payload.timestamp : d.createdAt;
 }
 
 function lifecycleStatusClass(status: DeliveryStatus): 1 | 2 | 3 {

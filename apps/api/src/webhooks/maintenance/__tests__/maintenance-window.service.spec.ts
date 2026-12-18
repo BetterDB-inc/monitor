@@ -11,10 +11,12 @@ import {
 } from '@betterdb/shared';
 import { MemoryAdapter } from '../../../storage/adapters/memory.adapter';
 import type { ConnectionRegistry } from '../../../connections/connection-registry.service';
-import { MaintenanceWindowService } from '../maintenance-window.service';
+import { MAINTENANCE_REPLAY_SETTLE_MS, MaintenanceWindowService } from '../maintenance-window.service';
 
 const NOW = 1_800_000_000_000;
 const HOUR = 60 * 60 * 1000;
+/** Held openers go out this long after the last covering window stops. */
+const SETTLE = MAINTENANCE_REPLAY_SETTLE_MS;
 
 function window(overrides: Partial<MaintenanceWindow> = {}): MaintenanceWindow {
   return {
@@ -257,7 +259,8 @@ describe('MaintenanceWindowService', () => {
       expect(await service.replayEnded(NOW + 30 * 60_000)).toBe(0);
       expect(replay).not.toHaveBeenCalled();
 
-      expect(await service.replayEnded(NOW + HOUR)).toBe(1);
+      expect(await service.replayEnded(NOW + HOUR)).toBe(0); // settling
+      expect(await service.replayEnded(NOW + HOUR + SETTLE)).toBe(1);
       expect(replay).toHaveBeenCalledWith(
         down,
         {
@@ -314,7 +317,7 @@ describe('MaintenanceWindowService', () => {
       service.settleOpener(rejected, 'conn-1', true);
       await create();
       service.evaluate(rejected, { escalated: true }, 'conn-1', NOW);
-      expect(await service.replayEnded(NOW + HOUR)).toBe(1);
+      expect(await service.replayEnded(NOW + HOUR + SETTLE)).toBe(1);
       expect(replay).toHaveBeenCalledWith(
         rejected,
         expect.objectContaining({ escalated: true, replayedAfterMaintenance: true }),
@@ -341,7 +344,7 @@ describe('MaintenanceWindowService', () => {
       service.evaluate(down, {}, 'conn-2', NOW);
       service.evaluate(up, {}, 'conn-1', NOW);
       expect(service.pendingReplayCount()).toBe(1);
-      await service.replayEnded(NOW + HOUR);
+      await service.replayEnded(NOW + HOUR + SETTLE);
       expect(replay).toHaveBeenCalledWith(down, expect.any(Object), 'conn-2');
     });
 
@@ -350,8 +353,8 @@ describe('MaintenanceWindowService', () => {
       const overlap = await create({ name: 'Overlap', endsAt: NOW + 3 * HOUR });
       expect(service.evaluate(down, {}, 'conn-1', NOW)?.id).toBe(overlap.id);
 
-      expect(await service.replayEnded(NOW + HOUR)).toBe(0);
-      expect(await service.replayEnded(NOW + 3 * HOUR)).toBe(1);
+      expect(await service.replayEnded(NOW + HOUR + SETTLE)).toBe(0);
+      expect(await service.replayEnded(NOW + 3 * HOUR + SETTLE)).toBe(1);
     });
 
     it('waits when the window it was silenced by ends but a later one still covers it', async () => {
@@ -359,20 +362,25 @@ describe('MaintenanceWindowService', () => {
       service.evaluate(down, {}, 'conn-1', NOW);
       await create({ name: 'Follow-up', startsAt: NOW + 30 * 60_000, endsAt: NOW + 2 * HOUR });
 
-      expect(await service.replayEnded(NOW + HOUR)).toBe(0);
-      expect(await service.replayEnded(NOW + 2 * HOUR)).toBe(1);
+      expect(await service.replayEnded(NOW + HOUR + SETTLE)).toBe(0);
+      expect(await service.replayEnded(NOW + 2 * HOUR + SETTLE)).toBe(1);
       expect(replay.mock.calls[0][1]).toMatchObject({ maintenanceWindow: { name: 'Follow-up' } });
     });
 
-    it('replays straight away when a window is ended or deleted by hand', async () => {
+    it('replays after the settle period when a window is ended or deleted by hand', async () => {
       const ended = await create();
       service.evaluate(down, {}, 'conn-1', NOW);
-      await service.end(ended.id);
-      expect(replay).toHaveBeenCalledTimes(1);
+      await service.end(ended.id, NOW + 1);
+      await service.lastReplay;
+      expect(replay).not.toHaveBeenCalled();
+      expect(await service.replayEnded(NOW + 1 + SETTLE)).toBe(1);
 
       const deleted = await create();
-      service.evaluate(WebhookEventType.FAILOVER_STARTED, {}, 'conn-1', NOW);
-      await service.delete(deleted.id);
+      service.evaluate(WebhookEventType.FAILOVER_STARTED, {}, 'conn-1', NOW + 2);
+      await service.delete(deleted.id, NOW + 3);
+      await service.lastReplay;
+      expect(replay).toHaveBeenCalledTimes(1);
+      expect(await service.replayEnded(NOW + 3 + SETTLE)).toBe(1);
       expect(replay).toHaveBeenCalledTimes(2);
       expect(replay).toHaveBeenLastCalledWith(WebhookEventType.FAILOVER_STARTED, expect.any(Object), 'conn-1');
     });
@@ -382,7 +390,7 @@ describe('MaintenanceWindowService', () => {
       replay.mockRejectedValueOnce(new Error('dispatch failed'));
       jest.spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error').mockImplementation(() => undefined);
       service.evaluate(down, {}, 'conn-1', NOW);
-      expect(await service.replayEnded(NOW + HOUR)).toBe(0);
+      expect(await service.replayEnded(NOW + HOUR + SETTLE)).toBe(0);
       expect(service.pendingReplayCount()).toBe(0);
     });
   });
@@ -401,7 +409,7 @@ describe('MaintenanceWindowService', () => {
         return true;
       });
 
-      expect(await service.replayEnded(NOW + HOUR)).toBe(1);
+      expect(await service.replayEnded(NOW + HOUR + SETTLE)).toBe(1);
       expect(replay).toHaveBeenCalledTimes(1);
       expect(replay.mock.calls[0][2]).toBe('conn-1');
     });
@@ -410,8 +418,8 @@ describe('MaintenanceWindowService', () => {
       await create();
       service.evaluate(down, {}, 'conn-1', NOW);
       const [first, second] = await Promise.all([
-        service.replayEnded(NOW + HOUR),
-        service.replayEnded(NOW + HOUR),
+        service.replayEnded(NOW + HOUR + SETTLE),
+        service.replayEnded(NOW + HOUR + SETTLE),
       ]);
       expect(first + second).toBe(1);
       expect(replay).toHaveBeenCalledTimes(1);
@@ -423,7 +431,8 @@ describe('MaintenanceWindowService', () => {
       await storage.getMaintenanceWindowRepository().delete(created.id);
       expect(await service.replayEnded(NOW + 60_000)).toBe(0); // cache still has it
       await service.refresh();
-      expect(await service.replayEnded(NOW + 60_000)).toBe(1);
+      expect(await service.replayEnded(NOW + 60_000)).toBe(0); // settle starts now
+      expect(await service.replayEnded(NOW + 60_000 + SETTLE)).toBe(1);
       expect(replay.mock.calls[0][1]).toMatchObject({
         maintenanceWindow: { id: created.id, endedAt: NOW + 60_000 },
       });
@@ -435,9 +444,8 @@ describe('MaintenanceWindowService', () => {
       service.evaluate(down, {}, 'conn-1', NOW);
       await service.update(created.id, { events: [WebhookEventType.MEMORY_CRITICAL] });
       expect(await service.replayEnded(NOW + 60_000)).toBe(0); // `other` still covers it
-      await service.end(other.id);
-      await service.lastReplay;
-      expect(replay).toHaveBeenCalledTimes(1);
+      await service.end(other.id, NOW + 60_000);
+      expect(await service.replayEnded(NOW + 60_000 + SETTLE)).toBe(1);
     });
 
     it('rejects a window that has already ended, and dates a Date cannot hold', async () => {
@@ -488,10 +496,91 @@ describe('MaintenanceWindowService', () => {
       service.evaluate(down, {}, 'conn-1', NOW);
       let release: (value: boolean) => void = () => undefined;
       replay.mockReturnValue(new Promise<boolean>((resolve) => (release = resolve)));
-      await expect(service.end(created.id)).resolves.toMatchObject({ state: 'ended' });
+      await expect(service.end(created.id, NOW + 1)).resolves.toMatchObject({ state: 'ended' });
+      const replaying = service.replayEnded(NOW + 1 + SETTLE);
       expect(replay).toHaveBeenCalledTimes(1);
       release(true);
-      await expect(service.lastReplay).resolves.toBe(1);
+      await expect(replaying).resolves.toBe(1);
+    });
+
+    it('cancels a held opener whose recovery is reported during the settle period, and silences the recovery', async () => {
+      const created = await create();
+      service.evaluate(WebhookEventType.WRITES_REJECTED, {}, 'conn-1', NOW);
+      await service.end(created.id, NOW + 1);
+      expect(await service.replayEnded(NOW + 15_000)).toBe(0);
+
+      // writes.recovered is reported a quiet period later, after the window ended.
+      const recovered = service.evaluate(WebhookEventType.WRITES_RECOVERED, {}, 'conn-1', NOW + 61_000);
+      expect(recovered?.id).toBe(created.id);
+      expect(service.pendingReplayCount()).toBe(0);
+      expect(await service.replayEnded(NOW + 1 + SETTLE)).toBe(0);
+      expect(replay).not.toHaveBeenCalled();
+    });
+
+    it('sends a recovery after the window when its opener was never held', async () => {
+      const created = await create();
+      await service.end(created.id, NOW + 1);
+      expect(service.evaluate(up, {}, 'conn-1', NOW + 2)).toBeNull();
+    });
+
+    it('advances the version even when the competing write shares its millisecond', async () => {
+      const repo = storage.getMaintenanceWindowRepository();
+      const created = await create();
+      const stale = await repo.get(created.id);
+      // Same millisecond as the row's own updatedAt.
+      await service.end(created.id, stale!.updatedAt);
+      expect((await repo.get(created.id))!.updatedAt).toBe(stale!.updatedAt + 1);
+      jest.spyOn(repo, 'get').mockResolvedValueOnce(stale);
+      await expect(service.update(created.id, { name: 'Renamed' }, stale!.updatedAt)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect((await repo.get(created.id))?.endedAt).toBe(stale!.updatedAt);
+    });
+
+    it('refuses a manual retry only while the suppressed opener is held', async () => {
+      await create();
+      service.evaluate(down, { message: 'down' }, 'conn-1', NOW);
+      expect(service.isHeld(down, { message: 'down' }, 'conn-1')).toBe(true);
+      expect(service.isHeld(down, {}, 'conn-2')).toBe(false);
+      expect(service.isHeld(WebhookEventType.MEMORY_CRITICAL, {}, 'conn-1')).toBe(false);
+      await service.replayEnded(NOW + HOUR + SETTLE);
+      expect(service.isHeld(down, {}, 'conn-1')).toBe(false);
+    });
+  });
+
+  describe('replication divergence, per replica', () => {
+    const divergence = WebhookEventType.REPLICATION_DIVERGENCE;
+    const recovered = WebhookEventType.REPLICATION_RECOVERED;
+    const r1 = { replica: '10.0.0.1:6379' };
+    const r2 = { replica: '10.0.0.2:6379' };
+
+    it("one replica's recovery does not cancel another replica's held divergence", async () => {
+      // R1 paged before the window.
+      expect(service.evaluate(divergence, r1, 'primary', NOW - 1)).toBeNull();
+      service.settleOpener(divergence, 'primary', true, r1);
+      await create({ connectionId: 'primary' });
+      // R2 diverges inside the window and is held.
+      expect(service.evaluate(divergence, r2, 'primary', NOW)).not.toBeNull();
+
+      // R1 recovers inside the window: sent (its incident must close), R2 still held.
+      expect(service.evaluate(recovered, r1, 'primary', NOW)).toBeNull();
+      expect(service.pendingReplayCount()).toBe(1);
+
+      expect(await service.replayEnded(NOW + HOUR + SETTLE)).toBe(1);
+      expect(replay).toHaveBeenCalledWith(divergence, expect.objectContaining(r2), 'primary');
+    });
+
+    it("one replica's recovery does not consume another replica's delivered mark", async () => {
+      expect(service.evaluate(divergence, r1, 'primary', NOW - 1)).toBeNull();
+      service.settleOpener(divergence, 'primary', true, r1);
+      await create({ connectionId: 'primary' });
+      expect(service.evaluate(divergence, r2, 'primary', NOW)).not.toBeNull();
+
+      // R2 recovers first: silenced, like its opener.
+      expect(service.evaluate(recovered, r2, 'primary', NOW)).not.toBeNull();
+      // R1's recovery still goes out.
+      expect(service.evaluate(recovered, r1, 'primary', NOW)).toBeNull();
+      expect(await service.replayEnded(NOW + HOUR + SETTLE)).toBe(0);
     });
   });
 
@@ -560,7 +649,7 @@ describe('MaintenanceWindowService', () => {
       await record(down, DeliveryStatus.SUPPRESSED, NOW, suppressedBody(created.id));
       await restart();
       expect(restarted.pendingReplayCount()).toBe(1);
-      expect(await restarted.replayEnded(NOW + HOUR)).toBe(1);
+      expect(await restarted.replayEnded(NOW + HOUR + SETTLE)).toBe(1);
       expect(replay).toHaveBeenCalledWith(
         down,
         expect.objectContaining({ message: 'x', replayedAfterMaintenance: true }),
@@ -627,7 +716,7 @@ describe('MaintenanceWindowService', () => {
       list.mockRestore();
       await restarted.refresh();
       expect(await restarted.replayEnded(NOW + 60_000)).toBe(0);
-      expect(await restarted.replayEnded(NOW + HOUR)).toBe(1);
+      expect(await restarted.replayEnded(NOW + HOUR + SETTLE)).toBe(1);
     });
 
     it('does not restore an opener that was already replayed', async () => {
@@ -639,6 +728,60 @@ describe('MaintenanceWindowService', () => {
       expect(await restarted.replayEnded(NOW + 2 * HOUR)).toBe(0);
       // still open and delivered: its recovery goes out
       expect(restarted.evaluate(up, {}, 'conn-1', NOW)).toBeNull();
+    });
+
+    it('orders by event time, so a suppressed row inserted late does not outlive its resolver', async () => {
+      const created = await create();
+      await record(up, DeliveryStatus.SUCCESS, NOW - 1);
+      // Retried from the storage buffer: inserted after the resolver, but happened before it.
+      const spy = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+      const webhook = await storage.createWebhook({
+        name: 'hook',
+        url: 'https://example.com/h',
+        enabled: true,
+        events: [down],
+      } as never);
+      await storage.createDelivery({
+        webhookId: webhook.id,
+        eventType: down,
+        payload: { event: down, timestamp: NOW - 2, data: { message: 'x' } },
+        status: DeliveryStatus.SUPPRESSED,
+        attempts: 0,
+        responseBody: suppressedBody(created.id),
+        connectionId: 'conn-1',
+      });
+      spy.mockRestore();
+      await restart();
+      expect(restarted.pendingReplayCount()).toBe(0);
+    });
+
+    it('rebuilds divergence per replica', async () => {
+      const created = await create();
+      const spy = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+      const webhook = await storage.createWebhook({
+        name: 'hook',
+        url: 'https://example.com/h',
+        enabled: true,
+        events: [WebhookEventType.REPLICATION_DIVERGENCE],
+      } as never);
+      const save = (eventType: WebhookEventType, replica: string, at: number, status: DeliveryStatus) =>
+        storage.createDelivery({
+          webhookId: webhook.id,
+          eventType,
+          payload: { event: eventType, timestamp: at, data: { replica } },
+          status,
+          attempts: 0,
+          responseBody: status === DeliveryStatus.SUPPRESSED ? suppressedBody(created.id) : undefined,
+          connectionId: 'conn-1',
+        });
+      await save(WebhookEventType.REPLICATION_DIVERGENCE, 'r1', NOW - 3, DeliveryStatus.SUCCESS);
+      await save(WebhookEventType.REPLICATION_DIVERGENCE, 'r2', NOW - 2, DeliveryStatus.SUPPRESSED);
+      // r1 recovered: must not clear r2's held opener.
+      await save(WebhookEventType.REPLICATION_RECOVERED, 'r1', NOW - 1, DeliveryStatus.SUCCESS);
+      spy.mockRestore();
+      await restart();
+      expect(restarted.pendingReplayCount()).toBe(1);
+      expect(restarted.isHeld(WebhookEventType.REPLICATION_DIVERGENCE, { replica: 'r2' }, 'conn-1')).toBe(true);
     });
 
     it('replays on the first tick an opener whose window ended during downtime', async () => {

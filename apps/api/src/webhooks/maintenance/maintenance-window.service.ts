@@ -17,6 +17,7 @@ import {
   maintenanceWindowCovers,
   maintenanceWindowEffectiveEnd,
   maintenanceWindowState,
+  lifecycleSubject,
   openingEventFor,
   WEBHOOK_RESOLVING_EVENT,
   resolvingEventFor,
@@ -30,12 +31,22 @@ import {
 } from '@betterdb/shared';
 import type { StoragePort } from '../../common/interfaces/storage-port.interface';
 import { ConnectionRegistry } from '../../connections/connection-registry.service';
+import { RECOVERY_QUIET_MS } from '../../monitor/write-rejection';
 
 /** How often the in-memory copy is reloaded, so windows created on another replica apply here too. */
 export const MAINTENANCE_REFRESH_INTERVAL_MS = 30_000;
 
 /** How often ended windows are checked for alerts that are still open and must be sent now. */
 export const MAINTENANCE_REPLAY_INTERVAL_MS = 15_000;
+
+/**
+ * How long a held opener waits after the last window covering it stops, before
+ * it is sent. Recoveries are reported late (writes.recovered only after
+ * RECOVERY_QUIET_MS without rejections, instance.up on the next poll), so an
+ * admin who ends a window right after the last step would otherwise page for
+ * planned work. A recovery that arrives in this time cancels the opener.
+ */
+export const MAINTENANCE_REPLAY_SETTLE_MS = RECOVERY_QUIET_MS + 30_000;
 
 /** A window may start this far in the past (clock skew between the browser and the server). */
 const START_SKEW_MS = 5 * 60_000;
@@ -61,6 +72,8 @@ interface PendingOpen {
   data: Record<string, unknown>;
   connectionId: string | undefined;
   window: MaintenanceWindow;
+  /** When no window covered it any more; it is sent MAINTENANCE_REPLAY_SETTLE_MS later. */
+  uncoveredAt?: number;
 }
 
 /**
@@ -179,17 +192,21 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
     // A resolver (instance.up, writes.recovered, failover.completed).
     const closedOpener = openingEventFor(event);
     if (closedOpener !== undefined) {
-      const key = pendingKey(closedOpener, connectionId);
+      const key = pendingKey(closedOpener, connectionId, data);
       const openerWasSent = this.deliveredOpens.delete(key) || this.inFlightOpens.has(key);
+      const held = this.pendingOpens.get(key);
       this.pendingOpens.delete(key);
       // Unknown state: a spurious recovery is acceptable, a missing one is not.
       if (!this.lifecycleStateKnown) return null;
-      return openerWasSent ? null : window;
+      if (openerWasSent) return null;
+      // Its opener is still held (inside the settle period after the window):
+      // the opener is cancelled, so this recovery has nothing to close either.
+      return window ?? held?.window ?? null;
     }
 
     // An opener (instance.down, writes.rejected, failover.started).
     if (resolvingEventFor(event) !== undefined) {
-      const key = pendingKey(event, connectionId);
+      const key = pendingKey(event, connectionId, data);
       if (window === null) {
         // Settled by settleOpener once the dispatcher knows whether a webhook accepted it.
         this.pendingOpens.delete(key);
@@ -208,16 +225,34 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
    * Called by the dispatcher when an unsuppressed opener's delivery settles;
    * `accepted` is true when at least one webhook succeeded or is retrying.
    */
-  settleOpener(event: WebhookEventType, connectionId: string | undefined, accepted: boolean): void {
+  settleOpener(
+    event: WebhookEventType,
+    connectionId: string | undefined,
+    accepted: boolean,
+    data?: Record<string, unknown>,
+  ): void {
     if (resolvingEventFor(event) === undefined) return;
-    const key = pendingKey(event, connectionId);
+    const key = pendingKey(event, connectionId, data);
     const remaining = (this.inFlightOpens.get(key) ?? 0) - 1;
     if (remaining > 0) this.inFlightOpens.set(key, remaining);
     else this.inFlightOpens.delete(key);
     if (accepted) this.deliveredOpens.add(key);
   }
 
-  /** Send silenced openers whose window has ended and that no other window still covers. */
+  /**
+   * True while this opener is held for replay. A held suppressed row must not
+   * be retried by hand: it would page without the delivered bookkeeping, and
+   * the held copy would be sent again when the window ends.
+   */
+  isHeld(event: WebhookEventType, data: Record<string, unknown> | undefined, connectionId: string | undefined): boolean {
+    if (resolvingEventFor(event) === undefined) return false;
+    return this.pendingOpens.has(pendingKey(event, connectionId, data));
+  }
+
+  /**
+   * Send silenced openers that no window has covered for
+   * MAINTENANCE_REPLAY_SETTLE_MS. A recovery reported in that time cancels them.
+   */
   async replayEnded(now: number = Date.now()): Promise<number> {
     if (this.replayHandler === null || this.pendingOpens.size === 0) return 0;
     // Until the window list has loaded we can't tell whether a restored
@@ -236,10 +271,13 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
       const covering = this.findSuppressing(pending.event, pending.connectionId, now);
       if (covering !== null) {
         pending.window = covering;
+        pending.uncoveredAt = undefined;
         continue;
       }
       const source = this.windows.find((window) => window.id === pending.window.id) ?? pending.window;
-      const current = { ...source, endedAt: Math.min(maintenanceWindowEffectiveEnd(source), now) };
+      pending.uncoveredAt ??= Math.min(maintenanceWindowEffectiveEnd(source), now);
+      if (now < pending.uncoveredAt + MAINTENANCE_REPLAY_SETTLE_MS) continue;
+      const current = { ...source, endedAt: pending.uncoveredAt };
       this.pendingOpens.delete(key);
       try {
         await this.replayHandler(
@@ -354,7 +392,7 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
       events: patch.events !== undefined ? dedupe(patch.events) : existing.events,
       startsAt: patch.startsAt ?? existing.startsAt,
       endsAt: patch.endsAt ?? existing.endsAt,
-      updatedAt: now,
+      updatedAt: nextVersion(existing, now),
     };
     validateRange(updated.startsAt, updated.endsAt);
     if (updated.endsAt <= now) {
@@ -372,7 +410,7 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
     if (maintenanceWindowState(existing, now) === 'ended') {
       throw new ConflictException('Maintenance window has already ended');
     }
-    const ended: MaintenanceWindow = { ...existing, endedAt: now, updatedAt: now };
+    const ended: MaintenanceWindow = { ...existing, endedAt: now, updatedAt: nextVersion(existing, now) };
     await this.saveIfUnchanged(ended, existing);
     await this.applyLocally(ended);
     this.replayInBackground(now);
@@ -438,7 +476,9 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Restore pendingOpens / deliveredOpens from stored deliveries after a
-   * restart. Storage returns only the newest row per (connection, event,
+   * restart. Rows are ordered by the event's own timestamp, not insert time: a
+   * suppressed row retried from the storage buffer can be inserted after the
+   * resolver that followed it. Storage returns only the newest row per (connection, event,
    * status class), so there is no time bound and no truncation. Per opener:
    * - delivered when its newest accepted send is newer than its newest resolver;
    * - pending (held for replay) when its newest suppressed row is newer than
@@ -471,27 +511,28 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
       };
 
       for (const d of rows) {
+        const data = d.payload.data;
         const closedOpener = openingEventFor(d.eventType);
         if (closedOpener !== undefined) {
-          const held = entry(pendingKey(closedOpener, d.connectionId));
-          held.resolvedAt = Math.max(held.resolvedAt, d.createdAt);
+          const held = entry(pendingKey(closedOpener, d.connectionId, data));
+          held.resolvedAt = Math.max(held.resolvedAt, eventTime(d));
           continue;
         }
         if (resolvingEventFor(d.eventType) === undefined) continue;
-        const held = entry(pendingKey(d.eventType, d.connectionId));
+        const held = entry(pendingKey(d.eventType, d.connectionId, data));
         if (d.status === DeliveryStatus.SUPPRESSED) {
-          if (held.suppressed === undefined || d.createdAt > held.suppressed.createdAt) {
+          if (held.suppressed === undefined || eventTime(d) > eventTime(held.suppressed)) {
             held.suppressed = d;
           }
         } else if (ACCEPTED_STATUSES.has(d.status)) {
-          if (held.accepted === undefined || d.createdAt > held.accepted.createdAt) {
+          if (held.accepted === undefined || eventTime(d) > eventTime(held.accepted)) {
             held.accepted = d;
           }
         }
       }
 
       for (const [key, held] of byKey) {
-        if (held.accepted !== undefined && held.accepted.createdAt > held.resolvedAt) {
+        if (held.accepted !== undefined && eventTime(held.accepted) > held.resolvedAt) {
           this.deliveredOpens.add(key);
         }
         // Held only when the suppression is the newest thing that happened to
@@ -500,8 +541,8 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
         const suppressed = held.suppressed;
         if (
           suppressed !== undefined &&
-          suppressed.createdAt > held.resolvedAt &&
-          (held.accepted === undefined || suppressed.createdAt > held.accepted.createdAt)
+          eventTime(suppressed) > held.resolvedAt &&
+          (held.accepted === undefined || eventTime(suppressed) > eventTime(held.accepted))
         ) {
           this.pendingOpens.set(key, {
             event: suppressed.eventType,
@@ -555,8 +596,31 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
   }
 }
 
-function pendingKey(event: WebhookEventType, connectionId: string | undefined): string {
-  return `${connectionId ?? ''}|${event}`;
+/**
+ * Opener/resolver state is kept per connection, event and subject. The subject
+ * separates instances of one condition on a connection (divergence is per
+ * replica), so one replica's recovery cannot close another's opener.
+ */
+function pendingKey(
+  event: WebhookEventType,
+  connectionId: string | undefined,
+  data: Record<string, unknown> | undefined,
+): string {
+  return `${connectionId ?? ''}|${event}|${lifecycleSubject(event, data)}`;
+}
+
+/** When the event happened (payload timestamp), falling back to insert time. */
+function eventTime(delivery: WebhookDelivery): number {
+  const at = delivery.payload.timestamp;
+  return typeof at === 'number' && Number.isFinite(at) ? at : delivery.createdAt;
+}
+
+/**
+ * The version a write stores: strictly newer than the one it read, so a
+ * competing write in the same millisecond still fails the compare-and-set.
+ */
+function nextVersion(existing: MaintenanceWindow, now: number): number {
+  return Math.max(now, existing.updatedAt + 1);
 }
 
 function requireName(raw: string): string {

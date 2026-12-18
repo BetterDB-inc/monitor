@@ -910,8 +910,10 @@ export interface StoragePort {
   pruneOldDeliveries(cutoffTimestamp: number, connectionId?: string): Promise<number>;
   /**
    * For maintenance-window lifecycle rebuild: the newest delivery per
-   * (connection_id, event_type, status class) for the given events, where the
-   * class is 'suppressed', 'accepted' (success | retrying | pending) or 'other'.
+   * (connection_id, event_type, subject, status class) for the given events, where
+   * the subject is the replica for divergence events ('' otherwise), the class is
+   * 'suppressed', 'accepted' (success | retrying | pending) or 'other', and
+   * "newest" is by payload timestamp, then insert time.
    * No time bound and no row cap: the result is at most connections × events × 3.
    */
   getLatestLifecycleDeliveries(events: WebhookEventType[]): Promise<WebhookDelivery[]>;

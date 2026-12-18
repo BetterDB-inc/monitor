@@ -316,11 +316,16 @@ export class WebhookPostgresRepository {
         WHEN status IN ('success', 'retrying', 'pending') THEN 2
         ELSE 3
       END`;
+    // Divergence is per replica: each replica's opener/resolver is its own lifecycle.
+    const subject = `CASE WHEN event_type IN ('replication.divergence', 'replication.recovered')
+          THEN COALESCE(payload->'data'->>'replica', '') ELSE '' END`;
     const result = await this.pool.query(
-      `SELECT DISTINCT ON (connection_id, event_type, ${statusClass}) *
+      `SELECT DISTINCT ON (connection_id, event_type, ${subject}, ${statusClass}) *
          FROM webhook_deliveries
         WHERE event_type = ANY($1)
-        ORDER BY connection_id, event_type, ${statusClass}, created_at DESC, id DESC`,
+        ORDER BY connection_id, event_type, ${subject}, ${statusClass},
+                 COALESCE((payload->>'timestamp')::numeric, EXTRACT(EPOCH FROM created_at) * 1000) DESC,
+                 created_at DESC, id DESC`,
       [events],
     );
     return result.rows.map((row) => this.mappers.mapDeliveryRow(row));

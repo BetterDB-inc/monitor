@@ -358,12 +358,15 @@ export class WebhookSqliteRepository {
         `SELECT * FROM (
            SELECT d.*, ROW_NUMBER() OVER (
              PARTITION BY d.connection_id, d.event_type,
+               CASE WHEN d.event_type IN ('replication.divergence', 'replication.recovered')
+                 THEN COALESCE(json_extract(d.payload, '$.data.replica'), '') ELSE '' END,
                CASE
                  WHEN d.status = 'suppressed' THEN 1
                  WHEN d.status IN ('success', 'retrying', 'pending') THEN 2
                  ELSE 3
                END
-             ORDER BY d.created_at DESC, d.id DESC
+             ORDER BY COALESCE(json_extract(d.payload, '$.timestamp'), d.created_at) DESC,
+               d.created_at DESC, d.id DESC
            ) AS lifecycle_rank
            FROM webhook_deliveries d
            WHERE d.event_type IN (${placeholders})

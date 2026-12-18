@@ -476,7 +476,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     if (event.maintenance === undefined || event.maintenance.suppressedBy !== null) return;
     if (event.maintenance.openerSettled) return;
     event.maintenance.openerSettled = true;
-    this.maintenance?.settleOpener(event.eventType, event.connectionId, accepted);
+    this.maintenance?.settleOpener(event.eventType, event.connectionId, accepted, event.data);
   }
 
   private isSuppressed(eventType: WebhookEventType, connectionId?: string): boolean {

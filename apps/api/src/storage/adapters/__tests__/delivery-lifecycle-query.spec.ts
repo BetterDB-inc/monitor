@@ -157,6 +157,29 @@ function describeQuery(
       expect(await storage.getDeliveriesByWebhook(webhookId, 10, 0)).toHaveLength(3);
     });
 
+    it('keeps divergence per replica and picks the newest by event time', async () => {
+      const save = (eventType: WebhookEventType, replica: string, timestamp: number) =>
+        storage.createDelivery({
+          webhookId,
+          eventType,
+          payload: { event: eventType, timestamp, data: { replica } },
+          status: DeliveryStatus.SUCCESS,
+          attempts: 0,
+          connectionId: 'conn-1',
+        });
+      await save(WebhookEventType.REPLICATION_DIVERGENCE, 'r1', 1_000);
+      await pause();
+      await save(WebhookEventType.REPLICATION_DIVERGENCE, 'r2', 2_000);
+      await pause();
+      // Inserted last but happened first: not the newest for r1.
+      await save(WebhookEventType.REPLICATION_DIVERGENCE, 'r1', 500);
+
+      const rows = await storage.getLatestLifecycleDeliveries([WebhookEventType.REPLICATION_DIVERGENCE]);
+      expect(
+        rows.map((d) => `${d.payload.data?.replica}@${d.payload.timestamp}`).sort(),
+      ).toEqual(['r1@1000', 'r2@2000']);
+    });
+
     it('leaves out an excluded status before paging', async () => {
       await record(WebhookEventType.INSTANCE_DOWN, DeliveryStatus.SUCCESS, 'conn-1');
       await pause();

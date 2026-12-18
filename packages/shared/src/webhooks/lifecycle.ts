@@ -9,6 +9,7 @@ export const WEBHOOK_RESOLVING_EVENT: Readonly<Partial<Record<WebhookEventType, 
   [WebhookEventType.INSTANCE_DOWN]: WebhookEventType.INSTANCE_UP,
   [WebhookEventType.WRITES_REJECTED]: WebhookEventType.WRITES_RECOVERED,
   [WebhookEventType.FAILOVER_STARTED]: WebhookEventType.FAILOVER_COMPLETED,
+  [WebhookEventType.REPLICATION_DIVERGENCE]: WebhookEventType.REPLICATION_RECOVERED,
 };
 
 const OPENING_EVENT_BY_RESOLVER: ReadonlyMap<WebhookEventType, WebhookEventType> = new Map(
@@ -25,4 +26,23 @@ export function resolvingEventFor(event: WebhookEventType): WebhookEventType | u
 /** The event that `event` closes, or undefined when `event` is not a resolver. */
 export function openingEventFor(event: WebhookEventType): WebhookEventType | undefined {
   return OPENING_EVENT_BY_RESOLVER.get(event);
+}
+
+/**
+ * Payload field that tells two instances of the same condition apart on one
+ * connection. Divergence is announced once per replica, so each replica is
+ * its own incident: one replica's recovery must not close another's opener.
+ * Shared by the open/resolve pair, so opener and resolver key the same way.
+ */
+export const LIFECYCLE_SUBJECT_FIELD: Readonly<Partial<Record<WebhookEventType, string>>> = {
+  [WebhookEventType.REPLICATION_DIVERGENCE]: 'replica',
+  [WebhookEventType.REPLICATION_RECOVERED]: 'replica',
+};
+
+/** The subject of one lifecycle event ('' when the event has none). */
+export function lifecycleSubject(event: WebhookEventType, data: Record<string, unknown> | undefined): string {
+  const field = LIFECYCLE_SUBJECT_FIELD[event];
+  if (field === undefined) return '';
+  const value = data?.[field];
+  return typeof value === 'string' || typeof value === 'number' ? String(value) : '';
 }
