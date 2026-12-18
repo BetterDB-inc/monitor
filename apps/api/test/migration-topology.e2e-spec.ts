@@ -15,6 +15,10 @@ import { createTestApp } from './test-utils';
  *   cluster   → standalone
  *   cluster   → cluster
  *
+ * Runs on Valkey 9 so hashes with per-field TTLs (Hash Field Expiry) are part
+ * of every scenario: on a cluster target they check that the HSET + HPEXPIRE
+ * MULTI reaches the master that owns the key's slot.
+ *
  * Requires Docker.  Skipped unless RUN_TOPOLOGY_TESTS=true is set.
  * Run via:  pnpm test:migration-topology
  */
@@ -103,6 +107,16 @@ async function flushAll(client: Valkey): Promise<void> {
 
 // ── Key seed / verify helpers ───────────────────────────────────────
 
+/** Keys seedKeys writes; every scenario must transfer all of them. */
+const SEEDED_KEYS = 13;
+const HOUR_MS = 3_600_000;
+
+/** HPTTL for one field. Uppercase call is not slot-routed, but a single call recovers through MOVED. */
+async function fieldPttl(client: Valkey, key: string, field: string): Promise<number> {
+  const [ttl] = (await client.call('HPTTL', key, 'FIELDS', '1', field)) as number[];
+  return Number(ttl);
+}
+
 async function seedKeys(client: Valkey, prefix: string): Promise<void> {
   await client.set(`${prefix}:str1`, 'value1');
   await client.set(`${prefix}:str2`, 'value2');
@@ -124,6 +138,14 @@ async function seedKeys(client: Valkey, prefix: string): Promise<void> {
   await client.xgroup('CREATE', stream, 'workers', '0');
   await client.xreadgroup('GROUP', 'workers', 'c1', 'COUNT', 2, 'STREAMS', stream, '>');
   await client.xack(stream, 'workers', '1-0');
+
+  // Hashes with per-field TTLs. hfe1 is copied through a same-slot temp key;
+  // hfe2's empty hash tag leaves no temp key, so it is written directly.
+  for (const key of [`${prefix}:hfe1`, `${prefix}:{}:hfe2`]) {
+    await client.hset(key, 'short', 's', 'long', 'l', 'forever', 'f');
+    await client.call('HPEXPIRE', key, String(HOUR_MS), 'FIELDS', '1', 'short');
+    await client.call('HPEXPIRE', key, String(2 * HOUR_MS), 'FIELDS', '1', 'long');
+  }
 }
 
 function fieldsToRecord(flat: unknown[]): Record<string, unknown> {
@@ -167,6 +189,18 @@ async function verifyKeys(client: Valkey, prefix: string): Promise<void> {
   expect(pending.map(([id, consumer]) => [id, consumer])).toEqual([['2-0', 'c1']]);
   const next = (await client.xreadgroup('GROUP', 'workers', 'c1', 'STREAMS', stream, '>')) as unknown[];
   expect(JSON.stringify(next)).toBe(JSON.stringify([[stream, [['3-0', ['job', 'c']]]]]));
+
+  // hashes with field TTLs: values, which fields expire, and roughly when
+  for (const key of [`${prefix}:hfe1`, `${prefix}:{}:hfe2`]) {
+    expect(await client.hgetall(key)).toEqual({ short: 's', long: 'l', forever: 'f' });
+    const short = await fieldPttl(client, key, 'short');
+    const long = await fieldPttl(client, key, 'long');
+    expect(short).toBeGreaterThan(HOUR_MS - 5 * 60_000);
+    expect(short).toBeLessThanOrEqual(HOUR_MS);
+    expect(long).toBeGreaterThan(2 * HOUR_MS - 5 * 60_000);
+    expect(long).toBeLessThanOrEqual(2 * HOUR_MS);
+    expect(await fieldPttl(client, key, 'forever')).toBe(-1);
+  }
 }
 
 // ── Analysis runner ─────────────────────────────────────────────────
@@ -202,7 +236,7 @@ async function runMigration(
   sourceId: string,
   targetId: string,
   forceReason?: string,
-): Promise<{ status: string; keysTransferred?: number; error?: string } | 'skipped'> {
+): Promise<{ status: string; keysTransferred?: number; keysSkipped?: number; notices?: string[]; error?: string } | 'skipped'> {
   const startRes = await request(app.getHttpServer())
     .post('/migration/execution')
     .send({
@@ -290,12 +324,12 @@ async function runValidation(
       await c.quit();
     }
 
-    // 5. Seed source standalone (11 keys, prefix "mig:sa")
+    // 5. Seed source standalone (SEEDED_KEYS keys, prefix "mig:sa")
     const sa = await openClient(SRC_STANDALONE_PORT, false);
     await seedKeys(sa, 'mig:sa');
     await sa.quit();
 
-    // 6. Seed source cluster (11 keys, prefix "mig:cl")
+    // 6. Seed source cluster (SEEDED_KEYS keys, prefix "mig:cl")
     const cl = await openClient(SRC_CLUSTER_PORT, true);
     await seedKeys(cl, 'mig:cl');
     await cl.quit();
@@ -369,6 +403,12 @@ async function runValidation(
     // cluster → standalone is blocking by design; it is exercised here on purpose.
     const analysis = await runAnalysis(app, srcId, tgtId);
     expect(analysis.status).toBe('completed');
+    // Valkey 9 on both sides: field TTLs are detected and the target can hold them.
+    expect(analysis.hfeSupported).toBe(true);
+    expect(analysis.hfeDetected).toBe(true);
+    expect(analysis.incompatibilities).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ category: 'hfe' })]),
+    );
     const forceReason = analysis.blockingCount > 0
       ? 'topology e2e: exercising a blocked topology on purpose'
       : undefined;
@@ -379,17 +419,20 @@ async function runValidation(
     if (result === 'skipped') return; // type guard
 
     expect(result.status).toBe('completed');
-    expect(result.keysTransferred).toBe(11);
+    expect(result.keysTransferred).toBe(SEEDED_KEYS);
+    // No hash was skipped, and no field TTL was dropped or left unread.
+    expect(result.keysSkipped ?? 0).toBe(0);
+    expect((result.notices ?? []).filter(n => /field TTL/i.test(n))).toEqual([]);
 
     // Validation must see the whole dataset on both sides — every master of a
     // cluster, not one node — and pass a complete migration. Runs before
     // verifyKeys, which reads from the stream's group on the target.
     const validation = await runValidation(app, srcId, tgtId);
     expect(validation.status).toBe('completed');
-    expect(validation.keyCount).toMatchObject({ sourceKeys: 11, targetKeys: 11, discrepancy: 0 });
+    expect(validation.keyCount).toMatchObject({ sourceKeys: SEEDED_KEYS, targetKeys: SEEDED_KEYS, discrepancy: 0 });
     expect(validation.passed).toBe(true);
 
-    // Verify all 11 keys arrived on the target
+    // Verify every seeded key arrived on the target, field TTLs included
     const target = await openClient(targetPort, targetIsCluster);
     try {
       await verifyKeys(target, sourcePrefix);

@@ -217,7 +217,7 @@ export class MigrationExecutionService implements OnModuleInit, OnModuleDestroy 
 
     assertLiveMigrationPair(this.connectionRegistry, req.sourceConnectionId, req.targetConnectionId, mode);
 
-    this.enforceSafetyGate(req);
+    const bypassedBlockers = this.enforceSafetyGate(req);
 
     if (mode === 'redis_shake') {
       const sourceDbType = sourceAdapter.getCapabilities().dbType;
@@ -393,7 +393,7 @@ export class MigrationExecutionService implements OnModuleInit, OnModuleDestroy 
 
       this.trackRun(id, this.runRedisShake(job, binaryPath!, preSpawn));
     } else {
-      this.trackRun(id, this.runCommandMode(job, endpoints.source, endpoints.target, clusterEnabled, targetIsCluster));
+      this.trackRun(id, this.runCommandMode(job, endpoints.source, endpoints.target, clusterEnabled, targetIsCluster, bypassedBlockers.includes('hfe')));
     }
 
     return { id, status: 'pending' };
@@ -707,10 +707,13 @@ export class MigrationExecutionService implements OnModuleInit, OnModuleDestroy 
     targetConfig: Parameters<typeof runCommandMigration>[0]['targetConfig'],
     sourceIsCluster: boolean,
     targetIsCluster: boolean,
+    /** The run was forced past the `hfe` blocker: copy hashes without field TTLs the target cannot store. */
+    dropFieldTtls: boolean,
   ): Promise<void> {
     job.status = 'running';
     try {
       await runCommandMigration({
+        dropFieldTtls,
         sourceConfig,
         targetConfig,
         sourceIsCluster,
@@ -1016,7 +1019,8 @@ export class MigrationExecutionService implements OnModuleInit, OnModuleDestroy 
   }
 
   /** Fail-closed gate: missing/stale analysis or blocking issues reject execution unless forced with a reason. */
-  private enforceSafetyGate(req: MigrationExecutionRequest): void {
+  /** Returns the categories of the blocking issues a forced run bypassed (empty when none). */
+  private enforceSafetyGate(req: MigrationExecutionRequest): string[] {
     if (!this.migrationService) {
       throw new ServiceUnavailableException(
         'Safety gate unavailable: MigrationService not wired. Refusing to execute without a blocking-compatibility check.',
@@ -1047,7 +1051,7 @@ export class MigrationExecutionService implements OnModuleInit, OnModuleDestroy 
 
     // Capacity issues can be scoped to some modes (command copies db0 only).
     const blocking = getBlockingIssues(latest.incompatibilities, req.mode ?? 'redis_shake');
-    if (blocking.length === 0) return;
+    if (blocking.length === 0) return [];
 
     const forced = req.force === true;
     const reason = sanitizeForceReason(req.forceReason);
@@ -1076,6 +1080,7 @@ export class MigrationExecutionService implements OnModuleInit, OnModuleDestroy 
       `categories=[${blocking.map(b => b.category).join(',')}] ` +
       `reason=${reason}`,
     );
+    return blocking.map(b => b.category);
   }
 }
 

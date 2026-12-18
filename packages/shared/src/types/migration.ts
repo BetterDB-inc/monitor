@@ -94,7 +94,7 @@ export interface MigrationAnalysisResult {
   dataTypeBreakdown?: DataTypeBreakdown;
   hfeDetected?: boolean;
   hfeKeyCount?: number;       // estimated from sample ratio
-  hfeSupported?: boolean;     // false on Redis
+  hfeSupported?: boolean;     // false when the source has no HFE (Valkey < 9.0, Redis < 7.4)
   hfeOversizedHashesSkipped?: number;
   ttlDistribution?: TtlDistribution;
   commandAnalysis?: CommandAnalysis;

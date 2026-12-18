@@ -2,6 +2,7 @@ import Valkey from 'iovalkey';
 import type { MigrationConnectionConfig } from '../migration-endpoints';
 import type { ExecutionJob } from './execution-job';
 import { migrateKey } from './type-handlers';
+import { createHashFieldTtlContext, type HashFieldTtlContext } from './hash-field-ttl';
 import { attachTlsRefresh, createClient, createTargetClient, nodeClientAuthOptions } from './client-factory';
 import { MetricsParser } from '../../database/parsers/metrics.parser';
 import { parseNodeAddress } from '../function-presence';
@@ -17,6 +18,12 @@ export interface CommandMigrationOptions {
   targetIsCluster: boolean;
   job: ExecutionJob;
   maxLogLines: number;
+  /**
+   * The run was forced past the `hfe` blocker. If the target then cannot store
+   * hash field TTLs, hashes are copied without them instead of being skipped.
+   * Forcing past any other blocker leaves this false.
+   */
+  dropFieldTtls?: boolean;
 }
 
 /**
@@ -28,6 +35,7 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
   const sourceClients: Valkey[] = [];
   const onTlsRefreshError = (message: string) => log(job, maxLogLines, message);
   const targetClient = createTargetClient(targetConfig, 'BetterDB-Migration-Target', targetIsCluster, onTlsRefreshError);
+  const hashFieldTtl = createHashFieldTtlContext({ dropFieldTtls: opts.dropFieldTtls === true });
   const dropConnections = () => {
     for (const client of [...sourceClients, targetClient]) client.disconnect();
   };
@@ -151,7 +159,7 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
             }
 
             batchPromises.push(
-              migrateKey(sourceClient, targetClient, key, type).then(result => {
+              migrateKey(sourceClient, targetClient, key, type, { hashFieldTtl }).then(result => {
                 if (result.ok) {
                   job.keysTransferred++;
                   if (result.warning) {
@@ -183,10 +191,15 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
     if (isCancelled(job)) return;
 
     job.progress = 100;
+    if (hashFieldTtl.fieldsWithTtl > 0) {
+      log(job, maxLogLines, `Hash field TTLs preserved on ${hashFieldTtl.fieldsWithTtl.toLocaleString()} field(s)`);
+    }
     log(job, maxLogLines,
       `Migration complete: ${job.keysTransferred.toLocaleString()} transferred, ${keysSkipped} skipped out of ${totalKeys.toLocaleString()} total`);
 
   } finally {
+    // In the finally so a cancelled or failed run still explains the field TTLs it lost.
+    pushHashFieldTtlNotices(job, hashFieldTtl);
     try {
       if (job.tunnelError !== undefined) {
         dropConnections();
@@ -200,6 +213,29 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
 }
 
 // ── Helpers ──
+
+/** Job notices for hash field TTLs that were not copied. Runs on every exit of a run. */
+export function pushHashFieldTtlNotices(job: ExecutionJob, hashFieldTtl: HashFieldTtlContext): void {
+  if (hashFieldTtl.sourceDenied) {
+    job.notices.push(
+      'Hash field TTLs were not copied: the source user may not run HPTTL (NOPERM). Allow +hpttl to preserve per-field expiry.',
+    );
+  }
+  if (hashFieldTtl.fieldTtlsDropped > 0) {
+    job.notices.push(
+      `Hash field TTLs were dropped on ${hashFieldTtl.fieldTtlsDropped.toLocaleString()} field(s): the target does not support ` +
+        'hash field expiry (needs Valkey 9.0+ or Redis 7.4+). The migration was forced, so those fields were copied without their TTLs and will not expire.',
+    );
+  }
+  if (hashFieldTtl.keysNotCopiedCount > 0) {
+    const more = hashFieldTtl.keysNotCopiedCount - hashFieldTtl.keysNotCopied.length;
+    job.notices.push(
+      `${hashFieldTtl.keysNotCopiedCount.toLocaleString()} hash(es) with field TTLs were not copied: the target does not support ` +
+        `hash field expiry (needs Valkey 9.0+ or Redis 7.4+). Keys: ${hashFieldTtl.keysNotCopied.join(', ')}` +
+        (more > 0 ? ` and ${more.toLocaleString()} more` : ''),
+    );
+  }
+}
 
 export function parseClusterMasters(nodesRaw: string): Array<{ host: string; port: number; hostname?: string }> {
   const results: Array<{ host: string; port: number; hostname?: string }> = [];
