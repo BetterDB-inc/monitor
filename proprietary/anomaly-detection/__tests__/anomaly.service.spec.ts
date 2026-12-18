@@ -10690,6 +10690,44 @@ describe('AnomalyService', () => {
       );
     });
 
+    it('closes the event once the empty primary is a replica of the owner', async () => {
+      const firstPoll = Date.now();
+      jest.spyOn(Date, 'now').mockReturnValue(firstPoll);
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await poll();
+      const [event] = service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
+      expect(event.resolved).toBe(false);
+
+      const [empty, owner] = splitBrainNodes;
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue([
+        { ...empty, flags: ['myself', 'slave'], master: owner.id, configEpoch: owner.configEpoch },
+        owner,
+      ]);
+      dbClient.getClusterShards = jest.fn().mockResolvedValue([
+        { shardId: 'shard-c', slots: [[0, 5460]], nodes: [
+          { id: 'nodeCCCCCCCC', role: 'master' },
+          { id: 'nodeAAAAAAAA', role: 'replica' },
+        ] },
+      ]);
+      (Date.now as jest.Mock).mockReturnValue(firstPoll + 5_000);
+      await poll();
+
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(event.id, expect.any(Number));
+      expect(event.resolved).toBe(true);
+
+      // Back in the stuck state, it is raised again.
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
+      dbClient.getClusterShards = jest.fn().mockResolvedValue(conflictShards);
+      (Date.now as jest.Mock).mockReturnValue(firstPoll + 10_000);
+      await poll();
+      (Date.now as jest.Mock).mockRestore();
+      const open = service
+        .getRecentEvents()
+        .filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY && !e.resolved);
+      expect(open).toHaveLength(1);
+      expect(open[0].id).not.toBe(event.id);
+    });
+
     it('judges nothing without CLUSTER SHARDS', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
       dbClient.getClusterShards = jest.fn().mockRejectedValue(new Error('unknown command'));

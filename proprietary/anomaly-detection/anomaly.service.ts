@@ -1123,6 +1123,8 @@ export class AnomalyService
   // when each was first seen.
   private emptyShardPrimaryFindings = new Map<string, Map<string, EmptyShardPrimary>>();
   private emptyShardPrimaryFirstSeen = new Map<string, Map<string, number>>();
+  // The open event of each empty primary, by signature, so it closes once the node is fixed.
+  private emptyShardPrimaryEventIds = new Map<string, Map<string, string>>();
   // Stuck-replica (valkey#2090) state. `firstSeen` records when a given orphaned
   // (replica, primary) pair was first observed so we can require it to persist —
   // a brief orphaned window is normal during a healthy failover. `active` dedupes
@@ -2048,6 +2050,7 @@ export class AnomalyService
     this.replicaSlotFindings.delete(connectionId);
     this.emptyShardPrimaryFindings.delete(connectionId);
     this.emptyShardPrimaryFirstSeen.delete(connectionId);
+    this.emptyShardPrimaryEventIds.delete(connectionId);
     this.activeReplicaSlotAnomalies.delete(connectionId);
     this.replicaSlotEventIds.delete(connectionId);
     this.replicaSlotEventOwners.delete(connectionId);
@@ -7469,6 +7472,7 @@ export class AnomalyService
       const firstSeen = this.liveScopeState(
         this.connectionClaims(this.emptyShardPrimaryFirstSeen, scope, () => new Map<string, number>()),
       );
+      const eventIds = this.connectionClaims(this.emptyShardPrimaryEventIds, scope, () => new Map<string, string>());
       held.clear();
       for (const signature of [...firstSeen.keys()]) {
         if (!currentSignatures.has(signature)) firstSeen.delete(signature);
@@ -7506,9 +7510,28 @@ export class AnomalyService
         };
 
         this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
+        this.liveScopeState(eventIds).set(signature, event.id);
         await this.addLatchedAnomaly(event, ctx, `${scope}:${signature}`, () => {
           this.liveScopeState(active).delete(signature);
         });
+      }
+
+      // A node that is no longer an empty primary beside its shard's owner, as after
+      // primary_demote, closes its event. A storage blip keeps the id to try again on the next
+      // poll; a resolved or gone event drops it.
+      for (const [signature, id] of [...this.liveScopeState(eventIds)]) {
+        if (currentSignatures.has(signature)) continue;
+        let outcome: 'resolved' | 'retry' | 'gone' = 'retry';
+        try {
+          outcome = await this.resolveAnomalyOutcome(id);
+        } catch {
+          outcome = 'retry';
+        }
+        if (outcome === 'retry') continue;
+        const event = this.eventInMemory(id);
+        if (event) this.releaseLatch(event);
+        const tracked = this.liveScopeState(eventIds);
+        if (tracked.get(signature) === id) tracked.delete(signature);
       }
 
       // Keep only signatures still present so one that goes and comes back alerts again. (A
@@ -12396,6 +12419,7 @@ export class AnomalyService
       this.activeTopologyConflicts,
       this.emptyShardPrimaryFindings,
       this.emptyShardPrimaryFirstSeen,
+      this.emptyShardPrimaryEventIds,
       this.stuckReplicaFirstSeen,
       this.activeStuckReplicas,
       this.hostnameStalenessFirstSeen,
