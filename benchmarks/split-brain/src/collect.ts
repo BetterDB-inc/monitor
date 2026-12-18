@@ -37,7 +37,7 @@ export interface Cell {
   replays: number;
   raised: number;
   critical: number;
-  /** Time to the first critical event, a slot owner dispute. Trials collected before it was added lack it. */
+  /** Time to the first critical event, a slot owner dispute between two named owners. Trials collected before it was added lack it. */
   criticalTtd?: Spread | null;
   early: number;
   late: number;

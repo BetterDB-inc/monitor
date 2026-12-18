@@ -256,6 +256,8 @@ Views and events side by side. A view difference means the views of two answerin
 
 ## 7. What the first event says
 
+> Note, 2026-12-19: a slot owner dispute is now critical only when two views name different owners. One in which the other views show the slots unassigned is a warning. Checked live on Valkey 9.2.2, the node that joined while cut off showed the slots of the primaries it could not reach as unassigned, and no view named a second owner for them; a zone partition with failover disputed the slots between the old and the new primary. The "critical (of raised)" column was measured when every slot owner dispute was critical, so its partial-join rows count the disputes against unassigned that are now warnings. The recordings are needed to measure it again.
+
 N = 3. "Only after the window" counts replays whose first event came after the fault was healed.
 
 | scenario | coverage | raised | critical (of raised) | only after the window | dissenters all on the faulted side | what the first event disputes |

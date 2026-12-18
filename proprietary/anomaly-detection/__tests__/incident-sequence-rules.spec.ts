@@ -454,7 +454,7 @@ describe('incident sequence rules', () => {
 
   describe('split_brain', () => {
     const splitBrain = AnomalyPattern.SPLIT_BRAIN;
-    // A divergence is critical only when it holds a slot owner dispute (DIVERGENCE_SEVERITY_BY_KIND).
+    // A divergence is critical only when views name two owners for the same slots (disagreementSeverity).
     const slotDispute = (at: number, connectionId = 'conn-a', node: AnomalyEvent['node'] = NODE_A) => ({
       ...event(MetricType.TOPOLOGY_DIVERGENCE, at, connectionId, AnomalyType.SPIKE, node),
       severity: AnomalySeverity.CRITICAL,
@@ -470,6 +470,8 @@ describe('incident sequence rules', () => {
       const rule = ruleFor(splitBrain);
 
       expect(rule.diagnosis).toContain('dropped');
+      // A dispute against unassigned views is a warning, so the diagnosis need not explain it.
+      expect(rule.diagnosis).not.toMatch(/unassigned/);
       expect(rule.recommendations.length).toBeGreaterThan(0);
       expect(rule.recommendations.join(' ')).not.toMatch(/by hand/);
     });

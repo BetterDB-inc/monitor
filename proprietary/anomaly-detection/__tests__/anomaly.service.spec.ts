@@ -35532,8 +35532,8 @@ describe('AnomalyService', () => {
               .getTopologyDisagreements('conn-1')
               .disagreements.map((line) => [line.kind, line.eventId, line.eventType]);
             expect(held).toEqual([
-              ['slot_owner', ids['partial_membership:m'], MetricType.PARTIAL_MEMBERSHIP],
               ['membership', ids['partial_membership:m'], MetricType.PARTIAL_MEMBERSHIP],
+              ['slot_owner', ids['partial_membership:m'], MetricType.PARTIAL_MEMBERSHIP],
             ]);
           });
         });
@@ -35744,6 +35744,8 @@ describe('AnomalyService', () => {
       });
 
       describe('whose own view lacks a slot owner', () => {
+        // A view that shows the slots unassigned raises a warning; one that names another owner a critical.
+        const slotAlerts = () => divergenceEvents().filter((e) => e.message.includes('the owner of slots'));
         const criticalEvents = () => divergenceEvents().filter((e) => e.severity === AnomalySeverity.CRITICAL);
 
         beforeEach(() => {
@@ -35880,26 +35882,27 @@ describe('AnomalyService', () => {
             expect(divergenceEvents()).toHaveLength(0);
 
             await rounds(1);
-            expect(criticalEvents()).toHaveLength(1);
-            expect(criticalEvents()[0].message).toContain('the owner of slots 5461-10922');
+            expect(slotAlerts()).toHaveLength(1);
+            expect(slotAlerts()[0].severity).toBe(AnomalySeverity.WARNING);
+            expect(slotAlerts()[0].message).toContain('the owner of slots 5461-10922');
           });
 
           it('closes the slot alert when the node lacks the owner again and warns 90 seconds later', async () => {
             await rounds(3);
-            const [critical] = criticalEvents();
-            const openCritical = () => criticalEvents().filter((e) => !e.resolved);
+            const [alert] = slotAlerts();
+            const openAlerts = () => slotAlerts().filter((e) => !e.resolved);
             knows.n = ['a', 'c', 'n'];
             slotsBy = {};
 
             await rounds(2);
-            expect(openCritical().map((e) => e.id)).toEqual([critical.id]);
-            expect(report().divergences).toMatchObject([{ eventId: critical.id, confirmed: true, disagreements: [] }]);
+            expect(openAlerts().map((e) => e.id)).toEqual([alert.id]);
+            expect(report().divergences).toMatchObject([{ eventId: alert.id, confirmed: true, disagreements: [] }]);
             expect(report().partialMembership).toMatchObject([
               { eventId: null, node: { nodeId: 'n' }, disagreements: [{ kind: 'membership' }, { kind: 'slot_owner' }] },
             ]);
 
             await rounds(1);
-            expect(openCritical()).toEqual([]);
+            expect(openAlerts()).toEqual([]);
             expect(report().divergences).toEqual([]);
 
             await rounds(15);
@@ -35925,13 +35928,13 @@ describe('AnomalyService', () => {
 
             it('raises no second slot alert after one that had passed the migration check', async () => {
               await rounds(3);
-              expect(criticalEvents()).toHaveLength(1);
+              expect(slotAlerts()).toHaveLength(1);
               await hold();
-              expect(criticalEvents().filter((e) => !e.resolved)).toEqual([]);
+              expect(slotAlerts().filter((e) => !e.resolved)).toEqual([]);
 
               await release();
 
-              expect(criticalEvents()).toHaveLength(1);
+              expect(slotAlerts()).toHaveLength(1);
             });
 
             it('raises no slot alert when none was raised before the hold', async () => {
@@ -35939,7 +35942,7 @@ describe('AnomalyService', () => {
 
               await release();
 
-              expect(criticalEvents()).toHaveLength(0);
+              expect(slotAlerts()).toHaveLength(0);
             });
           });
 
@@ -35959,7 +35962,7 @@ describe('AnomalyService', () => {
             expect(divergenceEvents()).toHaveLength(0);
 
             await rounds(1);
-            expect(criticalEvents()).toHaveLength(1);
+            expect(slotAlerts()).toHaveLength(1);
           });
 
           it('counts three rounds again when the rounds seen so far are lost', async () => {
@@ -35970,7 +35973,7 @@ describe('AnomalyService', () => {
             expect(divergenceEvents()).toHaveLength(0);
 
             await rounds(1);
-            expect(criticalEvents()).toHaveLength(1);
+            expect(slotAlerts()).toHaveLength(1);
           });
         });
 
@@ -35986,7 +35989,7 @@ describe('AnomalyService', () => {
           expect(divergenceEvents()).toHaveLength(0);
 
           await rounds(1);
-          expect(criticalEvents()).toHaveLength(1);
+          expect(slotAlerts()).toHaveLength(1);
         });
 
         it('raises the slot alert after three rounds when the node names another owner', async () => {
@@ -36001,16 +36004,17 @@ describe('AnomalyService', () => {
         });
       });
 
-      it('raises the slot alert on time for a dispute between two primaries every node knows', async () => {
+      it('raises the slot alert on time when a node every node knows shows the slots unassigned', async () => {
         slotsBy = { c: { b: '' } };
 
         await rounds(2);
         expect(divergenceEvents()).toHaveLength(0);
 
         await rounds(1);
-        const critical = divergenceEvents().filter((e) => e.severity === AnomalySeverity.CRITICAL);
-        expect(critical).toHaveLength(1);
-        expect(critical[0].message).toContain('the owner of slots 5461-10922');
+        const alerts = divergenceEvents().filter((e) => e.message.includes('the owner of slots'));
+        expect(alerts).toHaveLength(1);
+        expect(alerts[0].severity).toBe(AnomalySeverity.WARNING);
+        expect(alerts[0].message).toContain('the owner of slots 5461-10922');
         expect(report().partialMembership).toMatchObject([
           { node: { nodeId: 'n' }, disagreements: [{ kind: 'membership' }] },
         ]);

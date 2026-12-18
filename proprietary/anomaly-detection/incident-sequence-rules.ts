@@ -148,8 +148,11 @@ registerSequenceRule({
     MetricType.ERROR_REPLIES,
   ],
   directions: { [MetricType.ERROR_REPLIES]: 'rise' },
-  // Only a critical divergence counts: one in which nodes name different owners for some slots
-  // (DIVERGENCE_SEVERITY_BY_KIND). Membership, failure flag and config epoch disputes are warnings.
+  // Only a critical divergence counts: one in which views name two different owners for some slots
+  // (disagreementSeverity). A dispute in which some views show the slots unassigned is a warning: those
+  // views come from a node that cannot reach the owner, such as one that joined while cut off from part
+  // of the cluster, and no second primary claims the slots. Membership, failure flag and config epoch
+  // disputes are warnings.
   // cluster_topology is no step: one node's view never lists a slot under two primaries, and the
   // stuck replica and the empty primary beside its shard's owner (valkey#2261) it raises are
   // warnings with no data at risk.
@@ -160,8 +163,7 @@ registerSequenceRule({
   diagnosis:
     'Nodes disagreed on which node owns some slots: some views named one owner, others another. ' +
     'No single node shows a split brain; it shows only as views that disagree. Usually a primary was cut off, the rest of the cluster promoted its replica, and the old primary still claims the slots. ' +
-    'While cut off it can take writes from clients that still reach it. On Valkey 9.2 it steps down within about a second of hearing from the cluster again, and the writes it took since the split are dropped. ' +
-    'Views that show the slots unassigned come from a node that cannot reach their owner, such as a node that joined while cut off from part of the cluster.',
+    'While cut off it can take writes from clients that still reach it. On Valkey 9.2 it steps down within about a second of hearing from the cluster again, and the writes it took since the split are dropped.',
   recommendations: [
     'Check the network between the nodes on each side of the disagreement before you touch the cluster',
     'Compare the configEpoch of the two primaries: the lower one is the stale side, and the writes it took since the split are dropped when it hears from the cluster again',
