@@ -205,8 +205,7 @@ function assessRatio(
   replicaState: ReplicaPressureState,
   timestamp: number,
 ): RatioAssessment {
-  // softSeconds 0 turns the soft limit off, so being over its bytes is no pressure.
-  if (limit.softBytes > 0 && limit.softSeconds > 0 && omem >= limit.softBytes) {
+  if (limit.softBytes > 0 && omem >= limit.softBytes) {
     replicaState.softOverSince ??= timestamp;
   } else {
     replicaState.softOverSince = null;

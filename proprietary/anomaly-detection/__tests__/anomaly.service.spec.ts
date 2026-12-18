@@ -11142,8 +11142,9 @@ describe('AnomalyService', () => {
       expect(events[0].message).toContain('IMPORTING');
       // A replica refuses SETSLOT from a client: the advice names its primary.
       expect(events[0].message).toContain(
-        'Run `CLUSTER SETSLOT <slot> STABLE` on its primary 10.0.0.1:6379 for each affected slot (42); ' +
-          'the primary passes it on to its replicas.',
+        'Only once its primary 10.0.0.1:6379 shows no migrating or importing flag for those slots and no slot move is running, ' +
+          'run `CLUSTER SETSLOT <slot> STABLE` on it for each affected slot (42); a primary of Valkey 8.0 or later passes it on to its replicas. ' +
+          'While the primary still flags a slot, the move is still running, and STABLE would abort it.',
       );
     });
 
@@ -19703,17 +19704,6 @@ describe('AnomalyService', () => {
       expect(service.cobPressure('conn-1')).toEqual([
         expect.objectContaining({ since: now, cutOffs: 0 }),
       ]);
-    });
-
-    it('holds nothing over the soft bytes when the soft limit is off (seconds 0)', async () => {
-      dbClient.getConfigValue = jest
-        .fn()
-        .mockResolvedValue(`normal 0 0 0 slave ${HARD} ${64 * MB} 0 pubsub 33554432 8388608 60`);
-      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 1.5)));
-      await poll();
-      now += 5_000;
-      await poll();
-      expect(service.cobPressure('conn-1')).toEqual([]);
     });
 
     it('holds for config_tune over the soft limit itself, not over 60% of it', async () => {

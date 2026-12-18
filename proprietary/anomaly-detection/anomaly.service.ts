@@ -11240,15 +11240,19 @@ export class AnomalyService
       );
     }
 
-    // A replica refuses CLUSTER SETSLOT from a client; its primary (Valkey 8.0 or later) passes
-    // the command on to it. Every stuck slot needs its own SETSLOT STABLE, not just the first.
+    // A replica refuses CLUSTER SETSLOT from a client; a primary of Valkey 8.0 or later passes
+    // every SETSLOT on to its replicas, MIGRATING and IMPORTING too, so a replica also shows the
+    // flag while a slot move runs. STABLE on the primary then would abort that move. Every stuck
+    // slot needs its own SETSLOT STABLE, not just the first.
     const primary = a.primaryAddress
       ? `its primary ${this.clientAddress(a.primaryAddress)}`
       : 'its primary';
     return (
       `${this.replicaSlotStateText(a, replica, shard)} ` +
-      `Run \`CLUSTER SETSLOT <slot> STABLE\` on ${primary} for each affected slot ` +
-      `(${this.formatSlotList(a.affectedSlots)}); the primary passes it on to its replicas.`
+      `Only once ${primary} shows no migrating or importing flag for those slots and no slot move is running, ` +
+      `run \`CLUSTER SETSLOT <slot> STABLE\` on it for each affected slot ` +
+      `(${this.formatSlotList(a.affectedSlots)}); a primary of Valkey 8.0 or later passes it on to its replicas. ` +
+      `While the primary still flags a slot, the move is still running, and STABLE would abort it.`
     );
   }
 
