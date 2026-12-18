@@ -335,6 +335,12 @@ export const envSchema = z
       .transform((v) => v === 'true')
       .describe('Allow admins to approve changes to cluster membership on the Actions page'),
 
+    BETTERDB_ACTIONS_AUTO: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to turn on Auto for kinds of action on an Enterprise licence'),
+
     // Version check configuration
     VERSION_CHECK_INTERVAL_MS: z.coerce.number().int().min(60000).default(3600000),
 

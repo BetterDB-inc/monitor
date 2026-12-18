@@ -44,6 +44,7 @@ export enum WebhookEventType {
   PLACEMENT_ACTION_COMPLETED = 'placement.action.completed',
   PLACEMENT_ACTION_ROLLED_BACK = 'placement.action.rolled_back',
   PLACEMENT_MODE_CHANGED = 'placement.mode.changed',
+  ACTION_AUTO_DROPPED = 'action.auto.dropped',
   SCALE_RECOMMENDED = 'scale.recommended',
   SCALE_RECOMMENDATION_CLEARED = 'scale.recommendation_cleared',
 }
@@ -96,6 +97,7 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.PLACEMENT_ACTION_COMPLETED,
   WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
   WebhookEventType.PLACEMENT_MODE_CHANGED,
+  WebhookEventType.ACTION_AUTO_DROPPED,
   WebhookEventType.SCALE_RECOMMENDED,
   WebhookEventType.SCALE_RECOMMENDATION_CLEARED,
 ];
@@ -178,6 +180,7 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
   [WebhookEventType.PLACEMENT_ACTION_COMPLETED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK]: Tier.pro,
   [WebhookEventType.PLACEMENT_MODE_CHANGED]: Tier.pro,
+  [WebhookEventType.ACTION_AUTO_DROPPED]: Tier.pro,
   [WebhookEventType.SCALE_RECOMMENDED]: Tier.pro,
   [WebhookEventType.SCALE_RECOMMENDATION_CLEARED]: Tier.pro,
   [WebhookEventType.INFERENCE_SLA_BREACH]: Tier.pro,
@@ -544,6 +547,18 @@ export interface PlacementModeChangedData {
   instance: WebhookInstanceInfo;
 }
 
+// The monitor dropped a kind of action from Auto to Approve on a connection.
+export interface ActionAutoDroppedData {
+  connectionId: string;
+  kind: string;
+  reason: 'circuit_breaker' | 'unsupported';
+  detail: string;
+  // The kind and the reason in words, for chat formatters.
+  message: string;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+}
+
 /**
  * PRO tier webhook events service interface
  * Implemented by proprietary/webhook-pro/webhook-events-pro.service.ts
@@ -692,6 +707,8 @@ export interface IWebhookEventsProService {
   dispatchPlacementActionRolledBack(data: PlacementActionRolledBackData): Promise<void>;
 
   dispatchPlacementModeChanged(data: PlacementModeChangedData): Promise<void>;
+
+  dispatchActionAutoDropped(data: ActionAutoDroppedData): Promise<void>;
 
   dispatchScaleRecommended(data: ScaleRecommendationWebhookData): Promise<void>;
 

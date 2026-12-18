@@ -90,6 +90,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
 | `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster or paused it in Auto, Auto paused itself, or the monitor dropped Auto to Approve |
+| `action.auto.dropped` | Auto dropped for a kind of action | The monitor set a kind of action on the Actions page from Auto back to Approve |
 | `scale.recommended` | Scaling recommended | A cluster's [scaling recommendation](scaling-recommendation) to add shards or remove one opened, or its target shard count moved past any target it had |
 | `scale.recommendation_cleared` | Scaling recommendation cleared | A scaling recommendation cleared after 24 measured hours in which it no longer held, was acted on, was turned off, gave way to scale out, or, for scale in, was no longer safe |
 
@@ -876,6 +877,22 @@ Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) o
   "reason": "admin",
   "actor": { "via": "session", "userId": "2f6c1a9e-3b7d-4e8f-9a0b-1c2d3e4f5a6b", "email": "ops@example.com" },
   "detail": null,
+  "timestamp": 1735691100000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### action.auto.dropped (Pro)
+
+Fires when the monitor sets a kind of action on the [Actions page](./actions.md) from Auto back to Approve on a connection. `kind` is the kind of action, such as `config_set`. `reason` is `circuit_breaker` when two actions Auto started of that kind ended Failed or Blocked, or with a node whose command was sent and whose answer is not known, within 24 hours; it is `unsupported` when the connection no longer takes that kind of change, for example when it is reached through a read-only agent. `detail` says why in words, and `message` names the kind as well, for chat. An admin has to choose Auto again. Only one monitor sends it when several share the storage.
+
+```json
+{
+  "metricType": "action_mode",
+  "kind": "config_set",
+  "reason": "circuit_breaker",
+  "detail": "2 actions Auto started in the last 24 hours failed, were blocked, or may have changed a node without confirming it.",
+  "message": "Auto for Apply a recommended config change was set back to Approve: 2 actions Auto started in the last 24 hours failed, were blocked, or may have changed a node without confirming it.",
   "timestamp": 1735691100000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }

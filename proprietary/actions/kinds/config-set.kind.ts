@@ -159,6 +159,7 @@ export class ConfigSetKind implements ActionKindHandler {
   readonly description =
     'Sets a config parameter on the nodes of a cluster that differ from the rest, one node at a time, and reads it back.';
   readonly anonymousApprove = false;
+  readonly modeCeiling = 'auto' as const;
   readonly gateChecks = { clusterState: true, allNodesReachable: true };
 
   private readonly fixes: readonly ConfigFix[];

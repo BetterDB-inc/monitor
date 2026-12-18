@@ -204,6 +204,7 @@ export class NodeForgetKind implements ActionKindHandler {
   readonly description =
     'Sends CLUSTER FORGET to every node that still lists a node id replaced at the same address.';
   readonly anonymousApprove = false;
+  readonly modeCeiling = 'auto' as const;
   // A failed node without slots does not fail the cluster, and a cluster already failing for
   // another reason should not keep this from running. Every node must answer, though.
   readonly gateChecks = { clusterState: false, allNodesReachable: true };

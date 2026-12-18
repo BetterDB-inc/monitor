@@ -35,6 +35,7 @@ export function fakeHandler(
     description: `Description of ${kind}`,
     anonymousApprove: kind === 'migration_cancel',
     gateChecks: { clusterState: true, allNodesReachable: true },
+    modeCeiling: 'approve',
     support: jest.fn().mockResolvedValue({ issues: [], maxMode: 'approve' }),
     discover: jest.fn().mockResolvedValue([]),
     validate: jest.fn().mockResolvedValue([]),
@@ -108,7 +109,13 @@ export interface Kit {
   placement: jest.Mocked<PlacementModePort>;
   activity: { record: jest.Mock };
   license: { hasFeature: jest.Mock };
-  support: { signIn: jest.Mock; anonymousApproveAllowed: jest.Mock };
+  support: {
+    signIn: jest.Mock;
+    anonymousApproveAllowed: jest.Mock;
+    flag: jest.Mock;
+    connectionOf: jest.Mock;
+  };
+  webhooks: { dispatchActionAutoDropped: jest.Mock };
   cluster: { seedOf: jest.Mock; readPlacementNodeFacts: jest.Mock };
   service: ActionsService;
 }
@@ -125,7 +132,11 @@ export async function kit(handlers: FakeHandler[] = [fakeHandler()]): Promise<Ki
   const support = {
     signIn: jest.fn().mockReturnValue(true),
     anonymousApproveAllowed: jest.fn().mockReturnValue(true),
+    // BETTERDB_ACTIONS_AUTO is off unless a test turns it on.
+    flag: jest.fn().mockReturnValue(false),
+    connectionOf: jest.fn(() => ({ name: 'prod', host: '10.0.0.1', port: 6379 })),
   };
+  const webhooks = { dispatchActionAutoDropped: jest.fn().mockResolvedValue(undefined) };
   const cluster = {
     seedOf: jest.fn((id: string) => id),
     readPlacementNodeFacts: jest.fn().mockResolvedValue({
@@ -145,6 +156,7 @@ export async function kit(handlers: FakeHandler[] = [fakeHandler()]): Promise<Ki
     support as unknown as ActionSupportReader,
     activity as unknown as ActivityService,
     license as unknown as LicenseService,
+    webhooks,
   );
-  return { storage, handlers, placement, activity, license, support, cluster, service };
+  return { storage, handlers, placement, activity, license, support, cluster, webhooks, service };
 }
