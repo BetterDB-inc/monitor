@@ -338,6 +338,7 @@ export class ActionsService {
         autoDrop: null,
         connectionName: status.connectionName,
         connectionAddress: this.addressOf(seedId),
+        autoPaceHold: null,
       };
     }
     const handler = this.handlers.get(kind);
@@ -361,6 +362,7 @@ export class ActionsService {
       autoDrop: record.autoDrop,
       connectionName: this.supportReader.connectionOf(seedId).name,
       connectionAddress: this.addressOf(seedId),
+      autoPaceHold: effective === 'auto' ? await this.autoPace(seedId, Date.now()) : null,
     };
   }
 

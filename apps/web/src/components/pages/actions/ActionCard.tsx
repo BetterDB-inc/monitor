@@ -111,6 +111,15 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
       : gate && !gate.allowed
         ? `Waits for: ${gate.blockers[0]?.detail ?? 'a safety check'}`
         : null;
+  // A proposal of a kind in Auto starts without an approval; say when, or what holds it.
+  const autoNote =
+    action.state !== 'proposed' || action.revertOf !== null || effective !== 'auto'
+      ? null
+      : kind?.autoPaceHold
+        ? `Auto holds this: ${kind.autoPaceHold}`
+        : gate && !gate.allowed
+          ? 'Auto starts this once the checks below clear.'
+          : 'Auto starts this on its next check.';
   const refused = refusalBlockers(error);
   const nodes = nodeCountOf(action);
 
@@ -158,6 +167,11 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
         </div>
         <p className="text-sm">{action.reason}</p>
         <CommandBlock action={action} />
+        {autoNote && (
+          <p className="text-sm text-muted-foreground" data-testid="action-auto-note">
+            {autoNote}
+          </p>
+        )}
         {gate && action.state === 'proposed' && (
           <BlockerList blockers={gate.blockers} warnings={gate.warnings} />
         )}

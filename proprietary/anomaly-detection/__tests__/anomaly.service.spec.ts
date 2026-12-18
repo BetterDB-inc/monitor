@@ -11140,6 +11140,11 @@ describe('AnomalyService', () => {
       expect(events[0].message).toContain('1664');
       expect(events[0].message).toContain('CLUSTER SETSLOT');
       expect(events[0].message).toContain('IMPORTING');
+      // A replica refuses SETSLOT from a client: the advice names its primary.
+      expect(events[0].message).toContain(
+        'Run `CLUSTER SETSLOT <slot> STABLE` on its primary 10.0.0.1:6379 for each affected slot (42); ' +
+          'the primary passes it on to its replicas.',
+      );
     });
 
     it('raises the state again when the outbox drops its unsaved event', async () => {
@@ -19658,6 +19663,57 @@ describe('AnomalyService', () => {
         await poll();
       }
       expect(service.cobPressure('conn-1')).toEqual([expect.objectContaining({ cutOffs: 0 })]);
+    });
+
+    it('keeps a hold that saw a cut-off through a sync longer than the short gap', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      now += 5_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      await poll();
+      const since = now - 5_000;
+      // A large primary: the next sync takes 12 minutes before the buffer fills again.
+      now += 12 * 60_000;
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since, cutOffs: 1 }),
+      ]);
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since, lastAt: now, cutOffs: 1 }),
+      ]);
+
+      now += 15 * 60_000 + 1;
+      expect(service.cobPressure('conn-1')).toEqual([]);
+    });
+
+    it('does not let a hold without a cut-off span more than the short gap', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(0));
+      now += 6 * 60_000;
+      await poll();
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      now += 5_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since: now, cutOffs: 0 }),
+      ]);
+    });
+
+    it('holds nothing over the soft bytes when the soft limit is off (seconds 0)', async () => {
+      dbClient.getConfigValue = jest
+        .fn()
+        .mockResolvedValue(`normal 0 0 0 slave ${HARD} ${64 * MB} 0 pubsub 33554432 8388608 60`);
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 1.5)));
+      await poll();
+      now += 5_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([]);
     });
 
     it('holds for config_tune over the soft limit itself, not over 60% of it', async () => {
