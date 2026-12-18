@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-18
+
 ### Added
 
 - **Streaming response caching for the OpenAI Agents SDK adapter**
