@@ -171,7 +171,7 @@ If the Secret already exists from an earlier attempt, `kubectl create` fails and
 nothing is installed; delete it first so the password you just typed is used.
 
 Reading the password with `read` keeps it out of the shell history and the
-process list.
+process list. Run it in `bash`: `zsh`'s `read` takes different options.
 
 For a release that is already installed, keep its other values; this only
 takes effect while the workspace has no users. The upgrade restarts the pod, so

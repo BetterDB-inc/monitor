@@ -367,7 +367,7 @@ describe('BootstrapOwnerSeeder', () => {
     afterGracePeriod();
     await seederFor(restarted, OWNER).seeder.onApplicationBootstrap();
     expect(warn).toHaveBeenCalledWith(
-      `Removed half-created bootstrap owner ${OWNER.email}: it had no password, so nobody could sign in`,
+      `Removed half-created bootstrap owner ${OWNER.email}: it had no password`,
     );
     expect((await httpSignIn(restarted, OWNER.email, OWNER.password)).status).toBe(200);
   });
@@ -415,7 +415,7 @@ describe('BootstrapOwnerSeeder', () => {
 
     expect((await httpSignIn(auth, OWNER.email, OWNER.password)).status).toBe(200);
     expect(warn).toHaveBeenCalledWith(
-      `Removed half-created bootstrap owner ${OWNER.email}: it had no password, so nobody could sign in`,
+      `Removed half-created bootstrap owner ${OWNER.email}: it had no password`,
     );
   });
 
@@ -473,9 +473,10 @@ describe('BootstrapOwnerSeeder', () => {
     afterGracePeriod();
 
     await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
-      'Workspace owner earlier@example.com is the only user and has no password, so nobody can sign in. ' +
-        'It is not AUTH_BOOTSTRAP_EMAIL, so it is not replaced: set AUTH_BOOTSTRAP_EMAIL to ' +
-        'earlier@example.com to have it created again, or remove it from the database',
+      'Workspace owner earlier@example.com is the only user and has no password. It is not ' +
+        'AUTH_BOOTSTRAP_EMAIL, so it is not replaced: set AUTH_BOOTSTRAP_EMAIL to ' +
+        'earlier@example.com to have it created again, or, once no other process is still ' +
+        'starting with that email, remove it from the database',
     );
     expect((await users(auth)).map((user) => user.id)).toEqual([earlier.id]);
   });

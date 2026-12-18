@@ -131,7 +131,7 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
 
   /**
    * Another process sharing the database may create the first user between
-   * our count and our sign-up. Its sign-up hook then refuses ours, or the
+   * our read of the users and our sign-up. Its sign-up hook then refuses ours, or the
    * email turns out to be taken. Only those refusals count, and only when the
    * owner they left is complete: a half-created one (ours, or one another
    * process is still writing) fails startup, and a later start sorts it out.
@@ -153,8 +153,8 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
    * single read of the users so a concurrent change cannot make it skip on an
    * empty workspace. Sign-up stores the user and then its password; on storage
    * without transactions (Turso) the second write can fail, or an insert can
-   * land although it reported an error, leaving an owner nobody can sign in as
-   * who still closes registration. A workspace whose only user is such an
+   * land although it reported an error, leaving an owner with no password who
+   * still closes registration. A workspace whose only user is such an
    * owner is not seeded. An owner next to other users is left alone.
    */
   private async inspectUsers(): Promise<UsersState> {
@@ -178,10 +178,10 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
   private async removeHalfCreatedOwner(owner: BootstrapOwner, found: StoredUser): Promise<void> {
     if (found.email !== owner.email.toLowerCase()) {
       throw new Error(
-        `Workspace owner ${found.email} is the only user and has no password, so nobody can ` +
-          'sign in. It is not AUTH_BOOTSTRAP_EMAIL, so it is not replaced: set ' +
-          `AUTH_BOOTSTRAP_EMAIL to ${found.email} to have it created again, or remove it from ` +
-          'the database',
+        `Workspace owner ${found.email} is the only user and has no password. It is not ` +
+          `AUTH_BOOTSTRAP_EMAIL, so it is not replaced: set AUTH_BOOTSTRAP_EMAIL to ${found.email} ` +
+          'to have it created again, or, once no other process is still starting with that ' +
+          'email, remove it from the database',
       );
     }
     const removableAt = new Date(found.createdAt).getTime() + HALF_CREATED_GRACE_MS;
@@ -194,9 +194,7 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
     }
     const context = await this.auth.$context;
     await context.internalAdapter.deleteUser(found.id);
-    this.logger.warn(
-      `Removed half-created bootstrap owner ${found.email}: it had no password, so nobody could sign in`,
-    );
+    this.logger.warn(`Removed half-created bootstrap owner ${found.email}: it had no password`);
   }
 
   private logSkipped(): void {

@@ -58,12 +58,14 @@ AUTH_BOOTSTRAP_PASSWORD_FILE=/run/secrets/betterdb-bootstrap/password
 ```
 
 With Docker Compose, keep the two values in files next to the compose file and
-mount them as secrets:
+mount them as secrets. Add these lines to your existing service; its ports,
+storage and other settings stay as they are:
 
 ```yaml
 services:
   monitor:
     image: betterdb/monitor
+    restart: unless-stopped
     environment:
       AUTH_BOOTSTRAP_EMAIL_FILE: /run/secrets/bootstrap_email
       AUTH_BOOTSTRAP_PASSWORD_FILE: /run/secrets/bootstrap_password
@@ -87,8 +89,8 @@ screen is then closed from the first request. The name shown in the app is
   transactions): when it is the only user and at least a minute old, it is
   removed and created again, and the log says `Removed half-created bootstrap
   owner`. Until then startup fails with `has no password yet` and the time
-  after which a restart clears it; Docker and Kubernetes restart policies get
-  there on their own. If such an owner has a different email (the variable was
+  after which a restart clears it; Kubernetes, and Docker with a restart policy
+  such as `unless-stopped`, get there on their own. If such an owner has a different email (the variable was
   changed after the failed start), startup fails and names it instead.
 - **Prefer the `_FILE` forms.** They read the value from a file, such as a
   mounted Kubernetes or Docker secret, so the password is not in the process
