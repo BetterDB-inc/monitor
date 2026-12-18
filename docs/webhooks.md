@@ -884,7 +884,7 @@ Fires when the stored [placement mode](./anomaly-detection.md#placement-modes) o
 
 #### action.auto.dropped (Pro)
 
-Fires when the monitor sets a kind of action on the [Actions page](./actions.md) from Auto back to Approve on a connection. `kind` is the kind of action, such as `config_set`. `reason` is `circuit_breaker` when two actions Auto started of that kind ended Failed or Blocked, or with a node whose command was sent and whose answer is not known, within 24 hours; it is `unsupported` when the connection no longer takes that kind of change, for example when it is reached through a read-only agent. `detail` says why in words, and `message` names the kind as well, for chat. An admin has to choose Auto again. Only one monitor sends it when several share the storage.
+Fires when the monitor sets a kind of action on the [Actions page](./actions.md) from Auto back to Approve on a connection. `kind` is the kind of action, such as `config_set`. `reason` is `circuit_breaker` when two actions Auto started of that kind ended Failed or Blocked, or with a node whose command was sent and whose answer is not known, within 24 hours; it is `unsupported` when the connection no longer takes that kind of change, for example when it is reached through an agent. `detail` says why in words, and `message` names the kind as well, for chat. An admin has to choose Auto again. Only one monitor sends it when several share the storage.
 
 ```json
 {

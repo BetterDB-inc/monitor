@@ -306,7 +306,7 @@ describe('ActionsController', () => {
       expect(admin.json().approvedBy.email).toBe('admin@example.com');
     });
 
-    it('shows who turned on Auto by email to admins only, and passes the typed name on', async () => {
+    it('shows who turned on Auto by email to admins only, and passes the typed name and address on', async () => {
       const optIn = { userId: 'u1', email: 'ops@example.com', at: 1, host: 'h', port: 1 };
       actions.kinds.mockResolvedValue([{ kind: 'config_set', autoOptIn: optIn }]);
       signedIn = actor('member');
@@ -319,7 +319,7 @@ describe('ActionsController', () => {
         method: 'PUT',
         url: '/actions/kinds/config_set/mode',
         headers,
-        payload: { mode: 'auto', confirmName: 'prod' },
+        payload: { mode: 'auto', confirmName: 'prod', confirmAddress: '10.0.0.1:6379' },
       });
       expect(actions.setMode).toHaveBeenLastCalledWith(
         'c1',
@@ -327,6 +327,7 @@ describe('ActionsController', () => {
         'auto',
         expect.anything(),
         'prod',
+        '10.0.0.1:6379',
       );
     });
 

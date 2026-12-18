@@ -336,6 +336,8 @@ export class ActionsService {
         modeCeiling: 'auto',
         autoOptIn: null,
         autoDrop: null,
+        connectionName: status.connectionName,
+        connectionAddress: this.addressOf(seedId),
       };
     }
     const handler = this.handlers.get(kind);
@@ -357,7 +359,14 @@ export class ActionsService {
       modeCeiling: handler.modeCeiling,
       autoOptIn: record.autoOptIn,
       autoDrop: record.autoDrop,
+      connectionName: this.supportReader.connectionOf(seedId).name,
+      connectionAddress: this.addressOf(seedId),
     };
+  }
+
+  private addressOf(seedId: string): string {
+    const { host, port } = this.supportReader.connectionOf(seedId);
+    return `${host}:${port}`;
   }
 
   async setMode(
@@ -366,9 +375,10 @@ export class ActionsService {
     mode: ActionMode,
     request: ActionRequest,
     confirmName?: string,
+    confirmAddress?: string,
   ): Promise<ActionKindStatus | ActionRefusal> {
     const seedId = this.seedOf(connectionId);
-    const result = await this.applyMode(seedId, kind, mode, request, confirmName);
+    const result = await this.applyMode(seedId, kind, mode, request, confirmName, confirmAddress);
     this.record(request, {
       action: 'action.mode',
       statusCode: 'status' in result ? actionRefusalStatus(result) : 200,
@@ -386,6 +396,7 @@ export class ActionsService {
     mode: ActionMode,
     request: ActionRequest,
     confirmName?: string,
+    confirmAddress?: string,
   ): Promise<ActionKindStatus | ActionRefusal> {
     if (!ACTION_MODES.includes(mode)) return { status: 'bad_mode', message: 'Unknown mode.' };
     if (kind === 'slot_move') {
@@ -403,7 +414,9 @@ export class ActionsService {
     }
     const handler = this.handlers.get(kind);
     if (!handler) return { status: 'bad_mode', message: `Unknown action kind ${kind}.` };
-    if (mode === 'auto') return this.applyAuto(seedId, handler, request, confirmName);
+    if (mode === 'auto') {
+      return this.applyAuto(seedId, handler, request, confirmName, confirmAddress);
+    }
     // Support caps how far a mode may be raised. Lowering it is always allowed, so a kind
     // can go from Approve to Recommend while a temporary cap holds it at Observe.
     const { mode: current, support } = await this.effectiveMode(seedId, handler);
@@ -434,6 +447,7 @@ export class ActionsService {
     handler: ActionKindHandler,
     request: ActionRequest,
     confirmName: string | undefined,
+    confirmAddress: string | undefined,
   ): Promise<ActionKindStatus | ActionRefusal> {
     if (handler.modeCeiling !== 'auto') {
       return {
@@ -462,9 +476,24 @@ export class ActionsService {
         message: 'Type the name of this connection in confirmName to turn on Auto.',
       };
     }
+    // The grant is tied to an address: the admin confirms the one they were shown, so a
+    // connection pointed elsewhere while they read the dialog is not granted unseen.
+    const { host, port } = this.supportReader.connectionOf(seedId);
+    const address = `${host}:${port}`;
+    if (confirmAddress === undefined) {
+      return {
+        status: 'bad_mode',
+        message: `Send the address this connection points at (${address}) in confirmAddress to turn on Auto.`,
+      };
+    }
+    if (confirmAddress !== address) {
+      return {
+        status: 'bad_mode',
+        message: `This connection now points at ${address}, not ${confirmAddress}. Turn on Auto again to confirm the new address.`,
+      };
+    }
     const now = Date.now();
     const { actor } = request;
-    const { host, port } = this.supportReader.connectionOf(seedId);
     await this.storage.saveActionMode(seedId, handler.kind, 'auto', now, {
       userId: actor.userId,
       email: actor.via === 'anonymous' ? null : actor.email,

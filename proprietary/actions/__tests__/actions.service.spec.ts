@@ -67,6 +67,8 @@ describe('ActionsService', () => {
         backedBy: 'actions',
         selectableModes: ['observe', 'recommend', 'approve'],
         settingsLink: null,
+        connectionName: 'prod',
+        connectionAddress: '10.0.0.1:6379',
       });
     });
 

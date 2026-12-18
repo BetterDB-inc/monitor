@@ -62,4 +62,17 @@ describe('actionsApi', () => {
     expect(String(fetchSpy.mock.calls[1][0])).toContain('/actions/act%3A0b5c1f9e-3f1a/revert');
     expect(fetchSpy.mock.calls[1][1]?.method).toBe('POST');
   });
+
+  it('sends the typed connection name and the shown address with Auto', async () => {
+    const fetchSpy = mockFetch();
+    await actionsApi.setMode('conn-1', 'config_set', 'auto', {
+      name: 'prod',
+      address: '10.0.0.1:6379',
+    });
+    expect(JSON.parse(fetchSpy.mock.calls[0][1]?.body as string)).toEqual({
+      mode: 'auto',
+      confirmName: 'prod',
+      confirmAddress: '10.0.0.1:6379',
+    });
+  });
 });

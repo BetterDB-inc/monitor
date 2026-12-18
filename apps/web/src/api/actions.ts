@@ -33,11 +33,21 @@ export const actionsApi = {
       signal,
       headers: { 'x-connection-id': connectionId },
     }),
-  setMode: (connectionId: string, kind: ActionKind, mode: ActionMode) =>
+  // Auto is confirmed with the connection's name and the address the admin was shown.
+  setMode: (
+    connectionId: string,
+    kind: ActionKind,
+    mode: ActionMode,
+    confirm?: { name: string; address: string },
+  ) =>
     fetchApi<ActionKindStatus>(`/actions/kinds/${encodeURIComponent(kind)}/mode`, {
       method: 'PUT',
       headers: { 'x-connection-id': connectionId },
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify(
+        confirm === undefined
+          ? { mode }
+          : { mode, confirmName: confirm.name, confirmAddress: confirm.address },
+      ),
     }),
   inbox: (connectionId: string, params: InboxParams, signal?: AbortSignal) =>
     fetchApi<InboxPage>(`/actions/inbox${inboxQuery(params)}`, {

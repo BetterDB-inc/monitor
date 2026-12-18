@@ -323,6 +323,10 @@ export interface ActionKindStatus {
   modeCeiling: ActionMode;
   autoOptIn: ActionAutoOptIn | null;
   autoDrop: ActionAutoDrop | null;
+  // The name to type to turn on Auto: the name of the connection the kind's mode belongs to.
+  connectionName: string;
+  // The host:port Auto would be tied to if it were turned on now; sent back to turn it on.
+  connectionAddress: string;
 }
 
 export type InboxItemSource = 'action' | 'placement' | 'cache_proposal' | 'scale_recommendation';
