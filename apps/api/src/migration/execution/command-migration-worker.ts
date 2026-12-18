@@ -1,3 +1,4 @@
+import calculateSlot from 'cluster-key-slot';
 import Valkey from 'iovalkey';
 import type { MigrationConnectionConfig } from '../migration-endpoints';
 import type { ExecutionJob } from './execution-job';
@@ -5,10 +6,34 @@ import { migrateKey } from './type-handlers';
 import { attachTlsRefresh, createClient, createTargetClient, nodeClientAuthOptions } from './client-factory';
 import { MetricsParser } from '../../database/parsers/metrics.parser';
 import { parseNodeAddress } from '../function-presence';
+import {
+  SlotCoverage,
+  SlotTally,
+  assignedSlots,
+  nodeAddresses,
+  notServedHere,
+  ownServedSlots,
+  slotOwners,
+  slotRangesText,
+  type SourceNodeAddress,
+} from './slot-coverage';
 
 const SCAN_COUNT = 500;
 const TYPE_BATCH = 500;
 const MIGRATE_BATCH = 50;
+/**
+ * A cluster node is asked which slots it still serves before the next SCAN page once
+ * this long has passed since it was last asked. A page of big keys can take longer.
+ */
+const OWNERSHIP_CHECK_MS = 5_000;
+/** How many times the slots that moved are read again before the job gives up on them. */
+const MAX_CATCH_UPS = 5;
+/** The wait before the first of those reads, doubled before each later one. */
+const CATCH_UP_WAIT_MS = 1_000;
+/** The longest of those waits, as a multiple of the first. */
+const MAX_CATCH_UP_WAIT_FACTOR = 16;
+/** The `cluster-node-timeout` assumed when the source does not say. */
+const DEFAULT_NODE_TIMEOUT_MS = 15_000;
 
 export interface CommandMigrationOptions {
   sourceConfig: MigrationConnectionConfig;
@@ -17,6 +42,18 @@ export interface CommandMigrationOptions {
   targetIsCluster: boolean;
   job: ExecutionJob;
   maxLogLines: number;
+  catchUpWaitMs?: number;
+  /**
+   * How long slots that no live primary owns are waited for, after the catch-up reads
+   * are used up, before the job fails. Defaults to twice the source's `cluster-node-timeout`,
+   * the time a replica needs to take over.
+   */
+  failoverWaitMs?: number;
+}
+
+interface SourceNode {
+  name: string;
+  client: Valkey;
 }
 
 /**
@@ -26,12 +63,76 @@ export interface CommandMigrationOptions {
 export async function runCommandMigration(opts: CommandMigrationOptions): Promise<void> {
   const { sourceConfig, targetConfig, sourceIsCluster, targetIsCluster, job, maxLogLines } = opts;
   const sourceClients: Valkey[] = [];
+  const sourceNodes: SourceNode[] = [];
   const onTlsRefreshError = (message: string) => log(job, maxLogLines, message);
   const targetClient = createTargetClient(targetConfig, 'BetterDB-Migration-Target', targetIsCluster, onTlsRefreshError);
   const dropConnections = () => {
     for (const client of [...sourceClients, targetClient]) client.disconnect();
   };
   job.dropConnections = dropConnections;
+
+  const openSourceNode = async ({ host, port, hostname }: SourceNodeAddress): Promise<SourceNode> => {
+    const client = new Valkey({
+      host,
+      port,
+      ...nodeClientAuthOptions(sourceConfig, host, hostname),
+      lazyConnect: true,
+      connectTimeout: 10_000,
+      commandTimeout: 15_000,
+      connectionName: 'BetterDB-Migration-Source',
+    });
+    attachTlsRefresh(client, sourceConfig, host, hostname, onTlsRefreshError);
+    // Register before connecting: a client whose first dial fails keeps
+    // reconnecting in the background unless the outer cleanup quits it.
+    sourceClients.push(client);
+    try {
+      await client.connect();
+    } catch (err) {
+      client.disconnect();
+      throw err;
+    }
+    const node = { name: nodeName(host, port), client };
+    sourceNodes.push(node);
+    return node;
+  };
+  // Every node the copy has seen, replicas too. When none of the open clients answers
+  // (each primary failed over during its own scan), the topology is read from one of these.
+  const knownNodes = new Map<string, SourceNodeAddress>();
+  const learnNodes = (nodesRaw: string) => {
+    for (const address of nodeAddresses(nodesRaw)) knownNodes.set(nodeName(address.host, address.port), address);
+  };
+  const dropNode = (node: SourceNode) => {
+    node.client.disconnect();
+    const index = sourceNodes.findIndex((known) => known.client === node.client);
+    if (index >= 0) sourceNodes.splice(index, 1);
+  };
+  /** The slot owners now, from an open client or else from any node seen so far. */
+  const currentOwners = async (): Promise<Map<number, SourceNodeAddress>> => {
+    for (const node of [...sourceNodes]) {
+      try {
+        const nodesRaw = (await node.client.call('CLUSTER', 'NODES')) as string;
+        learnNodes(nodesRaw);
+        return slotOwners(nodesRaw);
+      } catch {
+        // Try the next one.
+      }
+    }
+    for (const [name, address] of knownNodes) {
+      if (sourceNodes.some((node) => node.name === name)) continue;
+      let node: SourceNode | undefined;
+      try {
+        node = await openSourceNode(address);
+        const nodesRaw = (await node.client.call('CLUSTER', 'NODES')) as string;
+        learnNodes(nodesRaw);
+        return slotOwners(nodesRaw);
+      } catch {
+        if (node) dropNode(node);
+      }
+    }
+    throw new Error('No node of the source cluster answered, so its slot owners could not be read');
+  };
+  // The slots the copy owes, from the first view of the cluster.
+  let expected = new Set<number>();
 
   try {
     if (job.tunnelError !== undefined) return;
@@ -46,29 +147,11 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
         // and stops iovalkey's reconnect loop.
         await discoveryClient.connect();
         const nodesRaw = await discoveryClient.call('CLUSTER', 'NODES') as string;
+        learnNodes(nodesRaw);
+        expected = assignedSlots(nodesRaw);
         const masters = parseClusterMasters(nodesRaw);
         log(job, maxLogLines, `Cluster mode: ${masters.length} master(s) detected`);
-        for (const { host, port, hostname } of masters) {
-          const client = new Valkey({
-            host,
-            port,
-            ...nodeClientAuthOptions(sourceConfig, host, hostname),
-            lazyConnect: true,
-            connectTimeout: 10_000,
-            commandTimeout: 15_000,
-            connectionName: 'BetterDB-Migration-Source',
-          });
-          attachTlsRefresh(client, sourceConfig, host, hostname, onTlsRefreshError);
-          // Register before connecting: a client whose first dial fails keeps
-          // reconnecting in the background unless the outer cleanup quits it.
-          sourceClients.push(client);
-          try {
-            await client.connect();
-          } catch (err) {
-            client.disconnect();
-            throw err;
-          }
-        }
+        for (const master of masters) await openSourceNode(master);
       } finally {
         if (discoveryClient.status === 'ready') {
           await discoveryClient.quit().catch(() => discoveryClient.disconnect());
@@ -112,62 +195,119 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
     // Scan and migrate each source node
     let keysProcessed = 0;
     let keysSkipped = 0;
+    const coverage = new SlotCoverage();
+    // The counts of the cluster node being scanned, per slot.
+    let tally: SlotTally | null = null;
 
-    for (let nodeIdx = 0; nodeIdx < sourceClients.length; nodeIdx++) {
-      const sourceClient = sourceClients[nodeIdx];
-      if (isCancelled(job)) return;
-
-      if (sourceClients.length > 1) {
-        log(job, maxLogLines, `Scanning node ${nodeIdx + 1}/${sourceClients.length}...`);
+    const count = (key: string, outcome: 'transferred' | 'skipped' | 'gone') => {
+      keysProcessed++;
+      if (outcome === 'transferred') job.keysTransferred++;
+      if (outcome === 'skipped') {
+        keysSkipped++;
+        job.keysSkipped = keysSkipped;
       }
+      tally?.add(calculateSlot(key), outcome);
+    };
+    /** Take a scan's counts of every slot but `kept` back out of the totals. */
+    const uncount = (scanned: SlotTally, kept: ReadonlySet<number>) => {
+      const extra = scanned.except(kept);
+      keysProcessed -= extra.processed;
+      keysSkipped -= extra.skipped;
+      job.keysSkipped = keysSkipped;
+      job.keysTransferred -= extra.transferred;
+    };
 
-      let cursor = '0';
-      do {
-        if (isCancelled(job)) return;
+    /** Copy the keys of one node, all of them or only those of `wanted`. Returns false when the job was cancelled. */
+    const copyNode = async (client: Valkey, name: string, wanted: ReadonlySet<number> | null): Promise<boolean> => {
+      let checkedAt = Date.now();
+      const pages = keyPages(client, wanted);
+      for (;;) {
+        if (isCancelled(job)) return false;
 
-        const [nextCursor, keys] = await sourceClient.scan(cursor, 'COUNT', SCAN_COUNT);
-        cursor = nextCursor;
+        // A read of a few slots, page by page, asks before each of its pages.
+        if (sourceIsCluster && (wanted !== null || Date.now() - checkedAt >= OWNERSHIP_CHECK_MS)) {
+          checkedAt = Date.now();
+          // A node that serves no slot any more (its shard failed over) has nothing left to read.
+          if (coverage.observe(name, await servedBy(client)) === 0) return true;
+        }
 
+        const page = await pages.next();
+        if (page.done) break;
+
+        // A slot an earlier read covered is copied already. Reading it again would risk
+        // that copy for nothing: a list is deleted on the target before it is read, and a
+        // failure of that second read would leave it missing.
+        const keys = sourceIsCluster
+          ? page.value.filter((key) => !coverage.isCovered(calculateSlot(key)))
+          : page.value;
         if (keys.length === 0) continue;
 
+        // The key is on another node now. It is not counted here: its slot is no
+        // longer covered by this node, so it is read again from its new owner.
+        const movedAway = (key: string) => {
+          coverage.lose(name, calculateSlot(key));
+          checkedAt = 0;
+        };
+
+        // A read failed and the node is gone: the rest of its keys would fail the same
+        // way, one slow timeout at a time. A single slow key leaves the client ready.
+        const disconnected = () => sourceIsCluster && client.status !== 'ready';
+
         // Batch TYPE lookup
-        const types = await batchType(sourceClient, keys);
+        const types = await batchType(client, keys);
+        const unread = types.find(({ error }) => error !== undefined && !notServedHere(error));
+        if (unread && disconnected()) throw new Error(unread.error);
 
         // Migrate keys in parallel batches for throughput
         for (let batchStart = 0; batchStart < keys.length; batchStart += MIGRATE_BATCH) {
-          if (isCancelled(job)) return;
+          if (isCancelled(job)) return false;
 
           const batchEnd = Math.min(batchStart + MIGRATE_BATCH, keys.length);
           const batchPromises: Promise<void>[] = [];
+          let lost: string | undefined;
 
           for (let i = batchStart; i < batchEnd; i++) {
             const key = keys[i];
-            const type = types[i];
+            const { type, error } = types[i];
+
+            if (sourceIsCluster && notServedHere(error)) {
+              movedAway(key);
+              continue;
+            }
+
+            if (error !== undefined) {
+              count(key, 'skipped');
+              log(job, maxLogLines, `SKIP ${key}: could not read its type: ${error}`);
+              continue;
+            }
 
             if (type === 'none') {
               // Key expired between SCAN and TYPE
-              keysProcessed++;
+              count(key, 'gone');
               continue;
             }
 
             batchPromises.push(
-              migrateKey(sourceClient, targetClient, key, type).then(result => {
+              migrateKey(client, targetClient, key, type).then(result => {
                 if (result.ok) {
-                  job.keysTransferred++;
+                  count(key, 'transferred');
                   if (result.warning) {
                     log(job, maxLogLines, `WARN ${key} (${type}): ${result.warning}`);
                   }
+                } else if (sourceIsCluster && notServedHere(result.error)) {
+                  movedAway(key);
+                } else if (disconnected()) {
+                  lost = result.error;
                 } else {
-                  keysSkipped++;
-                  job.keysSkipped = keysSkipped;
+                  count(key, 'skipped');
                   log(job, maxLogLines, `SKIP ${key} (${type}): ${result.error}`);
                 }
-                keysProcessed++;
               }),
             );
           }
 
           await Promise.all(batchPromises);
+          if (lost !== undefined) throw new Error(lost);
           job.progress = Math.min(99, Math.round((keysProcessed / totalKeys) * 100));
         }
 
@@ -177,7 +317,106 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
             `Progress: ${keysProcessed.toLocaleString()}/${totalKeys.toLocaleString()} keys ` +
             `(${job.keysTransferred.toLocaleString()} transferred, ${keysSkipped} skipped)`);
         }
-      } while (cursor !== '0');
+      }
+      return true;
+    };
+
+    // The last error a source node gave while it was read, for the failure message.
+    let lastNodeError: string | undefined;
+
+    /** Copy one cluster node and record which slots that covered. Returns false when the job was cancelled. */
+    const coverNode = async ({ name, client }: SourceNode, wanted: ReadonlySet<number> | null): Promise<boolean> => {
+      const scanned = new SlotTally();
+      tally = scanned;
+      try {
+        coverage.begin(name, await servedBy(client));
+        if (!(await copyNode(client, name, wanted))) return false;
+        // A key counts only in the scan that first covered its slot. Slots this scan did
+        // not cover are read again, and slots an earlier scan covered are counted there.
+        uncount(scanned, coverage.finish(name, await servedBy(client)));
+      } catch (err: unknown) {
+        coverage.abandon(name);
+        uncount(scanned, new Set());
+        // Stop its reconnect loop. A later read opens a new client if it owns slots again.
+        dropNode({ name, client });
+        if (isCancelled(job)) return false;
+        // A node that crashed: its slots stay uncovered, and are read from the
+        // replica that takes over. The job fails if none does.
+        lastNodeError = `${name}: ${messageOf(err)}`;
+        log(job, maxLogLines, `Could not finish reading ${lastNodeError}`);
+      } finally {
+        tally = null;
+      }
+      return true;
+    };
+
+    if (!sourceIsCluster) {
+      if (!(await copyNode(sourceClients[0], '', null))) return;
+    } else {
+      const firstNodes = [...sourceNodes];
+      for (const slot of (await currentOwners()).keys()) expected.add(slot);
+      for (let nodeIdx = 0; nodeIdx < firstNodes.length; nodeIdx++) {
+        if (isCancelled(job)) return;
+        if (firstNodes.length > 1) {
+          log(job, maxLogLines, `Scanning node ${nodeIdx + 1}/${firstNodes.length}...`);
+        }
+        if (!(await coverNode(firstNodes[nodeIdx], null))) return;
+      }
+
+      const copiedAgain = new Set<number>();
+      const firstWait = opts.catchUpWaitMs ?? CATCH_UP_WAIT_MS;
+      let failoverWait = opts.failoverWaitMs;
+      // When the slots with no live owner were first seen, while a replica may still take over.
+      let ownerlessSince: number | undefined;
+      for (let attempt = 1; ; attempt++) {
+        if (isCancelled(job)) return;
+        const owners = await currentOwners();
+        const missing = coverage.uncovered(new Set([...expected, ...owners.keys()]));
+        if (missing.size === 0) break;
+        const ownerless = [...missing].some((slot) => !owners.has(slot));
+        ownerlessSince = ownerless ? (ownerlessSince ?? Date.now()) : undefined;
+        if (attempt > MAX_CATCH_UPS) {
+          if (ownerless) failoverWait ??= 2 * (await nodeTimeoutOf(sourceNodes));
+          const awaitingFailover = ownerless && Date.now() - ownerlessSince! < failoverWait!;
+          if (!awaitingFailover) {
+            throw new Error(
+              `${slotsText(missing.size)} kept moving or could not be read, so keys of ` +
+              `${slotRangesText(missing)} may be missing on the target. Wait until the source cluster ` +
+              'has no slot migration or failover running, then start the migration again.' +
+              (lastNodeError ? ` The last error from a source node was ${lastNodeError}` : ''),
+            );
+          }
+        }
+        log(job, maxLogLines,
+          `${slotsText(missing.size)} changed owner during the copy (${slotRangesText(missing)}); ` +
+          (ownerless
+            ? 'some have no live owner yet, waiting for a replica to take over'
+            : 'reading them from the node that owns them now'));
+        await waitUnlessCancelled(
+          job,
+          Math.min(firstWait * 2 ** (attempt - 1), firstWait * MAX_CATCH_UP_WAIT_FACTOR),
+        );
+        if (isCancelled(job)) return;
+
+        for (const slot of missing) copiedAgain.add(slot);
+
+        for (const owner of ownersOf(missing, await currentOwners())) {
+          const name = nodeName(owner.host, owner.port);
+          try {
+            const node = sourceNodes.find((known) => known.name === name) ?? (await openSourceNode(owner));
+            if (!(await coverNode(node, missing))) return;
+          } catch (err: unknown) {
+            lastNodeError = `${name}: ${messageOf(err)}`;
+            log(job, maxLogLines, `Could not connect to ${lastNodeError}`);
+          }
+        }
+      }
+      if (copiedAgain.size > 0) {
+        job.notices.push(
+          `${slotsText(copiedAgain.size)} changed owner during the copy (a slot move or a failover). ` +
+          'BetterDB read them again from the node that owns them now.',
+        );
+      }
     }
 
     if (isCancelled(job)) return;
@@ -213,16 +452,91 @@ export function parseClusterMasters(nodesRaw: string): Array<{ host: string; por
   return results;
 }
 
-async function batchType(client: Valkey, keys: string[]): Promise<string[]> {
+async function batchType(client: Valkey, keys: string[]): Promise<Array<{ type: string; error?: string }>> {
   const pipeline = client.pipeline();
   for (const key of keys) {
     pipeline.type(key);
   }
-  const results = await pipeline.exec();
-  return (results ?? []).map(([err, val]) => {
-    if (err) return 'none';
-    return String(val);
+  const results = (await pipeline.exec()) ?? [];
+  return keys.map((_key, index) => {
+    const [err, val] = results[index] ?? [new Error('no reply')];
+    return err ? { type: 'none', error: err.message } : { type: String(val) };
   });
+}
+
+const nodeName = (host: string, port: number) => `${host}:${port}`;
+
+const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+const slotsText = (count: number) => `${count.toLocaleString()} slot${count === 1 ? '' : 's'}`;
+
+async function servedBy(client: Valkey): Promise<Set<number>> {
+  return ownServedSlots((await client.call('CLUSTER', 'NODES')) as string);
+}
+
+/**
+ * The keys of a node, page by page. With `wanted`, only the keys of those slots, read slot
+ * by slot with CLUSTER GETKEYSINSLOT, or with a SCAN of the whole node when the source
+ * refuses that command (an ACL rule).
+ */
+async function* keyPages(client: Valkey, wanted: ReadonlySet<number> | null): AsyncGenerator<string[]> {
+  let left = wanted;
+  if (wanted) {
+    const slots = [...wanted].sort((a, b) => a - b);
+    let index = 0;
+    let keys: string[];
+    for (; index < slots.length; index++) {
+      try {
+        const count = Number(await client.call('CLUSTER', 'COUNTKEYSINSLOT', String(slots[index])));
+        keys = count > 0
+          ? ((await client.call('CLUSTER', 'GETKEYSINSLOT', String(slots[index]), String(count))) as string[])
+          : [];
+      } catch (err) {
+        if (client.status !== 'ready') throw err;
+        break;
+      }
+      yield keys;
+    }
+    if (index === slots.length) return;
+    left = new Set(slots.slice(index));
+  }
+  let cursor = '0';
+  do {
+    const [nextCursor, scanned] = await client.scan(cursor, 'COUNT', SCAN_COUNT);
+    cursor = nextCursor;
+    yield left ? scanned.filter((key) => left!.has(calculateSlot(key))) : scanned;
+  } while (cursor !== '0');
+}
+
+/** The source's `cluster-node-timeout`, from the first node that tells it. */
+async function nodeTimeoutOf(nodes: readonly SourceNode[]): Promise<number> {
+  for (const { client } of nodes) {
+    try {
+      const reply = (await client.call('CONFIG', 'GET', 'cluster-node-timeout')) as unknown;
+      const value = Array.isArray(reply) ? Number(reply[1]) : NaN;
+      if (Number.isFinite(value) && value > 0) return value;
+    } catch {
+      // Try the next one.
+    }
+  }
+  return DEFAULT_NODE_TIMEOUT_MS;
+}
+
+/** The distinct owners of some slots. */
+function ownersOf(slots: ReadonlySet<number>, owners: ReadonlyMap<number, SourceNodeAddress>): SourceNodeAddress[] {
+  const distinct = new Map<string, SourceNodeAddress>();
+  for (const slot of slots) {
+    const owner = owners.get(slot);
+    if (owner) distinct.set(nodeName(owner.host, owner.port), owner);
+  }
+  return [...distinct.values()];
+}
+
+async function waitUnlessCancelled(job: ExecutionJob, ms: number): Promise<void> {
+  const until = Date.now() + ms;
+  while (Date.now() < until && !isCancelled(job)) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(250, until - Date.now())));
+  }
 }
 
 function isCancelled(job: ExecutionJob): boolean {
