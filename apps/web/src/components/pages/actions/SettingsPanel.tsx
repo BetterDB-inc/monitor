@@ -42,6 +42,7 @@ function autoRules(status: ActionKindStatus): string[] {
     'Reverts always need an admin. A rejected proposal is held back for 7 days; after that the same problem can be proposed again, and Auto starts it.',
     ...(status.kind === 'config_set'
       ? [
+          'A rejected config change is held back only while the same nodes differ. When another node drifts on that parameter, the new proposal includes the rejected nodes again, and Auto changes them.',
           'Stop proposing this keeps a parameter from being proposed on this cluster, and so from being started by Auto, until it is removed from the list on this tab.',
         ]
       : []),
@@ -50,7 +51,7 @@ function autoRules(status: ActionKindStatus): string[] {
 }
 
 function AutoDialog({
-  status,
+  status: live,
   saving,
   onClose,
   onConfirm,
@@ -58,8 +59,11 @@ function AutoDialog({
   status: ActionKindStatus;
   saving: boolean;
   onClose: () => void;
-  onConfirm: (confirmName: string) => void;
+  onConfirm: (confirm: { name: string; address: string }) => void;
 }) {
+  // The kinds refetch while the dialog is open. The name and address the admin reads are the
+  // ones sent, so a connection pointed elsewhere meanwhile is refused instead of granted unseen.
+  const [status] = useState(live);
   const [typed, setTyped] = useState('');
   const label = `Type ${status.connectionName} to confirm`;
   // Auto is already chosen when it is turned on again, for a new address.
@@ -96,7 +100,7 @@ function AutoDialog({
           </Button>
           <Button
             disabled={saving || typed !== status.connectionName}
-            onClick={() => onConfirm(typed)}
+            onClick={() => onConfirm({ name: typed, address: status.connectionAddress })}
           >
             Turn on Auto
           </Button>
@@ -220,17 +224,14 @@ function KindRow({
     ? status.selectableModes
     : [status.mode, ...status.selectableModes];
 
-  const save = async (mode: ActionMode, confirmName?: string) => {
+  const save = async (mode: ActionMode, confirm?: { name: string; address: string }) => {
     setError(null);
     try {
       await setMode.mutateAsync({
         connectionId,
         kind: status.kind,
         mode,
-        confirm:
-          confirmName === undefined
-            ? undefined
-            : { name: confirmName, address: status.connectionAddress },
+        confirm,
       });
     } catch (err) {
       setError(err);
@@ -294,9 +295,9 @@ function KindRow({
             status={status}
             saving={setMode.isPending}
             onClose={() => setAutoOpen(false)}
-            onConfirm={(confirmName) => {
+            onConfirm={(confirm) => {
               setAutoOpen(false);
-              void save('auto', confirmName);
+              void save('auto', confirm);
             }}
           />
         )}

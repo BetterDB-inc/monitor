@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import type { ActionKindStatus, ActionView, InboxItem, InboxPage } from '@betterdb/shared';
@@ -145,13 +145,14 @@ const page = (items: InboxItem[]): InboxPage => ({
 
 function renderPage(url = '/actions') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const rendered = render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[url]}>
         <Actions />
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...rendered, client };
 }
 
 describe('Actions page', () => {
@@ -789,6 +790,7 @@ describe('Actions page', () => {
       expect(dialog).toHaveTextContent('at most 6 in an hour');
       expect(dialog).toHaveTextContent('Auto starts it once the limit allows');
       expect(dialog).toHaveTextContent('held back for 7 days');
+      expect(dialog).toHaveTextContent('includes the rejected nodes again');
       expect(dialog).toHaveTextContent('Stop proposing this');
       expect(dialog).toHaveTextContent('set it back to Approve');
       expect(dialog).toHaveTextContent('Auto is tied to 10.0.0.1:6379');
@@ -801,6 +803,40 @@ describe('Actions page', () => {
       }
       fireEvent.change(input, { target: { value: 'prod' } });
       fireEvent.click(confirm);
+      await waitFor(() =>
+        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'auto', {
+          name: 'prod',
+          address: '10.0.0.1:6379',
+        }),
+      );
+    });
+
+    it('sends the address the dialog showed, even when the connection is pointed elsewhere meanwhile', async () => {
+      const auto = {
+        selectableModes: [
+          'observe',
+          'recommend',
+          'approve',
+          'auto',
+        ] as ActionKindStatus['selectableModes'],
+        support: { issues: [], maxMode: 'auto' as const },
+      };
+      api.kinds.mockResolvedValue([kind(auto)]);
+      const { client } = renderPage('/actions?tab=settings');
+      fireEvent.change(await screen.findByLabelText('Mode for Apply a recommended config change'), {
+        target: { value: 'auto' },
+      });
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('Auto is tied to 10.0.0.1:6379');
+      api.kinds.mockResolvedValue([kind({ ...auto, connectionAddress: '10.0.0.9:6379' })]);
+      await act(() => client.refetchQueries());
+      expect(api.kinds).toHaveBeenCalledTimes(2);
+      const after = await screen.findByRole('dialog');
+      expect(after).toHaveTextContent('Auto is tied to 10.0.0.1:6379');
+      fireEvent.change(within(after).getByLabelText('Type prod to confirm'), {
+        target: { value: 'prod' },
+      });
+      fireEvent.click(within(after).getByRole('button', { name: 'Turn on Auto' }));
       await waitFor(() =>
         expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'auto', {
           name: 'prod',
