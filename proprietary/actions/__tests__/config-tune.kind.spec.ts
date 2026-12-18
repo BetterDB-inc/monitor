@@ -770,6 +770,28 @@ describe('ConfigTuneKind, plain limits', () => {
       expect(await kind.discover('conn-1')).toEqual([]);
     });
 
+    it('keeps the baseline of a raise that failed after changing the nodes', async () => {
+      // The raise from 10000 to 15000 timed out on the last node but was applied everywhere.
+      const failed = tuneAction('maxclients', '10000', {
+        state: 'failed',
+        createdAt: NOW - 3 * 86_400_000,
+        endedAt: NOW - 3 * 86_400_000,
+      });
+      (failed.payload as ConfigTunePayload).evidence = { baseline: 10_000 };
+      const { kind } = plainSetup({
+        reply: null,
+        refusals: { maxClients: 15_000 },
+        values: {
+          n1: { maxclients: '15000' },
+          n2: { maxclients: '15000' },
+          n3: { maxclients: '15000' },
+        },
+        actions: [failed],
+      });
+      const [draft] = await kind.discover('conn-1');
+      expect(draft.payload).toMatchObject({ target: '20000', evidence: { baseline: 10_000 } });
+    });
+
     it('reads no node while the refusals are at the cap', async () => {
       const { kind, sent } = plainSetup({
         reply: null,

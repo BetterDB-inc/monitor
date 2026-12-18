@@ -462,11 +462,13 @@ export class ConfigTuneKind implements ActionKindHandler {
   // The value maxclients had before BetterDB first raised it: each raise that ran carries the
   // baseline it was worked out from, so the latest one that ran and was not reverted holds it,
   // also after older ones are pruned. The current value when none did. Proposals that were
-  // rejected or expired change nothing and set no baseline.
+  // rejected or expired change nothing and set no baseline. A raise that failed counts too: it
+  // may have changed every node before it ended, and its baseline is never above the value its
+  // nodes started from.
   private async maxclientsBaseline(connectionId: string, current: number): Promise<number> {
     const { items } = await this.deps.storage.listActions(connectionId, {
       kinds: [this.kind],
-      states: ['succeeded'],
+      states: ['succeeded', 'failed'],
       limit: 50,
     });
     const raised = items
