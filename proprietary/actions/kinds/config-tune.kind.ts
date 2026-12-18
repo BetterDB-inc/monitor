@@ -188,13 +188,15 @@ export class ConfigTuneKind implements ActionKindHandler {
 
   // The primaries whose pressure has been held for the hold time against this very limit. The
   // detector re-reads the limit only now and then, so pressure it judged against an older one
-  // is no reason to raise the current one.
-  private heldAt(connectionId: string, limit: ReplicaBufferLimit | null, now: number): CobHeld[] {
+  // is no reason to raise the current one. The hold time runs to the last poll that saw the
+  // pressure, not to now: a hold stays listed for a while after it, and that time is no
+  // pressure.
+  private heldAt(connectionId: string, limit: ReplicaBufferLimit | null): CobHeld[] {
     return this.deps.findings
       .cobPressure(connectionId)
       .filter(
         (each) =>
-          now - each.since >= CONFIG_TUNE_HOLD_MS &&
+          each.lastAt - each.since >= CONFIG_TUNE_HOLD_MS &&
           each.cutOffs >= CONFIG_TUNE_MIN_CUT_OFFS &&
           (limit === null || sameLimit(each.limit, limit)),
       );
@@ -202,13 +204,13 @@ export class ConfigTuneKind implements ActionKindHandler {
 
   async discover(connectionId: string): Promise<ActionDraft[]> {
     const now = this.now();
-    if (this.heldAt(connectionId, null, now).length === 0) return [];
+    if (this.heldAt(connectionId, null).length === 0) return [];
     const ignores = await this.deps.storage.listActionIgnores(connectionId, this.kind);
     if (ignores.some((each) => each.key === 'cob_replica')) return [];
     if (await this.settling(connectionId, now)) return [];
     const read = await this.readCluster(connectionId);
     if (!read.ok) return [];
-    const held = this.heldAt(connectionId, read.limit, now);
+    const held = this.heldAt(connectionId, read.limit);
     if (held.length === 0) return [];
     const raised = raisedReplicaLimit(read.limit);
     if (!raised) return [];
@@ -439,7 +441,6 @@ export class ConfigTuneKind implements ActionKindHandler {
   async validate(action: Action): Promise<ActionBlocker[]> {
     if (action.revertOf !== null) return [];
     const payload = action.payload as ConfigTunePayload;
-    const now = this.now();
     if (this.deps.findings.cobPressure(action.connectionId).length === 0) {
       return stale('The replica output buffers are no longer held at the limit.');
     }
@@ -472,7 +473,7 @@ export class ConfigTuneKind implements ActionKindHandler {
     }
     // Pressure that cleared and came back, or was judged against another limit, has not been
     // held long enough yet: wait.
-    if (this.heldAt(action.connectionId, read.limit, now).length === 0) {
+    if (this.heldAt(action.connectionId, read.limit).length === 0) {
       return unknown(
         'The replicas have not been in a full-sync loop at this limit for 10 minutes since it came back.',
       );
