@@ -118,6 +118,7 @@ export class SlotStateResetKind implements ActionKindHandler {
   readonly description =
     'Sends CLUSTER SETSLOT <slot> STABLE to the primary of a replica that still reports slots as migrating or importing after the move ended; the primary passes it on to its replicas.';
   readonly anonymousApprove = false;
+  readonly modeCeiling = 'auto' as const;
   // A replica's local flags do not fail the cluster, and a cluster failing for another reason
   // should not keep this from running. The replica and its primary must answer, which the
   // checks below require.

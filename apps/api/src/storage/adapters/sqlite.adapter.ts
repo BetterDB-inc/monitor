@@ -27,6 +27,9 @@ import type {
   ActionIgnore,
   ActionListParams,
   ActionMode,
+  ActionModeRecord,
+  ActionAutoOptIn,
+  ActionAutoDrop,
   ActionPage,
   ActionPatch,
   ActionState,
@@ -62,6 +65,10 @@ import {
 } from './placement-action-rows';
 import {
   ACTIONS_DDL,
+  ACTIONS_ADDED_COLUMNS,
+  ACTION_MODES_ADDED_COLUMNS,
+  ACTION_MODES_OF_CONNECTION,
+  actionModeFromRow,
   ACTION_LOCK_PREFIX_PATTERN,
   ActionLockTaken,
   actionColumns,
@@ -3052,6 +3059,18 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       WHERE NOT EXISTS (SELECT 1 FROM cluster_node_load_commit_sequence WHERE id = 1);
     `);
 
+    for (const [table, added] of [
+      ['action_modes', ACTION_MODES_ADDED_COLUMNS],
+      ['actions', ACTIONS_ADDED_COLUMNS],
+    ] as const) {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+      for (const [column, type] of added) {
+        if (!cols.some((c) => c.name === column)) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+        }
+      }
+    }
+
     const scaleRecommendationCols = this.db
       .prepare('PRAGMA table_info(scale_recommendations)')
       .all() as { name: string }[];
@@ -6027,14 +6046,13 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     })();
   }
 
-  async getActionModes(
-    connectionId: string,
-  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+  async getActionModes(connectionId: string): Promise<ActionModeRecord[]> {
     if (!this.db) throw new Error('Database not initialized');
-    const rows = this.db
-      .prepare('SELECT kind, mode, updated_at FROM action_modes WHERE connection_id = ? ORDER BY kind')
-      .all(connectionId) as { kind: string; mode: ActionMode; updated_at: number }[];
-    return rows.map((row) => ({ kind: row.kind, mode: row.mode, updatedAt: Number(row.updated_at) }));
+    const rows = this.db.prepare(ACTION_MODES_OF_CONNECTION('?')).all(connectionId) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map(actionModeFromRow);
   }
 
   async saveActionMode(
@@ -6042,16 +6060,57 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     kind: string,
     mode: ActionMode,
     updatedAt: number,
+    autoOptIn: ActionAutoOptIn | null = null,
   ): Promise<void> {
     if (!this.db) throw new Error('Database not initialized');
     this.db
       .prepare(
-        `INSERT INTO action_modes (connection_id, kind, mode, updated_at) VALUES (?, ?, ?, ?)
+        `INSERT INTO action_modes (connection_id, kind, mode, updated_at,
+           auto_opt_in_at, auto_opt_in_user, auto_opt_in_email, auto_opt_in_host, auto_opt_in_port,
+           auto_drop_reason, auto_drop_detail, auto_drop_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
          ON CONFLICT(connection_id, kind) DO UPDATE SET
            mode = excluded.mode,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           auto_opt_in_at = excluded.auto_opt_in_at,
+           auto_opt_in_user = excluded.auto_opt_in_user,
+           auto_opt_in_email = excluded.auto_opt_in_email,
+           auto_opt_in_host = excluded.auto_opt_in_host,
+           auto_opt_in_port = excluded.auto_opt_in_port,
+           auto_drop_reason = NULL,
+           auto_drop_detail = NULL,
+           auto_drop_at = NULL`,
       )
-      .run(connectionId, kind, mode, updatedAt);
+      .run(
+        connectionId,
+        kind,
+        mode,
+        updatedAt,
+        autoOptIn?.at ?? null,
+        autoOptIn?.userId ?? null,
+        autoOptIn?.email ?? null,
+        autoOptIn?.host ?? null,
+        autoOptIn?.port ?? null,
+      );
+  }
+
+  async dropActionAuto(
+    connectionId: string,
+    kind: string,
+    optInAt: number,
+    drop: ActionAutoDrop,
+  ): Promise<boolean> {
+    if (!this.db) throw new Error('Database not initialized');
+    const changed = this.db
+      .prepare(
+        `UPDATE action_modes SET mode = 'approve', updated_at = ?,
+           auto_opt_in_at = NULL, auto_opt_in_user = NULL, auto_opt_in_email = NULL,
+           auto_opt_in_host = NULL, auto_opt_in_port = NULL,
+           auto_drop_reason = ?, auto_drop_detail = ?, auto_drop_at = ?
+         WHERE connection_id = ? AND kind = ? AND mode = 'auto' AND auto_opt_in_at = ?`,
+      )
+      .run(drop.at, drop.reason, drop.detail, drop.at, connectionId, kind, optInAt).changes;
+    return changed > 0;
   }
 
   async createActionIfNoneOpen(action: Action): Promise<Action | null> {

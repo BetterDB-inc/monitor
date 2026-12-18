@@ -26,7 +26,12 @@ export const ACTION_KINDS: readonly ActionKind[] = [
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
 export const ACTION_DEFAULT_MODE: ActionMode = 'recommend';
-export const ACTION_SETTABLE_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve'];
+export const ACTION_SETTABLE_MODES: readonly ActionMode[] = [
+  'observe',
+  'recommend',
+  'approve',
+  'auto',
+];
 
 export type ActionState =
   | 'proposed'
@@ -83,7 +88,14 @@ export type ActionSupportReason =
   | 'no_sign_in'
   | 'agent_connection'
   | 'raft'
-  | 'needs_node_access';
+  | 'needs_node_access'
+  // Auto for native kinds is off on this install, or the licence does not include it.
+  | 'auto_flag_off'
+  | 'tier'
+  // Auto needs sign-in, even for a kind an install without sign-in may approve.
+  | 'auto_no_sign_in'
+  // Auto was turned on for another address than the one this connection points at now.
+  | 'host_changed';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;
@@ -213,6 +225,36 @@ export interface Action {
   endedAt: number | null;
   expiresAt: number;
   message: string | null;
+  // Who started it: an admin's approval, or Auto. Absent on actions stored before Auto.
+  startedBy?: ActionStartedBy;
+}
+
+export type ActionStartedBy = 'approval' | 'auto';
+
+// An admin chose Auto for a kind on a connection, typing the connection's name.
+export interface ActionAutoOptIn {
+  userId: string;
+  email: string | null;
+  at: number;
+  // The address the connection pointed at when Auto was turned on. Auto holds only while the
+  // monitor still connects there.
+  host: string;
+  port: number;
+}
+
+// Why the monitor dropped a kind from Auto to Approve. It stays until an admin picks a mode.
+export interface ActionAutoDrop {
+  reason: 'circuit_breaker' | 'unsupported';
+  detail: string;
+  at: number;
+}
+
+export interface ActionModeRecord {
+  kind: string;
+  mode: ActionMode;
+  updatedAt: number;
+  autoOptIn: ActionAutoOptIn | null;
+  autoDrop: ActionAutoDrop | null;
 }
 
 export interface ActionView extends Action {
@@ -252,6 +294,10 @@ export interface ActionKindStatus {
   selectableModes: ActionMode[];
   support: ActionKindSupport;
   settingsLink: string | null;
+  // The highest mode this kind can ever run in.
+  modeCeiling: ActionMode;
+  autoOptIn: ActionAutoOptIn | null;
+  autoDrop: ActionAutoDrop | null;
 }
 
 export type InboxItemSource = 'action' | 'placement' | 'cache_proposal' | 'scale_recommendation';

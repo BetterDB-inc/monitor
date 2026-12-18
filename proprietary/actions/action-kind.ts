@@ -40,6 +40,9 @@ export interface ActionKindHandler {
   readonly description: string;
   readonly anonymousApprove: boolean;
   readonly gateChecks: ActionGateChecks;
+  // The highest mode this kind may run in: Auto only for a kind whose change is small, checked
+  // right before it is sent, and safe to run without a person looking.
+  readonly modeCeiling: 'approve' | 'auto';
 
   support(connectionId: string): Promise<ActionKindSupport>;
   discover(connectionId: string): Promise<ActionDraft[]>;

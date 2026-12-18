@@ -19,6 +19,7 @@ import {
   type PlacementActionCompletedData,
   type PlacementActionRolledBackData,
   type PlacementModeChangedData,
+  type ActionAutoDroppedData,
   type ScalingReadinessLowData,
   type ScaleRecommendationClearedWebhookData,
   type ScaleRecommendationWebhookData,
@@ -650,6 +651,20 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
     await this.webhookDispatcher.dispatchEvent(
       WebhookEventType.PLACEMENT_MODE_CHANGED,
       { ...payload, metricType: 'placement_mode' },
+      connectionId,
+    );
+  }
+
+  async dispatchActionAutoDropped(data: ActionAutoDroppedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Action Auto drop event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.ACTION_AUTO_DROPPED,
+      { ...payload, metricType: 'action_mode' },
       connectionId,
     );
   }

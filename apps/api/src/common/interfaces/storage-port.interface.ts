@@ -71,6 +71,9 @@ import type {
   ActionIgnore,
   ActionListParams,
   ActionMode,
+  ActionModeRecord,
+  ActionAutoOptIn,
+  ActionAutoDrop,
   ActionPage,
   ActionPatch,
   ActionState,
@@ -1056,8 +1059,18 @@ export interface StoragePort {
   prunePlacementActions(before: number): Promise<number>;
 
   // Actions
-  getActionModes(connectionId: string): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]>;
-  saveActionMode(connectionId: string, kind: string, mode: ActionMode, updatedAt: number): Promise<void>;
+  getActionModes(connectionId: string): Promise<ActionModeRecord[]>;
+  // Saving a mode clears a drop, and stores the opt-in when given (null clears it).
+  saveActionMode(
+    connectionId: string,
+    kind: string,
+    mode: ActionMode,
+    updatedAt: number,
+    autoOptIn?: ActionAutoOptIn | null,
+  ): Promise<void>;
+  // Sets a kind from Auto to Approve and stores why, only while it is in Auto under the
+  // opt-in made at optInAt. False when another writer got there first.
+  dropActionAuto(connectionId: string, kind: string, optInAt: number, drop: ActionAutoDrop): Promise<boolean>;
   createActionIfNoneOpen(action: Action): Promise<Action | null>;
   getAction(id: string): Promise<Action | null>;
   listActions(connectionId: string | null, params: ActionListParams): Promise<ActionPage>;
