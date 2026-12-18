@@ -12,6 +12,8 @@ export interface HotSlot {
   slot: number;
   cpuUsecPerSecond: number;
   keyCount?: number;
+  /** Bytes per second of commands this slot takes, which a slot export holds in its buffer. */
+  writeBytesPerSecond?: number;
 }
 
 export interface LoadModel {
@@ -19,6 +21,7 @@ export interface LoadModel {
   baseCpuUsecPerSlot: number;
   baseBytesPerSlot: number;
   keysPerSlot: number;
+  baseWriteBytesPerSlot?: number;
   hotSlots: readonly HotSlot[];
 }
 
@@ -34,6 +37,14 @@ export function evenShards(count: number): ModelShard[] {
 export function slotCpu(model: LoadModel, slot: number): number {
   const hot = model.hotSlots.find((each) => each.slot === slot);
   return hot ? hot.cpuUsecPerSecond : model.baseCpuUsecPerSlot;
+}
+
+export function slotWrites(model: LoadModel, slot: number): number {
+  return (
+    model.hotSlots.find((each) => each.slot === slot)?.writeBytesPerSecond ??
+    model.baseWriteBytesPerSlot ??
+    0
+  );
 }
 
 export function slotKeys(model: LoadModel, slot: number): number {

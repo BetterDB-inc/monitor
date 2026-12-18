@@ -85,6 +85,7 @@ export interface RunReport {
     slotRange?: string;
     phase?: string;
     state?: 'migrating' | 'importing';
+    remainingReplBytes?: number;
   }>;
   finishedJobs: string[];
   cancelledJobs?: string[];
