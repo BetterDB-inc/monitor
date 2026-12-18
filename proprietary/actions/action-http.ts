@@ -2,10 +2,12 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   NotFoundException,
-  type HttpException,
 } from '@nestjs/common';
 import type { Action, ActionBlocker, ActionIgnoreView, ActionState } from '@betterdb/shared';
+import { Feature } from '@proprietary/licenses';
 
 export type ActionRefusal =
   | { status: 'not_found' }
@@ -36,6 +38,13 @@ export const ACTION_HTTP_STATUS: Record<ActionRefusal['status'] | 'ok', number> 
   not_ignorable: 400,
 };
 
+// A mode the licence does not include is refused with 402, as for slot moves.
+export function actionRefusalStatus(result: ActionRefusal): number {
+  return result.status === 'mode_unavailable' && result.blockedBy === 'tier'
+    ? HttpStatus.PAYMENT_REQUIRED
+    : ACTION_HTTP_STATUS[result.status];
+}
+
 export function actionRefusal(result: ActionRefusal, id?: string): HttpException {
   switch (result.status) {
     case 'not_found':
@@ -55,6 +64,20 @@ export function actionRefusal(result: ActionRefusal, id?: string): HttpException
     case 'bad_mode':
       return new BadRequestException(result.message);
     case 'mode_unavailable':
+      if (result.blockedBy === 'tier') {
+        return new HttpException(
+          {
+            statusCode: HttpStatus.PAYMENT_REQUIRED,
+            message: result.detail,
+            blockedBy: result.blockedBy,
+            detail: result.detail,
+            feature: Feature.ACTIONS_AUTO,
+            requiredTier: 'Enterprise',
+            upgradeUrl: 'https://betterdb.com/pricing',
+          },
+          HttpStatus.PAYMENT_REQUIRED,
+        );
+      }
       return new ConflictException({ blockedBy: result.blockedBy, detail: result.detail });
     case 'not_ignorable':
       return new BadRequestException(result.message);

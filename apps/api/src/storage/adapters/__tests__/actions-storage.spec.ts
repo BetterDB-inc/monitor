@@ -16,11 +16,41 @@ import {
   ActionLockTaken,
   ACTION_UNREADABLE_GRACE_MS,
   actionColumns,
+  actionModeFromRow,
   actionRowCursor,
   actionsFromRows,
   unreadableActionsToEnd,
   lostActionStart,
 } from '../action-rows';
+
+describe('actionModeFromRow', () => {
+  const row = {
+    kind: 'config_set',
+    mode: 'auto',
+    updated_at: 10,
+    auto_opt_in_at: 10,
+    auto_opt_in_user: 'u1',
+    auto_opt_in_email: null,
+    auto_opt_in_host: '10.0.0.1',
+    auto_opt_in_port: 6379,
+  };
+
+  it('reads the address an opt-in was made for', () => {
+    expect(actionModeFromRow(row).autoOptIn).toEqual({
+      userId: 'u1',
+      email: null,
+      at: 10,
+      host: '10.0.0.1',
+      port: 6379,
+    });
+  });
+
+  it('reads an opt-in stored without its address as none', () => {
+    expect(
+      actionModeFromRow({ ...row, auto_opt_in_host: null, auto_opt_in_port: null }).autoOptIn,
+    ).toBeNull();
+  });
+});
 
 describe('actionsFromRows', () => {
   const rowOf = (value: Action): Record<string, unknown> => {
@@ -526,8 +556,43 @@ describe.each([
     await storage.saveActionMode('conn-a', 'config_set', 'observe', 6);
     await storage.saveActionMode('conn-b', 'migration_cancel', 'approve', 7);
     expect(await storage.getActionModes('conn-a')).toEqual([
-      { kind: 'config_set', mode: 'observe', updatedAt: 6 },
+      { kind: 'config_set', mode: 'observe', updatedAt: 6, autoOptIn: null, autoDrop: null },
     ]);
+  });
+
+  it('stores an Auto opt-in, and a drop only under that opt-in', async () => {
+    const optIn = {
+      userId: 'u1',
+      email: 'ops@example.com',
+      at: 10,
+      host: '10.0.0.1',
+      port: 6379,
+    };
+    await storage.saveActionMode('conn-a', 'config_set', 'auto', 10, optIn);
+    expect(await storage.getActionModes('conn-a')).toEqual([
+      { kind: 'config_set', mode: 'auto', updatedAt: 10, autoOptIn: optIn, autoDrop: null },
+    ]);
+    const drop = { reason: 'circuit_breaker' as const, detail: 'Two failed.', at: 20 };
+    expect(await storage.dropActionAuto('conn-a', 'config_set', 9, drop)).toBe(false);
+    expect(await storage.dropActionAuto('conn-a', 'config_set', 10, drop)).toBe(true);
+    expect(await storage.dropActionAuto('conn-a', 'config_set', 10, drop)).toBe(false);
+    expect(await storage.getActionModes('conn-a')).toEqual([
+      { kind: 'config_set', mode: 'approve', updatedAt: 20, autoOptIn: null, autoDrop: drop },
+    ]);
+    // Picking a mode again clears the drop.
+    await storage.saveActionMode('conn-a', 'config_set', 'approve', 30);
+    expect((await storage.getActionModes('conn-a'))[0].autoDrop).toBeNull();
+  });
+
+  it('stores who started an action, and reads none for one stored before Auto', async () => {
+    await storage.createActionIfNoneOpen(action('act:old'));
+    expect(await storage.getAction('act:old')).not.toHaveProperty('startedBy');
+    const approved = await storage.transitionAction('act:old', ['proposed'], {
+      state: 'approved',
+      startedBy: 'auto',
+    });
+    expect(approved?.startedBy).toBe('auto');
+    expect((await storage.getAction('act:old'))?.startedBy).toBe('auto');
   });
 
   it('deletes the actions, modes and node locks of a deleted connection', async () => {

@@ -197,6 +197,9 @@ import type {
   ActionIgnore,
   ActionListParams,
   ActionMode,
+  ActionModeRecord,
+  ActionAutoOptIn,
+  ActionAutoDrop,
   ActionPage,
   ActionPatch,
   ActionState,
@@ -2303,15 +2306,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return pruned;
   }
 
-  private actionModes = new Map<string, { kind: string; mode: ActionMode; updatedAt: number }>();
+  private actionModes = new Map<string, ActionModeRecord>();
   private actions = new Map<string, Action>();
 
-  async getActionModes(
-    connectionId: string,
-  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+  async getActionModes(connectionId: string): Promise<ActionModeRecord[]> {
     return [...this.actionModes.entries()]
       .filter(([key]) => key.startsWith(`${connectionId}\u0000`))
-      .map(([, value]) => ({ ...value }))
+      .map(([, value]) => structuredClone(value))
       .sort((a, b) => (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
   }
 
@@ -2320,8 +2321,34 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     kind: string,
     mode: ActionMode,
     updatedAt: number,
+    autoOptIn: ActionAutoOptIn | null = null,
   ): Promise<void> {
-    this.actionModes.set(`${connectionId}\u0000${kind}`, { kind, mode, updatedAt });
+    this.actionModes.set(`${connectionId}\u0000${kind}`, {
+      kind,
+      mode,
+      updatedAt,
+      autoOptIn: autoOptIn ? { ...autoOptIn } : null,
+      autoDrop: null,
+    });
+  }
+
+  async dropActionAuto(
+    connectionId: string,
+    kind: string,
+    optInAt: number,
+    drop: ActionAutoDrop,
+  ): Promise<boolean> {
+    const key = `${connectionId}\u0000${kind}`;
+    const current = this.actionModes.get(key);
+    if (current?.mode !== 'auto' || current.autoOptIn?.at !== optInAt) return false;
+    this.actionModes.set(key, {
+      ...current,
+      mode: 'approve',
+      updatedAt: drop.at,
+      autoOptIn: null,
+      autoDrop: { ...drop },
+    });
+    return true;
   }
 
   async createActionIfNoneOpen(action: Action): Promise<Action | null> {

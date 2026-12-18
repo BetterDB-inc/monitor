@@ -16,6 +16,7 @@ import { MigrationCancelKind } from './kinds/migration-cancel.kind';
 import { ConfigSetKind } from './kinds/config-set.kind';
 import { NodeForgetKind } from './kinds/node-forget.kind';
 import { ConfigTuneKind } from './kinds/config-tune.kind';
+import { SlotStateResetKind } from './kinds/slot-state-reset.kind';
 
 @Module({
   imports: [StorageModule, ActivityModule, HealthModule, AnomalyModule],
@@ -34,6 +35,7 @@ import { ConfigTuneKind } from './kinds/config-tune.kind';
         new ConfigSetKind({ cluster: anomaly, hazards, support, storage }),
         new NodeForgetKind({ cluster: anomaly, support }),
         new ConfigTuneKind({ cluster: anomaly, findings: anomaly, support, storage }),
+        new SlotStateResetKind({ cluster: anomaly, support }),
       ],
       inject: [AnomalyService, 'STORAGE_CLIENT', ActionSupportReader, ConfigHazardService],
     },

@@ -222,6 +222,27 @@ describe('ActionsController', () => {
       expect(above.json()).toEqual({ blockedBy: 'flag_off', detail: 'Set it.' });
     });
 
+    it('refuses Auto without the licence with 402, as for slot moves', async () => {
+      actions.setMode.mockResolvedValueOnce({
+        status: 'mode_unavailable',
+        blockedBy: 'tier',
+        detail: 'Auto for actions needs an Enterprise licence.',
+      });
+      const refused = await app.inject({
+        method: 'PUT',
+        url: '/actions/kinds/config_set/mode',
+        headers,
+        payload: { mode: 'auto', confirmName: 'prod' },
+      });
+      expect(refused.statusCode).toBe(402);
+      expect(refused.json()).toMatchObject({
+        blockedBy: 'tier',
+        detail: 'Auto for actions needs an Enterprise licence.',
+        feature: 'actionsAuto',
+        requiredTier: 'Enterprise',
+      });
+    });
+
     it('reads the inbox query', async () => {
       await app.inject({
         method: 'GET',
@@ -283,6 +304,30 @@ describe('ActionsController', () => {
         headers,
       });
       expect(admin.json().approvedBy.email).toBe('admin@example.com');
+    });
+
+    it('shows who turned on Auto by email to admins only, and passes the typed name on', async () => {
+      const optIn = { userId: 'u1', email: 'ops@example.com', at: 1, host: 'h', port: 1 };
+      actions.kinds.mockResolvedValue([{ kind: 'config_set', autoOptIn: optIn }]);
+      signedIn = actor('member');
+      const member = await app.inject({ method: 'GET', url: '/actions/kinds', headers });
+      expect(member.json()[0].autoOptIn).toEqual({ ...optIn, email: null });
+      signedIn = actor('admin');
+      const admin = await app.inject({ method: 'GET', url: '/actions/kinds', headers });
+      expect(admin.json()[0].autoOptIn).toEqual(optIn);
+      await app.inject({
+        method: 'PUT',
+        url: '/actions/kinds/config_set/mode',
+        headers,
+        payload: { mode: 'auto', confirmName: 'prod' },
+      });
+      expect(actions.setMode).toHaveBeenLastCalledWith(
+        'c1',
+        'config_set',
+        'auto',
+        expect.anything(),
+        'prod',
+      );
     });
 
     it('passes the choice to stop proposing through a rejection', async () => {

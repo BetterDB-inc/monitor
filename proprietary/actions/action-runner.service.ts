@@ -20,6 +20,7 @@ import type { StoragePort } from '@app/common/interfaces/storage-port.interface'
 import { ActivityService } from '@app/activity/activity.service';
 import { SYSTEM_ACTIONS_ACTOR } from './action-actor';
 import { ACTION_SENDING_NOTE } from './action-kind';
+import { ACTION_RECOVERED_UNSENT } from './actions-auto';
 import { ActionsService } from './actions.service';
 
 export const ACTION_RUN_EVERY_MS = 5_000;
@@ -64,7 +65,7 @@ function sentOf(action: Action): Sent {
 }
 
 function recoveryMessage(inPlace: boolean | null, sent: Sent): string {
-  if (sent === 'no') return 'Interrupted by a restart; no command is recorded as sent.';
+  if (sent === 'no') return ACTION_RECOVERED_UNSENT;
   if (sent === 'unsure' && inPlace === true) {
     return 'Interrupted by a restart while the command was going out. The change is in place, but it is not recorded whether this command did it.';
   }
@@ -193,6 +194,15 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
       if (expired) await this.recordEnd(expired);
       return false;
     }
+    // An action Auto approved runs only while that grant holds.
+    if (action.startedBy === 'auto' && !(await this.actions.autoGrantHolds(action, handler))) {
+      const expired = await this.storage.transitionAction(action.id, ['approved'], {
+        state: 'expired',
+        message: 'Auto was turned off for this kind before it started.',
+      });
+      if (expired) await this.recordEnd(expired);
+      return false;
+    }
     const gate = await this.actions.gateFor(action, handler, { ignoreMode: true });
     const gateDecisions = [...action.gateDecisions, gate];
     if (!gate.allowed) {
@@ -217,6 +227,16 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
           gateDecisions,
         });
       }
+      return false;
+    }
+    // The gate read the cluster for a while: the grant is read again right before the start.
+    if (action.startedBy === 'auto' && !(await this.actions.autoGrantHolds(action, handler))) {
+      const expired = await this.storage.transitionAction(action.id, ['approved'], {
+        state: 'expired',
+        gateDecisions,
+        message: 'Auto was turned off for this kind before it started.',
+      });
+      if (expired) await this.recordEnd(expired);
       return false;
     }
     const started = await this.storage.transitionAction(action.id, ['approved'], {
@@ -296,6 +316,14 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
       }
     }
     this.record(action, 'action.end', { state: action.state, message: action.message });
+    const handler = this.actions.handler(action.kind);
+    if (action.startedBy === 'auto' && handler) {
+      await this.actions
+        .checkAuto(action.connectionId, handler, Date.now())
+        .catch((err: unknown) =>
+          this.logger.warn(`Could not check Auto for ${action.kind}: ${errorText(err)}`),
+        );
+    }
   }
 
   private record(action: Action, name: string, details: Record<string, unknown>): void {

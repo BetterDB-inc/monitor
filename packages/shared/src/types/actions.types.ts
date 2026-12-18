@@ -3,7 +3,12 @@ import type { PlacementMode } from './placement.types';
 
 export type ActionMode = PlacementMode;
 
-export type NativeActionKind = 'migration_cancel' | 'config_set' | 'node_forget' | 'config_tune';
+export type NativeActionKind =
+  | 'migration_cancel'
+  | 'config_set'
+  | 'node_forget'
+  | 'config_tune'
+  | 'slot_state_reset';
 export type ActionKind = NativeActionKind | 'slot_move';
 
 export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
@@ -11,6 +16,7 @@ export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
   'config_set',
   'node_forget',
   'config_tune',
+  'slot_state_reset',
 ];
 export const ACTION_KINDS: readonly ActionKind[] = [
   'slot_move',
@@ -18,11 +24,17 @@ export const ACTION_KINDS: readonly ActionKind[] = [
   'config_set',
   'node_forget',
   'config_tune',
+  'slot_state_reset',
 ];
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
 export const ACTION_DEFAULT_MODE: ActionMode = 'recommend';
-export const ACTION_SETTABLE_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve'];
+export const ACTION_SETTABLE_MODES: readonly ActionMode[] = [
+  'observe',
+  'recommend',
+  'approve',
+  'auto',
+];
 
 export type ActionState =
   | 'proposed'
@@ -79,7 +91,14 @@ export type ActionSupportReason =
   | 'no_sign_in'
   | 'agent_connection'
   | 'raft'
-  | 'needs_node_access';
+  | 'needs_node_access'
+  // Auto for native kinds is off on this install, or the licence does not include it.
+  | 'auto_flag_off'
+  | 'tier'
+  // Auto needs sign-in, even for a kind an install without sign-in may approve.
+  | 'auto_no_sign_in'
+  // Auto was turned on for another address than the one this connection points at now.
+  | 'host_changed';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;
@@ -189,11 +208,22 @@ export interface ConfigTunePayload {
   undoneWritten?: Record<string, boolean>;
 }
 
+// Slots a replica still reports as migrating or importing on its own line, after the move.
+export interface SlotStateResetPayload {
+  replicaId: string;
+  replicaAddress: string;
+  primaryId: string;
+  // Where the commands go: a replica refuses CLUSTER SETSLOT, its primary passes it on.
+  primaryAddress: string;
+  slots: number[];
+}
+
 export type ActionPayload =
   | MigrationCancelPayload
   | ConfigSetPayload
   | NodeForgetPayload
-  | ConfigTunePayload;
+  | ConfigTunePayload
+  | SlotStateResetPayload;
 
 export interface Action {
   id: string;
@@ -220,6 +250,36 @@ export interface Action {
   endedAt: number | null;
   expiresAt: number;
   message: string | null;
+  // Who started it: an admin's approval, or Auto. Absent on actions stored before Auto.
+  startedBy?: ActionStartedBy;
+}
+
+export type ActionStartedBy = 'approval' | 'auto';
+
+// An admin chose Auto for a kind on a connection, typing the connection's name.
+export interface ActionAutoOptIn {
+  userId: string;
+  email: string | null;
+  at: number;
+  // The address the connection pointed at when Auto was turned on. Auto holds only while the
+  // monitor still connects there.
+  host: string;
+  port: number;
+}
+
+// Why the monitor dropped a kind from Auto to Approve. It stays until an admin picks a mode.
+export interface ActionAutoDrop {
+  reason: 'circuit_breaker' | 'unsupported';
+  detail: string;
+  at: number;
+}
+
+export interface ActionModeRecord {
+  kind: string;
+  mode: ActionMode;
+  updatedAt: number;
+  autoOptIn: ActionAutoOptIn | null;
+  autoDrop: ActionAutoDrop | null;
 }
 
 export interface ActionView extends Action {
@@ -259,6 +319,10 @@ export interface ActionKindStatus {
   selectableModes: ActionMode[];
   support: ActionKindSupport;
   settingsLink: string | null;
+  // The highest mode this kind can ever run in.
+  modeCeiling: ActionMode;
+  autoOptIn: ActionAutoOptIn | null;
+  autoDrop: ActionAutoDrop | null;
 }
 
 export type InboxItemSource = 'action' | 'placement' | 'cache_proposal' | 'scale_recommendation';

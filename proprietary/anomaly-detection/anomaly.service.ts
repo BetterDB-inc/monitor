@@ -1238,6 +1238,8 @@ export class AnomalyService
   private orphanedSlotLastProbe = new Map<string, number>();
   private replicaSlotFirstSeen = new Map<string, Map<string, number>>();
   private activeReplicaSlotAnomalies = new Map<string, Set<string>>();
+  // The replica slot findings of the latest read, by signature, for the actions that fix them.
+  private replicaSlotFindings = new Map<string, Map<string, ReplicaSlotAnomaly>>();
   // signature -> emitted event id, so a recovered condition can resolve exactly
   // its own event (clearing the activeOnly banner) instead of all of them.
   private replicaSlotEventIds = new Map<string, Map<string, string>>();
@@ -1974,6 +1976,7 @@ export class AnomalyService
     this.sentinelMastersSnapshotAt.delete(connectionId);
     this.sentinelMastersConsumedAt.delete(connectionId);
     this.replicaSlotFirstSeen.delete(connectionId);
+    this.replicaSlotFindings.delete(connectionId);
     this.activeReplicaSlotAnomalies.delete(connectionId);
     this.replicaSlotEventIds.delete(connectionId);
     this.replicaSlotEventOwners.delete(connectionId);
@@ -10455,6 +10458,14 @@ export class AnomalyService
         ? (signature: string) => notReadReplicaIds.has(signature.split('|')[0])
         : undefined;
       const findings = detectReplicaSlotState(nodes, shards);
+      const held = this.liveScopeState(
+        this.connectionClaims(this.replicaSlotFindings, scope, () => new Map<string, ReplicaSlotAnomaly>()),
+      );
+      // A replica not read this poll keeps its finding, as the gate keeps its state.
+      for (const signature of [...held.keys()]) {
+        if (!preserveSignature?.(signature)) held.delete(signature);
+      }
+      for (const finding of findings) held.set(replicaSlotSignature(finding), finding);
       this.claimLegacyReplicaSlotEvents(scope, findings, unseenReplicaIds);
       const owners = this.connectionClaims(this.replicaSlotEventOwners, scope, () => new Map<string, string>());
       await this.applyTopologyPersistenceGate({
@@ -12050,6 +12061,7 @@ export class AnomalyService
       this.failoverChurnState,
       this.replicaSlotFirstSeen,
       this.activeReplicaSlotAnomalies,
+      this.replicaSlotFindings,
       this.replicaSlotEventIds,
       this.replicaFanoutUnreachable,
       this.replicaSlotUnreachable,
@@ -13614,6 +13626,34 @@ export class AnomalyService
     const discovery = this.clusterDiscovery;
     if (!discovery) throw new Error('the monitor does not connect to the cluster nodes directly');
     return discovery.discoverNodesIsolated(connectionId, AnomalyService.FANOUT_COMMAND_TIMEOUT_MS);
+  }
+
+  /**
+   * Replicas of this connection's cluster that report slots as migrating or importing on their
+   * own line (valkey#1664) and have been alerted, with the slots and when each was first seen.
+   * Slot-view divergence is left out: SETSLOT STABLE is not its fix.
+   */
+  replicaSlotFlags(
+    connectionId: string,
+  ): { replicaId: string; replicaAddress: string; slots: number[]; since: number }[] {
+    const scope = this.clusterScopes.get(connectionId) ?? this.clusterScopeOf(connectionId);
+    const held = this.replicaSlotFindings.get(scope);
+    const active = this.activeReplicaSlotAnomalies.get(scope);
+    const firstSeen = this.replicaSlotFirstSeen.get(scope);
+    if (!held || !active || !firstSeen) return [];
+    return [...held].flatMap(([signature, finding]) => {
+      const since = firstSeen.get(signature);
+      return finding.reason !== 'slot_view_divergence' && active.has(signature) && since !== undefined
+        ? [
+            {
+              replicaId: finding.replicaId,
+              replicaAddress: finding.replicaAddress,
+              slots: [...finding.affectedSlots],
+              since,
+            },
+          ]
+        : [];
+    });
   }
 
   isRaftCluster(connectionId: string): boolean | null {

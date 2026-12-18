@@ -149,6 +149,7 @@ export class ConfigTuneKind implements ActionKindHandler {
   readonly description =
     'Raises a limit a detector found too low, to a value worked out from a fixed formula, on every node of a cluster, one at a time, and reads it back.';
   readonly anonymousApprove = false;
+  readonly modeCeiling = 'approve' as const;
   readonly gateChecks = { clusterState: true, allNodesReachable: true };
 
   private readonly refused: RefusedCommands;

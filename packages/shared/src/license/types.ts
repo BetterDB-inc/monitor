@@ -55,6 +55,7 @@ export enum Feature {
   WEBHOOK_DLQ = 'webhookDlq',
   MIGRATION_EXECUTION = 'migrationExecution',
   PLACEMENT_AUTO = 'placementAuto',
+  ACTIONS_AUTO = 'actionsAuto',
 }
 
 export const TIER_FEATURES: Record<Tier, Feature[]> = {

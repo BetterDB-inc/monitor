@@ -27,6 +27,9 @@ import type {
   ActionIgnore,
   ActionListParams,
   ActionMode,
+  ActionModeRecord,
+  ActionAutoOptIn,
+  ActionAutoDrop,
   ActionPage,
   ActionPatch,
   ActionState,
@@ -86,6 +89,10 @@ import {
 import { storedScaleRecommendationSettings } from '@betterdb/shared';
 import {
   ACTIONS_DDL,
+  ACTIONS_ADDED_COLUMNS,
+  ACTION_MODES_ADDED_COLUMNS,
+  ACTION_MODES_OF_CONNECTION,
+  actionModeFromRow,
   ACTION_LOCK_PREFIX_PATTERN,
   actionColumns,
   actionCursor,
@@ -3147,6 +3154,12 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         ON placement_locks(action_id);
 
       ${ACTIONS_DDL}
+      ${ACTION_MODES_ADDED_COLUMNS.map(
+        ([column, type]) => `ALTER TABLE action_modes ADD COLUMN IF NOT EXISTS ${column} ${type};`,
+      ).join('\n      ')}
+      ${ACTIONS_ADDED_COLUMNS.map(
+        ([column, type]) => `ALTER TABLE actions ADD COLUMN IF NOT EXISTS ${column} ${type};`,
+      ).join('\n      ')}
 
       ${SCALE_RECOMMENDATION_DDL}
       ${SCALE_RECOMMENDATION_ADDED_COLUMNS.map(
@@ -5963,19 +5976,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     });
   }
 
-  async getActionModes(
-    connectionId: string,
-  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+  async getActionModes(connectionId: string): Promise<ActionModeRecord[]> {
     if (!this.pool) throw new Error('Database not initialized');
-    const result = await this.pool.query(
-      'SELECT kind, mode, updated_at FROM action_modes WHERE connection_id = $1 ORDER BY kind',
-      [connectionId],
-    );
-    return result.rows.map((row) => ({
-      kind: row.kind,
-      mode: row.mode,
-      updatedAt: Number(row.updated_at),
-    }));
+    const result = await this.pool.query(ACTION_MODES_OF_CONNECTION('$1'), [connectionId]);
+    return result.rows.map(actionModeFromRow);
   }
 
   async saveActionMode(
@@ -5983,15 +5987,55 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     kind: string,
     mode: ActionMode,
     updatedAt: number,
+    autoOptIn: ActionAutoOptIn | null = null,
   ): Promise<void> {
     if (!this.pool) throw new Error('Database not initialized');
     await this.pool.query(
-      `INSERT INTO action_modes (connection_id, kind, mode, updated_at) VALUES ($1, $2, $3, $4)
+      `INSERT INTO action_modes (connection_id, kind, mode, updated_at,
+         auto_opt_in_at, auto_opt_in_user, auto_opt_in_email, auto_opt_in_host, auto_opt_in_port,
+         auto_drop_reason, auto_drop_detail, auto_drop_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, NULL, NULL)
        ON CONFLICT (connection_id, kind) DO UPDATE SET
          mode = EXCLUDED.mode,
-         updated_at = EXCLUDED.updated_at`,
-      [connectionId, kind, mode, updatedAt],
+         updated_at = EXCLUDED.updated_at,
+         auto_opt_in_at = EXCLUDED.auto_opt_in_at,
+         auto_opt_in_user = EXCLUDED.auto_opt_in_user,
+         auto_opt_in_email = EXCLUDED.auto_opt_in_email,
+         auto_opt_in_host = EXCLUDED.auto_opt_in_host,
+         auto_opt_in_port = EXCLUDED.auto_opt_in_port,
+         auto_drop_reason = NULL,
+         auto_drop_detail = NULL,
+         auto_drop_at = NULL`,
+      [
+        connectionId,
+        kind,
+        mode,
+        updatedAt,
+        autoOptIn?.at ?? null,
+        autoOptIn?.userId ?? null,
+        autoOptIn?.email ?? null,
+        autoOptIn?.host ?? null,
+        autoOptIn?.port ?? null,
+      ],
     );
+  }
+
+  async dropActionAuto(
+    connectionId: string,
+    kind: string,
+    optInAt: number,
+    drop: ActionAutoDrop,
+  ): Promise<boolean> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const result = await this.pool.query(
+      `UPDATE action_modes SET mode = 'approve', updated_at = $1,
+         auto_opt_in_at = NULL, auto_opt_in_user = NULL, auto_opt_in_email = NULL,
+         auto_opt_in_host = NULL, auto_opt_in_port = NULL,
+         auto_drop_reason = $2, auto_drop_detail = $3, auto_drop_at = $1
+       WHERE connection_id = $4 AND kind = $5 AND mode = 'auto' AND auto_opt_in_at = $6`,
+      [drop.at, drop.reason, drop.detail, connectionId, kind, optInAt],
+    );
+    return (result.rowCount ?? 0) > 0;
   }
 
   async createActionIfNoneOpen(action: Action): Promise<Action | null> {
