@@ -481,7 +481,32 @@ describe('BootstrapOwnerSeeder', () => {
     expect((await users(auth)).map((user) => user.id)).toEqual([earlier.id]);
   });
 
-  it('keeps a user with the bootstrap email who is not the owner', async () => {
+  it('fails startup, keeping the users, when no user can sign in', async () => {
+    // Two processes with different bootstrap emails on Turso both stopped
+    // between storing the user and storing its password. Registration is
+    // closed and nobody can sign in, so starting would serve a dead workspace.
+    const auth = await buildAuth();
+    const context = await auth.$context;
+    for (const email of ['a@example.com', 'b@example.com']) {
+      await context.internalAdapter.createUser(
+        { email, name: email, role: 'admin', isOwner: true },
+        { method: 'email-password' },
+      );
+    }
+    afterGracePeriod();
+
+    await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
+      'The workspace has users but none of them has a password or another way to sign in ' +
+        '(a@example.com, b@example.com), so nobody can enter it. Once no other process is still ' +
+        'starting, remove them from the database and start again',
+    );
+    expect((await users(auth)).map((user) => user.email).sort()).toEqual([
+      'a@example.com',
+      'b@example.com',
+    ]);
+  });
+
+  it('fails startup, keeping the user, when the only user is not an owner and cannot sign in', async () => {
     const auth = await buildAuth();
     const context = await auth.$context;
     const user = await context.internalAdapter.createUser(
@@ -489,8 +514,10 @@ describe('BootstrapOwnerSeeder', () => {
       { method: 'email-password' },
     );
     afterGracePeriod();
-    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
 
+    await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
+      /none of them has a password or another way to sign in \(owner@example\.com\)/,
+    );
     expect((await users(auth)).map((stored) => stored.id)).toEqual([user.id]);
   });
 

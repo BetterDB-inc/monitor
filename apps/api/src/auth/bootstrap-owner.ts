@@ -23,7 +23,8 @@ const HALF_CREATED_GRACE_MS = 60_000;
 type UsersState =
   | { kind: 'empty' }
   | { kind: 'seeded' }
-  | { kind: 'half-created'; owner: StoredUser };
+  | { kind: 'half-created'; owner: StoredUser }
+  | { kind: 'locked'; users: StoredUser[] };
 
 interface StoredUser {
   id: string;
@@ -87,6 +88,13 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
     if (workspace.kind === 'seeded') {
       this.logSkipped();
       return;
+    }
+    if (workspace.kind === 'locked') {
+      throw new Error(
+        'The workspace has users but none of them has a password or another way to sign in ' +
+          `(${workspace.users.map((user) => user.email).join(', ')}), so nobody can enter it. ` +
+          'Once no other process is still starting, remove them from the database and start again',
+      );
     }
     if (workspace.kind === 'half-created') {
       await this.removeHalfCreatedOwner(owner, workspace.owner);
@@ -154,20 +162,25 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
    * empty workspace. Sign-up stores the user and then its password; on storage
    * without transactions (Turso) the second write can fail, or an insert can
    * land although it reported an error, leaving an owner with no password who
-   * still closes registration. A workspace whose only user is such an
-   * owner is not seeded. An owner next to other users is left alone.
+   * still closes registration. A workspace where no user has an account row
+   * (a password or a Google or GitHub link) is not seeded: a sole owner like
+   * that may be removed and seeded again, anything else fails startup and is
+   * left for the operator. Users who cannot sign in next to one who can are
+   * left alone.
    */
   private async inspectUsers(): Promise<UsersState> {
     const context = await this.auth.$context;
-    const users = await context.adapter.findMany<StoredUser>({ model: 'user', limit: 2 });
+    const users = await context.adapter.findMany<StoredUser>({ model: 'user', limit: 3 });
     if (users.length === 0) {
       return { kind: 'empty' };
     }
-    if (users.length > 1 || users[0].isOwner !== true) {
+    if ((await context.adapter.count({ model: 'account' })) > 0) {
       return { kind: 'seeded' };
     }
-    const accounts = await context.internalAdapter.findAccountByUserId(users[0].id);
-    return accounts.length === 0 ? { kind: 'half-created', owner: users[0] } : { kind: 'seeded' };
+    if (users.length === 1 && users[0].isOwner === true) {
+      return { kind: 'half-created', owner: users[0] };
+    }
+    return { kind: 'locked', users };
   }
 
   /**
