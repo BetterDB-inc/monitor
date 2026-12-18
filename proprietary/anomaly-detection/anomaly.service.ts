@@ -834,6 +834,37 @@ function cobHoldGap(held: CobHeld): number {
   return held.cutOffs > 0 ? COB_LOOP_GAP_MS : COB_HOLD_GAP_MS;
 }
 
+// Commands whose replies keep crossing commandlog-reply-larger-than on a node, for config_tune.
+export interface LargeReplyHeld {
+  nodeAddr: string;
+  // The threshold the replies were judged against, in bytes.
+  thresholdBytes: number;
+  // The largest of those replies, in bytes.
+  worstBytes: number;
+  commands: string[];
+  // The poll that last saw them.
+  at: number;
+}
+
+// Connections a node refused at maxclients, for config_tune.
+export interface ClientRefusalHeld {
+  nodeAddr: string;
+  // The maxclients they were refused at.
+  maxClients: number;
+  // New refusals counted since the first poll that saw some, while they keep coming.
+  refused: number;
+  // The last poll that saw new refusals.
+  lastAt: number;
+}
+
+// Refusals at maxclients count for config_tune for this long after the last ones were seen.
+export const CLIENT_REFUSAL_HOLD_MS = 60 * 60_000;
+// A large-reply finding counts for config_tune only while polls keep reading it.
+export const LARGE_REPLY_HELD_MS = 5 * 60_000;
+// config_tune counts only large replies logged this recently: the log keeps old entries until
+// newer ones push them out, so a burst long past would otherwise read as a hot command.
+export const LARGE_REPLY_RECENT_MS = 60 * 60_000;
+
 interface LegacyReplicaSlotEvent {
   id: string;
   message: string;
@@ -1299,6 +1330,11 @@ export class AnomalyService
   // Primaries whose replica buffer is held at CRITICAL, or past the soft limit for its seconds,
   // by state key, with when that began: what config_tune raises the limit for.
   private cobHeld = new Map<string, CobHeld>();
+  // Per connection, for config_tune.
+  private largeReplyHeld = new Map<string, LargeReplyHeld>();
+  private clientRefusalHeld = new Map<string, ClientRefusalHeld>();
+  // The last readable rejected_connections of each connection.
+  private clientRejectedSeen = new Map<string, number>();
   // Fork-based-save COW/OOM memory-risk (valkey#3609): per-connection
   // escalation hysteresis for the live-COW and projected-next-fork advisories,
   // plus the last rdb_changes_since_last_save counter (+ its timestamp) so the
@@ -1979,6 +2015,9 @@ export class AnomalyService
     this.incidentEventsDroppedSpans.delete(connectionId);
     this.resyncLoopState.delete(connectionId);
     this.clientLockoutState.delete(connectionId);
+    this.clientRefusalHeld.delete(connectionId);
+    this.clientRejectedSeen.delete(connectionId);
+    this.largeReplyHeld.delete(connectionId);
     this.authFailureState.delete(connectionId);
     this.authFailureLastScan.delete(connectionId);
     this.aclSnapshot.delete(connectionId);
@@ -3672,6 +3711,7 @@ export class AnomalyService
       this.clientLockoutState.set(ctx.connectionId, state);
     }
 
+    this.noteClientRefusals(info, ctx, timestamp);
     const finding = evaluateClientLockout(state, {
       connectedClients: this.parseNumber(info.connected_clients),
       maxClients: this.parseNumber(info.maxclients),
@@ -3691,6 +3731,57 @@ export class AnomalyService
       clientLockoutRearm(state, finding.level),
     );
     commitClientLockoutLevel(state, finding.level);
+  }
+
+  // New refusals at maxclients, for config_tune. A poll whose maxclients cannot be read
+  // leaves the count where it was, so refusals in the gap show on the next one.
+  private noteClientRefusals(
+    info: Record<string, string>,
+    ctx: ConnectionContext,
+    timestamp: number,
+  ): void {
+    const rejected = this.parseNumber(info.rejected_connections);
+    const maxClients = this.parseNumber(info.maxclients);
+    if (rejected === null || maxClients === null || maxClients <= 0) return;
+    const seen = this.clientRejectedSeen.get(ctx.connectionId);
+    this.clientRejectedSeen.set(ctx.connectionId, rejected);
+    // The first read, or a counter reset by a restart.
+    if (seen === undefined || rejected <= seen) return;
+    const previous = this.clientRefusalHeld.get(ctx.connectionId);
+    const going =
+      previous !== undefined &&
+      previous.maxClients === maxClients &&
+      timestamp - previous.lastAt <= CLIENT_REFUSAL_HOLD_MS;
+    this.clientRefusalHeld.set(ctx.connectionId, {
+      nodeAddr: `${ctx.host}:${ctx.port}`,
+      maxClients,
+      refused: (going ? previous.refused : 0) + rejected - seen,
+      lastAt: timestamp,
+    });
+  }
+
+  /**
+   * Nodes of this connection's cluster (the seed and its members) that refused connections at
+   * maxclients in the last CLIENT_REFUSAL_HOLD_MS.
+   */
+  clientRefusals(connectionId: string): ClientRefusalHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    const now = Date.now();
+    return [...this.clientRefusalHeld]
+      .filter(([key, held]) => peers.has(key) && now - held.lastAt <= CLIENT_REFUSAL_HOLD_MS)
+      .map(([, held]) => ({ ...held }));
+  }
+
+  /**
+   * Nodes of this connection's cluster whose large-reply log holds hot commands now, with the
+   * threshold they were judged against and the largest reply.
+   */
+  largeReplyPressure(connectionId: string): LargeReplyHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    const now = Date.now();
+    return [...this.largeReplyHeld]
+      .filter(([key, held]) => peers.has(key) && now - held.at <= LARGE_REPLY_HELD_MS)
+      .map(([, held]) => ({ ...held, commands: [...held.commands] }));
   }
 
   private buildClientLockoutEvent(
@@ -5774,6 +5865,7 @@ export class AnomalyService
       );
 
       if (cachedEntries.length === 0) {
+        this.largeReplyHeld.delete(ctx.connectionId);
         // Nothing to evaluate this poll. Also clears any stale active
         // offenders (e.g. after COMMANDLOG RESET) so a future recurrence
         // re-alerts rather than staying suppressed by dedupe forever.
@@ -5814,6 +5906,7 @@ export class AnomalyService
       // stay armed — suppressing recurrence alerts if logging is later
       // re-enabled, until a COMMANDLOG RESET or connection cleanup.
       if (thresholdBytes === null || thresholdBytes < 0) {
+        this.largeReplyHeld.delete(ctx.connectionId);
         if ((this.activeLargeReplyOffenders.get(ctx.connectionId)?.size ?? 0) > 0) {
           this.activeLargeReplyOffenders.set(ctx.connectionId, new Set());
         }
@@ -5829,6 +5922,22 @@ export class AnomalyService
       });
 
       const offenders = detectLargeReplyPressure(entries, thresholdBytes);
+      // Log timestamps are in seconds.
+      const recent = detectLargeReplyPressure(
+        entries.filter((entry) => entry.timestamp * 1000 >= timestamp - LARGE_REPLY_RECENT_MS),
+        thresholdBytes,
+      );
+      if (recent.length > 0) {
+        this.largeReplyHeld.set(ctx.connectionId, {
+          nodeAddr: `${ctx.host}:${ctx.port}`,
+          thresholdBytes,
+          worstBytes: Math.max(...recent.map((offender) => offender.worstBytes)),
+          commands: recent.map((offender) => offender.command),
+          at: timestamp,
+        });
+      } else {
+        this.largeReplyHeld.delete(ctx.connectionId);
+      }
 
       const active = this.connectionClaims(
         this.activeLargeReplyOffenders,

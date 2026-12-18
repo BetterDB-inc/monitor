@@ -1393,6 +1393,32 @@ describe('AnomalyService', () => {
       expect(eventsOf(MetricType.LARGE_REPLY_PRESSURE)).toHaveLength(2);
     });
 
+    it('holds the hot commands for config_tune, with the threshold and the largest reply', async () => {
+      dbClient.getConfigValue = jest.fn().mockResolvedValue('8192');
+      const recently = Math.floor(Date.now() / 1000) - 60;
+      const entries = Array.from({ length: 5 }, (_, i) =>
+        largeReplyEntry(['GET', `k${i}`], 20000 + i, i + 1, recently),
+      );
+      commandLogAnalytics.getCachedEntries.mockReturnValue(entries);
+      await poll();
+      expect(service.largeReplyPressure('conn-1')).toEqual([
+        expect.objectContaining({ thresholdBytes: 8192, worstBytes: 20004, commands: ['GET'] }),
+      ]);
+
+      // The same replies logged two hours ago still alert, but hold nothing for config_tune.
+      const twoHoursAgo = Math.floor(Date.now() / 1000) - 2 * 3600;
+      commandLogAnalytics.getCachedEntries.mockReturnValue(
+        entries.map((entry) => ({ ...entry, timestamp: twoHoursAgo })),
+      );
+      await poll();
+      expect(service.largeReplyPressure('conn-1')).toEqual([]);
+
+      // The offenders cleared: nothing is held.
+      commandLogAnalytics.getCachedEntries.mockReturnValue([]);
+      await poll();
+      expect(service.largeReplyPressure('conn-1')).toEqual([]);
+    });
+
     it('does not fire for a single rare large reply below the frequency floor', async () => {
       dbClient.getConfigValue = jest.fn().mockResolvedValue('8192');
       commandLogAnalytics.getCachedEntries.mockReturnValue([largeReplyEntry(['GET', 'k'], 20000)]);
@@ -20601,6 +20627,25 @@ describe('AnomalyService', () => {
       });
       expect(critical).toBeDefined();
       expect(critical?.message).toContain('turning connections away right now');
+    });
+
+    it('holds new refusals at maxclients for config_tune, not utilization alone', async () => {
+      await pollWith({ connected_clients: '900', rejected_connections: '10' });
+      await pollWith({ connected_clients: '950', rejected_connections: '10' });
+      await pollWith({ connected_clients: '990', rejected_connections: '10' });
+      expect(service.clientRefusals('conn-1')).toEqual([]);
+
+      await pollWith({ connected_clients: '1000', rejected_connections: '25' });
+      await pollWith({ connected_clients: '1000', rejected_connections: '27' });
+      expect(service.clientRefusals('conn-1')).toEqual([
+        expect.objectContaining({ maxClients: 1000, refused: 17 }),
+      ]);
+
+      // Refusals at a raised maxclients start a new count.
+      await pollWith({ connected_clients: '1000', rejected_connections: '30', maxclients: '1500' });
+      expect(service.clientRefusals('conn-1')).toEqual([
+        expect.objectContaining({ maxClients: 1500, refused: 3 }),
+      ]);
     });
 
     it('reports only WARNING when refusals arrive without sustained utilization', async () => {

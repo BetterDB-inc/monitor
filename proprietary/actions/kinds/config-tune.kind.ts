@@ -7,11 +7,16 @@ import type {
   ActionPage,
   ActionResult,
   ActionSupportIssue,
+  ConfigTuneId,
   ConfigTunePayload,
 } from '@betterdb/shared';
 import { InfoParser } from '@app/database/parsers/info.parser';
 import { MetricsParser } from '@app/database/parsers/metrics.parser';
-import type { CobHeld } from '../../anomaly-detection/anomaly.service';
+import type {
+  ClientRefusalHeld,
+  CobHeld,
+  LargeReplyHeld,
+} from '../../anomaly-detection/anomaly.service';
 import { canonicalEndpoint } from '../../anomaly-detection/ghost-membership-detector';
 import type { SlotMoveNode } from '../../placement/placement-runner';
 import type {
@@ -29,6 +34,7 @@ import {
   configOrderOf,
   configRevertDraft,
   configValueOf,
+  plainConfigParameter,
   readNodeConfig,
   runConfigRollout,
   type ConfigClusterPort,
@@ -44,11 +50,26 @@ export const CONFIG_TUNE_MIN_CUT_OFFS = 2;
 // full sync, and the outcome is judged over it.
 export const CONFIG_TUNE_SETTLE_MS = 24 * 60 * 60_000;
 export const COB_LIMIT_CAP_BYTES = 1024 * 1024 * 1024;
+export const REPLY_THRESHOLD_CAP_BYTES = 64 * 1024 * 1024;
+// maxclients is raised to at most this many times its baseline.
+export const MAXCLIENTS_CAP_FACTOR = 2;
 
 const COB_PARAMETER = 'client-output-buffer-limit';
+const REPLY_THRESHOLD_PARAMETER = 'commandlog-reply-larger-than';
+const MAXCLIENTS_PARAMETER = 'maxclients';
+
+const TUNE_IDS: readonly ConfigTuneId[] = ['cob_replica', 'commandlog_reply', 'maxclients'];
+
+const IGNORE_LABELS: Record<ConfigTuneId, string> = {
+  cob_replica: 'Replica output buffer limit',
+  commandlog_reply: 'Large-reply log threshold',
+  maxclients: 'Client limit (maxclients)',
+};
 
 export interface ConfigTuneFindings {
   cobPressure(connectionId: string): CobHeld[];
+  largeReplyPressure(connectionId: string): LargeReplyHeld[];
+  clientRefusals(connectionId: string): ClientRefusalHeld[];
 }
 
 export interface ConfigTuneStorage {
@@ -98,6 +119,12 @@ export const replicaBufferParameter: ConfigRolloutParameter = {
   missing: `no replica class in ${COB_PARAMETER}`,
 };
 
+const PARAMETERS: Record<ConfigTuneId, ConfigRolloutParameter> = {
+  cob_replica: replicaBufferParameter,
+  commandlog_reply: plainConfigParameter(REPLY_THRESHOLD_PARAMETER),
+  maxclients: plainConfigParameter(MAXCLIENTS_PARAMETER),
+};
+
 // Hard and soft limits doubled, each at most 1 GiB, soft never above hard; the seconds stay.
 // Neither is ever lowered: one already over the cap, or a soft limit over the raised hard one,
 // stays as it is. Null when the limit is unlimited (hard 0) or nothing would rise.
@@ -109,12 +136,33 @@ export function raisedReplicaLimit(current: ReplicaBufferLimit): ReplicaBufferLi
   return { hard, soft, seconds: current.seconds };
 }
 
+// The smallest power of two above the largest reply, at most 64 MiB. Null when that is not
+// above the current threshold, or the log is off (-1): turning it on or off is an admin's call.
+export function raisedReplyThreshold(current: number, worstBytes: number): number | null {
+  if (current < 0) return null;
+  let target = 1;
+  while (target <= worstBytes && target < REPLY_THRESHOLD_CAP_BYTES) target *= 2;
+  return target > current ? target : null;
+}
+
+// Half again, rounded up to a hundred, at most twice the baseline: the value maxclients had
+// before BetterDB first proposed raising it. Null when nothing would rise.
+export function raisedMaxclients(current: number, baseline: number): number | null {
+  const target = Math.min(Math.ceil((current * 1.5) / 100) * 100, baseline * MAXCLIENTS_CAP_FACTOR);
+  return target > current ? target : null;
+}
+
 const sameLimit = (a: ReplicaBufferLimit, b: ReplicaBufferLimit) =>
   a.hard === b.hard && a.soft === b.soft && a.seconds === b.seconds;
 
-const MIB = 1024 * 1024;
+const KIB = 1024;
+const MIB = 1024 * KIB;
 const sizeText = (bytes: number) =>
-  bytes >= MIB && bytes % MIB === 0 ? `${bytes / MIB} MiB` : `${bytes} bytes`;
+  bytes >= MIB && bytes % MIB === 0
+    ? `${bytes / MIB} MiB`
+    : bytes >= KIB && bytes % KIB === 0
+      ? `${bytes / KIB} KiB`
+      : `${bytes} bytes`;
 
 const stale = (detail: string): ActionBlocker[] => [{ kind: 'stale', detail }];
 const unknown = (detail: string): ActionBlocker[] => [{ kind: 'unknown', detail }];
@@ -124,6 +172,10 @@ const numberOf = (fields: Record<string, unknown> | undefined, key: string) => {
   return Number.isFinite(value) ? value : null;
 };
 
+const addressesOf = (held: readonly { nodeAddr: string }[]) => [
+  ...new Set(held.map((each) => canonicalEndpoint(each.nodeAddr) || each.nodeAddr)),
+];
+
 interface PrimaryRoom {
   address: string;
   maxmemory: number;
@@ -131,8 +183,14 @@ interface PrimaryRoom {
   replicas: number;
 }
 
-// What the cluster looks like for a raise: every node with its replica limit, on one server
-// version, with the memory room of each primary.
+// The nodes of the cluster, primaries first, on one server version, and the one value of a
+// parameter they all hold.
+type UniformRead =
+  | { ok: true; nodes: SlotMoveNode[]; current: string }
+  | { ok: false; blocker: ActionBlocker };
+
+// What the cluster looks like for a replica buffer raise: every node with its replica limit,
+// with the memory room of each primary.
 type TuneRead =
   | {
       ok: true;
@@ -140,6 +198,17 @@ type TuneRead =
       limit: ReplicaBufferLimit;
       current: string;
       rooms: PrimaryRoom[];
+    }
+  | { ok: false; blocker: ActionBlocker };
+
+// A plain-number tune worked out from fresh reads: the target, and what the proposal says.
+type PlainTune =
+  | {
+      ok: true;
+      target: number;
+      evidence: Record<string, number>;
+      title: string;
+      reason: string;
     }
   | { ok: false; blocker: ActionBlocker };
 
@@ -202,43 +271,244 @@ export class ConfigTuneKind implements ActionKindHandler {
       );
   }
 
-  async discover(connectionId: string): Promise<ActionDraft[]> {
-    const now = this.now();
-    if (this.heldAt(connectionId, null).length === 0) return [];
-    const ignores = await this.deps.storage.listActionIgnores(connectionId, this.kind);
-    if (ignores.some((each) => each.key === 'cob_replica')) return [];
-    if (await this.settling(connectionId, now)) return [];
-    const read = await this.readCluster(connectionId);
-    if (!read.ok) return [];
-    const held = this.heldAt(connectionId, read.limit);
-    if (held.length === 0) return [];
-    const raised = raisedReplicaLimit(read.limit);
-    if (!raised) return [];
-    const short = this.roomShort(read.rooms, read.limit, raised);
-    if (short) return [];
-    return [
-      this.draftOf(read, raised, [
-        ...new Set(held.map((each) => canonicalEndpoint(each.nodeAddr) || each.nodeAddr)),
-      ]),
-    ];
+  // Whether the detector a tune answers holds anything on the cluster now.
+  private pressured(tuneId: ConfigTuneId, connectionId: string): boolean {
+    const { findings } = this.deps;
+    if (tuneId === 'cob_replica') return findings.cobPressure(connectionId).length > 0;
+    if (tuneId === 'commandlog_reply') return findings.largeReplyPressure(connectionId).length > 0;
+    return findings.clientRefusals(connectionId).length > 0;
   }
 
-  // A raise that ran or failed in the last day holds the next one back: the buffers settle on
-  // the next full sync, and a failure is not tried again straight away.
-  private async settling(connectionId: string, now: number): Promise<boolean> {
+  async discover(connectionId: string): Promise<ActionDraft[]> {
+    const now = this.now();
+    const due = TUNE_IDS.filter((tuneId) =>
+      tuneId === 'cob_replica'
+        ? this.heldAt(connectionId, null).length > 0
+        : this.pressured(tuneId, connectionId),
+    );
+    if (due.length === 0) return [];
+    const ignores = await this.deps.storage.listActionIgnores(connectionId, this.kind);
+    const drafts: ActionDraft[] = [];
+    for (const tuneId of due) {
+      if (ignores.some((each) => each.key === tuneId)) continue;
+      if (tuneId !== 'cob_replica' && !(await this.mayRaise(connectionId, tuneId))) continue;
+      if (await this.settling(connectionId, tuneId, now)) continue;
+      const draft =
+        tuneId === 'cob_replica'
+          ? await this.discoverReplicaBuffer(connectionId)
+          : await this.discoverPlain(connectionId, tuneId);
+      if (draft) drafts.push(draft);
+    }
+    return drafts;
+  }
+
+  private async discoverReplicaBuffer(connectionId: string): Promise<ActionDraft | null> {
+    const read = await this.readCluster(connectionId);
+    if (!read.ok) return null;
+    const held = this.heldAt(connectionId, read.limit);
+    if (held.length === 0) return null;
+    const raised = raisedReplicaLimit(read.limit);
+    if (!raised) return null;
+    const short = this.roomShort(read.rooms, read.limit, raised);
+    if (short) return null;
+    return this.draftOf(read, raised, addressesOf(held));
+  }
+
+  // Whether the finding's own numbers give a raise at all, before every node is read: a limit
+  // already at its cap is not read again on every pass.
+  private async mayRaise(
+    connectionId: string,
+    tuneId: Exclude<ConfigTuneId, 'cob_replica'>,
+  ): Promise<boolean> {
+    const { findings } = this.deps;
+    if (tuneId === 'commandlog_reply') {
+      return findings
+        .largeReplyPressure(connectionId)
+        .some((each) => raisedReplyThreshold(each.thresholdBytes, each.worstBytes) !== null);
+    }
+    for (const each of findings.clientRefusals(connectionId)) {
+      const baseline = await this.maxclientsBaseline(connectionId, each.maxClients);
+      if (raisedMaxclients(each.maxClients, baseline) !== null) return true;
+    }
+    return false;
+  }
+
+  private async discoverPlain(
+    connectionId: string,
+    tuneId: Exclude<ConfigTuneId, 'cob_replica'>,
+  ): Promise<ActionDraft | null> {
+    const read = await this.readUniform(connectionId, PARAMETERS[tuneId]);
+    if (!read.ok) return null;
+    const tune = await this.plainTune(connectionId, tuneId, read.current);
+    if (!tune.ok) return null;
+    const target = String(tune.target);
+    const parameter = PARAMETERS[tuneId];
+    const payload: ConfigTunePayload = {
+      tuneId,
+      parameter: parameter.name,
+      target,
+      persist: false,
+      nodes: read.nodes.map((node) => ({
+        nodeId: node.id,
+        address: node.address,
+        current: read.current,
+      })),
+      evidence: tune.evidence,
+    };
+    return {
+      findingKey: `tune:${tuneId}:${idsKey(read.nodes.map((node) => node.id))}:${target}`,
+      title: `${tune.title} on ${read.nodes.length} nodes`,
+      reason: tune.reason,
+      nodeIds: read.nodes.map((node) => node.id),
+      commands: read.nodes.map((node) => ({
+        nodeId: node.id,
+        address: node.address,
+        command: configCommandText(parameter.setArgs(target)),
+      })),
+      payload,
+    };
+  }
+
+  // The raise for the large-reply log threshold or maxclients, from the detector's finding
+  // judged against the value every node holds now.
+  private async plainTune(
+    connectionId: string,
+    tuneId: Exclude<ConfigTuneId, 'cob_replica'>,
+    currentText: string,
+  ): Promise<PlainTune> {
+    const current = Number(currentText);
+    if (tuneId === 'commandlog_reply') {
+      // Replies judged against an older threshold are no reason to raise this one.
+      const held = this.deps.findings
+        .largeReplyPressure(connectionId)
+        .filter((each) => each.thresholdBytes === current);
+      if (held.length === 0) {
+        return {
+          ok: false,
+          blocker: unknown(
+            `No command has been seen crossing the current ${REPLY_THRESHOLD_PARAMETER} yet.`,
+          )[0],
+        };
+      }
+      const worst = Math.max(...held.map((each) => each.worstBytes));
+      const target = raisedReplyThreshold(current, worst);
+      if (target === null) {
+        return {
+          ok: false,
+          blocker: stale(`${REPLY_THRESHOLD_PARAMETER} is already at or above the raise.`)[0],
+        };
+      }
+      const commands = [...new Set(held.flatMap((each) => each.commands))];
+      return {
+        ok: true,
+        target,
+        evidence: { threshold: current, worstReply: worst, raised: target },
+        title: `Raise ${REPLY_THRESHOLD_PARAMETER} to ${sizeText(target)}`,
+        reason: [
+          `${commands.join(', ')} keep${commands.length === 1 ? 's' : ''} returning replies over ${REPLY_THRESHOLD_PARAMETER} (${sizeText(current)}) on ${addressesOf(held).join(', ')}, the largest ${sizeText(worst)}. Each one takes the large-reply logging path, which costs throughput on a hot command (valkey#2926).`,
+          `This raises the threshold on every node to ${sizeText(target)}, the smallest power of two above the largest reply, at most 64 MiB.`,
+          'Replies under the new threshold are no longer logged.',
+        ].join(' '),
+      };
+    }
+    const held = this.deps.findings
+      .clientRefusals(connectionId)
+      .filter((each) => each.maxClients === current);
+    if (held.length === 0) {
+      return {
+        ok: false,
+        blocker: unknown(
+          `No connection has been refused at the current ${MAXCLIENTS_PARAMETER} yet.`,
+        )[0],
+      };
+    }
+    let baseline: number;
+    try {
+      baseline = await this.maxclientsBaseline(connectionId, current);
+    } catch {
+      return {
+        ok: false,
+        blocker: unknown(`Could not read the earlier ${MAXCLIENTS_PARAMETER} raises.`)[0],
+      };
+    }
+    const target = raisedMaxclients(current, baseline);
+    if (target === null) {
+      return {
+        ok: false,
+        blocker: stale(
+          `${MAXCLIENTS_PARAMETER} is already at or above ${MAXCLIENTS_CAP_FACTOR} times ${baseline}, the most BetterDB raises it to.`,
+        )[0],
+      };
+    }
+    const refused = held.reduce((sum, each) => sum + each.refused, 0);
+    const cap =
+      baseline === current
+        ? `at most twice the current value`
+        : `at most twice ${baseline}, the value before BetterDB first raised it`;
+    return {
+      ok: true,
+      target,
+      evidence: { maxclients: current, baseline, raised: target, refused },
+      title: `Raise ${MAXCLIENTS_PARAMETER} to ${target}`,
+      reason: [
+        `${addressesOf(held).join(', ')} refused ${refused} connection${refused === 1 ? '' : 's'} at ${MAXCLIENTS_PARAMETER} ${current} in the last hour, which can lock out admin sessions too.`,
+        `This raises ${MAXCLIENTS_PARAMETER} on every node to ${target}: half again, rounded up to a hundred, ${cap}.`,
+        `A node whose open file limit (ulimit -n) is too low refuses the new value, and the run stops there. Each client also uses memory on the node.`,
+      ].join(' '),
+    };
+  }
+
+  // The value maxclients had before BetterDB first raised it: each raise that ran carries the
+  // baseline it was worked out from, so the latest one that ran and was not reverted holds it,
+  // also after older ones are pruned. The current value when none did. Proposals that were
+  // rejected or expired change nothing and set no baseline. A raise that failed counts too: it
+  // may have changed every node before it ended, and its baseline is never above the value its
+  // nodes started from.
+  private async maxclientsBaseline(connectionId: string, current: number): Promise<number> {
     const { items } = await this.deps.storage.listActions(connectionId, {
       kinds: [this.kind],
       states: ['succeeded', 'failed'],
-      limit: 20,
+      limit: 50,
+    });
+    const raised = items
+      .filter(
+        (action) =>
+          action.revertOf === null &&
+          action.revertedBy === null &&
+          (action.payload as ConfigTunePayload).tuneId === 'maxclients',
+      )
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
+    const payload = raised?.payload as ConfigTunePayload | undefined;
+    const baseline = Number(payload?.evidence.baseline ?? payload?.nodes[0]?.current);
+    return Number.isInteger(baseline) && baseline > 0 ? baseline : current;
+  }
+
+  // A raise that ran or failed in the last day holds the next one of the same limit back: the
+  // buffers settle on the next full sync, and a failure is not tried again straight away.
+  private async settling(
+    connectionId: string,
+    tuneId: ConfigTuneId,
+    now: number,
+  ): Promise<boolean> {
+    const { items } = await this.deps.storage.listActions(connectionId, {
+      kinds: [this.kind],
+      states: ['succeeded', 'failed'],
+      limit: 50,
     });
     return items.some(
       (action) =>
         action.revertOf === null &&
+        (action.payload as ConfigTunePayload).tuneId === tuneId &&
         (action.endedAt ?? action.createdAt) >= now - CONFIG_TUNE_SETTLE_MS,
     );
   }
 
-  private async readCluster(connectionId: string): Promise<TuneRead> {
+  // Every node of the cluster, primaries first, holding one value of the parameter on one
+  // server version.
+  private async readUniform(
+    connectionId: string,
+    parameter: ConfigRolloutParameter,
+  ): Promise<UniformRead> {
     let nodes: SlotMoveNode[];
     try {
       nodes = (await this.deps.cluster.readSlotMoves(connectionId)).nodes;
@@ -261,34 +531,43 @@ export class ConfigTuneKind implements ActionKindHandler {
       };
     }
     const reads = await Promise.all(
-      sorted.map((node) =>
-        readNodeConfig(this.deps.cluster, connectionId, node, replicaBufferParameter),
-      ),
+      sorted.map((node) => readNodeConfig(this.deps.cluster, connectionId, node, parameter)),
     );
     const values = new Set<string>();
     for (const [index, read] of reads.entries()) {
       if (read.status === 'failed') {
         return {
           ok: false,
-          blocker: unknown(`Could not read ${COB_PARAMETER} on ${sorted[index].address}.`)[0],
+          blocker: unknown(`Could not read ${parameter.name} on ${sorted[index].address}.`)[0],
         };
       }
       if (read.status === 'absent') {
         return {
           ok: false,
-          blocker: stale(`${sorted[index].address} has ${replicaBufferParameter.missing}.`)[0],
+          blocker: stale(
+            `${sorted[index].address} has ${parameter.missing ?? `no ${parameter.name}`}.`,
+          )[0],
         };
       }
       values.add(read.value);
     }
     // Nodes that disagree are left for an admin to set alike: a raise sets them all to one value.
     if (values.size !== 1) {
+      const what =
+        parameter === replicaBufferParameter ? `replica ${COB_PARAMETER}` : parameter.name;
       return {
         ok: false,
-        blocker: stale(`The nodes do not all have the same replica ${COB_PARAMETER}.`)[0],
+        blocker: stale(`The nodes do not all have the same ${what}.`)[0],
       };
     }
     const [current] = values;
+    return { ok: true, nodes: sorted, current };
+  }
+
+  private async readCluster(connectionId: string): Promise<TuneRead> {
+    const uniform = await this.readUniform(connectionId, replicaBufferParameter);
+    if (!uniform.ok) return uniform;
+    const { nodes: sorted, current } = uniform;
     const limit = replicaLimitOf(`replica ${current}`) as ReplicaBufferLimit;
     const listed = await this.replicasListed(connectionId, sorted[0]);
     // A replica cut off in the loop is not connected while it syncs again: without the list
@@ -441,8 +720,14 @@ export class ConfigTuneKind implements ActionKindHandler {
   async validate(action: Action): Promise<ActionBlocker[]> {
     if (action.revertOf !== null) return [];
     const payload = action.payload as ConfigTunePayload;
-    if (this.deps.findings.cobPressure(action.connectionId).length === 0) {
-      return stale('The replica output buffers are no longer held at the limit.');
+    if (!this.pressured(payload.tuneId, action.connectionId)) {
+      return stale(
+        payload.tuneId === 'cob_replica'
+          ? 'The replica output buffers are no longer held at the limit.'
+          : payload.tuneId === 'commandlog_reply'
+            ? `No command keeps crossing ${REPLY_THRESHOLD_PARAMETER} any more.`
+            : `No connection has been refused at ${MAXCLIENTS_PARAMETER} in the last hour.`,
+      );
     }
     let ignores: ActionIgnore[];
     try {
@@ -456,21 +741,12 @@ export class ConfigTuneKind implements ActionKindHandler {
     const drift = await this.openDriftFix(action.connectionId, payload.parameter);
     if (drift === null) return unknown('Could not read the open config actions.');
     if (drift) return stale(`A config drift fix for ${payload.parameter} is open on this cluster.`);
+    const { tuneId } = payload;
+    if (tuneId !== 'cob_replica') return this.validatePlain(action, payload, tuneId);
     const read = await this.readCluster(action.connectionId);
     if (!read.ok) return [read.blocker];
-    const listed = new Set(read.nodes.map((node) => node.id));
-    if (
-      payload.nodes.length !== listed.size ||
-      payload.nodes.some((entry) => !listed.has(entry.nodeId))
-    ) {
-      return stale('The nodes of the cluster changed since this was proposed.');
-    }
-    if (read.current === payload.target) {
-      return stale(`Every node already has the raised ${payload.parameter}.`);
-    }
-    if (payload.nodes.some((entry) => entry.current !== read.current)) {
-      return stale(`${payload.parameter} changed since this was proposed.`);
-    }
+    const changed = this.changedSince(payload, read.nodes, read.current);
+    if (changed) return changed;
     // Pressure that cleared and came back, or was judged against another limit, has not been
     // held long enough yet: wait.
     if (this.heldAt(action.connectionId, read.limit).length === 0) {
@@ -482,6 +758,48 @@ export class ConfigTuneKind implements ActionKindHandler {
     const short = raised ? this.roomShort(read.rooms, read.limit, raised) : null;
     if (short) return stale(short);
     return [];
+  }
+
+  private async validatePlain(
+    action: Action,
+    payload: ConfigTunePayload,
+    tuneId: Exclude<ConfigTuneId, 'cob_replica'>,
+  ): Promise<ActionBlocker[]> {
+    const read = await this.readUniform(action.connectionId, PARAMETERS[tuneId]);
+    if (!read.ok) return [read.blocker];
+    const changed = this.changedSince(payload, read.nodes, read.current);
+    if (changed) return changed;
+    const tune = await this.plainTune(action.connectionId, tuneId, read.current);
+    if (!tune.ok) return [tune.blocker];
+    // Larger replies since, or another baseline: a new proposal replaces this one.
+    if (String(tune.target) !== payload.target) {
+      return stale(
+        `The formula now gives ${tune.target} for ${payload.parameter}, not ${payload.target}.`,
+      );
+    }
+    return [];
+  }
+
+  // Why the cluster is no longer the one the proposal was worked out from, or null.
+  private changedSince(
+    payload: ConfigTunePayload,
+    nodes: readonly SlotMoveNode[],
+    current: string,
+  ): ActionBlocker[] | null {
+    const listed = new Set(nodes.map((node) => node.id));
+    if (
+      payload.nodes.length !== listed.size ||
+      payload.nodes.some((entry) => !listed.has(entry.nodeId))
+    ) {
+      return stale('The nodes of the cluster changed since this was proposed.');
+    }
+    if (current === payload.target) {
+      return stale(`Every node already has the raised ${payload.parameter}.`);
+    }
+    if (payload.nodes.some((entry) => entry.current !== current)) {
+      return stale(`${payload.parameter} changed since this was proposed.`);
+    }
+    return null;
   }
 
   // Whether a config_set action for the parameter is open: the two would set it to different
@@ -503,6 +821,7 @@ export class ConfigTuneKind implements ActionKindHandler {
 
   async inPlace(action: Action): Promise<boolean | null> {
     const payload = action.payload as ConfigTunePayload;
+    const parameter = PARAMETERS[payload.tuneId];
     let nodes: SlotMoveNode[];
     try {
       nodes = (await this.deps.cluster.readSlotMoves(action.connectionId)).nodes;
@@ -513,7 +832,7 @@ export class ConfigTuneKind implements ActionKindHandler {
       payload.nodes.map(async (entry) => {
         const node = nodes.find((each) => each.id === entry.nodeId);
         return node
-          ? readNodeConfig(this.deps.cluster, action.connectionId, node, replicaBufferParameter)
+          ? readNodeConfig(this.deps.cluster, action.connectionId, node, parameter)
           : null;
       }),
     );
@@ -541,7 +860,7 @@ export class ConfigTuneKind implements ActionKindHandler {
   }
 
   ignoreLabelOf(key: string): string {
-    return key === 'cob_replica' ? 'Replica output buffer limit' : key;
+    return IGNORE_LABELS[key as ConfigTuneId] ?? key;
   }
 
   withApproval(action: Action, options: ActionApproveOptions): ConfigTunePayload {
@@ -559,12 +878,12 @@ export class ConfigTuneKind implements ActionKindHandler {
       },
       action.connectionId,
       {
-        parameter: replicaBufferParameter,
+        parameter: PARAMETERS[payload.tuneId],
         nodes: payload.nodes,
         targetOf: (nodeId) => this.targetOf(payload, nodeId),
         mode: payload.targets !== undefined ? 'revert' : 'all',
-        // The target doubles the value each node had when proposed: a node changed since
-        // stops the run.
+        // The target is worked out from the value each node had when proposed: a node changed
+        // since stops the run.
         requireCurrent: true,
         persist: payload.persist === true,
         undoneWritten: (nodeId) => payload.undoneWritten?.[nodeId],
@@ -575,15 +894,19 @@ export class ConfigTuneKind implements ActionKindHandler {
 
   revert(action: Action): ActionDraft | null {
     const payload = action.payload as ConfigTunePayload;
-    return configRevertDraft(action, replicaBufferParameter, (restore, targets, undoneWritten) => ({
-      ...payload,
-      nodes: restore.map((node) => ({
-        nodeId: node.nodeId,
-        address: node.address,
-        current: node.after ?? this.targetOf(payload, node.nodeId),
-      })),
-      targets,
-      ...(undoneWritten ? { undoneWritten } : {}),
-    }));
+    return configRevertDraft(
+      action,
+      PARAMETERS[payload.tuneId],
+      (restore, targets, undoneWritten) => ({
+        ...payload,
+        nodes: restore.map((node) => ({
+          nodeId: node.nodeId,
+          address: node.address,
+          current: node.after ?? this.targetOf(payload, node.nodeId),
+        })),
+        targets,
+        ...(undoneWritten ? { undoneWritten } : {}),
+      }),
+    );
   }
 }
