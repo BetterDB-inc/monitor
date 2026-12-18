@@ -67,6 +67,7 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
   }
 
   private async seed(owner: BootstrapOwner): Promise<void> {
+    await this.removeHalfCreatedOwner(owner);
     if ((await countUsers(this.auth)) > 0) {
       this.logSkipped();
       return;
@@ -77,10 +78,15 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
         body: { email: owner.email, password: owner.password, name: owner.name },
       });
     } catch (error) {
-      if (await this.lostRace(error)) {
+      if (await this.lostRace(error, owner)) {
         this.logger.warn(`Bootstrap owner not created: ${errorMessage(error)}`);
         this.logSkipped();
         return;
+      }
+      try {
+        await this.removeHalfCreatedOwner(owner);
+      } catch {
+        // The next start looks for it again.
       }
       throw new Error(
         `Bootstrap owner not created from AUTH_BOOTSTRAP_EMAIL and AUTH_BOOTSTRAP_PASSWORD: ${errorMessage(error)}`,
@@ -112,19 +118,47 @@ export class BootstrapOwnerSeeder implements OnApplicationBootstrap {
   /**
    * Another process sharing the database may create the first user between
    * our count and our sign-up. Its sign-up hook then refuses ours, or the
-   * email turns out to be taken. Only those refusals count: any other error
-   * (a credential that failed to save after the user row did, on storage
-   * without transactions) leaves a user nobody can sign in as, and must fail.
+   * email turns out to be taken. Only those refusals count, and only when
+   * what they left is not our own half-created owner: any other error must
+   * fail startup.
    */
-  private async lostRace(error: unknown): Promise<boolean> {
+  private async lostRace(error: unknown, owner: BootstrapOwner): Promise<boolean> {
     if (isRaceRefusal(error) === false) {
       return false;
     }
     try {
+      if (await this.removeHalfCreatedOwner(owner)) {
+        return false;
+      }
       return (await countUsers(this.auth)) > 0;
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Sign-up stores the user and then its password. On storage without
+   * transactions (Turso) the second write can fail, or an insert can land
+   * although it reported an error, leaving an owner nobody can sign in as who
+   * still closes registration. Remove such a user, as MemberService.createSocial
+   * does, so seeding runs again. Every user that sign-up, an invitation or the
+   * broker completes has an account row, so a user without one is never real.
+   */
+  private async removeHalfCreatedOwner(owner: BootstrapOwner): Promise<boolean> {
+    const context = await this.auth.$context;
+    const found = await context.internalAdapter.findUserByEmail(owner.email);
+    if (found === null) {
+      return false;
+    }
+    const accounts = await context.internalAdapter.findAccountByUserId(found.user.id);
+    if (accounts.length > 0) {
+      return false;
+    }
+    await context.internalAdapter.deleteUser(found.user.id);
+    this.logger.warn(
+      `Removed half-created bootstrap owner ${found.user.email}: it had no password, so nobody could sign in`,
+    );
+    return true;
   }
 
   private logSkipped(): void {

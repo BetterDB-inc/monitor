@@ -49,7 +49,7 @@ The full annotated reference is [values.yaml](values.yaml). The ones that matter
 | `service.loadBalancerSourceRanges` | `[]` | `LoadBalancer` only. Client CIDRs allowed through, e.g. `["203.0.113.0/24"]`. Empty = no restriction. |
 | `service.externalTrafficPolicy` | `""` | `NodePort`/`LoadBalancer` only. `Cluster` or `Local` (keeps the client source IP). Empty = Kubernetes default (`Cluster`). |
 | `ingress.enabled` | `false` | Standard Ingress block (`className`, `hosts`, `tls`). |
-| `auth.bootstrapAdmin.existingSecret` | `""` | Secret with the workspace owner's email and password, created at first start (see below). |
+| `auth.bootstrapAdmin.existingSecret` | `""` | Secret with the email and password of the workspace owner to create at first start (see below). |
 | `auth.bootstrapAdmin.emailKey` / `passwordKey` | `email` / `password` | Keys within that Secret. |
 | `persistence.enabled` | `false` | PVC at `/app/data` for license state (see below). |
 | `license.key` | `""` | Online Pro/Enterprise license key. |
@@ -158,21 +158,25 @@ owner. To create the owner at first start instead, so nobody can claim an
 exposed install:
 
 ```bash
+kubectl create namespace betterdb
 kubectl create secret generic betterdb-owner -n betterdb \
   --from-literal=email=ops@example.com \
   --from-literal=password='<at least 8 characters>'
 
-helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb --reuse-values \
+helm upgrade --install betterdb-monitor betterdb/betterdb-monitor -n betterdb \
   --set auth.bootstrapAdmin.existingSecret=betterdb-owner
 ```
+
+For a release that is already installed, add `--reset-then-reuse-values` to keep
+its other values. It only takes effect while the workspace has no users.
 
 The Secret is mounted as files, so the password is not in the container's
 environment. It only seeds an empty workspace: once any user exists, changing
 the Secret does nothing.
 
-- **With `sqlite`, `postgres` or `turso` storage**, change the owner's password
-  after the first start, then unset `auth.bootstrapAdmin.existingSecret` and
-  only then delete the Secret. A pod whose Secret is gone never starts.
+- **With `postgres` storage**, change the owner's password after the first
+  start, then unset `auth.bootstrapAdmin.existingSecret` and only then delete
+  the Secret. A pod whose Secret is gone never starts.
 - **With the default `memory` storage**, every pod start has no users, so the
   owner is created again from the Secret each time, and a changed password lasts
   only until the next restart. Keep the Secret and the value set: without them a

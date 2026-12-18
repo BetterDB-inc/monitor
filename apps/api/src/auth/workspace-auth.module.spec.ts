@@ -86,7 +86,9 @@ describe('WorkspaceAuthModule', () => {
         STORAGE_TYPE: 'memory',
         AUTH_SECRET: 's'.repeat(40),
       });
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('STORAGE_TYPE=memory'));
+      expect(warn).toHaveBeenCalledWith(
+        'STORAGE_TYPE=memory: users and sessions are lost on restart; every restart returns to the register screen',
+      );
       await app.close();
     } finally {
       warn.mockRestore();

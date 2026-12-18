@@ -70,28 +70,40 @@ screen is then closed from the first request. The name shown in the app is
   environment. `AUTH_BOOTSTRAP_EMAIL` and `AUTH_BOOTSTRAP_PASSWORD` take the
   value directly. One trailing line ending is removed from the file and nothing
   else.
-- **Startup fails** when only the email or only the password is set (or only
-  `AUTH_BOOTSTRAP_NAME`), when both `X` and `X_FILE` are set, when a file cannot
-  be read or is empty, when the email is not a valid address, when the password
-  is not 8 to 128 characters long, or when user control is off
-  (`WORKSPACE_DISABLED`). This holds on every start, also once the owner exists.
+- **Startup fails** on every start, also once the owner exists, when only the
+  email or only the password is set (or only `AUTH_BOOTSTRAP_NAME`), when both
+  `X` and `X_FILE` are set, when a file cannot be read or is empty, or when user
+  control is off (`WORKSPACE_DISABLED`). The email and password themselves are
+  checked only when the owner is created: then startup also fails when the email
+  is not a valid address or the password is not 8 to 128 characters long.
+- **The files must be readable by the container's user** (UID 1001 in the
+  image). A Docker Compose file secret keeps the host file's permissions, so a
+  `0600` file owned by another user fails with `cannot read the file it names
+  (EACCES)`.
 
 ### After the first start
 
 With `sqlite`, `postgres` or `turso` storage the seeded password stays valid
 until you change it. There is no screen for this yet, so change it through the
-API: sign in, then call `change-password` with the session cookie. In
-production the auth routes are under `/api/auth`:
+API: sign in, then call `change-password` with the session cookie. Use the
+address the browser uses (`AUTH_PUBLIC_URL` when it is set; requests from any
+other origin are refused). In production the auth routes are under `/api/auth`.
+This reads both passwords without echoing them or leaving them in the shell
+history, and needs `jq`:
 
 ```bash
 URL=https://monitor.example.com
-curl -c cookies.txt -H "Origin: $URL" -H 'Content-Type: application/json' \
-  -d '{"email":"ops@example.com","password":"<seeded password>"}' \
-  "$URL/api/auth/sign-in/email"
-curl -b cookies.txt -H "Origin: $URL" -H 'Content-Type: application/json' \
-  -d '{"currentPassword":"<seeded password>","newPassword":"<new password>","revokeOtherSessions":true}' \
-  "$URL/api/auth/change-password"
-rm cookies.txt
+read -rp 'Email: ' EMAIL
+read -rsp 'Current password: ' CURRENT; echo
+read -rsp 'New password: ' NEW; echo
+jq -n --arg email "$EMAIL" --arg password "$CURRENT" '{email: $email, password: $password}' |
+  curl -sf -c cookies.txt -H "Origin: $URL" -H 'Content-Type: application/json' -d @- \
+    "$URL/api/auth/sign-in/email" >/dev/null
+jq -n --arg current "$CURRENT" --arg new "$NEW" \
+  '{currentPassword: $current, newPassword: $new, revokeOtherSessions: true}' |
+  curl -sf -b cookies.txt -H "Origin: $URL" -H 'Content-Type: application/json' -d @- \
+    "$URL/api/auth/change-password" >/dev/null && echo 'Password changed'
+rm -f cookies.txt; unset CURRENT NEW
 ```
 
 Then remove the variables (or `auth.bootstrapAdmin.existingSecret` in the Helm

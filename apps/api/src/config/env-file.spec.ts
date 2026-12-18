@@ -52,9 +52,16 @@ describe('readEnvOrFile', () => {
 
   it('names the variable but not the path when the file cannot be read', () => {
     // A secret put in the _FILE variable by mistake must not reach the logs.
-    expect(() => readEnvOrFile({ SECRET_FILE: 'hunter2-not-a-path' }, 'SECRET')).toThrow(
-      'SECRET_FILE: cannot read the file it names (ENOENT)',
-    );
+    let thrown: unknown;
+    try {
+      readEnvOrFile({ SECRET_FILE: 'hunter2-not-a-path' }, 'SECRET');
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toBe('SECRET_FILE: cannot read the file it names (ENOENT)');
+    // Node's own error carries the path, so it is not attached as the cause.
+    expect((thrown as Error).cause).toBeUndefined();
   });
 
   it('refuses an empty file, even after stripping the line ending', () => {

@@ -7,8 +7,16 @@ import type { UsageTelemetryService } from '../telemetry/usage-telemetry.service
 import { BootstrapLock } from './bootstrap-lock';
 import { BootstrapOwnerSeeder, resolveBootstrapOwner } from './bootstrap-owner';
 import type { BootstrapOwner } from './bootstrap-owner';
-import { CLIENT_IP_HEADER, countUsers, createBetterAuth } from './better-auth.factory';
+import {
+  CLIENT_IP_HEADER,
+  countUsers,
+  createBetterAuth,
+  REGISTRATION_CLOSED,
+  runBetterAuthMigrations,
+} from './better-auth.factory';
 import type { BetterAuthInstance } from './better-auth.factory';
+import { openLibsqlDatabase } from '../storage/adapters/libsql-driver';
+import type { RawDatabaseHandle } from '../storage/raw-database-handle';
 import { resolveWorkspaceConfig } from './workspace-config';
 
 const ORIGIN = 'http://localhost:3001';
@@ -34,12 +42,31 @@ afterAll(() => {
   }
 });
 
-function buildAuth(): Promise<BetterAuthInstance> {
-  return createBetterAuth({
-    handle: { kind: 'memory' },
+async function buildAuth(
+  handle: RawDatabaseHandle = { kind: 'memory' },
+): Promise<BetterAuthInstance> {
+  const auth = await createBetterAuth({
+    handle,
     secret: 's'.repeat(40),
     config: resolveWorkspaceConfig({ AUTH_PUBLIC_URL: ORIGIN }),
   });
+  await runBetterAuthMigrations(auth, handle);
+  return auth;
+}
+
+// Turso's driver over a local file: Better Auth runs it without transactions.
+async function libsqlHandle(): Promise<RawDatabaseHandle> {
+  const dir = mkdtempSync(join(tmpdir(), 'bootstrap-owner-'));
+  dirs.push(dir);
+  return { kind: 'libsql', db: await openLibsqlDatabase({ url: join(dir, 'auth.db') }) };
+}
+
+// Better Auth's rate limiter is shared by every instance in this file and
+// allows 3 sign-ups per IP, so each request comes from its own address.
+let nextIp = 1;
+function clientIp(): string {
+  nextIp += 1;
+  return `10.0.${Math.floor(nextIp / 250)}.${nextIp % 250}`;
 }
 
 function httpSignUp(auth: BetterAuthInstance, email: string): Promise<Response> {
@@ -49,7 +76,7 @@ function httpSignUp(auth: BetterAuthInstance, email: string): Promise<Response> 
       headers: {
         'content-type': 'application/json',
         origin: ORIGIN,
-        [CLIENT_IP_HEADER]: '10.0.0.1',
+        [CLIENT_IP_HEADER]: clientIp(),
       },
       body: JSON.stringify({ email, password: 'another long password', name: 'Visitor' }),
     }),
@@ -63,7 +90,7 @@ function httpSignIn(auth: BetterAuthInstance, email: string, password: string): 
       headers: {
         'content-type': 'application/json',
         origin: ORIGIN,
-        [CLIENT_IP_HEADER]: '10.0.0.1',
+        [CLIENT_IP_HEADER]: clientIp(),
       },
       body: JSON.stringify({ email, password }),
     }),
@@ -256,19 +283,105 @@ describe('BootstrapOwnerSeeder', () => {
     expect(await countUsers(auth)).toBe(0);
   });
 
-  it('fails startup when the user was stored but its password was not', async () => {
-    // Storage without transactions (Turso, memory) keeps the user row when
-    // saving the credential fails. That user cannot sign in, so it must not
-    // count as "already seeded".
+  it('fails startup when sign-up fails for a reason other than a lost race', async () => {
+    // The user row was stored before the error, as storage without
+    // transactions allows; a user exists, but this was not a lost race.
     const auth = await buildAuth();
     const context = await auth.$context;
-    jest
-      .spyOn(context.internalAdapter, 'linkAccount')
-      .mockRejectedValueOnce(new Error('connection reset'));
+    jest.spyOn(auth.api, 'signUpEmail').mockImplementationOnce(async () => {
+      await context.internalAdapter.createUser(
+        { email: OWNER.email, name: OWNER.name },
+        { method: 'email-password' },
+      );
+      throw new Error('connection reset');
+    });
     const { seeder } = seederFor(auth, OWNER);
 
     await expect(seeder.onApplicationBootstrap()).rejects.toThrow(
       /^Bootstrap owner not created from .*: connection reset$/,
+    );
+    expect(log).not.toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
+    expect(await countUsers(auth)).toBe(0);
+  });
+
+  it('fails startup on an error that is not a race refusal, even when a user now exists', async () => {
+    const auth = await buildAuth();
+    jest.spyOn(auth.api, 'signUpEmail').mockImplementationOnce(async () => {
+      expect((await httpSignUp(auth, 'other-process@example.com')).status).toBe(200);
+      throw new Error('connection reset');
+    });
+
+    await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
+      /connection reset$/,
+    );
+  });
+
+  it('on Turso, removes an owner whose password failed to save, and seeds on the next start', async () => {
+    const handle = await libsqlHandle();
+    const auth = await buildAuth(handle);
+    const context = await auth.$context;
+    jest
+      .spyOn(context.internalAdapter, 'linkAccount')
+      .mockRejectedValueOnce(new Error('connection reset'));
+    await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
+      /connection reset/,
+    );
+    expect(await countUsers(auth)).toBe(0);
+
+    const restarted = await buildAuth(handle);
+    await seederFor(restarted, OWNER).seeder.onApplicationBootstrap();
+    expect((await httpSignIn(restarted, OWNER.email, OWNER.password)).status).toBe(200);
+  });
+
+  it('on Turso, does not take an insert that landed but reported an error for a lost race', async () => {
+    const handle = await libsqlHandle();
+    const auth = await buildAuth(handle);
+    const context = await auth.$context;
+    const createUser = context.internalAdapter.createUser.bind(context.internalAdapter);
+    jest
+      .spyOn(context.internalAdapter, 'createUser')
+      .mockImplementationOnce(async (...args: Parameters<typeof createUser>) => {
+        await createUser(...args);
+        throw new Error('fetch failed');
+      });
+
+    await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
+      /Failed to create user/,
+    );
+    expect(log).not.toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
+    expect(await countUsers(auth)).toBe(0);
+  });
+
+  it('removes a half-created owner left by an earlier start, and seeds', async () => {
+    const auth = await buildAuth();
+    const context = await auth.$context;
+    await context.internalAdapter.createUser(
+      { email: OWNER.email, name: OWNER.name },
+      { method: 'email-password' },
+    );
+    await seederFor(auth, OWNER).seeder.onApplicationBootstrap();
+
+    expect((await httpSignIn(auth, OWNER.email, OWNER.password)).status).toBe(200);
+    expect(warn).toHaveBeenCalledWith(
+      `Removed half-created bootstrap owner ${OWNER.email}: it had no password, so nobody could sign in`,
+    );
+  });
+
+  it('reports the sign-up error when the recount after it fails', async () => {
+    const auth = await buildAuth();
+    const context = await auth.$context;
+    jest
+      .spyOn(context.adapter, 'count')
+      .mockResolvedValueOnce(0)
+      .mockRejectedValueOnce(new Error('database down'));
+    jest
+      .spyOn(auth.api, 'signUpEmail')
+      .mockRejectedValueOnce(
+        Object.assign(new Error(REGISTRATION_CLOSED), { body: { message: REGISTRATION_CLOSED } }),
+      );
+
+    await expect(seederFor(auth, OWNER).seeder.onApplicationBootstrap()).rejects.toThrow(
+      /Registration is closed/,
     );
     expect(log).not.toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
   });
@@ -294,10 +407,15 @@ describe('BootstrapOwnerSeeder', () => {
     const auth = await buildAuth();
     jest.spyOn(auth.api, 'signUpEmail').mockImplementationOnce(async () => {
       const context = await auth.$context;
-      await context.internalAdapter.createUser(
+      const other = await context.internalAdapter.createUser(
         { email: OWNER.email, name: 'Other process' },
         { method: 'email-password' },
       );
+      await context.internalAdapter.linkAccount({
+        userId: other.id,
+        providerId: 'credential',
+        accountId: other.id,
+      });
       throw Object.assign(new Error('User already exists. Use another email.'), {
         body: { code: 'USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL' },
       });
@@ -306,6 +424,23 @@ describe('BootstrapOwnerSeeder', () => {
     await seeder.onApplicationBootstrap();
 
     expect(await countUsers(auth)).toBe(1);
+    expect(activity).toEqual([]);
+    expect(log).toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
+  });
+
+  it('treats a unique-index failure after another process signed up as already seeded', async () => {
+    // Both processes passed the sign-up hook; the other one finished first.
+    const auth = await buildAuth();
+    jest.spyOn(auth.api, 'signUpEmail').mockImplementationOnce(async () => {
+      expect((await httpSignUp(auth, 'other-process@example.com')).status).toBe(200);
+      throw Object.assign(new Error('Failed to create user'), {
+        body: { code: 'FAILED_TO_CREATE_USER' },
+      });
+    });
+    const { seeder, activity } = seederFor(auth, OWNER);
+    await seeder.onApplicationBootstrap();
+
+    expect((await users(auth)).map((user) => user.email)).toEqual(['other-process@example.com']);
     expect(activity).toEqual([]);
     expect(log).toHaveBeenCalledWith('Bootstrap owner skipped: workspace already has users');
   });
