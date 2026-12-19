@@ -100,6 +100,16 @@ export const MANAGED_FIX_NOTE =
   "A Kubernetes operator runs this Valkey. It may set this back or report it as drift, and a pod it restarts starts with its own value. BetterDB checks the value again after the operator's next drift check.";
 export const MANAGED_RECHECK_PREFIX = "Checked again after the operator's drift check:";
 
+// The operator owns valkey.conf, so on a run that changed a node the note on the config file
+// gives way to one on the operator.
+export function withManagedNote(result: ActionResult): ActionResult {
+  if (!result.verified || !result.nodes.some((each) => each.status === 'done')) return result;
+  const warnings = result.warnings.filter(
+    (each) => !each.startsWith('Not written to the config file.'),
+  );
+  return { ...result, warnings: [...warnings, MANAGED_FIX_NOTE] };
+}
+
 export interface ConfigSetDeps {
   cluster: ConfigSetClusterPort;
   hazards: ConfigHazardSource;
@@ -810,14 +820,7 @@ export class ConfigSetKind implements ActionKindHandler {
       },
       context,
     );
-    if (!managed || !result.verified || !result.nodes.some((each) => each.status === 'done')) {
-      return result;
-    }
-    // The operator owns valkey.conf, so the note on the config file gives way to one on it.
-    const warnings = result.warnings.filter(
-      (each) => !each.startsWith('Not written to the config file.'),
-    );
-    return { ...result, warnings: [...warnings, MANAGED_FIX_NOTE] };
+    return managed ? withManagedNote(result) : result;
   }
 
   revert(action: Action): ActionDraft | null {

@@ -40,7 +40,11 @@ import {
   type ConfigClusterPort,
   type ConfigRolloutParameter,
 } from './config-rollout';
-import { CONFIG_ACTIONS_FLAG } from './config-set.kind';
+import {
+  CONFIG_ACTIONS_FLAG,
+  withManagedNote,
+  type ConfigSetManagedSource,
+} from './config-set.kind';
 
 // The replica output buffer is proposed once its pressure has been held this long.
 export const CONFIG_TUNE_HOLD_MS = 10 * 60_000;
@@ -82,6 +86,7 @@ export interface ConfigTuneDeps {
   findings: ConfigTuneFindings;
   support: ActionSupportSource;
   storage: ConfigTuneStorage;
+  managed?: ConfigSetManagedSource;
   now?: () => number;
 }
 
@@ -865,12 +870,15 @@ export class ConfigTuneKind implements ActionKindHandler {
 
   withApproval(action: Action, options: ActionApproveOptions): ConfigTunePayload {
     const payload = action.payload as ConfigTunePayload;
+    // CONFIG REWRITE is never run where an operator owns valkey.conf.
+    if (this.deps.managed?.managedBy(action.connectionId)) return { ...payload, persist: false };
     return options.persist === undefined ? payload : { ...payload, persist: options.persist };
   }
 
   async execute(action: Action, context: ActionRunContext): Promise<ActionResult> {
     const payload = action.payload as ConfigTunePayload;
-    return runConfigRollout(
+    const managed = this.deps.managed?.managedBy(action.connectionId) != null;
+    const result = await runConfigRollout(
       {
         cluster: this.deps.cluster,
         refused: this.refused,
@@ -885,11 +893,12 @@ export class ConfigTuneKind implements ActionKindHandler {
         // The target is worked out from the value each node had when proposed: a node changed
         // since stops the run.
         requireCurrent: true,
-        persist: payload.persist === true,
+        persist: payload.persist === true && !managed,
         undoneWritten: (nodeId) => payload.undoneWritten?.[nodeId],
       },
       context,
     );
+    return managed ? withManagedNote(result) : result;
   }
 
   revert(action: Action): ActionDraft | null {

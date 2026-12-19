@@ -100,6 +100,8 @@ export class OperatorConfigKind implements ActionKindHandler {
     "Adds a drifted value to the Valkey resource's extraConfig, which sets it on every node, or sets the drifted node back to the operator's value.";
   readonly anonymousApprove = false;
   readonly gateChecks = { clusterState: true, allNodesReachable: true };
+  // A patch of the resource reaches every node and may restart pods: a person approves it.
+  readonly modeCeiling = 'approve' as const;
 
   private readonly refused: RefusedCommands;
   private readonly supportCache = new SupportCache<ActionKindSupport>();
