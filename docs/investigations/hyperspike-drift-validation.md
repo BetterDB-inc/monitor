@@ -74,8 +74,11 @@ up. It marks the action stale, which expires it so it is proposed again, when `e
 the drift group changed, or when the cluster's node set differs from the proposal's (a node
 joined or left). When the change applies live, `execute` reads every node's `run_id` first and
 patches nothing if one cannot be read. Right before the PATCH it reads the CR again and uses that
-`resourceVersion`, so an operator status write in between no longer causes a 409; a changed
-`extraConfig` or node set in that read is stale as above. A 409 that still happens ends the
+`resourceVersion`, so an operator status write in between no longer causes a 409; when that
+read shows another `extraConfig`, nothing is patched and the action ends failed. The node set and
+the managing tool are checked when the run starts; the nodes the run reads must be the ones
+proposed. A rollback is held back (stale) when the operator release since changes whether
+setting it back applies live, since a revert is approved as it is asked for. A 409 that still happens ends the
 action as failed and is never retried.
 
 When the PATCH answer is lost (a timeout or a 5xx), `execute` re-reads the CR for up to about

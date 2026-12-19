@@ -52,7 +52,7 @@ The full annotated reference is [values.yaml](values.yaml). The ones that matter
 | `auth.bootstrapAdmin.existingSecret` | `""` | Secret with the email and password of the workspace owner to create at first start (see below). |
 | `auth.bootstrapAdmin.emailKey` / `passwordKey` | `email` / `password` | Keys within that Secret. |
 | `persistence.enabled` | `false` | PVC at `/app/data` for license state (see below). |
-| `hyperspikeOperator.enabled` | `false` | Lets BetterDB read the config drift the hyperspike valkey-operator reports and patch `spec.extraConfig` once an admin approves. Creates a ServiceAccount and, per namespace listed, a Role with `get` and `patch` on the listed Valkey resources only. See [docs/actions.md](../../docs/actions.md#fix-drift-the-valkey-operator-reports). |
+| `hyperspikeOperator.enabled` | `false` | Lets BetterDB read the config drift the hyperspike valkey-operator reports and patch `spec.extraConfig` once an admin approves. Creates a ServiceAccount and, per namespace listed, a Role with `get` and `patch` on the listed Valkey resources only. RBAC cannot limit `patch` to one field, so the ServiceAccount could change any part of those resources; BetterDB only ever patches `spec.extraConfig`. See [docs/actions.md](../../docs/actions.md#fix-drift-the-valkey-operator-reports). |
 | `hyperspikeOperator.valkeys` | `[]` | The Valkey resources BetterDB may read and patch, each `{namespace, name}`. Also needs `BETTERDB_CONFIG_ACTIONS=true` in `extraEnv` and `storage.type=postgres`. |
 | `license.key` | `""` | Online Pro/Enterprise license key. |
 | `license.offline.existingSecret` | `""` | Secret with an offline `.jwt` token for air-gapped installs. |

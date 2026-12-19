@@ -111,3 +111,21 @@ tests:
           path: subjects[0].namespace
           value: "1e3"
         documentIndex: 1
+  - it: names the Role after the release namespace, so two releases of one name do not collide
+    release:
+      name: betterdb
+      namespace: staging
+    set:
+      hyperspikeOperator.enabled: true
+      hyperspikeOperator.valkeys:
+        - { namespace: valkey, name: vk }
+    template: templates/hyperspike-rbac.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: betterdb-betterdb-monitor-staging-hyperspike
+        documentIndex: 0
+      - equal:
+          path: roleRef.name
+          value: betterdb-betterdb-monitor-staging-hyperspike
+        documentIndex: 1
