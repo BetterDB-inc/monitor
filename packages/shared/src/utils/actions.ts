@@ -41,7 +41,7 @@ export const ConfigSetPayloadSchema = z.object({
 });
 
 export const ConfigTunePayloadSchema = z.object({
-  tuneId: z.enum(['cob_replica', 'commandlog_reply', 'maxclients']),
+  tuneId: z.enum(['cob_replica', 'commandlog_reply', 'maxclients', 'repl_backlog']),
   parameter: z.string().min(1),
   target: z.string(),
   persist: z.boolean(),

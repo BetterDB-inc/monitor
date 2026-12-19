@@ -13,6 +13,7 @@ import type {
 import { InfoParser } from '@app/database/parsers/info.parser';
 import { MetricsParser } from '@app/database/parsers/metrics.parser';
 import type {
+  BacklogHeld,
   ClientRefusalHeld,
   CobHeld,
   LargeReplyHeld,
@@ -53,23 +54,36 @@ export const COB_LIMIT_CAP_BYTES = 1024 * 1024 * 1024;
 export const REPLY_THRESHOLD_CAP_BYTES = 64 * 1024 * 1024;
 // maxclients is raised to at most this many times its baseline.
 export const MAXCLIENTS_CAP_FACTOR = 2;
+// The backlog is raised to hold this many seconds of writes at the highest rate read: past the
+// 72 s at which the coverage warning clears.
+export const REPL_BACKLOG_COVER_SEC = 75;
+export const REPL_BACKLOG_FLOOR_BYTES = 16 * 1024 * 1024;
+export const REPL_BACKLOG_CAP_BYTES = 1024 * 1024 * 1024;
 
 const COB_PARAMETER = 'client-output-buffer-limit';
 const REPLY_THRESHOLD_PARAMETER = 'commandlog-reply-larger-than';
 const MAXCLIENTS_PARAMETER = 'maxclients';
+const REPL_BACKLOG_PARAMETER = 'repl-backlog-size';
 
-const TUNE_IDS: readonly ConfigTuneId[] = ['cob_replica', 'commandlog_reply', 'maxclients'];
+const TUNE_IDS: readonly ConfigTuneId[] = [
+  'cob_replica',
+  'commandlog_reply',
+  'maxclients',
+  'repl_backlog',
+];
 
 const IGNORE_LABELS: Record<ConfigTuneId, string> = {
   cob_replica: 'Replica output buffer limit',
   commandlog_reply: 'Large-reply log threshold',
   maxclients: 'Client limit (maxclients)',
+  repl_backlog: 'Replication backlog size',
 };
 
 export interface ConfigTuneFindings {
   cobPressure(connectionId: string): CobHeld[];
   largeReplyPressure(connectionId: string): LargeReplyHeld[];
   clientRefusals(connectionId: string): ClientRefusalHeld[];
+  backlogPressure(connectionId: string): BacklogHeld[];
 }
 
 export interface ConfigTuneStorage {
@@ -123,6 +137,7 @@ const PARAMETERS: Record<ConfigTuneId, ConfigRolloutParameter> = {
   cob_replica: replicaBufferParameter,
   commandlog_reply: plainConfigParameter(REPLY_THRESHOLD_PARAMETER),
   maxclients: plainConfigParameter(MAXCLIENTS_PARAMETER),
+  repl_backlog: plainConfigParameter(REPL_BACKLOG_PARAMETER),
 };
 
 // Hard and soft limits doubled, each at most 1 GiB, soft never above hard; the seconds stay.
@@ -152,6 +167,15 @@ export function raisedMaxclients(current: number, baseline: number): number | nu
   return target > current ? target : null;
 }
 
+// Enough to hold REPL_BACKLOG_COVER_SEC of writes at the rate, rounded up to a power of two in
+// MiB, at least 16 MiB and at most 1 GiB. Null when that is not above the current size.
+export function raisedBacklogSize(current: number, bytesPerSec: number): number | null {
+  const needed = Math.max(bytesPerSec * REPL_BACKLOG_COVER_SEC, REPL_BACKLOG_FLOOR_BYTES);
+  let target = REPL_BACKLOG_FLOOR_BYTES;
+  while (target < needed && target < REPL_BACKLOG_CAP_BYTES) target *= 2;
+  return target > current ? target : null;
+}
+
 const sameLimit = (a: ReplicaBufferLimit, b: ReplicaBufferLimit) =>
   a.hard === b.hard && a.soft === b.soft && a.seconds === b.seconds;
 
@@ -163,6 +187,11 @@ const sizeText = (bytes: number) =>
     : bytes >= KIB && bytes % KIB === 0
       ? `${bytes / KIB} KiB`
       : `${bytes} bytes`;
+
+const rateText = (bytesPerSec: number) =>
+  bytesPerSec >= MIB
+    ? `${(bytesPerSec / MIB).toFixed(1)} MiB/s`
+    : `${Math.ceil(bytesPerSec / KIB)} KiB/s`;
 
 const stale = (detail: string): ActionBlocker[] => [{ kind: 'stale', detail }];
 const unknown = (detail: string): ActionBlocker[] => [{ kind: 'unknown', detail }];
@@ -271,11 +300,24 @@ export class ConfigTuneKind implements ActionKindHandler {
       );
   }
 
+  // The primaries whose backlog has covered too few seconds of writes for the hold time, at
+  // this very size: a hold judged against an older size is no reason to raise the current one.
+  private backlogHeldAt(connectionId: string, size: number | null): BacklogHeld[] {
+    return this.deps.findings
+      .backlogPressure(connectionId)
+      .filter(
+        (each) =>
+          each.lastAt - each.since >= CONFIG_TUNE_HOLD_MS &&
+          (size === null || each.replBacklogSize === size),
+      );
+  }
+
   // Whether the detector a tune answers holds anything on the cluster now.
   private pressured(tuneId: ConfigTuneId, connectionId: string): boolean {
     const { findings } = this.deps;
     if (tuneId === 'cob_replica') return findings.cobPressure(connectionId).length > 0;
     if (tuneId === 'commandlog_reply') return findings.largeReplyPressure(connectionId).length > 0;
+    if (tuneId === 'repl_backlog') return findings.backlogPressure(connectionId).length > 0;
     return findings.clientRefusals(connectionId).length > 0;
   }
 
@@ -284,7 +326,9 @@ export class ConfigTuneKind implements ActionKindHandler {
     const due = TUNE_IDS.filter((tuneId) =>
       tuneId === 'cob_replica'
         ? this.heldAt(connectionId, null).length > 0
-        : this.pressured(tuneId, connectionId),
+        : tuneId === 'repl_backlog'
+          ? this.backlogHeldAt(connectionId, null).length > 0
+          : this.pressured(tuneId, connectionId),
     );
     if (due.length === 0) return [];
     const ignores = await this.deps.storage.listActionIgnores(connectionId, this.kind);
@@ -326,6 +370,11 @@ export class ConfigTuneKind implements ActionKindHandler {
         .largeReplyPressure(connectionId)
         .some((each) => raisedReplyThreshold(each.thresholdBytes, each.worstBytes) !== null);
     }
+    if (tuneId === 'repl_backlog') {
+      return this.backlogHeldAt(connectionId, null).some(
+        (each) => raisedBacklogSize(each.replBacklogSize, each.bytesPerSecPeak) !== null,
+      );
+    }
     for (const each of findings.clientRefusals(connectionId)) {
       const baseline = await this.maxclientsBaseline(connectionId, each.maxClients);
       if (raisedMaxclients(each.maxClients, baseline) !== null) return true;
@@ -339,7 +388,7 @@ export class ConfigTuneKind implements ActionKindHandler {
   ): Promise<ActionDraft | null> {
     const read = await this.readUniform(connectionId, PARAMETERS[tuneId]);
     if (!read.ok) return null;
-    const tune = await this.plainTune(connectionId, tuneId, read.current);
+    const tune = await this.plainTune(connectionId, tuneId, read.current, read.nodes);
     if (!tune.ok) return null;
     const target = String(tune.target);
     const parameter = PARAMETERS[tuneId];
@@ -375,8 +424,10 @@ export class ConfigTuneKind implements ActionKindHandler {
     connectionId: string,
     tuneId: Exclude<ConfigTuneId, 'cob_replica'>,
     currentText: string,
+    nodes: readonly SlotMoveNode[],
   ): Promise<PlainTune> {
     const current = Number(currentText);
+    if (tuneId === 'repl_backlog') return this.backlogTune(connectionId, current, nodes);
     if (tuneId === 'commandlog_reply') {
       // Replies judged against an older threshold are no reason to raise this one.
       const held = this.deps.findings
@@ -456,6 +507,99 @@ export class ConfigTuneKind implements ActionKindHandler {
         `A node whose open file limit (ulimit -n) is too low refuses the new value, and the run stops there. Each client also uses memory on the node.`,
       ].join(' '),
     };
+  }
+
+  // The backlog size for the highest write rate read on the held primaries, with room for it on
+  // every node: a replica keeps its own backlog, for after a failover.
+  private async backlogTune(
+    connectionId: string,
+    current: number,
+    nodes: readonly SlotMoveNode[],
+  ): Promise<PlainTune> {
+    const held = this.backlogHeldAt(connectionId, current);
+    if (held.length === 0) {
+      return {
+        ok: false,
+        blocker: unknown(
+          `No primary's backlog has covered too few seconds of writes at the current ${REPL_BACKLOG_PARAMETER} for 10 minutes yet.`,
+        )[0],
+      };
+    }
+    const peak = Math.max(...held.map((each) => each.bytesPerSecPeak));
+    const target = raisedBacklogSize(current, peak);
+    if (target === null) {
+      return {
+        ok: false,
+        blocker: stale(`${REPL_BACKLOG_PARAMETER} is already at or above the raise.`)[0],
+      };
+    }
+    const room = await this.backlogRoom(connectionId, nodes, target - current);
+    if (!room.ok) return room;
+    const shortest = held.reduce((least, each) =>
+      each.coverageSec < least.coverageSec ? each : least,
+    );
+    const covers = Math.floor(target / peak);
+    const capped = target === REPL_BACKLOG_CAP_BYTES && peak * REPL_BACKLOG_COVER_SEC > target;
+    return {
+      ok: true,
+      target,
+      evidence: {
+        backlog: current,
+        raised: target,
+        peakBytesPerSec: Math.round(peak),
+        coverageSec: Math.round(shortest.coverageSec * 10) / 10,
+        leastFree: room.leastFree,
+      },
+      title: `Raise ${REPL_BACKLOG_PARAMETER} to ${sizeText(target)}`,
+      reason: [
+        `The replication backlog of ${addressesOf(held).join(', ')} has covered less than a minute of writes for at least 10 minutes: ${sizeText(current)} at up to ${rateText(peak)}, ${shortest.coverageSec.toFixed(1)} s on ${canonicalEndpoint(shortest.nodeAddr) || shortest.nodeAddr}. A replica cut off for longer than that needs a full resync instead of a partial one.`,
+        capped
+          ? `This raises it on every node to ${sizeText(target)}, the most BetterDB sets, which covers ${covers} s at that rate.`
+          : `This raises it on every node to ${sizeText(target)}, which covers ${covers} s at that rate: enough for ${REPL_BACKLOG_COVER_SEC} s, rounded up to a power of two.`,
+        `The backlog fills as writes arrive, up to that size on each node, primaries and replicas: a replica keeps its own backlog for after a failover. The node with the least room has ${sizeText(room.leastFree)} free under maxmemory.`,
+      ].join(' '),
+    };
+  }
+
+  // Whether every node has room under maxmemory for the backlog to grow by the given bytes.
+  // Without a maxmemory the room cannot be judged, so nothing is proposed.
+  private async backlogRoom(
+    connectionId: string,
+    nodes: readonly SlotMoveNode[],
+    growth: number,
+  ): Promise<{ ok: true; leastFree: number } | { ok: false; blocker: ActionBlocker }> {
+    let leastFree = Number.POSITIVE_INFINITY;
+    for (const node of nodes) {
+      const call = await this.deps.cluster.callNode(connectionId, node, ['INFO', 'memory']);
+      const info =
+        call.status === 'replied' && typeof call.reply === 'string'
+          ? (InfoParser.parse(call.reply) as Record<string, Record<string, unknown>>)
+          : null;
+      const maxmemory = numberOf(info?.memory, 'maxmemory');
+      const used = numberOf(info?.memory, 'used_memory');
+      if (maxmemory === null || used === null) {
+        return { ok: false, blocker: unknown(`Could not read the memory of ${node.address}.`)[0] };
+      }
+      if (maxmemory === 0) {
+        return {
+          ok: false,
+          blocker: stale(
+            `${node.address} has no maxmemory, so its room for the backlog cannot be judged.`,
+          )[0],
+        };
+      }
+      const free = maxmemory - used;
+      if (free < growth) {
+        return {
+          ok: false,
+          blocker: stale(
+            `${node.address} has ${sizeText(Math.max(free, 0))} free under maxmemory, less than the ${sizeText(growth)} the larger backlog could take.`,
+          )[0],
+        };
+      }
+      leastFree = Math.min(leastFree, free);
+    }
+    return { ok: true, leastFree };
   }
 
   // The value maxclients had before BetterDB first raised it: each raise that ran carries the
@@ -726,7 +870,9 @@ export class ConfigTuneKind implements ActionKindHandler {
           ? 'The replica output buffers are no longer held at the limit.'
           : payload.tuneId === 'commandlog_reply'
             ? `No command keeps crossing ${REPLY_THRESHOLD_PARAMETER} any more.`
-            : `No connection has been refused at ${MAXCLIENTS_PARAMETER} in the last hour.`,
+            : payload.tuneId === 'repl_backlog'
+              ? 'No primary of the cluster has a backlog that covers too few seconds of writes any more.'
+              : `No connection has been refused at ${MAXCLIENTS_PARAMETER} in the last hour.`,
       );
     }
     let ignores: ActionIgnore[];
@@ -769,7 +915,7 @@ export class ConfigTuneKind implements ActionKindHandler {
     if (!read.ok) return [read.blocker];
     const changed = this.changedSince(payload, read.nodes, read.current);
     if (changed) return changed;
-    const tune = await this.plainTune(action.connectionId, tuneId, read.current);
+    const tune = await this.plainTune(action.connectionId, tuneId, read.current, read.nodes);
     if (!tune.ok) return [tune.blocker];
     // Larger replies since, or another baseline: a new proposal replaces this one.
     if (String(tune.target) !== payload.target) {
