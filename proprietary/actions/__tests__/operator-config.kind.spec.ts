@@ -615,6 +615,38 @@ describe('OperatorConfigKind', () => {
     expect(support.maxMode).toBe('observe');
   });
 
+  it('sees a connection marked as managed at once, not after the support cache expires', async () => {
+    let ref: ConnectionManagedBy | null = null;
+    const { f } = setup(undeclaredSingle);
+    const drift = new OperatorDriftService({
+      kube: f.kube,
+      managed: { managedBy: () => ref },
+      cluster: clusterOf(f),
+      storage: { listActions: async () => ({ items: [], nextCursor: null }) },
+    });
+    const kind = new OperatorConfigKind({
+      drift,
+      kube: f.kube,
+      cluster: clusterOf(f),
+      support: {
+        shared: () => ({
+          connected: true,
+          managedProvider: null,
+          agent: false,
+          memoryStorage: false,
+          signIn: true,
+          cloud: false,
+        }),
+        clusterEnabled: () => true,
+        flag: () => true,
+      } as never,
+      now: () => 0,
+    });
+    expect((await kind.support('c1')).maxMode).toBe('observe');
+    ref = REF;
+    expect(await kind.support('c1')).toEqual({ issues: [], maxMode: 'approve' });
+  });
+
   it('ignores the restored state, which carries no drift entry', async () => {
     expect(await setup(restored).kind.discover('c1')).toEqual([]);
   });

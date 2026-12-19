@@ -21,7 +21,7 @@ import type {
   ActionRunContext,
 } from '../action-kind';
 import { ACTION_SENDING_NOTE } from '../action-kind';
-import { judgeActionSupport } from '../action-support';
+import { judgeActionSupport, maxModeOf } from '../action-support';
 import type { ActionSupportSource } from './migration-cancel.kind';
 import { RefusedCommands, SupportCache } from './kind-support';
 import { CONFIG_ACTIONS_FLAG, configValueOf, type ConfigSetClusterPort } from './config-set.kind';
@@ -117,17 +117,11 @@ export class OperatorConfigKind implements ActionKindHandler {
     this.refused = new RefusedCommands(this.now);
   }
 
-  support(connectionId: string): Promise<ActionKindSupport> {
-    return this.supportCache.read(connectionId, this.now(), async () => {
+  // The managed-by setting is read outside the cache: marking a connection takes effect at once.
+  async support(connectionId: string): Promise<ActionKindSupport> {
+    const base = await this.supportCache.read(connectionId, this.now(), async () => {
       const { support } = this.deps;
       const issues: ActionSupportIssue[] = [];
-      if (!this.deps.drift.managedBy(connectionId)) {
-        issues.push({
-          reason: 'not_operator_managed',
-          detail:
-            'Mark the connection as run by the hyperspike valkey-operator in Settings to use this.',
-        });
-      }
       const shared = support.shared(connectionId);
       if (shared.connected && support.clusterEnabled(connectionId) !== true) {
         issues.push({
@@ -147,6 +141,16 @@ export class OperatorConfigKind implements ActionKindHandler {
         issues,
       });
     });
+    if (this.deps.drift.managedBy(connectionId)) return base;
+    const issues: ActionSupportIssue[] = [
+      {
+        reason: 'not_operator_managed',
+        detail:
+          'Mark the connection as run by the hyperspike valkey-operator in Settings to use this.',
+      },
+      ...base.issues,
+    ];
+    return { issues, maxMode: maxModeOf(issues) };
   }
 
   async discover(connectionId: string): Promise<ActionDraft[]> {
