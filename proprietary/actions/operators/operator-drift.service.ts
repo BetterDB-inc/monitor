@@ -49,7 +49,10 @@ export type CrRead =
 // BetterDB is given has no list or watch.
 export class OperatorDriftService {
   private readonly now: () => number;
-  private readonly views = new Map<string, { at: number; view: Promise<OperatorDriftView> }>();
+  private readonly views = new Map<
+    string,
+    { at: number; ref: string; view: Promise<OperatorDriftView> }
+  >();
 
   constructor(private readonly deps: OperatorDriftDeps) {
     this.now = deps.now ?? Date.now;
@@ -93,10 +96,14 @@ export class OperatorDriftService {
 
   view(connectionId: string): Promise<OperatorDriftView> {
     const now = this.now();
+    // A view of another resource, or of none, is not served once the setting changed.
+    const ref = JSON.stringify(this.managedBy(connectionId));
     const cached = this.views.get(connectionId);
-    if (cached && now - cached.at < OPERATOR_VIEW_CACHE_MS) return cached.view;
+    if (cached && cached.ref === ref && now - cached.at < OPERATOR_VIEW_CACHE_MS) {
+      return cached.view;
+    }
     const view = this.readView(connectionId, now);
-    this.views.set(connectionId, { at: now, view });
+    this.views.set(connectionId, { at: now, ref, view });
     view.catch(() => this.views.delete(connectionId));
     return view;
   }
@@ -129,7 +136,7 @@ export class OperatorDriftService {
       () => [] as (OperatorDriftRelated & { key: string })[],
     );
     const entries: OperatorDriftEntry[] = driftEntriesOf(cr, nodes).map((entry) => {
-      const key = driftParameterOf(entry.directive)?.name;
+      const key = driftParameterOf(entry.directive)?.name ?? entry.directive.toLowerCase();
       return {
         ...entry,
         readOnly: unmappedWhy && entry.nodeId === null ? unmappedWhy : entry.readOnly,
@@ -160,10 +167,16 @@ export class OperatorDriftService {
   ): Promise<(OperatorDriftRelated & { key: string })[]> {
     const { items } = await this.deps.storage.listActions(connectionId, {
       kinds: ['config_set', 'config_tune'],
-      states: ['proposed', 'approved', 'running'],
+      states: ['proposed', 'approved', 'running', 'succeeded'],
+      createdFrom: this.now() - 7 * 24 * 60 * 60_000,
       limit: 50,
     });
     return items.flatMap((action) => {
+      // A raise config_tune made shows as drift only once it ran; a config_set fix that ran
+      // has no drift left to link.
+      if (action.state === 'succeeded' && (action.kind !== 'config_tune' || action.revertedBy)) {
+        return [];
+      }
       // A limit config_tune raises shows as drift once it is set, as BetterDB's own change.
       const key =
         action.kind === 'config_tune'

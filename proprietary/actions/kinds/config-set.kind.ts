@@ -784,7 +784,9 @@ export class ConfigSetKind implements ActionKindHandler {
       let unread = false;
       for (const entry of result.nodes.filter((each) => each.status === 'done')) {
         const node = nodes.find((each) => each.id === entry.nodeId);
-        const value = node ? await this.readValue(connectionId, node, payload.parameter) : null;
+        // A node that left the cluster has nothing left to check.
+        if (!node) continue;
+        const value = await this.readValue(connectionId, node, payload.parameter);
         // A node that cannot be read now is tried again on a later pass, not reported as lost.
         if (value === null) {
           unread = true;

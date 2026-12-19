@@ -186,7 +186,12 @@ export function lineDiff(before: string, after: string): string {
   const show = (line: string) => line.replace(/\r$/, '');
   const from = Math.max(0, start - 1);
   const after1 = endA < a.length ? 1 : 0;
-  const out = [`@@ -${from + 1},${endA - from + after1} +${from + 1},${endB - from + after1} @@`];
+  const countA = endA - from + after1;
+  const countB = endB - from + after1;
+  // An empty side starts at line 0, as unified diffs write it.
+  const out = [
+    `@@ -${countA === 0 ? 0 : from + 1},${countA} +${countB === 0 ? 0 : from + 1},${countB} @@`,
+  ];
   for (let i = from; i < start; i += 1) out.push(` ${show(a[i])}`);
   for (let i = start; i < endA; i += 1) out.push(`-${show(a[i])}`);
   for (let i = start; i < endB; i += 1) out.push(`+${show(b[i])}`);

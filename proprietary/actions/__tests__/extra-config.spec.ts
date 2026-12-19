@@ -182,6 +182,6 @@ describe('lineDiff', () => {
   });
 
   it('shows the first line of an empty file', () => {
-    expect(lineDiff('', 'hz 20\n')).toBe('@@ -1,0 +1,1 @@\n+hz 20');
+    expect(lineDiff('', 'hz 20\n')).toBe('@@ -0,0 +1,1 @@\n+hz 20');
   });
 });

@@ -60,7 +60,9 @@ function setup(managed: boolean, values: Record<string, string>, endedAt: number
               status: 'replied',
               reply: '# Server\r\nvalkey_version:9.2.1\r\n',
             } as NodeCommandCall)
-          : ({ status: 'replied', reply: [args[2], values[node.id]] } as NodeCommandCall),
+          : values[node.id] === undefined
+            ? ({ status: 'not_sent', message: 'unreachable' } as NodeCommandCall)
+            : ({ status: 'replied', reply: [args[2], values[node.id]] } as NodeCommandCall),
     },
     hazards: { getHazards: async () => [] },
     support: { shared: () => ({}) as never, clusterEnabled: () => true, flag: () => true },
@@ -92,6 +94,19 @@ describe('ConfigSetKind on an operator-managed connection', () => {
         ],
       }),
     });
+  });
+
+  it('leaves a fix that was reverted through BetterDB alone', async () => {
+    const { kind, storage, done } = setup(true, { n1: '0', n2: '0', n3: '0' }, 98 * MINUTE);
+    done.revertedBy = 'act:undo';
+    await kind.discover('c1');
+    expect(storage.transitionAction).not.toHaveBeenCalled();
+  });
+
+  it('tries a node it cannot read again later instead of reporting the value lost', async () => {
+    const { kind, storage } = setup(true, { n1: '100', n3: '100' }, 98 * MINUTE);
+    await kind.discover('c1');
+    expect(storage.transitionAction).not.toHaveBeenCalled();
   });
 
   it('says so when the value held', async () => {

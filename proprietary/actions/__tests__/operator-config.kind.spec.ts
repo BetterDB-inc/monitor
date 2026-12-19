@@ -346,6 +346,43 @@ describe('OperatorDriftService', () => {
       { actionId: 'act:own', title: expect.any(String), link: '/actions?id=act%3Aown' },
     ]);
   });
+
+  it('links the maxclients raise config_tune made, which shows as drift once it ran', async () => {
+    const cr = clone(undeclaredSingle) as HyperspikeValkey;
+    cr.status!.configDrift = [
+      { pod: 'vk-1', directive: 'maxclients', expected: '10000', live: '20000' },
+    ];
+    const { drift, storage } = setup(cr);
+    storage.listActions.mockResolvedValue({
+      items: [
+        configSetAction({
+          id: 'act:tune',
+          kind: 'config_tune',
+          state: 'succeeded',
+          revertedBy: null,
+          title: 'Raise maxclients to 20000',
+          payload: { tuneId: 'maxclients', parameter: 'maxclients', target: '20000' },
+        } as Partial<Action>),
+      ],
+      nextCursor: null,
+    });
+    const view = await drift.view('c1');
+    expect(view.entries[0].related.map((each) => each.actionId)).toEqual(['act:tune']);
+  });
+
+  it('reads again at once when the managed-by setting changed, not after the cache expires', async () => {
+    const { f, cluster, storage } = setup(undeclaredSingle);
+    let ref: ConnectionManagedBy | null = null;
+    const drift = new OperatorDriftService({
+      kube: f.kube,
+      managed: { managedBy: () => ref },
+      cluster,
+      storage,
+    });
+    expect((await drift.view('c1')).status).toBe('not_managed');
+    ref = REF;
+    expect((await drift.view('c1')).status).toBe('ok');
+  });
 });
 
 describe('OperatorConfigKind', () => {
@@ -755,14 +792,42 @@ describe('OperatorConfigKind, after review', () => {
     expect(result.operatorPatch?.resourceVersionAfter).not.toBeNull();
   });
 
-  it('says nothing changed when the answer is lost and the resource is as it was', async () => {
+  it('never records a lost answer as nothing changed, since the write can still land', async () => {
     const { kind, f } = setup(undeclaredSingle);
     const [add] = await kind.discover('c1');
     f.kube.patchError = new KubeApiError(503, PATH, 'unavailable');
     const result = await kind.execute(actionOf(add), context());
-    expect(result.nodes.every((node) => node.status === 'not_sent')).toBe(true);
-    expect(result.nodes[0].message).toContain('the resource is unchanged');
-    expect(kind.revert(actionOf(add, { state: 'failed', result }))).toBeNull();
+    expect(result.verified).toBe(false);
+    expect(result.nodes.every((node) => node.status === 'maybe_sent')).toBe(true);
+    expect(result.nodes[0].message).toContain('may still be applied');
+    // Offered, and it runs only while extraConfig is what the patch would have left.
+    expect(kind.revert(actionOf(add, { state: 'failed', result }))).not.toBeNull();
+  });
+
+  it('goes on when a write whose answer was lost shows up a few seconds later', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', { status: 'True' });
+    const applies = f.kube.mergePatch.bind(f.kube);
+    const get = f.kube.get.bind(f.kube);
+    let pending: unknown = null;
+    let reads = 0;
+    f.kube.mergePatch = async <T>(_path: string, body: unknown) => {
+      pending = body;
+      throw new KubeUnreachableError('timed out');
+    };
+    f.kube.get = async <T>(path: string) => {
+      reads += 1;
+      // The write lands after the first read that follows the lost answer.
+      if (pending && reads === 4) {
+        await applies(path, pending);
+        pending = null;
+      }
+      return get<T>(path);
+    };
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.verified).toBe(true);
+    expect(result.warnings[0]).toContain('but the resource holds it');
   });
 
   it('keeps the action unsure, with a rollback, when the resource cannot be read after a lost answer', async () => {
@@ -777,7 +842,7 @@ describe('OperatorConfigKind, after review', () => {
     const result = await kind.execute(actionOf(add), context());
     expect(result.verified).toBe(false);
     expect(result.nodes.every((node) => node.status === 'maybe_sent')).toBe(true);
-    expect(result.warnings[0]).toContain('may have been applied');
+    expect(result.warnings[0]).toContain('may still be applied');
     expect(kind.revert(actionOf(add, { state: 'failed', result }))).not.toBeNull();
   });
 
@@ -811,10 +876,9 @@ describe('OperatorConfigKind, after review', () => {
     expect(result.verified).toBe(false);
   });
 
-  it('treats a node whose run_id cannot be read as unsure, not as not restarted', async () => {
+  it('patches nothing when a run_id cannot be read before a change that applies live', async () => {
     const { kind, f, cluster } = setup(undeclaredSingle);
     const [add] = await kind.discover('c1');
-    operatorApplies(f, '256', { status: 'True' });
     const callNode = cluster.callNode.getMockImplementation()!;
     cluster.callNode.mockImplementation(async (c, node, args) =>
       args[0] === 'INFO' && node.id === f.nodes[2].id
@@ -822,8 +886,105 @@ describe('OperatorConfigKind, after review', () => {
         : callNode(c, node, args),
     );
     const result = await kind.execute(actionOf(add), context());
+    expect(f.kube.patches).toEqual([]);
+    expect(result.warnings[0]).toContain('could not read the run_id of 10.0.0.3:6379');
+  });
+
+  it('says a node has the value but no readable run_id, not that it missed the value', async () => {
+    const { kind, f, cluster } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', { status: 'True' });
+    const callNode = cluster.callNode.getMockImplementation()!;
+    cluster.callNode.mockImplementation(async (c, node, args) =>
+      args[0] === 'INFO' && node.id === f.nodes[2].id && f.kube.patches.length > 0
+        ? ({ status: 'not_sent', message: 'down' } as NodeCommandCall)
+        : callNode(c, node, args),
+    );
+    const result = await kind.execute(actionOf(add), context());
     expect(result.verified).toBe(false);
     expect(result.nodes.find((node) => node.nodeId === f.nodes[2].id)?.status).toBe('maybe_sent');
+    expect(result.warnings.join(' ')).toContain('10.0.0.3:6379 has the value, but the run_id');
+    expect(result.warnings.join(' ')).not.toContain('did not report');
+  });
+
+  it('takes the resourceVersion from a read right before the patch', async () => {
+    const { kind, f, cluster } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', { status: 'True' });
+    const callNode = cluster.callNode.getMockImplementation()!;
+    let bumped = false;
+    cluster.callNode.mockImplementation(async (c, node, args) => {
+      // The operator writes its status while BetterDB reads the nodes.
+      if (args[0] === 'INFO' && !bumped) {
+        bumped = true;
+        const cr = f.kube.cr as HyperspikeValkey;
+        cr.metadata.resourceVersion = String(Number(cr.metadata.resourceVersion) + 5);
+      }
+      return callNode(c, node, args);
+    });
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.verified).toBe(true);
+  });
+
+  it('goes stale when a node joined the cluster since the proposal', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    f.nodes.push({ ...f.nodes[0], id: 'f'.repeat(40), address: '10.0.0.7:6379' });
+    expect(await kind.validate(actionOf(add, { state: 'proposed' }))).toEqual([
+      { kind: 'stale', detail: 'The cluster has other nodes than when this was proposed.' },
+    ]);
+  });
+
+  it('follows a node to its new address when its pod is replaced', async () => {
+    const cr = clone(undeclaredSingle) as HyperspikeValkey;
+    cr.status!.workload!.operatorVersion = 'v0.9.0';
+    const { kind, f } = setup(cr);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', { status: 'True' });
+    const applies = f.kube.mergePatch.bind(f.kube);
+    f.kube.mergePatch = async <T>(path: string, body: unknown) => {
+      const out = await applies<T>(path, body);
+      f.nodes[0] = { ...f.nodes[0], address: '10.0.9.1:6379' };
+      return out;
+    };
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.verified).toBe(true);
+    expect(result.nodes.find((node) => node.nodeId === f.nodes[0].id)?.address).toBe(
+      '10.0.9.1:6379',
+    );
+  });
+
+  it('lets a rollback run after the release or the managing tool changed', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', { status: 'True' });
+    const result = await kind.execute(actionOf(add), context());
+    const back = kind.revert(actionOf(add, { state: 'succeeded', result })) as ActionDraft;
+    const cr = f.kube.cr as HyperspikeValkey;
+    cr.status!.workload!.operatorVersion = 'v0.9.0';
+    cr.metadata.labels = { 'app.kubernetes.io/instance': 'vk' };
+    expect(
+      await kind.validate(actionOf(back, { state: 'proposed', revertOf: 'act:op-1' })),
+    ).toEqual([]);
+  });
+
+  it('makes a new proposal when a managing tool appears, so the old one does not sit stale', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [before] = await kind.discover('c1');
+    (f.kube.cr as HyperspikeValkey).metadata.annotations = {
+      'kubectl.kubernetes.io/last-applied-configuration': '{}',
+    };
+    const [after] = await kind.discover('c1');
+    expect(after.findingKey).not.toBe(before.findingKey);
+    expect(kind.replaces(actionOf(before, { state: 'proposed' }), after)).toBe(true);
+  });
+
+  it("names the moved node in each node's message when the drift changed by run time", async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    f.config.get(f.nodes[1].id)!['slowlog-max-len'] = '128';
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.nodes[0].message).toContain('vk-1 has 128, not 256');
   });
 
   it('does not fail on a restart when the operator release may restart pods', async () => {
