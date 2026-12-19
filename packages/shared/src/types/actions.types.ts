@@ -105,7 +105,8 @@ export type ActionSupportReason =
   // Auto needs sign-in, even for a kind an install without sign-in may approve.
   | 'auto_no_sign_in'
   // Auto was turned on for another address than the one this connection points at now.
-  | 'host_changed';
+  | 'host_changed'
+  | 'not_operator_managed';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;

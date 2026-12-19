@@ -30,6 +30,7 @@ import {
   type ActionView,
   type InboxItem,
   type InboxPage,
+  type OperatorDriftView,
 } from '@betterdb/shared';
 import { LicenseGuard, RequiresFeature, Feature } from '@proprietary/licenses';
 import { ConnectionId, CONNECTION_ID_HEADER } from '@app/common/decorators';
@@ -38,6 +39,8 @@ import type { RequestWithActor } from '@app/auth/guards/actor.guard';
 import { READ_ONLY_MESSAGE } from '@app/auth/guards/mutation.guard';
 import { activityRecorded, markActivityRecorded } from '@app/activity/activity-actions';
 import { actionActor, type ActionRequest } from './action-actor';
+import type { ActionApproveOptions } from './action-kind';
+import { OPERATOR_DRIFT, type OperatorDriftService } from './operators/operator-drift.service';
 import { actionRefusal } from './action-http';
 import { InboxCursorInvalid } from './inbox-sources';
 import { ActionsService, REJECTED_REASON_MAX } from './actions.service';
@@ -130,15 +133,26 @@ function bodyObject(body: unknown): Record<string, unknown> {
   return body as Record<string, unknown>;
 }
 
-function parseApprove(body: unknown): { persist?: boolean } {
-  const { persist, ...rest } = bodyObject(body);
+function parseApprove(body: unknown): ActionApproveOptions {
+  const { persist, value, patchAnyway, ...rest } = bodyObject(body);
   if (Object.keys(rest).length > 0) {
     throw new BadRequestException(`Unknown field: ${Object.keys(rest)[0]}`);
   }
   if (persist !== undefined && typeof persist !== 'boolean') {
     throw new BadRequestException('persist must be true or false');
   }
-  return persist === undefined ? {} : { persist };
+  if (patchAnyway !== undefined && typeof patchAnyway !== 'boolean') {
+    throw new BadRequestException('patchAnyway must be true or false');
+  }
+  // The kind checks the value against the ones it offered.
+  if (value !== undefined && (typeof value !== 'string' || value.length > 64)) {
+    throw new BadRequestException('value must be text of at most 64 characters');
+  }
+  return {
+    ...(persist !== undefined ? { persist } : {}),
+    ...(value !== undefined ? { value: value as string } : {}),
+    ...(patchAnyway !== undefined ? { patchAnyway } : {}),
+  };
 }
 
 function parseReject(body: unknown): { reason?: string; ignore?: boolean } {
@@ -177,6 +191,7 @@ export function shownTo<T extends Action>(request: Pick<RequestWithActor, 'actor
 export class ActionsController {
   constructor(
     private readonly actions: ActionsService,
+    @Inject(OPERATOR_DRIFT) private readonly operatorDrift: OperatorDriftService,
     @Optional() @Inject(WORKSPACE_CONFIG) private readonly workspace?: WorkspaceConfig,
   ) {}
 
@@ -224,6 +239,15 @@ export class ActionsController {
   ): Promise<ActionKindStatus[]> {
     const kinds = await this.actions.kinds(connectionId);
     return kinds.map((status) => kindShownTo(request, status));
+  }
+
+  @Get('operator-drift')
+  @ApiOperation({ summary: 'Config drift the Kubernetes operator reports on its Valkey resource' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: true, description: 'Connection ID' })
+  operatorDriftView(
+    @ConnectionId({ required: true }) connectionId: string,
+  ): Promise<OperatorDriftView> {
+    return this.operatorDrift.view(this.actions.seedOf(connectionId));
   }
 
   @Put('kinds/:kind/mode')
