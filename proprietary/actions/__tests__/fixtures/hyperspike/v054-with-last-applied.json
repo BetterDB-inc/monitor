@@ -1,0 +1,165 @@
+{
+  "apiVersion": "hyperspike.io/v1",
+  "kind": "Valkey",
+  "metadata": {
+    "annotations": {
+      "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"hyperspike.io/v1\",\"kind\":\"Valkey\",\"metadata\":{\"annotations\":{},\"name\":\"vk\",\"namespace\":\"drift\"},\"spec\":{\"nodes\":3,\"replicas\":1,\"volumePermissions\":true}}\n"
+    },
+    "creationTimestamp": "2026-12-19T12:42:16Z",
+    "generation": 2,
+    "name": "vk",
+    "namespace": "drift",
+    "resourceVersion": "1800",
+    "uid": "65fd14e1-19b5-47ca-a47e-1ba912eb90c6"
+  },
+  "spec": {
+    "anonymousAuth": false,
+    "certIssuerType": "ClusterIssuer",
+    "clusterDomain": "cluster.local",
+    "clusterPreferredEndpointType": "ip",
+    "extraConfig": "slowlog-log-slower-than 5000\n",
+    "nodes": 3,
+    "platformManagedSecurityContext": false,
+    "prometheus": false,
+    "replicas": 1,
+    "serviceMonitor": false,
+    "standalone": false,
+    "tls": false,
+    "volumePermissions": true
+  },
+  "status": {
+    "aclRevision": "83b98223ab11c90a",
+    "conditions": [
+      {
+        "lastTransitionTime": "2026-12-19T12:42:17Z",
+        "message": "the last reconcile succeeded",
+        "observedGeneration": 2,
+        "reason": "AsExpected",
+        "status": "False",
+        "type": "Degraded"
+      },
+      {
+        "lastTransitionTime": "2026-12-19T12:42:43Z",
+        "message": "the cluster matches the spec",
+        "observedGeneration": 2,
+        "reason": "Complete",
+        "status": "False",
+        "type": "Progressing"
+      },
+      {
+        "lastTransitionTime": "2026-12-19T12:42:43Z",
+        "message": "every node is reachable and the cluster owns every slot",
+        "observedGeneration": 2,
+        "reason": "ClusterHealthy",
+        "status": "True",
+        "type": "Available"
+      },
+      {
+        "lastTransitionTime": "2026-12-19T12:42:43Z",
+        "message": "the cluster is serving",
+        "observedGeneration": 2,
+        "reason": "Ready",
+        "status": "True",
+        "type": "Ready"
+      },
+      {
+        "lastTransitionTime": "2026-12-19T12:42:17Z",
+        "message": "spec.storage matches the StatefulSet's volume claim template",
+        "observedGeneration": 2,
+        "reason": "Matches",
+        "status": "True",
+        "type": "StorageSynced"
+      },
+      {
+        "lastTransitionTime": "2026-12-19T12:49:14Z",
+        "message": "slowlog-max-len \"256\" on vk-1, expected \"128\"",
+        "observedGeneration": 2,
+        "reason": "Drifted",
+        "status": "True",
+        "type": "ConfigDrift"
+      },
+      {
+        "lastTransitionTime": "2026-12-19T12:43:06Z",
+        "message": "1 live settings applied on 6 nodes",
+        "observedGeneration": 2,
+        "reason": "Applied",
+        "status": "True",
+        "type": "ConfigApplied"
+      }
+    ],
+    "configDrift": [
+      {
+        "directive": "slowlog-max-len",
+        "expected": "128",
+        "live": "256",
+        "pod": "vk-1"
+      }
+    ],
+    "liveConfig": [
+      {
+        "appliedAt": "2026-12-19T12:43:06Z",
+        "directive": "slowlog-log-slower-than",
+        "value": "5000"
+      }
+    ],
+    "nodes": [
+      {
+        "host": "betterdb-drift-test-control-plane",
+        "id": "203f8d790217be83e84265c67e22cea5a85c689a",
+        "name": "vk-0",
+        "reachable": true,
+        "role": "primary",
+        "slots": "0-5460"
+      },
+      {
+        "host": "betterdb-drift-test-control-plane",
+        "id": "9992f00745618f4a9610032b03fa83254e4b8772",
+        "name": "vk-1",
+        "reachable": true,
+        "role": "primary",
+        "slots": "5461-10921"
+      },
+      {
+        "host": "betterdb-drift-test-control-plane",
+        "id": "2487781f786ce9fe982dfcf4a04af0198dca6b96",
+        "name": "vk-2",
+        "reachable": true,
+        "role": "primary",
+        "slots": "10922-16383"
+      },
+      {
+        "host": "betterdb-drift-test-control-plane",
+        "id": "b6ab6eec44dddc8345d29467a7fa36fd5c217846",
+        "name": "vk-3",
+        "primary": "vk-0",
+        "reachable": true,
+        "role": "replica",
+        "synced": true
+      },
+      {
+        "host": "betterdb-drift-test-control-plane",
+        "id": "a8c344c78cfcfcf9c7f76a3887b5baf4288aa81d",
+        "name": "vk-4",
+        "primary": "vk-1",
+        "reachable": true,
+        "role": "replica",
+        "synced": true
+      },
+      {
+        "host": "betterdb-drift-test-control-plane",
+        "id": "bfb7f673a2e9b25fb8fb048fb66dbe39ab97cc1a",
+        "name": "vk-5",
+        "primary": "vk-2",
+        "reachable": true,
+        "role": "replica",
+        "synced": true
+      }
+    ],
+    "observedGeneration": 2,
+    "ready": true,
+    "workload": {
+      "operatorVersion": "v0.5.4",
+      "valkeyImage": "ghcr.io/hyperspike/valkey:9.2.1"
+    }
+  }
+}

@@ -2,6 +2,7 @@ import { Inject, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   actionModeRank,
+  type ConnectionManagedBy,
   type ActionKindSupport,
   type ActionMode,
   type ActionSupportIssue,
@@ -30,6 +31,7 @@ const ISSUE_MAX_MODE: Readonly<Record<ActionSupportReason, ActionMode>> = {
   tier: 'approve',
   auto_no_sign_in: 'approve',
   host_changed: 'approve',
+  not_operator_managed: 'observe',
 };
 
 export function supportIssueMaxMode(reason: ActionSupportReason): ActionMode {
@@ -179,5 +181,9 @@ export class ActionSupportReader {
       host: config?.host ?? '',
       port: config?.port ?? 0,
     };
+  }
+
+  managedBy(connectionId: string): ConnectionManagedBy | null {
+    return this.registry.getConfig(connectionId)?.managedBy ?? null;
   }
 }

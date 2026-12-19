@@ -9,6 +9,7 @@ import { useActionKinds, useActionView } from '../hooks/useActions';
 import { InboxList } from '../components/pages/actions/InboxList';
 import { HistoryTable } from '../components/pages/actions/HistoryTable';
 import { SettingsPanel } from '../components/pages/actions/SettingsPanel';
+import { OperatorDriftPanel } from '../components/pages/actions/OperatorDriftPanel';
 
 type Tab = 'inbox' | 'history' | 'settings';
 
@@ -71,7 +72,8 @@ export function Actions() {
             <TabsTrigger value="history">History</TabsTrigger>
             <TabsTrigger value="settings">Settings</TabsTrigger>
           </TabsList>
-          <TabsContent value="inbox" className="mt-6">
+          <TabsContent value="inbox" className="mt-6 space-y-6">
+            <OperatorDriftPanel connectionId={connectionId} />
             <InboxList
               connectionId={connectionId}
               kinds={kinds}

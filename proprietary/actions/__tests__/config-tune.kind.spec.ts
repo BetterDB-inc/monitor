@@ -13,6 +13,7 @@ import {
   replicaBufferParameter,
   replicaLimitOf,
 } from '../kinds/config-tune.kind';
+import { MANAGED_TUNE_NOTE } from '../kinds/config-set.kind';
 import { migrationCancelAction } from './action-fixtures';
 
 const MIB = 1024 * 1024;
@@ -47,6 +48,8 @@ function setup(
     heldLimit?: { hard: number; soft: number; seconds: number };
     // CLUSTER NODES as one node sees it; null when it cannot be read.
     clusterNodes?: string | null;
+    // A Kubernetes operator runs the connection.
+    managed?: boolean;
   } = {},
 ) {
   const values: Record<string, string> = {
@@ -132,7 +135,11 @@ function setup(
       })),
     ),
   };
-  const kind = new ConfigTuneKind({ cluster, findings, support, storage, now: () => NOW });
+  const managed = {
+    managedBy: () =>
+      options.managed ? { kind: 'hyperspike' as const, namespace: 'valkey', name: 'vk' } : null,
+  };
+  const kind = new ConfigTuneKind({ cluster, findings, support, storage, managed, now: () => NOW });
   const notes: ActionNodeResult[] = [];
   const context = {
     now: () => NOW,
@@ -434,6 +441,21 @@ describe('ConfigTuneKind', () => {
       ).toEqual(['n1', 'n2', 'n3']);
       expect(values.n3).toBe(cobValue(512 * MIB, 128 * MIB));
       expect(await kind.inPlace(action)).toBe(true);
+    });
+
+    it('never runs CONFIG REWRITE where an operator runs the connection', async () => {
+      const { kind, sent, context } = setup({ managed: true });
+      const action = await proposed(kind);
+      expect((kind.withApproval(action, { persist: true }) as ConfigTunePayload).persist).toBe(
+        false,
+      );
+      const result = await kind.execute(
+        { ...action, payload: { ...(action.payload as ConfigTunePayload), persist: true } },
+        context,
+      );
+      expect(result.verified).toBe(true);
+      expect(sent.some(([, command]) => command === 'CONFIG REWRITE')).toBe(false);
+      expect(result.warnings).toEqual([MANAGED_TUNE_NOTE]);
     });
 
     it('stops at a node whose limit changed after the proposal was checked', async () => {

@@ -160,6 +160,14 @@ The `config_tune` action reads `client-output-buffer-limit`, `commandlog-reply-l
 +info +config|get +config|set +config|rewrite
 ```
 
+### Actions: fix drift the Valkey operator reports
+
+The `operator_config` action on the [Actions page](actions.md#fix-drift-the-valkey-operator-reports) reads the drifted directive with `CONFIG GET` and each node's `run_id` with `INFO server` on the nodes of a cluster the hyperspike valkey-operator runs, and sends `CONFIG SET` to one drifted node when you approve **Set the node back**, only with `BETTERDB_CONFIG_ACTIONS=true`. It never runs `CONFIG REWRITE`: the operator owns the config file. **Add it to the resource** sends nothing to the nodes; it patches the Valkey resource through Kubernetes, which needs `get` and `patch` on that resource from the Helm chart's `hyperspikeOperator` values.
+
+```
++info +config|get +config|set
+```
+
 ### Migration analysis
 
 The migration analysis report on the source. Add the key sampling rules too.
@@ -209,6 +217,7 @@ Apart from `ACL LOG RESET` (see above) and `SENTINEL CONFIG SET` (see [Sentinel]
 | `CLUSTER FORGET` | Approving a **Forget a ghost node** action, only with `BETTERDB_TOPOLOGY_ACTIONS=true` (see [Actions](actions.md#forget-a-ghost-node)) |
 | `CLUSTER REPLICATE` | Approving a **Demote an empty primary** action, only with `BETTERDB_TOPOLOGY_ACTIONS=true` (see [Actions](actions.md#demote-an-empty-primary)) |
 | `CONFIG SET`, `CONFIG REWRITE` | Approving or reverting an **Apply a recommended config change** action, only with `BETTERDB_CONFIG_ACTIONS=true` (see [Actions](actions.md)). `CONFIG REWRITE` only when you ask for the file to be written |
+| `CONFIG SET` | Approving or reverting **Set the node back** on a **Fix drift the Valkey operator reports** action, only with `BETTERDB_CONFIG_ACTIONS=true` (see [Actions](actions.md#fix-drift-the-valkey-operator-reports)) |
 | `HSET`, `LPUSH`, `LTRIM`, `DEL` on cache keys | Approving a semantic-cache or agent-cache proposal. `LTRIM` caps the tuning history; without it the history list keeps growing. |
 | `DEL` on memory keys | Approving an agent memory forget proposal |
 | Anything you type | The CLI terminal. Safe mode blocks dangerous commands unless `BETTERDB_UNSAFE_CLI=true`. |

@@ -1,5 +1,6 @@
 import type { ActorVia } from './workspace';
 import type { PlacementMode } from './placement.types';
+import type { OperatorConfigPayload, OperatorPatchRecord } from './operator-drift.types';
 
 export type ActionMode = PlacementMode;
 
@@ -9,7 +10,8 @@ export type NativeActionKind =
   | 'node_forget'
   | 'config_tune'
   | 'slot_state_reset'
-  | 'primary_demote';
+  | 'primary_demote'
+  | 'operator_config';
 export type ActionKind = NativeActionKind | 'slot_move';
 
 export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
@@ -19,6 +21,7 @@ export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
   'config_tune',
   'slot_state_reset',
   'primary_demote',
+  'operator_config',
 ];
 export const ACTION_KINDS: readonly ActionKind[] = [
   'slot_move',
@@ -28,6 +31,7 @@ export const ACTION_KINDS: readonly ActionKind[] = [
   'config_tune',
   'slot_state_reset',
   'primary_demote',
+  'operator_config',
 ];
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
@@ -101,7 +105,8 @@ export type ActionSupportReason =
   // Auto needs sign-in, even for a kind an install without sign-in may approve.
   | 'auto_no_sign_in'
   // Auto was turned on for another address than the one this connection points at now.
-  | 'host_changed';
+  | 'host_changed'
+  | 'not_operator_managed';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;
@@ -146,6 +151,8 @@ export interface ActionResult {
   nodes: ActionNodeResult[];
   verified: boolean;
   warnings: string[];
+  /** An operator_config action that patched the custom resource. */
+  operatorPatch?: OperatorPatchRecord;
 }
 
 export interface MigrationCancelPayload {
@@ -239,7 +246,8 @@ export type ActionPayload =
   | NodeForgetPayload
   | ConfigTunePayload
   | SlotStateResetPayload
-  | PrimaryDemotePayload;
+  | PrimaryDemotePayload
+  | OperatorConfigPayload;
 
 export interface Action {
   id: string;
