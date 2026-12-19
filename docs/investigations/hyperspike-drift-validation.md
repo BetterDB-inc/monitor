@@ -151,3 +151,29 @@ Gate tests 1, 2, 5, 6, 11 and 12 passed, so Phase 2 went ahead.
 4. `ConfigDrift` and `ConfigApplied` are set with `observedGeneration`, but drift is refreshed
    without a generation change. A reader cannot tell when the list was last checked. A
    `lastCheckedTime` would help.
+
+## End to end (Phase 3)
+
+Same kind cluster and Valkey (refresh 30s). BetterDB built from this branch
+(`betterdb/monitor:drift-e2e`) and installed with its own chart:
+`hyperspikeOperator.enabled=true`, one Valkey (`drift/vk`), Postgres storage, and
+`BETTERDB_CONFIG_ACTIONS=true`. The Pro licence came from a test-only entitlement stub with
+`LICENSE_ALLOW_UNSIGNED=true`. All steps used the API the UI calls, signed in as the
+workspace owner. The CR carried kubectl's `last-applied-configuration`, so every patch needed
+"patch anyway".
+
+| # | Test | Observed | Result |
+|---|---|---|---|
+| 1 | Drift vk-1 `slowlog-max-len 256`, approve "add to the CR" | Shown in BetterDB after 24s, mapped to vk-1's node; two proposals after 28s. Approval without patch-anyway refused (`kubectl apply manages this resource...`). With it: succeeded in 9s, "Done and verified"; resourceVersion 10175 to 10260, generation 10, `ConfigApplied` True at 10; all 6 nodes 128 to 256; drift gone; pod UIDs and restarts unchanged. The vk-1 revert proposal then expired ("The problem is no longer present") | Pass |
+| 2 | Drift vk-2 `latency-monitor-threshold 50`, approve "revert" | Only vk-2 sent `CONFIG SET latency-monitor-threshold 0`; 50 to 0; drift cleared; extraConfig unchanged; no restart | Pass |
+| 3 | Change the CR between approval and run | A hand edit `hz 20` to `hz 21` right after approval: the action expired, "extraConfig changed since this was proposed", no patch, no restart; proposed again 55s later with a diff on the new extraConfig. (A first try that added only a comment line also cancelled correctly, but that edit rolled every pod: see below) | Pass |
+| 4 | Roll back a newly added directive | `hash-max-listpack-entries 256` added (succeeded), then reverted: a new action approved by the requester, setting the line to `512` (the old value) rather than removing it; 6 nodes 256 to 512; no pod replaced; the original marked reverted | Pass |
+| 5 | Remove the Role | Drift view at once: `forbidden`, "BetterDB's ServiceAccount may not read Valkey drift/vk. Grant get and patch...", no entries; the proposer logs the same and leaves proposals as they are | Pass |
+| 6 | Unmanaged connection | Before marking it and after clearing it: drift view `not_managed`, operator_config capped at Observe with `not_operator_managed`; every kind's support issues identical to the baseline | Pass |
+
+Found on the way and fixed: marking a connection as managed took up to 60s to unlock the kind
+(support cache), and the confirm button said "Run on 1 node" for a patch that reaches every
+node.
+
+More for the operator's maintainer: adding only a comment line to extraConfig rolls every pod.
+Comments are not stripped before the config hash.
