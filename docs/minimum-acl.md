@@ -140,6 +140,8 @@ The `primary_demote` action on the [Actions page](actions.md#demote-an-empty-pri
 +cluster|nodes +cluster|shards +info +cluster|replicate
 ```
 
+On Redis 8.4+, add the [Redis slot migrations](#redis-slot-migrations) rule too. Without it, BetterDB can't see a migration started with `CLUSTER MIGRATION IMPORT`, and can propose and run the action while one moves the owner's slots.
+
 ### Actions: apply a recommended config change
 
 The `config_set` action on the [Actions page](actions.md) reads a short list of parameters with `CONFIG GET` and the server version with `INFO server` on every node of the cluster, and sends `CONFIG SET` only to the nodes that differ from the rest, and `CONFIG REWRITE` when you tick **Also run CONFIG REWRITE**, only with `BETTERDB_CONFIG_ACTIONS=true`. The base rule set above already has `+config|get` and `+info`; add them if your user was made without them:

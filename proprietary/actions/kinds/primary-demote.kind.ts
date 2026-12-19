@@ -493,13 +493,17 @@ export class PrimaryDemoteKind implements ActionKindHandler {
     let unread: string | null = null;
     for (let attempt = 0; ; attempt += 1) {
       const view = await this.ownView(action.connectionId, node);
+      // The link status counts only after a read in the same pass that came from the node and
+      // shows it following the owner; a failed read keeps the last good answer for the end.
+      let followingNow = false;
       if ('problem' in view) {
         unread = view.problem;
       } else {
         unread = null;
         following = isReplica(view.self) && view.self.master === payload.ownerId;
+        followingNow = following;
       }
-      if (following) {
+      if (followingNow) {
         const link = await this.call(action.connectionId, node, ['INFO', 'replication']);
         const status =
           link.status === 'replied' ? infoField(link.reply, 'master_link_status') : null;

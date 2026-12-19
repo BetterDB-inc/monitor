@@ -480,6 +480,36 @@ describe('PrimaryDemoteKind', () => {
       expect(reads.length).toBeLessThanOrEqual(61);
     });
 
+    it('reads the link status only after a read from the node that shows it following', async () => {
+      let replicated = false;
+      let links = 0;
+      const { kind, context, sent } = setup({
+        script: (args, nodeId) => {
+          if (args[1] === 'REPLICATE') replicated = true;
+          // After the first look at the link, the node can no longer be read, while the
+          // address answers that the link is up.
+          if (replicated && nodeId === EMPTY && args[1] === 'NODES' && links > 0) {
+            return { status: 'not_sent', message: 'unreachable' };
+          }
+          if (args[0] === 'INFO' && args[1] === 'replication') {
+            links += 1;
+            return {
+              status: 'replied',
+              reply: `# Replication\r\nmaster_link_status:${links === 1 ? 'down' : 'up'}\r\n`,
+            };
+          }
+          return undefined;
+        },
+      });
+      const result = await kind.execute(await proposed(kind), context);
+      expect(result.verified).toBe(true);
+      expect(result.nodes[0]).toMatchObject({
+        status: 'done',
+        message: 'Following 10.0.0.8:6379, still syncing.',
+      });
+      expect(sent.filter(([, command]) => command === 'INFO replication')).toHaveLength(1);
+    });
+
     it('is not verified when the node does not follow the owner within a minute', async () => {
       const { kind, context } = setup({
         script: (args) =>
