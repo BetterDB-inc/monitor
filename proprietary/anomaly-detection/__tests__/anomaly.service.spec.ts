@@ -26581,6 +26581,53 @@ describe('AnomalyService', () => {
       ]);
     });
 
+    it('holds the primary for config_tune from the first warning, with the peak rate', async () => {
+      for (let i = 0; i < 3; i += 1) await pollPrimary({ bytes: 30_000 });
+      expect(service.backlogPressure('conn-1')).toEqual([]);
+
+      await pollPrimary({ bytes: 30_000 });
+      const start = clock;
+      expect(service.backlogPressure('conn-1')).toEqual([
+        expect.objectContaining({
+          nodeAddr: 'localhost:6379',
+          level: 'warning',
+          since: start,
+          lastAt: start,
+          replBacklogSize: 1_000_000,
+        }),
+      ]);
+
+      await pollPrimary({ bytes: 90_000 });
+      await pollPrimary({ bytes: 40_000 });
+      const [held] = service.backlogPressure('conn-1');
+      expect(held.since).toBe(start);
+      expect(held.lastAt).toBe(clock);
+      expect(held.bytesPerSecPeak).toBe(90_000);
+
+      // A new backlog size starts the hold again.
+      await pollPrimary({ bytes: 40_000, backlogSize: 2_000_000 });
+      expect(service.backlogPressure('conn-1')[0]).toMatchObject({
+        since: clock,
+        replBacklogSize: 2_000_000,
+      });
+
+      for (let i = 0; i < 20; i += 1) await pollPrimary({ bytes: 2000 });
+      expect(service.backlogPressure('conn-1')).toEqual([]);
+    });
+
+    it('lets a backlog hold go once the primary is no longer read, and on removal', async () => {
+      for (let i = 0; i < 5; i += 1) await pollPrimary({ bytes: 30_000 });
+      expect(service.backlogPressure('conn-1')).toHaveLength(1);
+
+      clock += 5 * 60_000 + 1;
+      expect(service.backlogPressure('conn-1')).toEqual([]);
+
+      clock -= 5 * 60_000 + 1;
+      expect(service.backlogPressure('conn-1')).toHaveLength(1);
+      await (service as any).onConnectionRemoved('conn-1');
+      expect((service as any).backlogHeld.size).toBe(0);
+    });
+
     it('keeps a sub-megabyte backlog from displaying the same current and target', async () => {
       const mb = 1024 * 1024;
       await (service as any).emitBacklogCoverageRisk(
