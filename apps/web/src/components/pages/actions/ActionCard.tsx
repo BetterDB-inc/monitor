@@ -358,7 +358,9 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
               Cancel
             </Button>
             <Button onClick={onApprove} disabled={approve.isPending}>
-              Run on {nodes} node{nodes === 1 ? '' : 's'}
+              {operator?.mode === 'add_to_cr'
+                ? `Patch the resource (reaches ${operator.nodes.length} nodes)`
+                : `Run on ${nodes} node${nodes === 1 ? '' : 's'}`}
             </Button>
           </DialogFooter>
         </DialogContent>
