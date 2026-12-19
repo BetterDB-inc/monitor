@@ -241,8 +241,10 @@ extraEnvFrom: []
 # a Valkey resource, and patch that resource's spec.extraConfig once an admin
 # approves (see docs/actions.md). The chart then gives BetterDB a ServiceAccount
 # and, in each namespace listed, a Role with get and patch on those Valkey
-# resources only, by name. Also set BETTERDB_CONFIG_ACTIONS=true in extraEnv,
-# and mark the connection as managed in BetterDB's Actions settings.
+# resources only, by name. Kubernetes RBAC cannot limit patch to one field:
+# the ServiceAccount can patch any part of the named Valkey resources. BetterDB's
+# code only ever patches spec.extraConfig. Also set BETTERDB_CONFIG_ACTIONS=true
+# in extraEnv, and mark the connection as managed in BetterDB's Actions settings.
 hyperspikeOperator:
   enabled: false
   valkeys: []

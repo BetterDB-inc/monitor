@@ -43,7 +43,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      {{- if .Values.hyperspikeOperator.enabled }}
+      {{- if (.Values.hyperspikeOperator | default dict).enabled }}
       serviceAccountName: {{ include "betterdb-monitor.fullname" . }}
       automountServiceAccountToken: true
       {{- end }}
