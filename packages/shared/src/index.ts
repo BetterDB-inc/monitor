@@ -34,6 +34,7 @@ export * from './types/placement.types';
 export * from './utils/placement-policy';
 export * from './utils/placement-rollback';
 export * from './types/actions.types';
+export * from './types/operator-drift.types';
 export * from './utils/actions';
 export * from './types/outcomes.types';
 export * from './types/session-explorer.types';

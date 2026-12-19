@@ -1,4 +1,5 @@
 import type { AgentIdentity } from './agent-protocol';
+import type { ConnectionManagedBy } from './operator-drift.types';
 
 /**
  * Credential status for connections
@@ -213,6 +214,8 @@ export interface DatabaseConnectionConfig {
   autoRegisterNodes?: boolean;
   membership?: TopologyMembership;
   nodeAvailabilityZones?: NodeAvailabilityZones;
+  /** The Kubernetes operator that runs this Valkey; absent when none does. */
+  managedBy?: ConnectionManagedBy;
   /** Status of credential validation (not persisted, set at runtime) */
   credentialStatus?: CredentialStatus;
   /** Error message when credentials are invalid */
@@ -349,6 +352,54 @@ export function parseNodeAvailabilityZones(value: unknown): NodeAvailabilityZone
   if (!parsed) return undefined;
   const result = normalizeNodeAvailabilityZones(parsed);
   return result.ok ? result.zones : undefined;
+}
+
+const DNS_LABEL = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
+const DNS_SUBDOMAIN = /^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/;
+
+/**
+ * Check a managed-by setting. The namespace and name go into a Kubernetes API path, so each
+ * must be a valid Kubernetes name.
+ */
+export function normalizeManagedBy(
+  value: unknown,
+): { ok: true; managedBy: ConnectionManagedBy } | { ok: false; error: string } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, error: 'managedBy must be an object' };
+  }
+  const { kind, namespace, name, refreshSeconds } = value as Record<string, unknown>;
+  if (kind !== 'hyperspike') return { ok: false, error: 'managedBy.kind must be hyperspike' };
+  if (typeof namespace !== 'string' || !DNS_LABEL.test(namespace)) {
+    return { ok: false, error: 'managedBy.namespace must be a Kubernetes namespace name' };
+  }
+  if (typeof name !== 'string' || name.length > 253 || !DNS_SUBDOMAIN.test(name)) {
+    return { ok: false, error: 'managedBy.name must be a Kubernetes object name' };
+  }
+  if (
+    refreshSeconds !== undefined &&
+    (typeof refreshSeconds !== 'number' ||
+      !Number.isInteger(refreshSeconds) ||
+      refreshSeconds < 1 ||
+      refreshSeconds > 86_400)
+  ) {
+    return { ok: false, error: 'managedBy.refreshSeconds must be a whole number from 1 to 86400' };
+  }
+  return {
+    ok: true,
+    managedBy: {
+      kind,
+      namespace,
+      name,
+      ...(refreshSeconds !== undefined ? { refreshSeconds: refreshSeconds as number } : {}),
+    },
+  };
+}
+
+export function parseManagedBy(value: unknown): ConnectionManagedBy | undefined {
+  const parsed = parseJsonColumn<Record<string, unknown>>(value);
+  if (!parsed) return undefined;
+  const result = normalizeManagedBy(parsed);
+  return result.ok ? result.managedBy : undefined;
 }
 
 export function hasOwnKeyAnalytics(membership: TopologyMembership | undefined): boolean {
