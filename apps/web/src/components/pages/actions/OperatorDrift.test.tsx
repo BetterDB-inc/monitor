@@ -160,12 +160,36 @@ describe('OperatorConfigDetails', () => {
         onPatchAnyway={onPatchAnyway}
       />,
     );
-    expect(screen.getByText(/Argo CD manages this resource/)).toBeInTheDocument();
+    expect(screen.getByText(/Argo CD manages this resource/)).toHaveTextContent(
+      'If Argo CD puts the resource back and removes the line BetterDB added, the operator restarts every pod.',
+    );
     expect(screen.getByRole('button', { name: 'Copy diff' })).toBeInTheDocument();
     const box = screen.getByRole('checkbox', { name: 'Patch the resource anyway' });
     expect(box).not.toBeChecked();
     fireEvent.click(box);
     expect(onPatchAnyway).toHaveBeenCalledWith(true);
+  });
+
+  it('says a rollback sets the value back on every node, with no drift or patch-anyway', () => {
+    render(
+      <OperatorConfigDetails
+        payload={{
+          ...payload,
+          value: '128',
+          candidates: [{ value: '128', extraConfigAfter: '', diff: '-slowlog-max-len 256' }],
+          drift: [],
+          reconciledBy: 'Flux',
+          rollbackFrom: 'hz 20\nslowlog-max-len 256\n',
+        }}
+        value="128"
+      />,
+    );
+    const details = screen.getByTestId('operator-config');
+    expect(details).toHaveTextContent('Sets it back on every node: 6 nodes (10.0.0.1:6379');
+    expect(details).not.toHaveTextContent('not only the drifted');
+    expect(details).toHaveTextContent('Flux manages this resource and may put the patch back.');
+    expect(details).not.toHaveTextContent('Copy the diff into its source');
+    expect(screen.queryByRole('checkbox')).toBeNull();
   });
 
   it('gives each instance its own radio group', () => {

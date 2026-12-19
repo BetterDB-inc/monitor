@@ -644,6 +644,79 @@ describe('Actions page', () => {
       );
     });
 
+    it('lets the value be picked in the dialog and shows it in the command', async () => {
+      showOnly(operatorView());
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      expect(screen.getByTestId('action-commands')).toHaveTextContent('<value picked at approval>');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      const patch = within(dialog).getByRole('button', {
+        name: 'Patch the resource (reaches 3 nodes)',
+      });
+      expect(patch).toBeDisabled();
+      fireEvent.click(within(dialog).getByRole('radio', { name: /256/ }));
+      expect(patch).toBeEnabled();
+      expect(within(dialog).getByTestId('action-commands')).toHaveTextContent(
+        'PATCH spec.extraConfig: slowlog-max-len 256',
+      );
+      expect(within(dialog).getByTestId('operator-config-diff')).toHaveTextContent(
+        '+slowlog-max-len 256',
+      );
+      fireEvent.click(patch);
+      await waitFor(() =>
+        expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {
+          value: '256',
+          patchAnyway: false,
+        }),
+      );
+    });
+
+    it('shows the approved value in the command of an approved patch', async () => {
+      showOnly(operatorView({ value: '512' }, { state: 'approved' }));
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      expect(screen.getByTestId('action-commands')).toHaveTextContent(
+        'PATCH spec.extraConfig: slowlog-max-len 512',
+      );
+    });
+
+    it('says a patch anyway may restart every pod if the tool removes the line', async () => {
+      showOnly(operatorView({ value: '256', reconciledBy: 'Argo CD' }));
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Patch the resource anyway' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByTestId('operator-config-anyway')).toHaveTextContent(
+        'removes the line BetterDB added, the operator restarts every pod',
+      );
+    });
+
+    it('does not ask a rollback to patch anyway', async () => {
+      showOnly(
+        operatorView(
+          {
+            value: '128',
+            candidates: [operatorPayload.candidates[0]],
+            drift: [],
+            reconciledBy: 'Argo CD',
+            rollbackFrom: '256',
+          },
+          { revertOf: 'act:original' },
+        ),
+      );
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      expect(screen.getByTestId('operator-config')).toHaveTextContent('Sets it back on every node');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      const note = within(dialog).getByTestId('operator-config-anyway');
+      expect(note).toHaveTextContent("This undoes BetterDB's own patch");
+      expect(note).not.toHaveTextContent('Patch the resource anyway');
+      expect(within(dialog).queryByRole('checkbox')).toBeNull();
+    });
+
     it('sends neither a value nor patch-anyway for a revert', async () => {
       showOnly(
         operatorView(
@@ -904,6 +977,9 @@ describe('Actions page', () => {
       expect(text).toHaveTextContent('every node: 3 nodes');
       expect(text).toHaveTextContent('Restarts pods');
       expect(text).toHaveTextContent('Flux manages this resource and may put the patch back');
+      expect(text).toHaveTextContent(
+        'It runs only while spec.extraConfig is still exactly what the patch left',
+      );
       fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Revert' }));
       await waitFor(() => expect(api.revert).toHaveBeenCalledWith('conn-1', ID));
     });

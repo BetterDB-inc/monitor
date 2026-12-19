@@ -27,6 +27,8 @@ export function OperatorConfigDetails({
   const radioName = useId();
   const diff = diffOf(payload, value);
   const where = `${payload.namespace}/${payload.name}`;
+  // A rollback sets back BetterDB's own patch; it answers no drift of its own.
+  const rollback = payload.rollbackFrom !== undefined;
   if (payload.mode === 'revert_node') {
     return (
       <div className="space-y-1 text-sm" data-testid="operator-config">
@@ -54,9 +56,11 @@ export function OperatorConfigDetails({
         {APPLIES_LABEL[payload.applies]}
       </p>
       <p>
-        Patches spec.extraConfig of Valkey {where}. The value reaches every node, not only the
-        drifted {payload.drift.length === 1 ? 'one' : 'ones'}: {payload.nodes.length} nodes (
-        {payload.nodes.map((node) => node.address).join(', ')}).
+        Patches spec.extraConfig of Valkey {where}.{' '}
+        {rollback
+          ? 'Sets it back on every node'
+          : `The value reaches every node, not only the drifted ${payload.drift.length === 1 ? 'one' : 'ones'}`}
+        : {payload.nodes.length} nodes ({payload.nodes.map((node) => node.address).join(', ')}).
       </p>
       {payload.candidates.length > 1 && (
         <fieldset className="space-y-1" disabled={disabled || !onValue}>
@@ -105,10 +109,15 @@ export function OperatorConfigDetails({
       )}
       {payload.reconciledBy && (
         <div className="rounded border border-amber-500/50 p-2 space-y-1">
-          <p>
-            {payload.reconciledBy} manages this resource and may put a direct patch back. Copy the
-            diff into its source instead.
-          </p>
+          {rollback ? (
+            <p>{payload.reconciledBy} manages this resource and may put the patch back.</p>
+          ) : (
+            <p>
+              {payload.reconciledBy} manages this resource and may put a direct patch back. Copy the
+              diff into its source instead. If {payload.reconciledBy} puts the resource back and
+              removes the line BetterDB added, the operator restarts every pod.
+            </p>
+          )}
           {onPatchAnyway && (
             <label className="flex items-center gap-2">
               <input

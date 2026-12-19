@@ -90,6 +90,10 @@ function OperatorRevert({ action }: { action: ActionView }) {
         The operator then sets it on every node: {payload.nodes.length} node
         {payload.nodes.length === 1 ? '' : 's'}.
       </p>
+      <p>
+        It runs only while spec.extraConfig is still exactly what the patch left; if it has changed
+        since, the revert expires without patching.
+      </p>
       <p className="font-medium">{APPLIES_LABEL[payload.applies]}</p>
       {payload.reconciledBy && (
         <p className="text-yellow-600">

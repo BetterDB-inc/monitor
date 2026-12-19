@@ -18,7 +18,7 @@ import { BlockerList, StateBadge } from './ActionBadges';
 import { errorMessage, nodeCountOf, refusalBlockers } from './action-text';
 import { useConnection } from '../../../hooks/useConnection';
 import { OperatorConfigDetails } from './OperatorConfigDetails';
-import { operatorPayloadOf } from './operator-config-text';
+import { commandsWithValue, operatorPayloadOf } from './operator-config-text';
 
 export const RECOMMEND_MODE_NOTE =
   'This kind is in Recommend mode. Change it in Settings to run actions.';
@@ -40,8 +40,16 @@ function perNodeRun(action: Pick<ActionView, 'kind' | 'payload'>): boolean {
   return payload.source === 'drift' || payload.targets !== undefined;
 }
 
-export function CommandBlock({ action }: { action: Pick<ActionView, 'commands'> }) {
-  if (action.commands.length === 0) {
+// `value`: the value picked for an operator patch, shown in place of the placeholder.
+export function CommandBlock({
+  action,
+  value,
+}: {
+  action: Pick<ActionView, 'commands'>;
+  value?: string | null;
+}) {
+  const commands = commandsWithValue(action.commands, value);
+  if (commands.length === 0) {
     return <p className="text-sm text-muted-foreground">No command needs to be sent.</p>;
   }
   return (
@@ -49,7 +57,7 @@ export function CommandBlock({ action }: { action: Pick<ActionView, 'commands'> 
       className="text-xs font-mono bg-muted rounded p-2 overflow-x-auto"
       data-testid="action-commands"
     >
-      {action.commands.map((command) => `${command.address}  ${command.command}`).join('\n')}
+      {commands.map((command) => `${command.address}  ${command.command}`).join('\n')}
     </pre>
   );
 }
@@ -133,7 +141,14 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
   const nodes = nodeCountOf(action);
   // The value an add_to_cr patch sets: picked at approval when the drifted nodes differ.
   const patchValue = operator?.mode === 'add_to_cr' ? value : null;
+  // The value the commands show: the one picked here until approval, then the one approved.
+  const shownValue =
+    operator?.mode === 'add_to_cr' ? (action.state === 'proposed' ? value : operator.value) : null;
+  // A rollback undoes BetterDB's own patch, so a deployment tool does not hold it.
+  const rollback = action.revertOf !== null || operator?.rollbackFrom !== undefined;
   const patchesAnyway = action.revertOf === null ? patchAnyway : !!operator?.patchAnyway;
+  const pickInDialog =
+    operator?.mode === 'add_to_cr' && action.revertOf === null && canMutate ? setValue : undefined;
   // A revert made before the connection was managed may carry persist; it is not written now.
   const rewrites =
     !managed &&
@@ -185,7 +200,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
           <StateBadge state={action.state} />
         </div>
         <p className="text-sm">{action.reason}</p>
-        <CommandBlock action={action} />
+        <CommandBlock action={action} value={shownValue} />
         {autoNote && (
           <p className="text-sm text-muted-foreground" data-testid="action-auto-note">
             {autoNote}
@@ -344,18 +359,21 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
                     : 'BetterDB sends these commands one node at a time and stops at the first failure.'}
             </DialogDescription>
           </DialogHeader>
-          <CommandBlock action={action} />
+          <CommandBlock action={action} value={shownValue} />
           {operator && (
             <OperatorConfigDetails
               payload={operator}
               value={operator.mode === 'add_to_cr' ? value : operator.value}
+              onValue={pickInDialog}
             />
           )}
           {operator?.mode === 'add_to_cr' && operator.reconciledBy && (
             <p className="text-sm" data-testid="operator-config-anyway">
-              {patchesAnyway
-                ? `Patch the resource anyway is ticked: BetterDB patches it although ${operator.reconciledBy} manages it, and ${operator.reconciledBy} may put the patch back.`
-                : `Patch the resource anyway is not ticked, so the approval will be refused. Copy the diff into the source ${operator.reconciledBy} applies instead.`}
+              {rollback
+                ? `This undoes BetterDB's own patch, so it runs although ${operator.reconciledBy} manages the resource; ${operator.reconciledBy} may put the patch back.`
+                : patchesAnyway
+                  ? `Patch the resource anyway is ticked: BetterDB patches it although ${operator.reconciledBy} manages it, and ${operator.reconciledBy} may put the patch back. If it does and removes the line BetterDB added, the operator restarts every pod.`
+                  : `Patch the resource anyway is not ticked, so the approval will be refused. Copy the diff into the source ${operator.reconciledBy} applies instead.`}
             </p>
           )}
           {isConfigKind(action.kind) && (

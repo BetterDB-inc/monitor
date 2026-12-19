@@ -16,3 +16,24 @@ export function operatorPayloadOf(
 export function diffOf(payload: OperatorConfigPayload, value: string | null): string | null {
   return payload.candidates.find((each) => each.value === value)?.diff ?? null;
 }
+
+// What the proposal's PATCH command holds until an admin picks one of the candidates.
+export const PICKED_AT_APPROVAL = '<value picked at approval>';
+
+// A value as a config line spells it: quoted when empty or when it holds a space.
+export function configArg(value: string): string {
+  return value === '' || /\s/.test(value) ? `"${value}"` : value;
+}
+
+// The commands with the picked value in place of the placeholder, once there is one.
+export function commandsWithValue<T extends { command: string }>(
+  commands: T[],
+  value: string | null | undefined,
+): T[] {
+  if (value == null) return commands;
+  return commands.map((each) =>
+    each.command.includes(PICKED_AT_APPROVAL)
+      ? { ...each, command: each.command.replace(PICKED_AT_APPROVAL, configArg(value)) }
+      : each,
+  );
+}
