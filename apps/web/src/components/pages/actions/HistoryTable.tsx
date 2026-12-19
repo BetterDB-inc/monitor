@@ -23,6 +23,7 @@ import { useActionHistory, useActionIgnores, useActionMutations } from '../../..
 import { formatTimeAgo } from '../../../lib/formatters';
 import { NodeResults } from './ActionCard';
 import { BlockerList, StateBadge } from './ActionBadges';
+import { APPLIES_LABEL, operatorPayloadOf } from './operator-config-text';
 import { errorMessage, nodeCounts, refusalBlockers } from './action-text';
 
 const KIND_FILTERS: Array<{ value: string; label: string }> = [
@@ -55,6 +56,50 @@ function byOf(item: InboxItem): string {
   return item.action?.proposedBy ?? '—';
 }
 
+// What reverting an operator_config action runs: it has no per-node target to list.
+function OperatorRevert({ action }: { action: ActionView }) {
+  const payload = operatorPayloadOf(action);
+  if (!payload) return null;
+  if (payload.mode === 'revert_node') {
+    const before = action.result?.nodes.find((node) => node.status === 'done')?.before;
+    return (
+      <div className="space-y-1 text-sm" data-testid="revert-operator">
+        <p>
+          Sets <code>{payload.directive}</code> back to{' '}
+          {before != null ? <code>{before}</code> : 'the value it had before'} on{' '}
+          {payload.drift[0]?.pod} ({payload.nodes[0]?.address}) only.
+        </p>
+        <p>The operator will report the drift again.</p>
+      </div>
+    );
+  }
+  const back = payload.previous ?? payload.expected;
+  return (
+    <div className="space-y-1 text-sm" data-testid="revert-operator">
+      <p>
+        Patches spec.extraConfig of Valkey {payload.namespace}/{payload.name} so{' '}
+        <code>
+          {payload.directive} {back}
+        </code>{' '}
+        is set.{' '}
+        {payload.previous === null
+          ? "The line was new, so it is set to the operator's expected value; the line stays, since removing it would restart the pods."
+          : 'That is the value the line had before.'}
+      </p>
+      <p>
+        The operator then sets it on every node: {payload.nodes.length} node
+        {payload.nodes.length === 1 ? '' : 's'}.
+      </p>
+      <p className="font-medium">{APPLIES_LABEL[payload.applies]}</p>
+      {payload.reconciledBy && (
+        <p className="text-yellow-600">
+          {payload.reconciledBy} manages this resource and may put the patch back.
+        </p>
+      )}
+    </div>
+  );
+}
+
 function RevertDialog({
   action,
   connectionId,
@@ -66,7 +111,8 @@ function RevertDialog({
 }) {
   const { revert } = useActionMutations(connectionId);
   const [error, setError] = useState<unknown>(null);
-  const restore = configRevertNodes(action);
+  const operator = action.kind === 'operator_config';
+  const restore = operator ? [] : configRevertNodes(action);
   const onConfirm = async () => {
     setError(null);
     try {
@@ -82,17 +128,23 @@ function RevertDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Revert this action?</DialogTitle>
-          <DialogDescription>These values will be set back:</DialogDescription>
+          <DialogDescription>
+            {operator ? 'This is what the revert runs:' : 'These values will be set back:'}
+          </DialogDescription>
         </DialogHeader>
-        <ul className="text-sm font-mono space-y-1" data-testid="revert-list">
-          {restore.map((node) => (
-            <li key={node.nodeId}>
-              {node.after === null
-                ? `${node.address}: back to ${node.before}, if it was changed`
-                : `${node.address}: ${node.after} → ${node.before}`}
-            </li>
-          ))}
-        </ul>
+        {operator ? (
+          <OperatorRevert action={action} />
+        ) : (
+          <ul className="text-sm font-mono space-y-1" data-testid="revert-list">
+            {restore.map((node) => (
+              <li key={node.nodeId}>
+                {node.after === null
+                  ? `${node.address}: back to ${node.before}, if it was changed`
+                  : `${node.address}: ${node.after} → ${node.before}`}
+              </li>
+            ))}
+          </ul>
+        )}
         {refused && <BlockerList blockers={refused} />}
         {error !== null && !refused && (
           <p className="text-sm text-destructive">{errorMessage(error)}</p>

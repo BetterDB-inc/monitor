@@ -74,7 +74,7 @@ export function OperatorDriftPanel({ connectionId }: { connectionId: string }) {
                   <td className="font-mono">{entry.live || '""'}</td>
                   <td className="text-xs">
                     {entry.readOnly ??
-                      'Proposals below: add it to the resource, or set the node back.'}
+                      'BetterDB proposes a fix in the inbox below when it can act on it.'}
                     {entry.related.map((related) => (
                       <Link
                         key={related.actionId}

@@ -2,7 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
-import type { ActionKindStatus, ActionView, InboxItem, InboxPage } from '@betterdb/shared';
+import type {
+  ActionKindStatus,
+  ActionView,
+  InboxItem,
+  InboxPage,
+  OperatorConfigPayload,
+} from '@betterdb/shared';
 import { ApiError } from '../api/client';
 
 const { api, access } = vi.hoisted(() => ({
@@ -19,14 +25,21 @@ const { api, access } = vi.hoisted(() => ({
     removeIgnore: vi.fn(),
     operatorDrift: vi.fn(),
   },
-  access: { canMutate: true, licensed: true },
+  access: { canMutate: true, licensed: true, managed: false },
 }));
 
 vi.mock('../api/actions', () => ({ actionsApi: api }));
 vi.mock('../hooks/useConnection', () => ({
   useConnection: () => ({
     currentConnection: { id: 'conn-1' },
-    connections: [{ id: 'conn-1' }],
+    connections: [
+      {
+        id: 'conn-1',
+        ...(access.managed
+          ? { managedBy: { kind: 'hyperspike', namespace: 'drift', name: 'vk' } }
+          : {}),
+      },
+    ],
     refreshConnections: vi.fn(),
   }),
 }));
@@ -143,6 +156,58 @@ function kind(overrides: Partial<ActionKindStatus> = {}): ActionKindStatus {
   };
 }
 
+const operatorPayload: OperatorConfigPayload = {
+  operator: 'hyperspike',
+  mode: 'add_to_cr',
+  namespace: 'drift',
+  name: 'vk',
+  directive: 'slowlog-max-len',
+  value: null,
+  candidates: [
+    { value: '256', extraConfigAfter: '', diff: '+slowlog-max-len 256' },
+    { value: '512', extraConfigAfter: '', diff: '+slowlog-max-len 512' },
+  ],
+  expected: '128',
+  drift: [
+    { pod: 'vk-1', nodeId: 'n1', address: '10.0.0.1:6379', live: '256' },
+    { pod: 'vk-2', nodeId: 'n2', address: '10.0.0.2:6379', live: '512' },
+  ],
+  nodes: ['1', '2', '3'].map((n) => ({ nodeId: `n${n}`, address: `10.0.0.${n}:6379` })),
+  applies: 'restart',
+  operatorVersion: 'v0.5.4',
+  extraConfigBefore: '',
+  previous: null,
+  reconciledBy: null,
+  patchAnyway: false,
+};
+
+function operatorView(
+  payload: Partial<OperatorConfigPayload> = {},
+  overrides: Partial<ActionView> = {},
+): ActionView {
+  return view({
+    kind: 'operator_config',
+    title: 'Add slowlog-max-len to the Valkey resource',
+    nodeIds: ['n1', 'n2', 'n3'],
+    commands: [
+      {
+        nodeId: 'resource',
+        address: 'valkey drift/vk',
+        command: 'PATCH spec.extraConfig: slowlog-max-len <value picked at approval>',
+      },
+    ],
+    payload: { ...operatorPayload, ...payload },
+    ...overrides,
+  });
+}
+
+function showOnly(action: ActionView) {
+  api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+    Promise.resolve(page(params.open ? [actionItem(action)] : [])),
+  );
+  api.get.mockResolvedValue(action);
+}
+
 const page = (items: InboxItem[]): InboxPage => ({
   items,
   nextCursor: null,
@@ -166,6 +231,7 @@ describe('Actions page', () => {
     vi.resetAllMocks();
     access.canMutate = true;
     access.licensed = true;
+    access.managed = false;
     api.kinds.mockResolvedValue([kind()]);
     api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
       Promise.resolve(params.open ? page([placementItem, actionItem(view())]) : page([])),
@@ -546,6 +612,118 @@ describe('Actions page', () => {
     });
   });
 
+  describe('operator_config', () => {
+    it('sends the picked value and the patch-anyway choice, naming the nodes the patch reaches', async () => {
+      showOnly(operatorView({ reconciledBy: 'Argo CD' }));
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      let dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('patches spec.extraConfig of the Valkey resource once');
+      expect(dialog).not.toHaveTextContent('stops at the first failure');
+      expect(dialog).toHaveTextContent('Patch the resource anyway is not ticked');
+      expect(
+        within(dialog).getByRole('button', { name: 'Patch the resource (reaches 3 nodes)' }),
+      ).toBeDisabled();
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      fireEvent.click(screen.getByRole('radio', { name: /512/ }));
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Patch the resource anyway' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('Patch the resource anyway is ticked');
+      fireEvent.click(
+        within(dialog).getByRole('button', { name: 'Patch the resource (reaches 3 nodes)' }),
+      );
+      await waitFor(() =>
+        expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {
+          value: '512',
+          patchAnyway: true,
+        }),
+      );
+    });
+
+    it('sends neither a value nor patch-anyway for a revert', async () => {
+      showOnly(
+        operatorView(
+          { value: '128', candidates: [operatorPayload.candidates[0]], rollbackFrom: '256' },
+          { revertOf: 'act:original' },
+        ),
+      );
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Patch the resource (reaches 3 nodes)' }),
+      );
+      await waitFor(() => expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {}));
+    });
+
+    it('sets one node back with a command it reads back', async () => {
+      showOnly(
+        operatorView(
+          {
+            mode: 'revert_node',
+            value: '128',
+            candidates: [],
+            drift: [operatorPayload.drift[0]],
+            nodes: [operatorPayload.nodes[0]],
+          },
+          {
+            nodeIds: ['n1'],
+            commands: [
+              { nodeId: 'n1', address: '10.0.0.1:6379', command: 'CONFIG SET slowlog-max-len 128' },
+            ],
+          },
+        ),
+      );
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('reads the value back');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Run on 1 node' }));
+      await waitFor(() => expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {}));
+    });
+  });
+
+  describe('on an operator-managed connection', () => {
+    beforeEach(() => {
+      access.managed = true;
+    });
+
+    it.each(['config_set', 'config_tune'] as const)(
+      'offers no CONFIG REWRITE for %s and sends no persist',
+      async (kindName) => {
+        showOnly(view({ kind: kindName }));
+        renderPage();
+        await screen.findByText('Set p to yes on every node');
+        expect(screen.queryByText(PERSIST_LABEL)).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+        const dialog = await screen.findByRole('dialog');
+        expect(dialog).toHaveTextContent('It will not write the config file.');
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Run on 2 nodes' }));
+        await waitFor(() => expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {}));
+      },
+    );
+
+    it('never says a revert that carries persist runs CONFIG REWRITE', async () => {
+      showOnly(
+        view({
+          revertOf: 'act:original',
+          payload: { ...view().payload, persist: true } as ActionView['payload'],
+        }),
+      );
+      renderPage();
+      await screen.findByText('Set p to yes on every node');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('It will not write the config file.');
+      expect(dialog).not.toHaveTextContent('CONFIG REWRITE');
+    });
+  });
+
   describe('history', () => {
     const done = view({
       state: 'succeeded',
@@ -706,6 +884,85 @@ describe('Actions page', () => {
       await screen.findByText('Set p to yes on every node');
       await waitFor(() => expect(api.ignores).toHaveBeenCalled());
       expect(screen.queryByRole('button', { name: 'Stop proposing this' })).toBeNull();
+    });
+
+    it('says what reverting an extraConfig patch runs', async () => {
+      const reverted = {
+        ...done,
+        kind: 'operator_config' as const,
+        payload: { ...operatorPayload, value: '256', reconciledBy: 'Flux' },
+      };
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(page(params.open ? [] : [actionItem(reverted)])),
+      );
+      renderPage('/actions?tab=history');
+      fireEvent.click(await screen.findByRole('button', { name: 'Revert' }));
+      const text = await screen.findByTestId('revert-operator');
+      expect(screen.queryByTestId('revert-list')).toBeNull();
+      expect(text).toHaveTextContent('so slowlog-max-len 128 is set');
+      expect(text).toHaveTextContent("set to the operator's expected value");
+      expect(text).toHaveTextContent('every node: 3 nodes');
+      expect(text).toHaveTextContent('Restarts pods');
+      expect(text).toHaveTextContent('Flux manages this resource and may put the patch back');
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Revert' }));
+      await waitFor(() => expect(api.revert).toHaveBeenCalledWith('conn-1', ID));
+    });
+
+    it('sets an extraConfig line back to the value it had before', async () => {
+      const reverted = {
+        ...done,
+        kind: 'operator_config' as const,
+        payload: { ...operatorPayload, value: '256', previous: '64' },
+      };
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(page(params.open ? [] : [actionItem(reverted)])),
+      );
+      renderPage('/actions?tab=history');
+      fireEvent.click(await screen.findByRole('button', { name: 'Revert' }));
+      const text = await screen.findByTestId('revert-operator');
+      expect(text).toHaveTextContent('so slowlog-max-len 64 is set');
+      expect(text).toHaveTextContent('the value the line had before');
+      expect(text).not.toHaveTextContent('manages this resource');
+    });
+
+    it('says reverting a node set back puts the drifted value back on that node', async () => {
+      const reverted = {
+        ...done,
+        kind: 'operator_config' as const,
+        payload: {
+          ...operatorPayload,
+          mode: 'revert_node' as const,
+          value: '128',
+          candidates: [],
+          drift: [operatorPayload.drift[0]],
+          nodes: [operatorPayload.nodes[0]],
+        },
+        result: {
+          verified: true,
+          warnings: [],
+          nodes: [
+            {
+              nodeId: 'n1',
+              address: '10.0.0.1:6379',
+              status: 'done' as const,
+              message: null,
+              before: '256',
+              after: '128',
+              at: 1,
+            },
+          ],
+        },
+      };
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(page(params.open ? [] : [actionItem(reverted)])),
+      );
+      renderPage('/actions?tab=history');
+      fireEvent.click(await screen.findByRole('button', { name: 'Revert' }));
+      const text = await screen.findByTestId('revert-operator');
+      expect(text).toHaveTextContent(
+        'Sets slowlog-max-len back to 256 on vk-1 (10.0.0.1:6379) only',
+      );
+      expect(text).toHaveTextContent('The operator will report the drift again.');
     });
 
     it('opens the tab of a deep-linked action', async () => {

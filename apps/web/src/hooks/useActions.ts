@@ -27,6 +27,10 @@ export const actionIgnoresKey = (connectionId: string | undefined) => [
   'action-ignores',
   connectionId,
 ];
+export const operatorDriftKey = (connectionId: string | undefined) => [
+  'operator-drift',
+  connectionId,
+];
 export const actionKey = (connectionId: string | undefined, id: string | null) => [
   'action',
   connectionId,
@@ -120,11 +124,12 @@ export function useActionIgnores(connectionId: string | undefined, enabled = tru
   });
 }
 
-// The operator's drift: read with GET, every 30 seconds, only on managed connections.
+// The operator's drift: read with GET every 30 seconds on every licensed connection. One no
+// operator runs answers not_managed, and the panel shows nothing for it.
 export function useOperatorDrift(connectionId: string | undefined, enabled = true) {
   const active = useLicensed() && enabled && !!connectionId;
   return useQuery<OperatorDriftView, Error>({
-    queryKey: ['operator-drift', connectionId],
+    queryKey: operatorDriftKey(connectionId),
     queryFn: ({ signal }) => actionsApi.operatorDrift(connectionId as string, signal),
     enabled: active,
     refetchInterval: 30_000,

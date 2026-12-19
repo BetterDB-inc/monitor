@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 vi.mock('../../../api/client', () => ({ fetchApi: vi.fn() }));
 
@@ -126,6 +127,17 @@ describe('ManagedByDialog', () => {
   });
 });
 
+function renderSetting() {
+  const client = new QueryClient();
+  const invalidate = vi.spyOn(client, 'invalidateQueries');
+  render(
+    <QueryClientProvider client={client}>
+      <ManagedBySetting connectionId="conn-1" />
+    </QueryClientProvider>,
+  );
+  return { invalidate };
+}
+
 describe('ManagedBySetting', () => {
   it.each([
     [managedBy, 'Managed by hyperspike: valkey/cache'],
@@ -136,7 +148,7 @@ describe('ManagedBySetting', () => {
       refreshConnections: vi.fn(),
     });
 
-    render(<ManagedBySetting connectionId="conn-1" />);
+    renderSetting();
 
     expect(screen.getByTestId('managed-by-setting')).toHaveTextContent(text);
   });
@@ -146,10 +158,30 @@ describe('ManagedBySetting', () => {
       connections: [{ id: 'conn-1', managedBy }],
       refreshConnections: vi.fn(),
     });
-    render(<ManagedBySetting connectionId="conn-1" />);
+    renderSetting();
 
     fireEvent.click(screen.getByRole('button', { name: 'Change' }));
 
     expect(screen.getByLabelText('Namespace')).toHaveValue('valkey');
+  });
+
+  it('reads the kinds and the drift panel again once saved', async () => {
+    fetchApiMock.mockReset();
+    fetchApiMock.mockResolvedValue({ success: true });
+    const refreshConnections = vi.fn().mockResolvedValue(undefined);
+    mockUseConnection.mockReturnValue({
+      connections: [{ id: 'conn-1', managedBy }],
+      refreshConnections,
+    });
+    const { invalidate } = renderSetting();
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() =>
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['operator-drift', 'conn-1'] }),
+    );
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['action-kinds', 'conn-1'] });
+    expect(refreshConnections).toHaveBeenCalledTimes(1);
   });
 });

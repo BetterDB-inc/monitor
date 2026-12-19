@@ -131,6 +131,13 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
           : 'Auto starts this on its next check.';
   const refused = refusalBlockers(error);
   const nodes = nodeCountOf(action);
+  // The value an add_to_cr patch sets: picked at approval when the drifted nodes differ.
+  const patchValue = operator?.mode === 'add_to_cr' ? value : null;
+  const patchesAnyway = action.revertOf === null ? patchAnyway : !!operator?.patchAnyway;
+  // A revert made before the connection was managed may carry persist; it is not written now.
+  const rewrites =
+    !managed &&
+    (action.revertOf === null ? persist : !!(action.payload as { persist?: boolean }).persist);
 
   const onApprove = async () => {
     setError(null);
@@ -328,9 +335,13 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
           <DialogHeader>
             <DialogTitle>Run this action?</DialogTitle>
             <DialogDescription>
-              {perNodeRun(action)
-                ? 'BetterDB sends these commands one node at a time. A node whose value changed since this was proposed, or that left the cluster, is left alone and the others still run; any other failure stops the run.'
-                : 'BetterDB sends these commands one node at a time and stops at the first failure.'}
+              {operator?.mode === 'add_to_cr'
+                ? 'BetterDB patches spec.extraConfig of the Valkey resource once, with the edit below. The operator then sets the value on every node, and BetterDB checks that it took.'
+                : operator
+                  ? 'BetterDB sends this command to the one node, then reads the value back to check it took.'
+                  : perNodeRun(action)
+                    ? 'BetterDB sends these commands one node at a time. A node whose value changed since this was proposed, or that left the cluster, is left alone and the others still run; any other failure stops the run.'
+                    : 'BetterDB sends these commands one node at a time and stops at the first failure.'}
             </DialogDescription>
           </DialogHeader>
           <CommandBlock action={action} />
@@ -340,13 +351,16 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
               value={operator.mode === 'add_to_cr' ? value : operator.value}
             />
           )}
+          {operator?.mode === 'add_to_cr' && operator.reconciledBy && (
+            <p className="text-sm" data-testid="operator-config-anyway">
+              {patchesAnyway
+                ? `Patch the resource anyway is ticked: BetterDB patches it although ${operator.reconciledBy} manages it, and ${operator.reconciledBy} may put the patch back.`
+                : `Patch the resource anyway is not ticked, so the approval will be refused. Copy the diff into the source ${operator.reconciledBy} applies instead.`}
+            </p>
+          )}
           {isConfigKind(action.kind) && (
             <p className="text-sm">
-              {(
-                action.revertOf === null
-                  ? persist && !managed
-                  : (action.payload as { persist?: boolean }).persist
-              )
+              {rewrites
                 ? action.revertOf === null
                   ? 'It will also run CONFIG REWRITE on each changed node.'
                   : 'It will also run CONFIG REWRITE on each node it sets back, and on a node it skips whose config file the undone change was, or may have been, written to.'
@@ -357,7 +371,12 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
             <Button variant="ghost" onClick={() => setConfirming(false)}>
               Cancel
             </Button>
-            <Button onClick={onApprove} disabled={approve.isPending}>
+            <Button
+              onClick={onApprove}
+              disabled={
+                approve.isPending || (operator?.mode === 'add_to_cr' && patchValue === null)
+              }
+            >
               {operator?.mode === 'add_to_cr'
                 ? `Patch the resource (reaches ${operator.nodes.length} nodes)`
                 : `Run on ${nodes} node${nodes === 1 ? '' : 's'}`}

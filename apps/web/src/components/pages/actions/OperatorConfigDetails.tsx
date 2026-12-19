@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import type { OperatorConfigPayload } from '@betterdb/shared';
 import { Button } from '@/components/ui/button';
 import { APPLIES_LABEL, diffOf } from './operator-config-text';
@@ -22,7 +22,9 @@ export function OperatorConfigDetails({
   onPatchAnyway,
   disabled,
 }: OperatorConfigDetailsProps) {
-  const [copied, setCopied] = useState(false);
+  // The diff last copied, and whether it reached the clipboard; another value starts over.
+  const [copied, setCopied] = useState<{ diff: string; ok: boolean } | null>(null);
+  const radioName = useId();
   const diff = diffOf(payload, value);
   const where = `${payload.namespace}/${payload.name}`;
   if (payload.mode === 'revert_node') {
@@ -37,9 +39,15 @@ export function OperatorConfigDetails({
   }
   const copy = async () => {
     if (!diff) return;
-    await navigator.clipboard?.writeText(diff);
-    setCopied(true);
+    try {
+      if (!navigator.clipboard) throw new Error('no clipboard');
+      await navigator.clipboard.writeText(diff);
+      setCopied({ diff, ok: true });
+    } catch {
+      setCopied({ diff, ok: false });
+    }
   };
+  const copyState = copied && copied.diff === diff ? copied : null;
   return (
     <div className="space-y-2 text-sm" data-testid="operator-config">
       <p className="font-medium" data-testid="operator-config-applies">
@@ -57,7 +65,7 @@ export function OperatorConfigDetails({
             <label key={candidate.value} className="flex items-center gap-2">
               <input
                 type="radio"
-                name="operator-value"
+                name={radioName}
                 value={candidate.value}
                 checked={value === candidate.value}
                 onChange={() => onValue?.(candidate.value)}
@@ -87,8 +95,13 @@ export function OperatorConfigDetails({
       )}
       {diff && (
         <Button variant="outline" size="sm" onClick={copy}>
-          {copied ? 'Copied' : 'Copy diff'}
+          {copyState?.ok ? 'Copied' : 'Copy diff'}
         </Button>
+      )}
+      {copyState && !copyState.ok && (
+        <p className="text-destructive" role="alert">
+          Could not copy to the clipboard. Copy it from the box above.
+        </p>
       )}
       {payload.reconciledBy && (
         <div className="rounded border border-amber-500/50 p-2 space-y-1">

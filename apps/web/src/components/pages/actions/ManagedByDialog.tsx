@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   OPERATOR_REFRESH_DEFAULT_SECONDS,
   normalizeManagedBy,
@@ -7,6 +8,7 @@ import {
 import { fetchApi } from '../../../api/client';
 import { useConnection } from '../../../hooks/useConnection';
 import { useConnectionDialog } from '../../../hooks/useConnectionDialog';
+import { actionKindsKey, operatorDriftKey } from '../../../hooks/useActions';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -221,7 +223,17 @@ interface ManagedBySettingProps {
 export function ManagedBySetting({ connectionId, canMutate = true }: ManagedBySettingProps) {
   const { connections, refreshConnections } = useConnection();
   const dialog = useConnectionDialog(connectionId);
+  const queryClient = useQueryClient();
   const managedBy = connections.find((connection) => connection.id === connectionId)?.managedBy;
+  // The kinds' support and the drift panel both follow the setting: read them again now
+  // rather than at their next poll.
+  const onSaved = async () => {
+    await refreshConnections();
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: actionKindsKey(connectionId) }),
+      queryClient.invalidateQueries({ queryKey: operatorDriftKey(connectionId) }),
+    ]);
+  };
 
   return (
     <div className="flex items-center gap-2 text-sm" data-testid="managed-by-setting">
@@ -237,7 +249,7 @@ export function ManagedBySetting({ connectionId, canMutate = true }: ManagedBySe
         onOpenChange={dialog.onOpenChange}
         connectionId={connectionId}
         managedBy={managedBy}
-        onSaved={refreshConnections}
+        onSaved={onSaved}
       />
     </div>
   );

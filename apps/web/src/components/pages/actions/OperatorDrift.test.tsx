@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type { OperatorConfigPayload, OperatorDriftView } from '@betterdb/shared';
 
@@ -114,6 +114,9 @@ describe('OperatorDriftPanel', () => {
       }),
     );
     expect(screen.getByText('unmapped')).toBeInTheDocument();
+    expect(
+      screen.getByText('BetterDB proposes a fix in the inbox below when it can act on it.'),
+    ).toBeInTheDocument();
     expect(screen.getByText('BetterDB does not change maxmemory.')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Also found by BetterDB/ })).toHaveAttribute(
       'href',
@@ -163,6 +166,54 @@ describe('OperatorConfigDetails', () => {
     expect(box).not.toBeChecked();
     fireEvent.click(box);
     expect(onPatchAnyway).toHaveBeenCalledWith(true);
+  });
+
+  it('gives each instance its own radio group', () => {
+    render(
+      <>
+        <OperatorConfigDetails payload={payload} value={null} onValue={vi.fn()} />
+        <OperatorConfigDetails payload={payload} value={null} onValue={vi.fn()} />
+      </>,
+    );
+    const names = new Set(screen.getAllByRole('radio').map((radio) => radio.getAttribute('name')));
+    expect(names.size).toBe(2);
+  });
+
+  describe('Copy diff', () => {
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const setClipboard = (value: unknown) =>
+      Object.defineProperty(navigator, 'clipboard', { value, configurable: true });
+    afterEach(() => {
+      if (original) Object.defineProperty(navigator, 'clipboard', original);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+    });
+
+    it('says Copied once the diff is on the clipboard, and starts over for another value', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      setClipboard({ writeText });
+      const { rerender } = render(<OperatorConfigDetails payload={payload} value="256" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Copy diff' }));
+      });
+      expect(writeText).toHaveBeenCalledWith(payload.candidates[0].diff);
+      expect(screen.getByRole('button', { name: 'Copied' })).toBeInTheDocument();
+      rerender(<OperatorConfigDetails payload={payload} value="512" />);
+      expect(screen.getByRole('button', { name: 'Copy diff' })).toBeInTheDocument();
+    });
+
+    it.each([
+      ['the clipboard refuses', () => ({ writeText: vi.fn().mockRejectedValue(new Error('no')) })],
+      ['there is no clipboard', () => undefined],
+    ])('says it could not copy when %s', async (_why, clipboard) => {
+      setClipboard(clipboard());
+      render(<OperatorConfigDetails payload={payload} value="256" />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Copy diff' }));
+      });
+      expect(screen.queryByRole('button', { name: 'Copied' })).toBeNull();
+      expect(screen.getByRole('alert')).toHaveTextContent('Copy it from the box above.');
+      expect(screen.getByTestId('operator-config-diff')).toHaveTextContent('+slowlog-max-len 256');
+    });
   });
 
   it('names the one node a revert changes', () => {
