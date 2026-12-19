@@ -1,0 +1,14 @@
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "valkeys.hyperspike.io \"nope\" not found",
+  "reason": "NotFound",
+  "details": {
+    "name": "nope",
+    "group": "hyperspike.io",
+    "kind": "valkeys"
+  },
+  "code": 404
+}
