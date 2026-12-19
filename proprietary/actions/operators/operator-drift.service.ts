@@ -165,19 +165,30 @@ export class OperatorDriftService {
   private async relatedProposals(
     connectionId: string,
   ): Promise<(OperatorDriftRelated & { key: string })[]> {
-    const { items } = await this.deps.storage.listActions(connectionId, {
-      kinds: ['config_set', 'config_tune'],
-      states: ['proposed', 'approved', 'running', 'succeeded'],
-      createdFrom: this.now() - 7 * 24 * 60 * 60_000,
-      limit: 50,
-    });
+    // Open proposals and the raises config_tune made are read apart, so neither crowds out
+    // the other.
+    const [open, tuned] = await Promise.all([
+      this.deps.storage.listActions(connectionId, {
+        kinds: ['config_set', 'config_tune'],
+        states: ['proposed', 'approved', 'running'],
+        limit: 50,
+      }),
+      // A raise config_tune made shows as drift only once it ran.
+      this.deps.storage.listActions(connectionId, {
+        kinds: ['config_tune'],
+        states: ['succeeded'],
+        createdFrom: this.now() - 7 * 24 * 60 * 60_000,
+        limit: 50,
+      }),
+    ]);
+    const items = [
+      ...open.items,
+      ...tuned.items.filter(
+        (action) =>
+          action.kind === 'config_tune' && action.state === 'succeeded' && !action.revertedBy,
+      ),
+    ];
     return items.flatMap((action) => {
-      // A raise config_tune made shows as drift only once it ran; a config_set fix that ran
-      // has no drift left to link.
-      if (action.state === 'succeeded' && (action.kind !== 'config_tune' || action.revertedBy)) {
-        return [];
-      }
-      // A limit config_tune raises shows as drift once it is set, as BetterDB's own change.
       const key =
         action.kind === 'config_tune'
           ? (action.payload as ConfigTunePayload).parameter.toLowerCase()

@@ -109,6 +109,18 @@ describe('ConfigSetKind on an operator-managed connection', () => {
     expect(storage.transitionAction).not.toHaveBeenCalled();
   });
 
+  it('records no check when every node the fix changed has left', async () => {
+    const { kind, storage } = setup(true, {}, 98 * MINUTE);
+    const all = [...nodes];
+    nodes.splice(0, nodes.length, ...all.filter((node) => node.id !== 'n2'));
+    try {
+      await kind.discover('c1');
+    } finally {
+      nodes.splice(0, nodes.length, ...all);
+    }
+    expect(storage.transitionAction).not.toHaveBeenCalled();
+  });
+
   it('says so when the value held', async () => {
     const { kind, storage } = setup(true, { n1: '0', n2: '100', n3: '0' }, 98 * MINUTE);
     await kind.discover('c1');

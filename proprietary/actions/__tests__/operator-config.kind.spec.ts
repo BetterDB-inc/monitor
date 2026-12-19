@@ -353,19 +353,21 @@ describe('OperatorDriftService', () => {
       { pod: 'vk-1', directive: 'maxclients', expected: '10000', live: '20000' },
     ];
     const { drift, storage } = setup(cr);
-    storage.listActions.mockResolvedValue({
-      items: [
-        configSetAction({
-          id: 'act:tune',
-          kind: 'config_tune',
-          state: 'succeeded',
-          revertedBy: null,
-          title: 'Raise maxclients to 20000',
-          payload: { tuneId: 'maxclients', parameter: 'maxclients', target: '20000' },
-        } as Partial<Action>),
-      ],
+    const tune = [
+      configSetAction({
+        id: 'act:tune',
+        kind: 'config_tune',
+        state: 'succeeded',
+        revertedBy: null,
+        title: 'Raise maxclients to 20000',
+        payload: { tuneId: 'maxclients', parameter: 'maxclients', target: '20000' },
+      } as Partial<Action>),
+    ];
+    // The storage answers each listing with the states it asked for.
+    storage.listActions.mockImplementation((async (_c: string, params: { states?: string[] }) => ({
+      items: tune.filter((action) => params.states?.includes(action.state)),
       nextCursor: null,
-    });
+    })) as never);
     const view = await drift.view('c1');
     expect(view.entries[0].related.map((each) => each.actionId)).toEqual(['act:tune']);
   });
@@ -954,18 +956,66 @@ describe('OperatorConfigKind, after review', () => {
     );
   });
 
-  it('lets a rollback run after the release or the managing tool changed', async () => {
+  it('lets a rollback run after a managing tool appeared', async () => {
     const { kind, f } = setup(undeclaredSingle);
     const [add] = await kind.discover('c1');
     operatorApplies(f, '256', { status: 'True' });
     const result = await kind.execute(actionOf(add), context());
     const back = kind.revert(actionOf(add, { state: 'succeeded', result })) as ActionDraft;
     const cr = f.kube.cr as HyperspikeValkey;
-    cr.status!.workload!.operatorVersion = 'v0.9.0';
     cr.metadata.labels = { 'app.kubernetes.io/instance': 'vk' };
     expect(
       await kind.validate(actionOf(back, { state: 'proposed', revertOf: 'act:op-1' })),
     ).toEqual([]);
+  });
+
+  it('holds a rollback back when a release since may restart the pods for it', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', { status: 'True' });
+    const result = await kind.execute(actionOf(add), context());
+    const back = kind.revert(actionOf(add, { state: 'succeeded', result })) as ActionDraft;
+    (f.kube.cr as HyperspikeValkey).status!.workload!.operatorVersion = 'v0.9.0';
+    expect(
+      await kind.validate(actionOf(back, { state: 'proposed', revertOf: 'act:op-1' })),
+    ).toEqual([{ kind: 'stale', detail: expect.stringContaining('may restart every pod') }]);
+  });
+
+  it('patches nothing when its own node read differs from the nodes proposed', async () => {
+    const { kind, f, cluster } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    // The gate's read and execute's own check see six nodes; the run's read sees five.
+    let reads = 0;
+    cluster.readSlotMoves.mockImplementation(async () => {
+      reads += 1;
+      return { report: null, nodes: reads >= 2 ? f.nodes.slice(0, 5) : f.nodes } as never;
+    });
+    const result = await kind.execute(actionOf(add), context());
+    expect(f.kube.patches).toEqual([]);
+    expect(result.warnings[0]).toContain('other nodes than when this was proposed');
+  });
+
+  it('does not call a node that restarted unsure as well', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', { status: 'True' });
+    const applies = f.kube.mergePatch.bind(f.kube);
+    f.kube.mergePatch = async <T>(path: string, body: unknown) => {
+      const out = await applies<T>(path, body);
+      f.runIds.set(f.nodes[4].id, 'run-new');
+      return out;
+    };
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.warnings.join(' ')).toContain('Restarted unexpectedly: 10.0.0.5:6379');
+    expect(result.warnings.join(' ')).not.toContain('run_id could not be read');
+  });
+
+  it('makes a new proposal when the cluster has other nodes', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [before] = await kind.discover('c1');
+    f.nodes.push({ ...f.nodes[0], id: 'f'.repeat(40), address: '10.0.0.7:6379' });
+    const [after] = await kind.discover('c1');
+    expect(after.findingKey).not.toBe(before.findingKey);
   });
 
   it('makes a new proposal when a managing tool appears, so the old one does not sit stale', async () => {

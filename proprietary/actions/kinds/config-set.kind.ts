@@ -782,6 +782,7 @@ export class ConfigSetKind implements ActionKindHandler {
       const result = action.result as ActionResult;
       const lost: string[] = [];
       let unread = false;
+      let checked = 0;
       for (const entry of result.nodes.filter((each) => each.status === 'done')) {
         const node = nodes.find((each) => each.id === entry.nodeId);
         // A node that left the cluster has nothing left to check.
@@ -792,10 +793,12 @@ export class ConfigSetKind implements ActionKindHandler {
           unread = true;
           break;
         }
+        checked += 1;
         const target = this.targetOf(payload, entry.nodeId);
         if (value !== target) lost.push(`${entry.address} has ${value}, not ${target}`);
       }
-      if (unread) continue;
+      // Nothing read, such as when every node it changed has left, is not a check.
+      if (unread || checked === 0) continue;
       const line =
         lost.length === 0
           ? `${MANAGED_RECHECK_PREFIX} every node still has the value set.`

@@ -216,7 +216,17 @@ export class OperatorConfigKind implements ActionKindHandler {
     return {
       // A new extraConfig or operator release changes the diff, so the proposal is made again.
       findingKey: `operator:add:${directive}:${shortHash(
-        [where, driftKey(drift), applies, reconcilerOf(cr) ?? '', extraConfig].join('\n'),
+        [
+          where,
+          driftKey(drift),
+          applies,
+          reconcilerOf(cr) ?? '',
+          nodes
+            .map((node) => node.id)
+            .sort()
+            .join(','),
+          extraConfig,
+        ].join('\n'),
       )}`,
       title: one
         ? `Add ${directive} ${configArg(one)} to Valkey ${where}`
@@ -375,9 +385,18 @@ export class OperatorConfigKind implements ActionKindHandler {
       if ((cr.spec?.extraConfig ?? '') !== payload.extraConfigBefore) {
         return stale('extraConfig changed since this was proposed.');
       }
-      // A rollback undoes BetterDB's own patch: a release or a managing tool that came since
-      // does not hold it back.
-      if (payload.rollbackFrom !== undefined) return [];
+      // A rollback undoes BetterDB's own patch: a managing tool or nodes that came since do not
+      // hold it back. A release that came since may restart the pods for it, which the revert,
+      // approved as it is asked for, would not have said.
+      if (payload.rollbackFrom !== undefined) {
+        const version = cr.status?.workload?.operatorVersion ?? null;
+        if (appliesFor(payload.directive, version) !== payload.applies) {
+          return stale(
+            `The operator release changed since the patch, so setting ${payload.directive} back may restart every pod. Change it in the Valkey resource yourself.`,
+          );
+        }
+        return [];
+      }
       // The patch reaches every node, and only the nodes proposed are checked and locked.
       const { nodes } = await this.deps.cluster.readSlotMoves(action.connectionId);
       const proposed = payload.nodes.map((node) => node.nodeId).sort();
@@ -493,6 +512,21 @@ export class OperatorConfigKind implements ActionKindHandler {
     const restartsExpected = payload.applies !== 'live';
     let nodes = (await this.deps.cluster.readSlotMoves(connectionId)).nodes;
     const ids = nodes.map((node) => node.id);
+    // The run checks and follows the nodes it reads here: they must be the ones proposed, or a
+    // node missing from this read would get the change unchecked.
+    if (payload.rollbackFrom === undefined) {
+      const planned = payload.nodes.map((node) => node.nodeId).sort();
+      const now = [...ids].sort();
+      if (planned.length !== now.length || planned.some((id, index) => id !== now[index])) {
+        return {
+          nodes: [],
+          verified: false,
+          warnings: [
+            'Nothing was changed: the cluster has other nodes than when this was proposed.',
+          ],
+        };
+      }
+    }
     const results = new Map<string, ActionNodeResult>();
     const runIds = new Map<string, string | null>();
     const result = (
@@ -729,7 +763,8 @@ export class OperatorConfigKind implements ActionKindHandler {
     if (!allSet) {
       const open = [...results.values()].filter((each) => each.status !== 'done');
       const unsure = open.filter(
-        (each) => each.after !== null && sameConfigValue(each.after, value),
+        (each) =>
+          each.status === 'maybe_sent' && each.after !== null && sameConfigValue(each.after, value),
       );
       const missing = open.filter((each) => !unsure.includes(each));
       if (missing.length > 0) {
