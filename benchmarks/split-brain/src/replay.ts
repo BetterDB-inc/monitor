@@ -5,7 +5,6 @@ import {
   type DivergenceKind,
   MetricsParser,
   TopologyDivergenceMonitor,
-  detectDuplicatePrimaries,
 } from './product';
 import type { Sample } from './recorder';
 import type { TrialMeta } from './scenarios';
@@ -271,13 +270,12 @@ export async function replay(
 }
 
 export interface SeedOnlyResult {
-  duplicatePrimaryAt: number | null;
   clusterStateFailAt: number | null;
   longestSilentTicks: number;
 }
 
 export function seedOnly(trace: PreparedTrace, seed: string, from: number, to: number): SeedOnlyResult {
-  const result: SeedOnlyResult = { duplicatePrimaryAt: null, clusterStateFailAt: null, longestSilentTicks: 0 };
+  const result: SeedOnlyResult = { clusterStateFailAt: null, longestSilentTicks: 0 };
   let previousState: string | null = null;
   let silentRun = 0;
   for (let index = 0; index < trace.length; index++) {
@@ -290,14 +288,8 @@ export function seedOnly(trace: PreparedTrace, seed: string, from: number, to: n
       continue;
     }
     silentRun = 0;
-    if (inWindow) {
-      const view = trace.view(index, seed) as ClusterNode[];
-      if (result.duplicatePrimaryAt === null && detectDuplicatePrimaries(view).length > 0) {
-        result.duplicatePrimaryAt = t;
-      }
-      if (result.clusterStateFailAt === null && previousState === 'ok' && sample.info.state === 'fail') {
-        result.clusterStateFailAt = t;
-      }
+    if (inWindow && result.clusterStateFailAt === null && previousState === 'ok' && sample.info.state === 'fail') {
+      result.clusterStateFailAt = t;
     }
     previousState = sample.info.state;
   }

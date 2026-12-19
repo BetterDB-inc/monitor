@@ -63,7 +63,7 @@ export interface HostnameStaleness {
  * irrelevant. Counting a failed node would both make the cluster look
  * hostname-enabled (flagging every live node that lacks one) and keep alerting
  * on the dead node itself, and neither warning can self-heal. Matches the
- * duplicate-primary detector's live-node filter.
+ * empty-shard-primary detector's live-node filter.
  */
 const NON_LIVE_FLAGS = ['handshake', 'noaddr', 'fail', 'fail?'];
 

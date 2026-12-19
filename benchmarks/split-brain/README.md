@@ -16,7 +16,10 @@ cluster faults and for healthy operations, depending on how many nodes it asks
    phase and random draw. One recording therefore answers every setting on
    exactly the same cluster behaviour.
 3. **Report.** Per-trial outcomes are turned into rates with 95% intervals,
-   times to the first event, cost per round and paired comparisons.
+   times to the first event and to the first slot owner dispute between two
+   named owners (the critical event the `split_brain` incident rule starts
+   from), cost per
+   round and paired comparisons.
 
 The detector modules are imported as they are. The small piece of
 `anomaly.service.ts` that turns a detector round into raised and closed events

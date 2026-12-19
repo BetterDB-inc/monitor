@@ -8,7 +8,8 @@ export type NativeActionKind =
   | 'config_set'
   | 'node_forget'
   | 'config_tune'
-  | 'slot_state_reset';
+  | 'slot_state_reset'
+  | 'primary_demote';
 export type ActionKind = NativeActionKind | 'slot_move';
 
 export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
@@ -17,6 +18,7 @@ export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
   'node_forget',
   'config_tune',
   'slot_state_reset',
+  'primary_demote',
 ];
 export const ACTION_KINDS: readonly ActionKind[] = [
   'slot_move',
@@ -25,6 +27,7 @@ export const ACTION_KINDS: readonly ActionKind[] = [
   'node_forget',
   'config_tune',
   'slot_state_reset',
+  'primary_demote',
 ];
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
@@ -218,12 +221,25 @@ export interface SlotStateResetPayload {
   slots: number[];
 }
 
+// A primary that owns no slots, in the same shard as the primary that owns its slots
+// (valkey#2261), made a replica of that primary.
+export interface PrimaryDemotePayload {
+  nodeId: string;
+  address: string;
+  ownerId: string;
+  ownerAddress: string;
+  shardId: string;
+  nodeEpoch: number;
+  ownerEpoch: number;
+}
+
 export type ActionPayload =
   | MigrationCancelPayload
   | ConfigSetPayload
   | NodeForgetPayload
   | ConfigTunePayload
-  | SlotStateResetPayload;
+  | SlotStateResetPayload
+  | PrimaryDemotePayload;
 
 export interface Action {
   id: string;

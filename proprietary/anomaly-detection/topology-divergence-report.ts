@@ -6,6 +6,7 @@ import {
   type DivergenceKind,
   type TopologyDisagreement,
   type TrackedDisagreement,
+  UNASSIGNED_SLOT_OWNER,
   compareText,
   durationOf,
   intersectSlotRanges,
@@ -187,8 +188,17 @@ export function outranksSeverity(severity: AnomalySeverity, other: AnomalySeveri
   return SEVERITY_ORDER.indexOf(severity) > SEVERITY_ORDER.indexOf(other);
 }
 
+// A slot owner dispute is critical only when two views name different owners. When one side shows the
+// slots unassigned, that view comes from a node that cannot reach the owner (such as a node that joined
+// while cut off from part of the cluster), and no second primary claims the slots.
+export function disagreementSeverity(disagreement: Pick<TopologyDisagreement, 'kind' | 'positions'>): AnomalySeverity {
+  if (disagreement.kind !== 'slot_owner') return DIVERGENCE_SEVERITY_BY_KIND[disagreement.kind];
+  const owners = disagreement.positions.filter((position) => position.value !== UNASSIGNED_SLOT_OWNER);
+  return owners.length > 1 ? DIVERGENCE_SEVERITY_BY_KIND.slot_owner : AnomalySeverity.WARNING;
+}
+
 export function divergenceSeverity(group: DivergenceGroup): AnomalySeverity {
-  const ranks = group.disagreements.map((d) => SEVERITY_ORDER.indexOf(DIVERGENCE_SEVERITY_BY_KIND[d.kind]));
+  const ranks = group.disagreements.map((d) => SEVERITY_ORDER.indexOf(disagreementSeverity(d)));
   return SEVERITY_ORDER[Math.max(...ranks)];
 }
 

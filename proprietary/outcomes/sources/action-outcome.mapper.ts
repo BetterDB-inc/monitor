@@ -2,6 +2,7 @@ import type {
   Action,
   NativeActionKind,
   NodeForgetPayload,
+  PrimaryDemotePayload,
   SlotStateResetPayload,
   OutcomeActionKind,
   OutcomeRecord,
@@ -16,6 +17,7 @@ const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
   node_forget: 'node_forget',
   config_tune: 'config_change',
   slot_state_reset: 'slot_state_reset',
+  primary_demote: 'primary_demote',
 };
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
@@ -38,6 +40,16 @@ function succeededDetail(action: Action): string {
       ? `Cleared the stale slot flags on ${replica}; none were left right after.`
       : `The run was finished after an interruption: ${replica} no longer flags the slots, but the run's own check did not run.`;
   }
+  if (action.kind === 'primary_demote') {
+    const { address, ownerAddress } = action.payload as PrimaryDemotePayload;
+    if (action.result?.verified !== true) {
+      return `The run did not confirm that ${address} follows ${ownerAddress}: it was finished after an interruption, or the node did not show as a replica within a minute.`;
+    }
+    const syncing = (action.result?.nodes ?? []).some((node) =>
+      node.message?.includes('still syncing'),
+    );
+    return `Made ${address} a replica of ${ownerAddress}; ${syncing ? 'it was still syncing a minute later' : 'it was in sync right after'}.`;
+  }
   const nodes = action.result?.nodes ?? [];
   // A run found in place after a restart can hold a node that was sent the command but whose
   // answer was never stored: it counts as set.
@@ -53,8 +65,9 @@ function succeededDetail(action: Action): string {
 // node afterwards. A run found in place after a restart, or one where every node had already
 // forgotten the id, is not measured.
 function verdictOfSucceeded(action: Action): OutcomeVerdict {
-  // Cleared flags are improved when the run read the replica again and found none left.
-  if (action.kind === 'slot_state_reset') {
+  // Cleared flags are improved when the run read the replica again and found none left; a
+  // demoted primary when the run read it again as a replica of the owner.
+  if (action.kind === 'slot_state_reset' || action.kind === 'primary_demote') {
     return action.result?.verified === true ? 'improved' : 'not_measured';
   }
   if (action.kind !== 'node_forget') return 'not_measured';

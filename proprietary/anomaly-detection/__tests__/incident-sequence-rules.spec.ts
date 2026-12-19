@@ -15,9 +15,7 @@ import {
   RESHARD_UNDER_WRITES_MAX_SPAN_MS,
   RETRY_STORM_MAX_SPAN_MS,
   SPLIT_BRAIN_MAX_SPAN_MS,
-  SPLIT_BRAIN_TOPOLOGY_LEAD_MS,
 } from '../incident-sequence-rules';
-import { PARTIAL_MEMBERSHIP_MIN_AGE_MS } from '../partial-membership';
 import { RESYNC_ESCALATION_WINDOW_MS } from '../recovery-amplification-detector';
 import { SequenceRule, getSequenceRules } from '../sequence-rules';
 import { AnomalyEvent, AnomalyPattern, AnomalySeverity, AnomalyType, MetricType } from '../types';
@@ -43,11 +41,7 @@ function event(
     timestamp: T0 + at,
     metricType,
     anomalyType,
-    // A duplicate primary is critical; split_brain takes no cluster_topology event below that.
-    severity:
-      metricType === MetricType.CLUSTER_TOPOLOGY
-        ? AnomalySeverity.CRITICAL
-        : AnomalySeverity.WARNING,
+    severity: AnomalySeverity.WARNING,
     value: 1,
     baseline: 0,
     stdDev: 0,
@@ -155,19 +149,6 @@ const cases: RuleCase[] = [
     lead: { step: 1, ms: RESYNC_ESCALATION_WINDOW_MS },
     sameConnection: true,
     rising: [],
-  },
-  {
-    pattern: AnomalyPattern.SPLIT_BRAIN,
-    steps: [MetricType.TOPOLOGY_DIVERGENCE, MetricType.CLUSTER_TOPOLOGY],
-    alternatives: [
-      [MetricType.TOPOLOGY_DIVERGENCE, MetricType.PARTIAL_MEMBERSHIP],
-      [MetricType.CLUSTER_TOPOLOGY],
-    ],
-    optional: MetricType.FAILOVER_CHURN,
-    spanMs: SPLIT_BRAIN_MAX_SPAN_MS,
-    lead: { step: 1, ms: SPLIT_BRAIN_TOPOLOGY_LEAD_MS },
-    sameConnection: false,
-    rising: [MetricType.ERROR_REPLIES],
   },
   {
     pattern: AnomalyPattern.HOT_SHARD_LATENCY,
@@ -471,193 +452,129 @@ describe('incident sequence rules', () => {
     });
   });
 
-  describe('overlapping split brain and membership failover', () => {
+  describe('split_brain', () => {
     const splitBrain = AnomalyPattern.SPLIT_BRAIN;
-    const membership = AnomalyPattern.MEMBERSHIP_FAILOVER;
+    // A divergence is critical only when views name two owners for the same slots (disagreementSeverity).
+    const slotDispute = (at: number, connectionId = 'conn-a', node: AnomalyEvent['node'] = NODE_A) => ({
+      ...event(MetricType.TOPOLOGY_DIVERGENCE, at, connectionId, AnomalyType.SPIKE, node),
+      severity: AnomalySeverity.CRITICAL,
+    });
+    const optionalSignals = [
+      MetricType.PARTIAL_MEMBERSHIP,
+      MetricType.REPLICATION_ROLE,
+      MetricType.FAILOVER_CHURN,
+      MetricType.ERROR_REPLIES,
+    ];
 
-    it('lists only split_brain when the failovers lead on to two primaries', () => {
-      const events = [
-        event(MetricType.PARTIAL_MEMBERSHIP, 0),
-        event(MetricType.FAILOVER_CHURN, MIN),
-        event(MetricType.CLUSTER_TOPOLOGY, 5 * MIN),
-      ];
-      const incidents = incidentsOf(events, getSequenceRules());
+    it('has a diagnosis and recommendations', () => {
+      const rule = ruleFor(splitBrain);
 
-      expect(incidents.flatMap((i) => i.matchedPatterns)).toEqual([splitBrain]);
-      expect(incidents[0].sequenceMatches[0].anomalyIds).toEqual(
-        expect.arrayContaining(events.map((e) => e.id)),
-      );
+      expect(rule.diagnosis).toContain('dropped');
+      // A dispute against unassigned views is a warning, so the diagnosis need not explain it.
+      expect(rule.diagnosis).not.toMatch(/unassigned/);
+      expect(rule.recommendations.length).toBeGreaterThan(0);
+      expect(rule.recommendations.join(' ')).not.toMatch(/by hand/);
     });
 
-    it('drops membership_failover when split_brain shares none of its steps', () => {
-      const events = [
-        event(MetricType.GHOST_MEMBERSHIP, 0),
-        event(MetricType.FAILOVER_CHURN, MIN),
-        event(MetricType.TOPOLOGY_DIVERGENCE, 2 * MIN),
-        event(MetricType.CLUSTER_TOPOLOGY, 3 * MIN),
-      ];
-      const incidents = incidentsOf(events, getSequenceRules());
+    it('has one step, a divergence that disputes a slot owner', () => {
+      const rule = ruleFor(splitBrain);
 
-      expect(incidents).toHaveLength(1);
-      expect(incidents[0].matchedPatterns).toEqual([splitBrain]);
+      expect(rule.steps).toEqual([[MetricType.TOPOLOGY_DIVERGENCE]]);
+      expect(rule.minSeverity).toEqual({ [MetricType.TOPOLOGY_DIVERGENCE]: AnomalySeverity.CRITICAL });
+      expect(rule.optionalMetrics).toEqual(optionalSignals);
+      expect(rule.directions).toEqual({ [MetricType.ERROR_REPLIES]: 'rise' });
+      expect(rule.sameConnection ?? false).toBe(false);
+      expect(rule.sameShard ?? false).toBe(false);
     });
 
-    it('lists only split_brain when a divergence comes before the partial membership', () => {
-      const events = [
-        event(MetricType.TOPOLOGY_DIVERGENCE, 0),
-        event(MetricType.CLUSTER_TOPOLOGY, 30_000),
-        event(MetricType.PARTIAL_MEMBERSHIP, MIN),
-        event(MetricType.FAILOVER_CHURN, 2 * MIN),
-      ];
-      const incidents = incidentsOf(events, getSequenceRules());
+    it('matches a slot owner dispute on its own', () => {
+      const dispute = slotDispute(0);
+      const [incident] = incidentsOf([dispute], [ruleFor(splitBrain)]);
 
-      expect(incidents).toHaveLength(1);
-      expect(incidents[0].matchedPatterns).toEqual([splitBrain]);
+      expect(incident.matchedPatterns).toEqual([splitBrain]);
+      expect(incident.sequenceMatches[0].steps).toEqual([{ anomalyId: dispute.id, step: 1 }]);
+      expect(incident.sequenceMatches[0].severity).toBe(AnomalySeverity.CRITICAL);
     });
 
-    it('keeps membership_failover in an incident that split_brain does not match', () => {
-      const events = [
-        event(MetricType.GHOST_MEMBERSHIP, 0),
-        event(MetricType.FAILOVER_CHURN, MIN),
-        event(MetricType.TOPOLOGY_DIVERGENCE, 40 * MIN),
-        event(MetricType.CLUSTER_TOPOLOGY, 41 * MIN),
-      ];
-
-      expect(incidentsOf(events, getSequenceRules()).map((i) => i.matchedPatterns)).toEqual([
-        [membership],
-        [splitBrain],
-      ]);
-    });
-  });
-
-  describe('split_brain steps', () => {
-    const splitBrain = AnomalyPattern.SPLIT_BRAIN;
-
-    it('derives its lead from the divergence confirmation times', () => {
-      expect(SPLIT_BRAIN_TOPOLOGY_LEAD_MS).toBe(PARTIAL_MEMBERSHIP_MIN_AGE_MS + 3 * 5_000 + MIN);
-      expect(SPLIT_BRAIN_TOPOLOGY_LEAD_MS).toBeLessThan(SPLIT_BRAIN_MAX_SPAN_MS);
+    it('does not match a divergence below critical: membership, failure flags or config epochs', () => {
+      expect(patternsOf([event(MetricType.TOPOLOGY_DIVERGENCE, 0)], splitBrain)).toEqual([]);
     });
 
-    it('matches a divergence confirmed after a 120 second minimum age', () => {
-      const events = [
-        event(MetricType.CLUSTER_TOPOLOGY, 5_000),
-        event(MetricType.TOPOLOGY_DIVERGENCE, 5_000 + 125_000),
-      ];
-
-      expect(patternsOf(events, splitBrain)).toEqual([splitBrain]);
-    });
-
-    it('does not match a divergence stamped past the lead', () => {
-      const events = [
-        event(MetricType.CLUSTER_TOPOLOGY, 0),
-        event(MetricType.TOPOLOGY_DIVERGENCE, SPLIT_BRAIN_TOPOLOGY_LEAD_MS + 1),
-      ];
-
-      expect(patternsOf(events, splitBrain)).toEqual([]);
-    });
-
-    it.each([
-      [MetricType.TOPOLOGY_DIVERGENCE, 15_000],
-      [MetricType.PARTIAL_MEMBERSHIP, 95_000],
-    ])('matches a duplicate primary raised before the %s that confirms later', (first, later) => {
-      const events = [event(MetricType.CLUSTER_TOPOLOGY, 5_000), event(first, 5_000 + later)];
-      const incidents = incidentsOf(events, [ruleFor(splitBrain)]);
-
-      expect(incidents).toHaveLength(1);
-      expect(incidents[0].matchedPatterns).toEqual([splitBrain]);
-    });
-
-    it.each([
-      ['a promotion', AnomalyType.SPIKE],
-      ['a demotion', AnomalyType.DROP],
-    ])('does not take %s as the second step', (_, direction) => {
-      const events = [
-        event(MetricType.PARTIAL_MEMBERSHIP, 0),
-        event(MetricType.REPLICATION_ROLE, MIN, 'conn-a', direction),
-      ];
-
-      expect(patternsOf(events, splitBrain)).toEqual([]);
-    });
-
-    it('reads a planned failover after a partial membership as membership_failover', () => {
-      const events = [
-        event(MetricType.PARTIAL_MEMBERSHIP, 0),
-        event(MetricType.REPLICATION_ROLE, MIN),
-        event(MetricType.FAILOVER_CHURN, 2 * MIN),
-      ];
-
-      expect(incidentsOf(events, getSequenceRules()).flatMap((i) => i.matchedPatterns)).toEqual([
-        AnomalyPattern.MEMBERSHIP_FAILOVER,
-      ]);
-    });
-
-    it('takes in a role change as an optional signal', () => {
-      const events = [
-        event(MetricType.TOPOLOGY_DIVERGENCE, 0),
-        event(MetricType.CLUSTER_TOPOLOGY, MIN),
-        event(MetricType.REPLICATION_ROLE, 2 * MIN),
-      ];
-      const [incident] = incidentsOf(events, [ruleFor(splitBrain)]);
-
-      expect(incident.sequenceMatches[0].anomalyIds).toEqual(events.map((e) => e.id));
-    });
-  });
-
-  describe('split_brain and the severity of cluster_topology', () => {
-    const splitBrain = AnomalyPattern.SPLIT_BRAIN;
-    const topology = (at: number, severity: AnomalySeverity) => ({
-      ...event(MetricType.CLUSTER_TOPOLOGY, at),
-      severity,
-    });
-
-    it.each([MetricType.PARTIAL_MEMBERSHIP, MetricType.TOPOLOGY_DIVERGENCE])(
-      'does not match %s followed by a stuck replica warning',
-      (first) => {
-        const events = [event(first, 0), topology(MIN, AnomalySeverity.WARNING)];
+    it.each([MetricType.PARTIAL_MEMBERSHIP, MetricType.FAILOVER_CHURN, MetricType.REPLICATION_ROLE])(
+      'does not match %s without a slot owner dispute',
+      (metric) => {
+        const events = [event(MetricType.TOPOLOGY_DIVERGENCE, 0), event(metric, MIN)];
 
         expect(patternsOf(events, splitBrain)).toEqual([]);
       },
     );
 
-    it.each([MetricType.PARTIAL_MEMBERSHIP, MetricType.TOPOLOGY_DIVERGENCE])(
-      'matches %s followed by a duplicate primary',
-      (first) => {
-        const events = [event(first, 0), topology(MIN, AnomalySeverity.CRITICAL)];
+    it('does not take a cluster_topology event, critical or not', () => {
+      const topology = { ...event(MetricType.CLUSTER_TOPOLOGY, 0), severity: AnomalySeverity.CRITICAL };
 
-        expect(patternsOf(events, splitBrain)).toEqual([splitBrain]);
-      },
-    );
-
-    it('takes the duplicate primary as its step when a stuck replica came first', () => {
-      const events = [
-        event(MetricType.PARTIAL_MEMBERSHIP, 0),
-        topology(MIN, AnomalySeverity.WARNING),
-        topology(MIN, AnomalySeverity.CRITICAL),
-      ];
-      const [incident] = incidentsOf(events, [ruleFor(splitBrain)]);
-
-      expect(incident.sequenceMatches[0].anomalyIds).toEqual([events[0].id, events[2].id]);
+      expect(patternsOf([event(MetricType.PARTIAL_MEMBERSHIP, 0), topology], splitBrain)).toEqual([]);
     });
 
-    it('does not keep a stuck replica after a quiet gap in the same incident', () => {
-      const events = [
-        event(MetricType.PARTIAL_MEMBERSHIP, 0),
-        topology(5 * MIN, AnomalySeverity.WARNING),
-      ];
+    it('takes the critical divergence as its step when a warning about the same nodes came first', () => {
+      const warning = event(MetricType.TOPOLOGY_DIVERGENCE, 0);
+      const dispute = slotDispute(20_000);
+      const [incident] = incidentsOf([warning, dispute], [ruleFor(splitBrain)]);
 
-      expect(incidentsOf(events, [ruleFor(splitBrain)])).toHaveLength(2);
+      expect(incident.sequenceMatches[0].anomalyIds).toEqual([dispute.id]);
     });
 
-    describe('once the steps have left the event cache', () => {
-      const recorded = (severity: AnomalySeverity) => [
-        { metricType: MetricType.PARTIAL_MEMBERSHIP, connectionId: 'conn-a', timestamp: T0 },
-        {
-          metricType: MetricType.CLUSTER_TOPOLOGY,
-          severity,
-          connectionId: 'conn-a',
-          timestamp: T0 + MIN,
-        },
-      ];
+    it.each(optionalSignals)('takes in %s as an optional signal', (metric) => {
+      const dispute = slotDispute(0);
+      const signal = event(metric, MIN);
+      const [incident] = incidentsOf([dispute, signal], [ruleFor(splitBrain)]);
+
+      expect(incident.sequenceMatches[0].steps).toEqual([
+        { anomalyId: dispute.id, step: 1 },
+        { anomalyId: signal.id, step: null },
+      ]);
+    });
+
+    it.each([
+      ['a promotion', AnomalyType.SPIKE],
+      ['a demotion', AnomalyType.DROP],
+    ])('takes in %s', (_, direction) => {
+      const role = event(MetricType.REPLICATION_ROLE, MIN, 'conn-a', direction);
+      const [incident] = incidentsOf([slotDispute(0), role], [ruleFor(splitBrain)]);
+
+      expect(incident.sequenceMatches[0].anomalyIds).toContain(role.id);
+    });
+
+    it('takes in a partial membership raised before the dispute', () => {
+      const membership = event(MetricType.PARTIAL_MEMBERSHIP, 0);
+      const [incident] = incidentsOf([membership, slotDispute(2 * MIN)], [ruleFor(splitBrain)]);
+
+      expect(incident.sequenceMatches[0].anomalyIds).toContain(membership.id);
+    });
+
+    it('does not take in a drop in error replies', () => {
+      const [incident] = incidentsOf(
+        [slotDispute(0), drop(MetricType.ERROR_REPLIES, MIN)],
+        [ruleFor(splitBrain)],
+      );
+
+      expect(incident.sequenceMatches[0].anomalyIds).toHaveLength(1);
+    });
+
+    it('does not take in a signal past its span', () => {
+      const late = event(MetricType.FAILOVER_CHURN, SPLIT_BRAIN_MAX_SPAN_MS + MIN);
+      const incidents = incidentsOf([slotDispute(0), late], [ruleFor(splitBrain)]);
+
+      expect(incidents.flatMap((i) => i.sequenceMatches.flatMap((m) => m.anomalyIds))).not.toContain(late.id);
+    });
+
+    it('takes in signals from other nodes and shards of the cluster', () => {
+      const churn = event(MetricType.FAILOVER_CHURN, MIN, 'conn-b', AnomalyType.SPIKE, NODE_B);
+      const [incident] = incidentsOf([slotDispute(0), churn], [ruleFor(splitBrain)], () => 'cluster');
+
+      expect(incident.sequenceMatches[0].anomalyIds).toContain(churn.id);
+    });
+
+    describe('once the dispute has left the event cache', () => {
       // The service merges what a boundary already holds with the events it still caches,
       // so an evicted event reaches the builder only as the step recorded earlier.
       const startAfterEviction = (severity: AnomalySeverity) => {
@@ -672,32 +589,90 @@ describe('incident sequence rules', () => {
               scopeId: 'conn-a',
               startedAt: T0,
               anomalyId: 'evicted',
-              members: mergeRuleSteps(recorded(severity), []),
+              members: mergeRuleSteps(
+                [{ metricType: MetricType.TOPOLOGY_DIVERGENCE, severity, connectionId: 'conn-a', timestamp: T0 }],
+                [],
+              ),
             },
           ],
-          new Map([['conn-a', T0 + MIN]]),
+          new Map([['conn-a', T0]]),
         );
         return incidentStartOf(incident.incidentId);
       };
 
-      it('keeps a later failover in the incident of the evicted duplicate primary', () => {
+      it('keeps a later failover in the incident of the evicted slot owner dispute', () => {
         expect(startAfterEviction(AnomalySeverity.CRITICAL)).toBe(T0);
       });
 
-      it('starts a new incident when the evicted topology step was only a warning', () => {
+      it('starts a new incident when the evicted divergence was only a warning', () => {
         expect(startAfterEviction(AnomalySeverity.WARNING)).toBe(T0 + 6 * MIN);
       });
     });
 
-    it('leaves membership_failover listed beside a stuck replica', () => {
-      const events = [
-        event(MetricType.PARTIAL_MEMBERSHIP, 0),
-        event(MetricType.FAILOVER_CHURN, MIN),
-        topology(2 * MIN, AnomalySeverity.WARNING),
-      ];
-      const [incident] = incidentsOf(events, getSequenceRules());
+    describe('beside membership_failover', () => {
+      const membership = AnomalyPattern.MEMBERSHIP_FAILOVER;
 
-      expect(incident.matchedPatterns).toEqual([AnomalyPattern.MEMBERSHIP_FAILOVER]);
+      it('lists only split_brain when the failovers lead on to a slot owner dispute', () => {
+        const events = [
+          event(MetricType.PARTIAL_MEMBERSHIP, 0),
+          event(MetricType.FAILOVER_CHURN, MIN),
+          slotDispute(5 * MIN),
+        ];
+        const incidents = incidentsOf(events, getSequenceRules());
+
+        expect(incidents.flatMap((i) => i.matchedPatterns)).toEqual([splitBrain]);
+        expect(incidents[0].sequenceMatches[0].anomalyIds).toEqual(
+          expect.arrayContaining(events.map((e) => e.id)),
+        );
+      });
+
+      it('drops membership_failover when split_brain shares none of its steps', () => {
+        const events = [
+          event(MetricType.GHOST_MEMBERSHIP, 0),
+          event(MetricType.FAILOVER_CHURN, MIN),
+          slotDispute(2 * MIN),
+        ];
+        const incidents = incidentsOf(events, getSequenceRules());
+
+        expect(incidents).toHaveLength(1);
+        expect(incidents[0].matchedPatterns).toEqual([splitBrain]);
+      });
+
+      it('keeps membership_failover in an incident that split_brain does not match', () => {
+        const events = [
+          event(MetricType.GHOST_MEMBERSHIP, 0),
+          event(MetricType.FAILOVER_CHURN, MIN),
+          slotDispute(40 * MIN),
+        ];
+
+        expect(incidentsOf(events, getSequenceRules()).map((i) => i.matchedPatterns)).toEqual([
+          [membership],
+          [splitBrain],
+        ]);
+      });
+
+      it('keeps membership_failover beside a divergence that is only a warning', () => {
+        const events = [
+          event(MetricType.PARTIAL_MEMBERSHIP, 0),
+          event(MetricType.FAILOVER_CHURN, MIN),
+          event(MetricType.TOPOLOGY_DIVERGENCE, 2 * MIN),
+        ];
+        const [incident] = incidentsOf(events, getSequenceRules());
+
+        expect(incident.matchedPatterns).toEqual([membership]);
+      });
+
+      it('reads a planned failover after a partial membership as membership_failover', () => {
+        const events = [
+          event(MetricType.PARTIAL_MEMBERSHIP, 0),
+          event(MetricType.REPLICATION_ROLE, MIN),
+          event(MetricType.FAILOVER_CHURN, 2 * MIN),
+        ];
+
+        expect(incidentsOf(events, getSequenceRules()).flatMap((i) => i.matchedPatterns)).toEqual([
+          membership,
+        ]);
+      });
     });
   });
 

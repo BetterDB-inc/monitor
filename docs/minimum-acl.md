@@ -132,6 +132,16 @@ The `slot_state_reset` action on the [Actions page](actions.md) reads `CLUSTER N
 +cluster|nodes +cluster|setslot +info
 ```
 
+### Actions: demote an empty primary
+
+The `primary_demote` action on the [Actions page](actions.md#demote-an-empty-primary) reads `CLUSTER NODES` on a primary with no slots and on the primary that owns its shard's slots, `CLUSTER SHARDS` on the owner, `INFO keyspace` and `INFO replication` on the empty node, and the slot migrations of the cluster, and sends `CLUSTER REPLICATE <owner-id>` to the empty node, only with `BETTERDB_TOPOLOGY_ACTIONS=true`. The base rule set above already has `+cluster|nodes`, `+cluster|shards`, `+info` and the migration reads:
+
+```
++cluster|nodes +cluster|shards +info +cluster|replicate
+```
+
+On Redis 8.4+, add the [Redis slot migrations](#redis-slot-migrations) rule too. Without it, BetterDB can't see a migration started with `CLUSTER MIGRATION IMPORT`, and can propose and run the action while one moves the owner's slots.
+
 ### Actions: apply a recommended config change
 
 The `config_set` action on the [Actions page](actions.md) reads a short list of parameters with `CONFIG GET` and the server version with `INFO server` on every node of the cluster, and sends `CONFIG SET` only to the nodes that differ from the rest, and `CONFIG REWRITE` when you tick **Also run CONFIG REWRITE**, only with `BETTERDB_CONFIG_ACTIONS=true`. The base rule set above already has `+config|get` and `+info`; add them if your user was made without them:
@@ -197,6 +207,7 @@ Apart from `ACL LOG RESET` (see above) and `SENTINEL CONFIG SET` (see [Sentinel]
 | `CLUSTER MIGRATESLOTS`, `CLUSTER CANCELSLOTMIGRATIONS` | **Run this plan** and **Cancel** on a suggested slot rebalance, only with `BETTERDB_SLOT_MIGRATION=true` (see [Running a plan](anomaly-detection.md#running-a-plan)) |
 | `CLUSTER CANCELSLOTMIGRATIONS` | Approving a **Cancel a stuck slot migration** action, only with `BETTERDB_SLOT_MIGRATION=true` (see [Actions](actions.md)) |
 | `CLUSTER FORGET` | Approving a **Forget a ghost node** action, only with `BETTERDB_TOPOLOGY_ACTIONS=true` (see [Actions](actions.md#forget-a-ghost-node)) |
+| `CLUSTER REPLICATE` | Approving a **Demote an empty primary** action, only with `BETTERDB_TOPOLOGY_ACTIONS=true` (see [Actions](actions.md#demote-an-empty-primary)) |
 | `CONFIG SET`, `CONFIG REWRITE` | Approving or reverting an **Apply a recommended config change** action, only with `BETTERDB_CONFIG_ACTIONS=true` (see [Actions](actions.md)). `CONFIG REWRITE` only when you ask for the file to be written |
 | `HSET`, `LPUSH`, `LTRIM`, `DEL` on cache keys | Approving a semantic-cache or agent-cache proposal. `LTRIM` caps the tuning history; without it the history list keeps growing. |
 | `DEL` on memory keys | Approving an agent memory forget proposal |

@@ -19,6 +19,7 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
   - [Cancel a stuck slot migration](#cancel-a-stuck-slot-migration)
   - [Forget a ghost node](#forget-a-ghost-node)
   - [Clear stale slot flags on a replica](#clear-stale-slot-flags-on-a-replica)
+  - [Demote an empty primary](#demote-an-empty-primary)
   - [Apply a recommended config change](#apply-a-recommended-config-change)
   - [Raise a limit a detector names](#raise-a-limit-a-detector-names)
 - [Not handled](#not-handled)
@@ -58,7 +59,7 @@ A connection can be limited to a lower mode than the one you pick, for example w
 
 ## Auto for actions
 
-On Auto, BetterDB approves a proposal itself, as soon as every safety check an approval runs passes, and runs it as it runs an approved one. The kinds that can run on Auto are [cancelling a stuck slot migration](#cancel-a-stuck-slot-migration), [forgetting a ghost node](#forget-a-ghost-node), [clearing stale slot flags on a replica](#clear-stale-slot-flags-on-a-replica) and [applying a recommended config change](#apply-a-recommended-config-change). Every other kind stops at Approve, through the page and the API alike. Slot moves are not covered here: they have their own Auto on the Cluster page.
+On Auto, BetterDB approves a proposal itself, as soon as every safety check an approval runs passes, and runs it as it runs an approved one. The kinds that can run on Auto are [cancelling a stuck slot migration](#cancel-a-stuck-slot-migration), [forgetting a ghost node](#forget-a-ghost-node), [clearing stale slot flags on a replica](#clear-stale-slot-flags-on-a-replica), [demoting an empty primary](#demote-an-empty-primary) and [applying a recommended config change](#apply-a-recommended-config-change). Every other kind stops at Approve, through the page and the API alike. Slot moves are not covered here: they have their own Auto on the Cluster page.
 
 - **Switches.** Auto needs the install flag `BETTERDB_ACTIONS_AUTO=true` (see [Configuration](configuration.md)), an Enterprise licence, and sign-in. Without any of them, Auto is not offered and every kind stops at Approve. The Settings tab says which is missing only for a kind already set to Auto, for example after the flag was turned off; an install that never turned Auto on sees nothing new. The kind's own install flag and support still apply.
 - **Opt-in.** An admin signed in to the web app picks Auto for a kind on the Settings tab. The dialog shows the host and port the connection points at, and the admin types the connection's name to confirm. An API token or the CLI cannot turn it on. The opt-in records who made it and when, and the host and port that were confirmed; if the connection was pointed elsewhere after the dialog showed its address, turning it on is refused. When the connection is later pointed at another address, the kind runs as Approve and an action Auto approved but not yet started expires; **Turn on Auto again** renews the opt-in for the new address. Picking any other mode clears the opt-in.
@@ -135,6 +136,30 @@ After slots move between primaries, a replica can keep reporting some of them as
 - **Server:** Valkey 8.0 or later on every primary. Redis and older Valkey do not pass `SETSLOT` on to replicas, so it stops at Observe there.
 - It needs a signed-in admin. On a connection through a read-only agent it stops at Observe, and on a managed service it stops at Observe.
 
+### Demote an empty primary
+
+When a primary is down while a node it has never seen takes over its slots, and it comes back with `cluster-allow-replica-migration no`, it gives up its slots, deletes its keys in them, and stays a primary with no slots in the shard of the node that took them over (valkey#2261). Nothing in Valkey changes that: the shard has one replica fewer than it should, for good. The fix is `CLUSTER REPLICATE <owner-id>` on the empty node, which makes it a replica of the node that owns the shard's slots. Valkey accepts that command only from a primary that owns no slots and holds no keys, so nothing can be lost.
+
+- **Detects:** the `cluster_topology` warning of an [empty primary](anomaly-detection.md#checks-that-run-once-per-cluster): a shard that `CLUSTER SHARDS` lists with two primaries, one owning the shard's slots and the other none, held for 30 seconds. Cluster mode only, not under Raft.
+- **Proposes,** for each such node, when fresh reads show that:
+  - the node and the owner answer as themselves, and neither is marked `fail` in the cluster's node list or in their own replies;
+  - the node's own line shows it a primary that owns no slots, and it lists the owner as a primary;
+  - `INFO keyspace` on the node lists no keys;
+  - no node is a replica of it. Its replicas would be left without a primary, so it is not proposed;
+  - the owner's own line shows it a primary that owns slots, and the node's `configEpoch` is lower than the owner's. With equal epochs, or the node's higher, nothing is proposed;
+  - `CLUSTER SHARDS` on the owner lists both as primaries of the same shard. An empty primary alone in its own shard, such as a node added for a scale-out before it gets slots, is never proposed;
+  - no slot migration touches the owner: none in its slot migrations, none flagged on its own line.
+- **Sends:** `CLUSTER REPLICATE <owner-id>` to the empty node, once, after recording it. Nothing is sent to the owner or any other node. The action holds the node and the owner for its run.
+- **Stops it:**
+  - any of the checks above, on a read right before sending. The proposal goes stale when the node is a replica, owns slots, holds keys or has a replica of its own, when the owner no longer owns the shard's slots, or when the epochs are no longer ordered that way. While a migration touches the owner, it waits. While the check does not report the node, for example right after BetterDB restarts, or reports it for less than 30 seconds, it waits too;
+  - when the cluster's members change, the next pass replaces the open proposal with one for the cluster as it is;
+  - an error reply, such as Valkey's own refusal (`To set a master the node must be empty and without assigned slots.`), stops the run and is shown as Valkey gave it. BetterDB never retries.
+- **Verifies:** it reads the node's own `CLUSTER NODES` line and `INFO replication` once a second for up to a minute. It is done when the node's own line shows it a replica of the owner. The result says whether the link was up (`master_link_status:up`) within that minute; a replica still syncing after it counts as done, since the full sync from the owner goes on by itself.
+- **Revert:** none. Making it an empty primary again has no use.
+- **Highest mode:** Auto. The command cannot lose data: Valkey refuses it on a node that owns slots or holds keys.
+- **Install flag:** `BETTERDB_TOPOLOGY_ACTIONS=true`.
+- It needs a signed-in admin. On a connection through a read-only agent it stops at Observe, and on a managed service it stops at Observe.
+
 ### Apply a recommended config change
 
 The nodes of a cluster each keep their own configuration, and they drift apart: one node was missed in a rollout, or someone ran `CONFIG SET` on one node to test something. This kind sets such a node back to the value the rest of the cluster agrees on. BetterDB never picks a value itself: the value it sets is always one that other nodes of the same cluster report.
@@ -207,6 +232,7 @@ Some events in [Anomaly Detection](anomaly-detection.md) name a fix that changes
 - **ACL drift.** The `acl_drift` event reports nodes whose ACL rules differ, or a node whose rules changed. Actions never proposes `ACL LOAD` or `ACL SETUSER`: which rules are right is a security decision, and when two nodes differ BetterDB cannot be sure which one is behind, even where the event calls one of them lagging. BetterDB reads each node's rules with `ACL LIST`, which includes password hashes, except through a read-only agent, which redacts them first. The drift check keeps only a digest of them; the config-change webhooks keep the rule lines in memory to notice when a user's rules change (see [Minimum ACL](minimum-acl.md#acl-auditing)).
 - **`maxmemory`.** The `memory_overhead` event names the largest part of the memory overhead when the server reports a breakdown, suggests how to shrink it (such as a smaller `repl-backlog-size`, a tighter `client-output-buffer-limit` or `SCRIPT FLUSH`), and suggests raising `maxmemory`. Actions proposes none of these. BetterDB sees the host's total memory, but not what else runs there or the limits of its container, and a wrong `maxmemory` makes writes fail with OOM errors (with the default `noeviction` policy), evicts keys, or gets the server killed.
 - **Sentinel endpoint drift.** Actions does not cover Sentinel or primary-and-replica setups without cluster mode. The `sentinel_endpoint_drift` event gives the fix for each case: set `replica-announce-ip`, or announce by hostname, consistently across the group when Sentinel records a node by IP, announce the primary by hostname when replicas point at it by IP, or point a replica that follows itself at the real primary with `REPLICAOF`. Each case ends with reconciling the Sentinel config. Actions sends Sentinel nothing; what BetterDB reads from it is listed under [Minimum ACL](minimum-acl.md#sentinel).
+- **A live split brain.** A primary that was cut off and still owns slots that another node took over at a higher `configEpoch`. No single read shows it: one node's `CLUSTER NODES` or `CLUSTER SHARDS` never lists a slot under two primaries. On Valkey 9.2 it heals itself within a second of the stale primary hearing from the cluster again, whatever `cluster-allow-replica-migration` says, and the writes it took since the split are dropped by the resync. `CLUSTER REPLICATE` is refused on a primary that owns slots, and every other way to demote it needs `FLUSHALL`, so Actions proposes nothing. What it leaves behind when it does not heal, an empty primary in the owner's shard, is [demoted](#demote-an-empty-primary).
 - **Endpoint collisions and loopback addresses.** When `ghost_membership` reports two live node ids on one address, the event's fix is to pin each of those nodes' address with `cluster-announce-ip` and restart the node that discovered the wrong address. For a node announcing a loopback address, it is to set its `cluster-announce-ip` to its routable address and restart it. `cluster-announce-ip` is set per node on purpose, which Actions never changes, and choosing which node to restart needs the host's own view. `CLUSTER FORGET` would remove a live node here, so Actions does not propose it either.
 
 Other config parameters with side effects are covered under **Never touched** in [Apply a recommended config change](#apply-a-recommended-config-change).
@@ -229,14 +255,14 @@ Before each command goes out, BetterDB records that it is sending it, so an inst
 
 ## Requirements
 
-| | Cancel a stuck slot migration | Forget a ghost node | Clear stale slot flags on a replica | Apply a recommended config change | Raise a limit a detector names |
-| --- | --- | --- | --- | --- | --- |
-| Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` |
-| Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
-| Sign-in | Not needed (needed in cloud mode, and for Auto) | Needed | Needed | Needed | Needed |
-| Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A Valkey 8.0+ cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version | A cluster of three nodes or more, every node on the same version |
-| Auto | `BETTERDB_ACTIONS_AUTO=true`, an Enterprise licence, and an admin signed in to the web app to turn it on | The same | The same | The same | Never: it stops at Approve |
-| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+cluster\|setslot`, `+cluster\|nodes`, `+info`](minimum-acl.md#actions-clear-stale-slot-flags-on-a-replica) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) | [The same, with `+info` for memory](minimum-acl.md#actions-raise-a-limit-a-detector-names) |
+| | Cancel a stuck slot migration | Forget a ghost node | Clear stale slot flags on a replica | Demote an empty primary | Apply a recommended config change | Raise a limit a detector names |
+| --- | --- | --- | --- | --- | --- | --- |
+| Install flag | `BETTERDB_SLOT_MIGRATION=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_TOPOLOGY_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` | `BETTERDB_CONFIG_ACTIONS=true` |
+| Storage | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres | sqlite, turso or postgres |
+| Sign-in | Not needed (needed in cloud mode, and for Auto) | Needed | Needed | Needed | Needed | Needed |
+| Server | Valkey 9.0+ cluster | A Valkey or Redis cluster that does not use Raft | A Valkey 8.0+ cluster that does not use Raft | A Valkey or Redis 7.0+ cluster that does not use Raft | A cluster of three nodes or more, Valkey or Redis 7.0+, every node on the same version | A cluster of three nodes or more, every node on the same version |
+| Auto | `BETTERDB_ACTIONS_AUTO=true`, an Enterprise licence, and an admin signed in to the web app to turn it on | The same | The same | The same | The same | Never: it stops at Approve |
+| ACL | [`+cluster\|cancelslotmigrations`](minimum-acl.md#actions-cancel-a-stuck-slot-migration) | [`+cluster\|forget`, `+cluster\|nodes`, `+config\|get`](minimum-acl.md#actions-forget-a-ghost-node) | [`+cluster\|setslot`, `+cluster\|nodes`, `+info`](minimum-acl.md#actions-clear-stale-slot-flags-on-a-replica) | [`+cluster\|replicate`, `+cluster\|nodes`, `+cluster\|shards`, `+info`](minimum-acl.md#actions-demote-an-empty-primary) | [`+config\|get`, `+config\|set`, `+config\|rewrite`, `+info`](minimum-acl.md#actions-apply-a-recommended-config-change) | [The same, with `+info` for memory](minimum-acl.md#actions-raise-a-limit-a-detector-names) |
 
 An approved action that has not started can be cancelled with **Cancel this action** on its card. It ends **Rejected**, and like a rejected proposal it is not proposed again for 7 days. An action that is already running cannot be cancelled.
 

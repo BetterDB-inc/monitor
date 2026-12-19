@@ -10579,8 +10579,8 @@ describe('AnomalyService', () => {
     });
   });
 
-  // ─── Duplicate-primary (split-brain) detection ─────────────────────────────
-  describe('duplicate primary detection', () => {
+  // ─── Empty primary in another's shard (valkey-io/valkey#2261) ──────────────
+  describe('empty shard primary detection', () => {
     const clusterInfoResponse = {
       server: { role: 'master' },
       clients: { connected_clients: '10', blocked_clients: '0' },
@@ -10597,10 +10597,50 @@ describe('AnomalyService', () => {
       },
     };
 
+    // CLUSTER SHARDS puts each empty primary in the shard of the node that owns its slots.
+    const conflictShards = [
+      {
+        shardId: 'shard-c',
+        slots: [[0, 5460]],
+        nodes: [
+          { id: 'nodeCCCCCCCC', role: 'master' },
+          { id: 'nodeAAAAAAAA', role: 'master' },
+        ],
+      },
+      {
+        shardId: 'shard-y',
+        slots: [[5461, 10922]],
+        nodes: [
+          { id: 'nodeYYYYYYYY', role: 'master' },
+          { id: 'nodeXXXXXXXX', role: 'master' },
+        ],
+      },
+    ];
+
+    // EMPTY_SHARD_PRIMARY_MIN_PERSIST_MS (30 s) and a second.
+    const GATE_MS = 31_000;
+    let now: number;
+
     beforeEach(() => {
       (dbClient.getInfoParsed as jest.Mock).mockResolvedValue(clusterInfoResponse);
       dbClient.getClusterInfo = jest.fn().mockResolvedValue({ cluster_state: 'ok' });
+      dbClient.getClusterShards = jest.fn().mockResolvedValue(conflictShards);
+      now = 1_700_000_000_000;
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
     });
+
+    afterEach(() => {
+      (Date.now as jest.Mock).mockRestore();
+    });
+
+    const conflicts = () => service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
+
+    // Polls the conflict as it is first seen and once it has lasted past the 30 seconds.
+    async function pollPastGate(): Promise<void> {
+      await poll();
+      now += GATE_MS;
+      await poll();
+    }
 
     const healthyNodes = [
       {
@@ -10627,6 +10667,7 @@ describe('AnomalyService', () => {
       },
     ];
 
+    // Node A gave up its slots to node C and stayed a primary in C's shard.
     const splitBrainNodes = [
       {
         id: 'nodeAAAAAAAA',
@@ -10637,7 +10678,7 @@ describe('AnomalyService', () => {
         pongReceived: 0,
         configEpoch: 4,
         linkState: 'connected',
-        slots: [[0, 5460]],
+        slots: [] as number[][],
       },
       {
         id: 'nodeCCCCCCCC',
@@ -10652,19 +10693,138 @@ describe('AnomalyService', () => {
       },
     ];
 
-    it('emits a CRITICAL anomaly when two primaries claim the same slots', async () => {
+    it('emits a WARNING when a primary with no slots shares a shard with the owner of its slots', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
-      await poll();
+      await pollPastGate();
 
       const events = service
         .getRecentEvents()
         .filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
       expect(events).toHaveLength(1);
-      expect(events[0].severity).toBe(AnomalySeverity.CRITICAL);
-      // Phantom is the lower-epoch node A; message points it at authoritative node C.
-      expect(events[0].message).toContain('nodeAAAA');
-      expect(events[0].message).toContain('nodeCCCC');
-      expect(events[0].message).toContain('split-brain');
+      expect(events[0].severity).toBe(AnomalySeverity.WARNING);
+      expect(events[0].message).toBe(
+        'WARNING: 10.0.0.1:6379 (nodeAAAA) is a primary with no slots in the same shard as 10.0.0.3:6379 (nodeCCCC), ' +
+          "which owns the shard's slots (valkey#2261, seen with `cluster-allow-replica-migration no`). " +
+          'It stays that way until it is made a replica: run `CLUSTER REPLICATE nodeCCCCCCCC` on 10.0.0.1:6379.',
+      );
+      expect(events[0].dedupeKey).toBe('empty-primary:nodeAAAAAAAA|nodeCCCCCCCC');
+    });
+
+    it('raises the warning only once the empty primary has lasted 30 seconds', async () => {
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await poll();
+      now += 29_000;
+      await poll();
+      expect(conflicts()).toHaveLength(0);
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([]);
+
+      now += 1_000;
+      await poll();
+
+      expect(conflicts()).toHaveLength(1);
+      expect(conflicts()[0].timestamp).toBe(now);
+    });
+
+    it('raises nothing for an empty primary that is gone within 30 seconds, as in a failover recovery', async () => {
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await poll();
+      now += 10_000;
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
+      await poll();
+      // Seen again: the 30 seconds start over.
+      now += 10_000;
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
+      await poll();
+      now += 25_000;
+      await poll();
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
+      now += 1_000;
+      await poll();
+
+      expect(conflicts()).toHaveLength(0);
+    });
+
+    it('closes the event once the empty primary is a replica of the owner', async () => {
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await pollPastGate();
+      const [event] = service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
+      expect(event.resolved).toBe(false);
+
+      const [empty, owner] = splitBrainNodes;
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue([
+        { ...empty, flags: ['myself', 'slave'], master: owner.id, configEpoch: owner.configEpoch },
+        owner,
+      ]);
+      dbClient.getClusterShards = jest.fn().mockResolvedValue([
+        { shardId: 'shard-c', slots: [[0, 5460]], nodes: [
+          { id: 'nodeCCCCCCCC', role: 'master' },
+          { id: 'nodeAAAAAAAA', role: 'replica' },
+        ] },
+      ]);
+      now += 5_000;
+      await poll();
+
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(event.id, expect.any(Number));
+      expect(event.resolved).toBe(true);
+
+      // Back in the stuck state, it is raised again once that lasts 30 seconds.
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
+      dbClient.getClusterShards = jest.fn().mockResolvedValue(conflictShards);
+      now += 5_000;
+      await pollPastGate();
+      const open = service
+        .getRecentEvents()
+        .filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY && !e.resolved);
+      expect(open).toHaveLength(1);
+      expect(open[0].id).not.toBe(event.id);
+    });
+
+    it('judges nothing without CLUSTER SHARDS', async () => {
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      dbClient.getClusterShards = jest.fn().mockRejectedValue(new Error('unknown command'));
+      await poll();
+
+      expect(service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY)).toEqual([]);
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([]);
+    });
+
+    it('reports the empty primary for primary_demote with when it was first seen', async () => {
+      const firstPoll = now;
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await poll();
+      now += 5_000;
+      await poll();
+      // Not before its warning is raised.
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([]);
+      now += GATE_MS;
+      await poll();
+
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([
+        {
+          nodeId: 'nodeAAAAAAAA',
+          address: '10.0.0.1:6379@16379',
+          ownerId: 'nodeCCCCCCCC',
+          ownerAddress: '10.0.0.3:6379@16379',
+          shardId: 'shard-c',
+          nodeEpoch: 4,
+          ownerEpoch: 9,
+          since: firstPoll,
+        },
+      ]);
+
+      // Gone on a failed read, and back on the next one with its first sighting kept.
+      (dbClient.getClusterNodes as jest.Mock).mockRejectedValue(new Error('CLUSTER NODES failed'));
+      await poll();
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([]);
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
+      await poll();
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([
+        expect.objectContaining({ nodeId: 'nodeAAAAAAAA', since: firstPoll }),
+      ]);
+
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
+      await poll();
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([]);
     });
 
     it('names the stale primary on the event when another node reports the conflict', async () => {
@@ -10673,11 +10833,11 @@ describe('AnomalyService', () => {
         { ...stale, flags: ['master'] },
         { ...authoritative, flags: ['myself', 'master'] },
       ]);
-      await poll();
+      await pollPastGate();
 
       const [event] = service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
 
-      expect(event.node).toEqual({ nodeId: 'nodeAAAAAAAA', address: '10.0.0.1:6379', role: 'primary' });
+      expect(event.node).toEqual({ nodeId: 'nodeAAAAAAAA', address: '10.0.0.1:6379', role: 'primary', shardId: 'shard-c' });
     });
 
     it('emits no topology anomaly for a healthy cluster', async () => {
@@ -10693,7 +10853,7 @@ describe('AnomalyService', () => {
     it('keeps one event for an unsaved conflict that has left the ring', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
       storage.saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
-      await poll();
+      await pollPastGate();
       (service as any).recentAnomalies = [];
 
       await poll();
@@ -10706,16 +10866,15 @@ describe('AnomalyService', () => {
     it('raises the conflict again when the outbox drops its unsaved event', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
       storage.saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
+      await pollPastGate();
       await poll();
-      await poll();
-      const conflicts = () =>
-        service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
       const [first] = conflicts();
       expect(conflicts()).toHaveLength(1);
 
-      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + OUTBOX_MAX_AGE_MS + 1);
+      const raisedAt = now;
+      now += OUTBOX_MAX_AGE_MS + 1;
       await (service as any).drainPersistenceOutbox();
-      (Date.now as jest.Mock).mockRestore();
+      now = raisedAt + 1_000;
       storage.saveAnomalyEvent.mockResolvedValue(undefined);
       await poll();
 
@@ -10730,7 +10889,8 @@ describe('AnomalyService', () => {
         id,
         address: `10.0.0.${i + 8}:6379@16379`,
         flags: ['master'],
-        slots: [[5461, 10922]],
+        configEpoch: i + 2,
+        slots: i === 0 ? [] : [[5461, 10922]],
       }));
       const raisedFor = (id: string) =>
         service
@@ -10742,17 +10902,26 @@ describe('AnomalyService', () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
       storage.saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
       await poll();
-
+      // The second conflict is first seen 20 seconds later, so it is raised a poll after the first.
+      now += 20_000;
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue([
         ...splitBrainNodes,
         ...secondConflict,
       ]);
+      await poll();
+      now += 11_000;
+      await poll();
+      expect(raisedFor('nodeAAAAAAAA')).toHaveLength(1);
+      expect(raisedFor('nodeXXXXXXXX')).toHaveLength(0);
+
+      now += 20_000;
       storage.saveAnomalyEvent.mockImplementationOnce(() => {
         (service as any).persistenceOutbox.due(Date.now() + OUTBOX_MAX_AGE_MS + 1);
         return Promise.reject(new Error('storage down'));
       });
       await poll();
       storage.saveAnomalyEvent.mockResolvedValue(undefined);
+      now += 1_000;
       await poll();
 
       expect(raisedFor('nodeAAAAAAAA')).toHaveLength(2);
@@ -10760,16 +10929,14 @@ describe('AnomalyService', () => {
     });
 
     it('stays quiet when an older conflict is dropped after a newer one was saved', async () => {
-      const conflicts = () =>
-        service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
       storage.saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
-      await poll();
+      await pollPastGate();
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
       await poll();
       storage.saveAnomalyEvent.mockResolvedValue(undefined);
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
-      await poll();
+      await pollPastGate();
       expect(conflicts()).toHaveLength(2);
 
       (service as any).persistenceOutbox.due(Date.now() + OUTBOX_MAX_AGE_MS + 1);
@@ -10780,7 +10947,7 @@ describe('AnomalyService', () => {
 
     it('dedupes a persistent conflict to a single alert across polls', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
-      await poll();
+      await pollPastGate();
       await poll();
       await poll();
 
@@ -10792,13 +10959,13 @@ describe('AnomalyService', () => {
 
     it('re-alerts when a conflict resolves and later recurs', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
-      await poll(); // conflict → 1 alert
+      await pollPastGate(); // conflict → 1 alert
 
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
       await poll(); // resolved → clears dedupe
 
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
-      await poll(); // recurs → new alert
+      await pollPastGate(); // recurs → new alert
 
       const events = service
         .getRecentEvents()
@@ -10816,24 +10983,108 @@ describe('AnomalyService', () => {
       expect(events).toHaveLength(0);
     });
 
-    it('re-alerts on a recurring conflict after an intervening failed poll (no stale dedupe)', async () => {
-      // Poll 1: conflict observed → alert, signature stored.
+    it('keeps one open event across a failed poll and closes it once the node is fixed', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
-      await poll();
+      await pollPastGate();
+      const [event] = conflicts();
 
-      // Poll 2: poll fails — no observation, dedupe state must be cleared so a
-      // possible missed heal cannot suppress the next alert.
       (dbClient.getClusterNodes as jest.Mock).mockRejectedValue(new Error('CLUSTER NODES failed'));
       await poll();
-
-      // Poll 3: conflict present again → must re-alert.
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
       await poll();
 
-      const events = service
-        .getRecentEvents()
-        .filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
-      expect(events).toHaveLength(2);
+      expect(conflicts()).toEqual([event]);
+      expect(event.resolved).toBe(false);
+
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
+      await poll();
+
+      expect(event.resolved).toBe(true);
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(event.id, expect.any(Number));
+    });
+
+    it('raises the warning again on the next poll when it was resolved by hand while the node is still stuck', async () => {
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await pollPastGate();
+      const [first] = conflicts();
+
+      await service.resolveAnomaly(first.id);
+      await poll();
+
+      const open = conflicts().filter((e) => !e.resolved);
+      expect(conflicts()).toHaveLength(2);
+      expect(open).toHaveLength(1);
+      expect(open[0].id).not.toBe(first.id);
+    });
+
+    describe('with its warning left open before a restart', () => {
+      const SIGNATURE = 'nodeAAAAAAAA|nodeCCCCCCCC';
+      const row = (id: string, timestamp: number, dedupeKey?: string) => ({
+        id,
+        timestamp,
+        metricType: MetricType.CLUSTER_TOPOLOGY,
+        severity: AnomalySeverity.WARNING,
+        message: 'msg',
+        resolved: false,
+        connectionId: mockCtx.connectionId,
+        ...(dedupeKey === undefined ? {} : { dedupeKey }),
+      });
+      let rows: ReturnType<typeof row>[];
+      const closedIds = (): string[] => storage.resolveAnomaly.mock.calls.map(([id]) => id).sort();
+
+      beforeEach(() => {
+        rows = [
+          row('stored-new', now - 60_000, `empty-primary:${SIGNATURE}`),
+          row('stored-old', now - 600_000, `empty-primary:${SIGNATURE}`),
+          // A stuck replica warning, and a duplicate primary warning of an older release.
+          row('stuck-replica', now - 60_000),
+          row('legacy-duplicate-primary', now - 900_000),
+        ];
+        storage.getAnomalyEvents.mockImplementation(async ({ metricType, offset, resolved }) =>
+          metricType === MetricType.CLUSTER_TOPOLOGY && !offset && resolved === false
+            ? rows.filter((r) => !closedIds().includes(r.id))
+            : [],
+        );
+        (service as any).connectionRegistry.getConfig.mockImplementation((id: string) => ({ id }));
+      });
+
+      it('picks up the open event instead of raising a second one, and closes it once the node is fixed', async () => {
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+        await pollPastGate();
+        await (service as any).drainPersistenceOutbox();
+
+        expect(conflicts()).toHaveLength(0);
+        expect(closedIds()).toEqual(['stored-old']);
+        expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([
+          expect.objectContaining({ nodeId: 'nodeAAAAAAAA', ownerId: 'nodeCCCCCCCC' }),
+        ]);
+
+        (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
+        await poll();
+        await (service as any).drainPersistenceOutbox();
+
+        expect(closedIds()).toEqual(['stored-new', 'stored-old']);
+        expect(conflicts()).toHaveLength(0);
+      });
+
+      it('leaves the other cluster_topology rows alone', async () => {
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(healthyNodes);
+        await pollPastGate();
+        await (service as any).drainPersistenceOutbox();
+
+        expect(closedIds()).toEqual(['stored-new', 'stored-old']);
+      });
+
+      it('raises the warning again when the picked up event is resolved by hand', async () => {
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+        await poll();
+        rows = rows.filter((r) => r.id !== 'stored-new');
+        now += GATE_MS;
+        await poll();
+
+        expect(conflicts()).toHaveLength(1);
+        expect(conflicts()[0].dedupeKey).toBe(`empty-primary:${SIGNATURE}`);
+      });
     });
   });
 
@@ -17988,7 +18239,7 @@ describe('AnomalyService', () => {
       });
 
       it('names the node on an event raised before the cluster key is set', async () => {
-        const event = await raisedDuring('detectDuplicatePrimaries');
+        const event = await raisedDuring('detectEmptyShardPrimaries');
 
         expect(event?.node).toEqual(PRIMARY_NODE);
       });
@@ -35462,8 +35713,8 @@ describe('AnomalyService', () => {
               .getTopologyDisagreements('conn-1')
               .disagreements.map((line) => [line.kind, line.eventId, line.eventType]);
             expect(held).toEqual([
-              ['slot_owner', ids['partial_membership:m'], MetricType.PARTIAL_MEMBERSHIP],
               ['membership', ids['partial_membership:m'], MetricType.PARTIAL_MEMBERSHIP],
+              ['slot_owner', ids['partial_membership:m'], MetricType.PARTIAL_MEMBERSHIP],
             ]);
           });
         });
@@ -35674,6 +35925,8 @@ describe('AnomalyService', () => {
       });
 
       describe('whose own view lacks a slot owner', () => {
+        // A view that shows the slots unassigned raises a warning; one that names another owner a critical.
+        const slotAlerts = () => divergenceEvents().filter((e) => e.message.includes('the owner of slots'));
         const criticalEvents = () => divergenceEvents().filter((e) => e.severity === AnomalySeverity.CRITICAL);
 
         beforeEach(() => {
@@ -35810,26 +36063,27 @@ describe('AnomalyService', () => {
             expect(divergenceEvents()).toHaveLength(0);
 
             await rounds(1);
-            expect(criticalEvents()).toHaveLength(1);
-            expect(criticalEvents()[0].message).toContain('the owner of slots 5461-10922');
+            expect(slotAlerts()).toHaveLength(1);
+            expect(slotAlerts()[0].severity).toBe(AnomalySeverity.WARNING);
+            expect(slotAlerts()[0].message).toContain('the owner of slots 5461-10922');
           });
 
           it('closes the slot alert when the node lacks the owner again and warns 90 seconds later', async () => {
             await rounds(3);
-            const [critical] = criticalEvents();
-            const openCritical = () => criticalEvents().filter((e) => !e.resolved);
+            const [alert] = slotAlerts();
+            const openAlerts = () => slotAlerts().filter((e) => !e.resolved);
             knows.n = ['a', 'c', 'n'];
             slotsBy = {};
 
             await rounds(2);
-            expect(openCritical().map((e) => e.id)).toEqual([critical.id]);
-            expect(report().divergences).toMatchObject([{ eventId: critical.id, confirmed: true, disagreements: [] }]);
+            expect(openAlerts().map((e) => e.id)).toEqual([alert.id]);
+            expect(report().divergences).toMatchObject([{ eventId: alert.id, confirmed: true, disagreements: [] }]);
             expect(report().partialMembership).toMatchObject([
               { eventId: null, node: { nodeId: 'n' }, disagreements: [{ kind: 'membership' }, { kind: 'slot_owner' }] },
             ]);
 
             await rounds(1);
-            expect(openCritical()).toEqual([]);
+            expect(openAlerts()).toEqual([]);
             expect(report().divergences).toEqual([]);
 
             await rounds(15);
@@ -35855,13 +36109,13 @@ describe('AnomalyService', () => {
 
             it('raises no second slot alert after one that had passed the migration check', async () => {
               await rounds(3);
-              expect(criticalEvents()).toHaveLength(1);
+              expect(slotAlerts()).toHaveLength(1);
               await hold();
-              expect(criticalEvents().filter((e) => !e.resolved)).toEqual([]);
+              expect(slotAlerts().filter((e) => !e.resolved)).toEqual([]);
 
               await release();
 
-              expect(criticalEvents()).toHaveLength(1);
+              expect(slotAlerts()).toHaveLength(1);
             });
 
             it('raises no slot alert when none was raised before the hold', async () => {
@@ -35869,7 +36123,7 @@ describe('AnomalyService', () => {
 
               await release();
 
-              expect(criticalEvents()).toHaveLength(0);
+              expect(slotAlerts()).toHaveLength(0);
             });
           });
 
@@ -35889,7 +36143,7 @@ describe('AnomalyService', () => {
             expect(divergenceEvents()).toHaveLength(0);
 
             await rounds(1);
-            expect(criticalEvents()).toHaveLength(1);
+            expect(slotAlerts()).toHaveLength(1);
           });
 
           it('counts three rounds again when the rounds seen so far are lost', async () => {
@@ -35900,7 +36154,7 @@ describe('AnomalyService', () => {
             expect(divergenceEvents()).toHaveLength(0);
 
             await rounds(1);
-            expect(criticalEvents()).toHaveLength(1);
+            expect(slotAlerts()).toHaveLength(1);
           });
         });
 
@@ -35916,7 +36170,7 @@ describe('AnomalyService', () => {
           expect(divergenceEvents()).toHaveLength(0);
 
           await rounds(1);
-          expect(criticalEvents()).toHaveLength(1);
+          expect(slotAlerts()).toHaveLength(1);
         });
 
         it('raises the slot alert after three rounds when the node names another owner', async () => {
@@ -35931,16 +36185,17 @@ describe('AnomalyService', () => {
         });
       });
 
-      it('raises the slot alert on time for a dispute between two primaries every node knows', async () => {
+      it('raises the slot alert on time when a node every node knows shows the slots unassigned', async () => {
         slotsBy = { c: { b: '' } };
 
         await rounds(2);
         expect(divergenceEvents()).toHaveLength(0);
 
         await rounds(1);
-        const critical = divergenceEvents().filter((e) => e.severity === AnomalySeverity.CRITICAL);
-        expect(critical).toHaveLength(1);
-        expect(critical[0].message).toContain('the owner of slots 5461-10922');
+        const alerts = divergenceEvents().filter((e) => e.message.includes('the owner of slots'));
+        expect(alerts).toHaveLength(1);
+        expect(alerts[0].severity).toBe(AnomalySeverity.WARNING);
+        expect(alerts[0].message).toContain('the owner of slots 5461-10922');
         expect(report().partialMembership).toMatchObject([
           { node: { nodeId: 'n' }, disagreements: [{ kind: 'membership' }] },
         ]);
@@ -37442,19 +37697,37 @@ describe('AnomalyService', () => {
       expect(shardReads).toEqual([5, 10]);
     });
 
-    it('raises a cluster-wide warning on the next read of the reader', async () => {
+    it('raises a cluster-wide warning on the first read of the reader once it has lasted 30 seconds', async () => {
       grow(12);
       await pollAll();
       await pollAfter(1000);
       const conflicts = () =>
         service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY).length;
-      topology[2] = { ...topology[2], slots: topology[1].slots };
+      // Node 2 gives up its slots and stays a primary in node 1's shard (valkey#2261).
+      topology[2] = { ...topology[2], slots: [] };
+      const shards = [
+        {
+          shardId: 'shard-1',
+          slots: topology[1].slots,
+          nodes: [
+            { id: nodeIdOf(1), role: 'master' },
+            { id: nodeIdOf(2), role: 'master' },
+          ],
+        },
+      ];
+      Object.values(ctxs).forEach((ctx) => (ctx.client.getClusterShards as jest.Mock).mockResolvedValue(shards));
 
       await pollTimes(4);
       const beforeTheRead = conflicts();
       await pollAfter(1000);
+      const onTheFirstRead = conflicts();
+      await pollTimes(29);
+      const beforeThirtySeconds = conflicts();
+      await pollAfter(1000);
 
       expect(beforeTheRead).toBe(0);
+      expect(onTheFirstRead).toBe(0);
+      expect(beforeThirtySeconds).toBe(0);
       expect(conflicts()).toBe(1);
     });
 
@@ -38233,7 +38506,10 @@ describe('AnomalyService', () => {
     const NODE_B = cnode('nodeBBBBBBBB', '10.0.0.2', ['master'], { slots: [[5461, 10922]] });
     const NODE_C = cnode('nodeCCCCCCCC', '10.0.0.3', ['master'], { slots: [[10923, 16383]] });
     const HEALTHY = [NODE_A, NODE_B, NODE_C];
-    const SPLIT = [...HEALTHY, cnode('nodeDDDDDDDD', '10.0.0.4', ['master'], { slots: [[0, 5460]], configEpoch: 9 })];
+    // nodeD gave up slots 0-5460 to nodeA and stayed a primary in nodeA's shard (valkey#2261).
+    const SPLIT = [...HEALTHY, cnode('nodeDDDDDDDD', '10.0.0.4', ['master'], { configEpoch: 0 })];
+    // nodeD made a replica of nodeA, as primary_demote does.
+    const FIXED = [...HEALTHY, cnode('nodeDDDDDDDD', '10.0.0.4', ['slave'], { master: NODE_A.id })];
     const ORPHANED = [
       ...HEALTHY,
       cnode('replicaEEEEE', '10.0.0.5', ['slave'], { master: 'deadprimFFFF' }),
@@ -38248,6 +38524,26 @@ describe('AnomalyService', () => {
     let unreadable: Set<string>;
     let configs: Record<string, unknown>;
     let ctxs: Record<string, ConnectionContext>;
+    // Empty primary id -> the owner whose shard CLUSTER SHARDS puts it in.
+    let joins: Record<string, string>;
+
+    // CLUSTER SHARDS of a view: each primary with slots and its replicas, and an empty primary in
+    // the shard `joins` names. Only a view with such an empty primary answers, so the other
+    // checks of this block run as they do without CLUSTER SHARDS.
+    function shardsOf(nodes: ClusterNode[]) {
+      if (!nodes.some((node) => joins[node.id])) throw new Error('unknown command');
+      const owners = nodes.filter((node) => node.flags.includes('master') && node.slots.length > 0);
+      return owners.map((owner) => ({
+        shardId: `shard-${owner.id}`,
+        slots: owner.slots,
+        nodes: [
+          { id: owner.id, role: 'master' },
+          ...nodes
+            .filter((node) => node.master === owner.id || joins[node.id] === owner.id)
+            .map((node) => ({ id: node.id, role: node.master === owner.id ? 'replica' : 'master' })),
+        ],
+      }));
+    }
 
     function memberCtx(connectionId: string): ConnectionContext {
       const host = HOSTS[connectionId];
@@ -38260,6 +38556,7 @@ describe('AnomalyService', () => {
           ...dbClient,
           getInfoParsed: jest.fn().mockResolvedValue(clusterInfoResponse),
           getClusterInfo: jest.fn().mockResolvedValue({ cluster_state: 'ok' }),
+          getClusterShards: jest.fn(async () => shardsOf(views[connectionId] ?? topology)),
           getClusterNodes: jest.fn(async () => {
             if (unreadable.has(connectionId)) throw new Error('CLUSTER NODES failed');
             return (views[connectionId] ?? topology).map((node) =>
@@ -38292,6 +38589,7 @@ describe('AnomalyService', () => {
       jest.spyOn(Date, 'now').mockImplementation(() => now);
       topology = HEALTHY;
       views = {};
+      joins = { nodeDDDDDDDD: NODE_A.id };
       unreadable = new Set();
       configs = {
         'conn-a': { id: 'conn-a' },
@@ -38312,29 +38610,46 @@ describe('AnomalyService', () => {
       (Date.now as jest.Mock).mockRestore();
     });
 
-    it('raises one split-brain alert when every connection sees two primaries for the same slots', async () => {
+    it('raises one alert when every connection sees an empty primary in the shard of the owner of its slots', async () => {
       await pollAll();
       topology = SPLIT;
 
       await pollAfter(1000);
       await pollAfter(1000);
+      await pollAfter(GATE_MS);
 
       const events = eventsOf(MetricType.CLUSTER_TOPOLOGY);
       expect(events).toHaveLength(1);
       expect(events[0].connectionId).toBe(SEED);
     });
 
-    it('links the node on a split-brain alert filed under a seed that has never read', async () => {
+    it('links the node on an empty primary alert filed under a seed that has never read', async () => {
       unreadable.add(SEED);
       topology = SPLIT;
       await pollAll();
 
       await pollAfter(1000);
-      await pollAfter(1000);
+      await pollAfter(GATE_MS);
 
       const [event] = eventsOf(MetricType.CLUSTER_TOPOLOGY);
       expect(event.connectionId).toBe(SEED);
-      expect(event.node).toMatchObject({ nodeId: NODE_A.id, address: '10.0.0.1:6379' });
+      expect(event.node).toMatchObject({ nodeId: 'nodeDDDDDDDD', address: '10.0.0.4:6379' });
+    });
+
+    it('reports the empty primary to every connection of the cluster', async () => {
+      topology = SPLIT;
+      await pollAll();
+      const firstSeen = now;
+      await pollAfter(GATE_MS);
+
+      for (const id of MEMBERS) {
+        expect(service.emptyShardPrimaries(id)).toEqual([
+          expect.objectContaining({ nodeId: 'nodeDDDDDDDD', ownerId: NODE_A.id, since: firstSeen }),
+        ]);
+      }
+      MEMBERS.forEach(remove);
+      expect((service as any).emptyShardPrimaryFindings.size).toBe(0);
+      expect((service as any).emptyShardPrimaryFirstSeen.size).toBe(0);
     });
 
     it('raises one stuck replica warning for the cluster', async () => {
@@ -38446,9 +38761,10 @@ describe('AnomalyService', () => {
       expect(stuckReplicaEvents().map((e) => e.connectionId)).toEqual([SEED]);
     });
 
-    it('does not raise the split-brain alert again when a member fails to read the topology', async () => {
+    it('does not raise the empty primary alert again when a member fails to read the topology', async () => {
       topology = SPLIT;
       await pollAll();
+      await pollAfter(GATE_MS);
       unreadable.add('conn-b');
       await pollAfter(1000);
       unreadable.delete('conn-b');
@@ -38458,16 +38774,66 @@ describe('AnomalyService', () => {
       expect(eventsOf(MetricType.CLUSTER_TOPOLOGY)).toHaveLength(1);
     });
 
-    it('raises the split-brain alert again after the reader missed a read', async () => {
+    it('keeps one empty primary alert across a read the reader missed, and closes it once the node is fixed', async () => {
       topology = SPLIT;
       await pollAll();
+      await pollAfter(GATE_MS);
       unreadable.add(SEED);
       await pollAfter(1000);
       unreadable.delete(SEED);
 
       await pollAfter(1000);
+      await pollAfter(GATE_MS);
 
-      expect(eventsOf(MetricType.CLUSTER_TOPOLOGY)).toHaveLength(2);
+      const events = eventsOf(MetricType.CLUSTER_TOPOLOGY);
+      expect(events).toHaveLength(1);
+      expect(events[0].resolved).toBe(false);
+
+      topology = FIXED;
+      await pollAfter(1000);
+
+      expect(events[0].resolved).toBe(true);
+    });
+
+    describe('with an empty primary alert left open before a restart', () => {
+      const KEY = 'empty-primary:nodeDDDDDDDD|nodeAAAAAAAA';
+      const closedIds = (): string[] => storage.resolveAnomaly.mock.calls.map(([id]) => id).sort();
+      let rows: Record<string, { id: string; timestamp: number; dedupeKey?: string }[]>;
+
+      beforeEach(() => {
+        storage.getAnomalyEvents.mockImplementation(async ({ connectionId, metricType, offset, resolved }) =>
+          metricType === MetricType.CLUSTER_TOPOLOGY && !offset && resolved === false
+            ? (rows[connectionId] ?? [])
+                .filter((row) => !closedIds().includes(row.id))
+                .map((row) => ({ ...row, metricType, message: 'msg', resolved: false, connectionId }))
+            : [],
+        );
+      });
+
+      it('picks up the alert filed under the seed, closes a second one a member holds, and closes it once the node is fixed', async () => {
+        rows = {
+          [SEED]: [
+            { id: 'seed-row', timestamp: now - 60_000, dedupeKey: KEY },
+            { id: 'stuck-replica-row', timestamp: now - 60_000 },
+          ],
+          'conn-b': [{ id: 'member-row', timestamp: now - 120_000, dedupeKey: KEY }],
+        };
+        topology = SPLIT;
+        await pollAll();
+        await pollAfter(GATE_MS);
+        await pollAfter(GATE_MS);
+        await (service as any).drainPersistenceOutbox();
+
+        expect(eventsOf(MetricType.CLUSTER_TOPOLOGY)).toHaveLength(0);
+        expect(closedIds()).toEqual(['member-row']);
+
+        topology = FIXED;
+        await pollAfter(1000);
+        await (service as any).drainPersistenceOutbox();
+
+        expect(closedIds()).toEqual(['member-row', 'seed-row']);
+        expect(eventsOf(MetricType.CLUSTER_TOPOLOGY)).toHaveLength(0);
+      });
     });
 
     function remove(connectionId: string): void {
@@ -38488,13 +38854,14 @@ describe('AnomalyService', () => {
       expect(stuckReplicaEvents().map((e) => e.connectionId)).toEqual([SEED]);
     });
 
-    it('does not raise the split-brain alert again when the seed it was filed under is removed', async () => {
+    it('does not raise the empty primary alert again when the seed it was filed under is removed', async () => {
       topology = SPLIT;
       await pollAll();
+      await pollAfter(GATE_MS);
       remove(SEED);
 
       await pollAfter(1000, ['conn-b', 'conn-c']);
-      await pollAfter(1000, ['conn-b', 'conn-c']);
+      await pollAfter(GATE_MS, ['conn-b', 'conn-c']);
 
       expect(eventsOf(MetricType.CLUSTER_TOPOLOGY).map((e) => e.connectionId)).toEqual([SEED]);
     });
@@ -38547,16 +38914,29 @@ describe('AnomalyService', () => {
           ...dbClient,
           getInfoParsed: jest.fn().mockResolvedValue(clusterInfoResponse),
           getClusterInfo: jest.fn().mockResolvedValue({ cluster_state: 'ok' }),
+          getClusterShards: jest.fn(async () => [
+            {
+              shardId: 'shard-x',
+              slots: [[0, 8000]],
+              nodes: [
+                { id: 'otherXXXXXXX', role: 'master' },
+                { id: 'otherZZZZZZZ', role: 'master' },
+              ],
+            },
+          ]),
           getClusterNodes: jest.fn(async () => [
             other,
             cnode('otherYYYYYYY', '10.0.9.2', ['master'], { slots: [[8001, 16383]] }),
-            cnode('otherZZZZZZZ', '10.0.9.3', ['master'], { slots: [[0, 8000]], configEpoch: 9 }),
+            cnode('otherZZZZZZZ', '10.0.9.3', ['master']),
           ]),
         },
       } as unknown as ConnectionContext;
       configs['conn-x'] = { id: 'conn-x' };
       topology = SPLIT;
 
+      await pollAll();
+      await poll(otherCtx);
+      now += GATE_MS;
       await pollAll();
       await poll(otherCtx);
 
@@ -38723,7 +39103,7 @@ describe('AnomalyService', () => {
       expect(eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => /replicaE|replicaH/.test(e.message))).toHaveLength(2);
     });
 
-    it('raises one split-brain alert per conflict when two halves turn out to be one cluster while an alert is stored', async () => {
+    it('raises one alert per empty primary when two halves turn out to be one cluster while an alert is stored', async () => {
       const halves = [SEED, 'conn-c'];
       delete configs['conn-b'];
       configs['conn-c'] = { id: 'conn-c' };
@@ -38731,18 +39111,20 @@ describe('AnomalyService', () => {
       const right = [NODE_C, cnode('nodeXXXXXXXX', '10.0.0.7', ['master'])];
       const half: Record<string, ClusterNode[]> = { [SEED]: left, 'conn-c': right };
       const splitBrainAlerts = (): AnomalyEvent[] =>
-        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('split-brain'));
+        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('is a primary with no slots'));
       views = half;
       await pollAll(halves);
       const keyOf = (id: string): string => (service as any).clusterIdentity.clusterKeyOf(id);
       const [kept, joined] = [...halves].sort((a, b) => keyOf(a).localeCompare(keyOf(b)));
-      const [from] = (joined === SEED ? NODE_A : NODE_C).slots[0];
+      const owner = (joined === SEED ? NODE_A : NODE_C).id;
       const twins = [
-        cnode('nodeSSSSSSSS', '10.0.0.13', ['master'], { slots: [[from, from + 100]], configEpoch: 9 }),
-        cnode('nodeTTTTTTTT', '10.0.0.14', ['master'], { slots: [[from + 200, from + 300]], configEpoch: 9 }),
+        cnode('nodeSSSSSSSS', '10.0.0.13', ['master'], { configEpoch: 0 }),
+        cnode('nodeTTTTTTTT', '10.0.0.14', ['master'], { configEpoch: 0 }),
       ];
+      joins = { nodeSSSSSSSS: owner, nodeTTTTTTTT: owner };
       views = { ...half, [joined]: [...half[joined], ...twins] };
-      now += 1000;
+      await pollAfter(1000, halves);
+      now += GATE_MS;
       const store = (service as any).addLatchedAnomaly.bind(service);
       let seenWhole = false;
       jest.spyOn(service as any, 'addLatchedAnomaly').mockImplementation(async (...args: unknown[]) => {
@@ -38761,7 +39143,7 @@ describe('AnomalyService', () => {
       expect(splitBrainAlerts()).toHaveLength(2);
     });
 
-    it('keeps the split-brain alert of the other half when two halves join while an alert is stored', async () => {
+    it('keeps the empty primary alert of the other half when two halves join while an alert is stored', async () => {
       const halves = [SEED, 'conn-c'];
       delete configs['conn-b'];
       configs['conn-c'] = { id: 'conn-c' };
@@ -38769,10 +39151,10 @@ describe('AnomalyService', () => {
       const right = [NODE_C, cnode('nodeXXXXXXXX', '10.0.0.7', ['master'])];
       const half: Record<string, ClusterNode[]> = { [SEED]: left, 'conn-c': right };
       const splitBrainAlerts = (): AnomalyEvent[] =>
-        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('split-brain'));
+        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('is a primary with no slots'));
       const twinOf = (connectionId: string, id: string, host: string): ClusterNode => {
-        const [from] = (connectionId === SEED ? NODE_A : NODE_C).slots[0];
-        return cnode(id, host, ['master'], { slots: [[from, from + 100]], configEpoch: 9 });
+        joins[id] = (connectionId === SEED ? NODE_A : NODE_C).id;
+        return cnode(id, host, ['master'], { configEpoch: 0 });
       };
       views = half;
       await pollAll(halves);
@@ -38781,10 +39163,12 @@ describe('AnomalyService', () => {
       const keptTwin = twinOf(kept, 'nodeSSSSSSSS', '10.0.0.13');
       const joinedTwin = twinOf(joined, 'nodeTTTTTTTT', '10.0.0.14');
       views = { ...half, [kept]: [...half[kept], keptTwin] };
-      await pollAfter(1000, [kept]);
+      await pollAfter(1000, halves);
+      await pollAfter(GATE_MS, halves);
       const raisedInTheKeptHalf = splitBrainAlerts().length;
       views = { ...views, [joined]: [...half[joined], joinedTwin] };
-      now += 1000;
+      await pollAfter(1000, halves);
+      now += GATE_MS;
       const store = (service as any).addLatchedAnomaly.bind(service);
       let seenWhole = false;
       jest.spyOn(service as any, 'addLatchedAnomaly').mockImplementation(async (...args: unknown[]) => {
@@ -38804,7 +39188,7 @@ describe('AnomalyService', () => {
       expect(splitBrainAlerts()).toHaveLength(2);
     });
 
-    it('raises no second split-brain alert when the metrics read sees two halves join before the reader polls', async () => {
+    it('raises no second empty primary alert when the metrics read sees two halves join before the reader polls', async () => {
       const halves = [SEED, 'conn-c'];
       delete configs['conn-b'];
       configs['conn-c'] = { id: 'conn-c' };
@@ -38812,17 +39196,19 @@ describe('AnomalyService', () => {
       const right = [NODE_C, cnode('nodeXXXXXXXX', '10.0.0.7', ['master'])];
       const half: Record<string, ClusterNode[]> = { [SEED]: left, 'conn-c': right };
       const splitBrainAlerts = (): AnomalyEvent[] =>
-        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('split-brain'));
+        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('is a primary with no slots'));
       views = half;
       await pollAll(halves);
       const identity: ClusterIdentityService = (service as any).clusterIdentity;
       const [kept, joined] = [...halves].sort((a, b) =>
         identity.clusterKeyOf(a).localeCompare(identity.clusterKeyOf(b)),
       );
-      const [from] = (joined === SEED ? NODE_A : NODE_C).slots[0];
-      const twin = cnode('nodeSSSSSSSS', '10.0.0.13', ['master'], { slots: [[from, from + 100]], configEpoch: 9 });
+      joins = { nodeSSSSSSSS: (joined === SEED ? NODE_A : NODE_C).id };
+      const twin = cnode('nodeSSSSSSSS', '10.0.0.13', ['master'], { configEpoch: 0 });
       views = { ...half, [joined]: [...half[joined], twin] };
       await pollAfter(1000, halves);
+      await pollAfter(GATE_MS, halves);
+      expect(splitBrainAlerts()).toHaveLength(1);
       views = {};
       topology = [...left, ...right, twin];
       identity.observe(kept, topology);
