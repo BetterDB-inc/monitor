@@ -988,6 +988,15 @@ describe('replication backlog size', () => {
     expect(draft.reason).toContain('10 MiB at up to 2.8 MiB/s, 3.6 s on 10.0.0.1:6379');
     expect(draft.reason).toContain('covers 91 s at that rate');
     expect(draft.reason).toContain('a replica keeps its own backlog');
+    expect(draft.reason).toContain('The node with the least room has 3072 MiB free');
+  });
+
+  it('shows free memory in whole MiB, as servers rarely report a round number', async () => {
+    const { kind } = backlogSetup({
+      memory: { n2: { maxmemory: 2 * 1024 * MIB, used: 2 * 1024 * MIB - 1_977_729_424 } },
+    });
+    const [draft] = await kind.discover('conn-1');
+    expect(draft.reason).toContain('has 1886 MiB free under maxmemory');
   });
 
   it('says when the cap covers less than 75 seconds', async () => {

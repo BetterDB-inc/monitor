@@ -188,6 +188,10 @@ const sizeText = (bytes: number) =>
       ? `${bytes / KIB} KiB`
       : `${bytes} bytes`;
 
+// Free memory is rarely a round number: shown in whole MiB, rounded down.
+const freeText = (bytes: number) =>
+  bytes >= MIB ? `${Math.floor(bytes / MIB)} MiB` : sizeText(Math.max(bytes, 0));
+
 const rateText = (bytesPerSec: number) =>
   bytesPerSec >= MIB
     ? `${(bytesPerSec / MIB).toFixed(1)} MiB/s`
@@ -556,7 +560,7 @@ export class ConfigTuneKind implements ActionKindHandler {
         capped
           ? `This raises it on every node to ${sizeText(target)}, the most BetterDB sets, which covers ${covers} s at that rate.`
           : `This raises it on every node to ${sizeText(target)}, which covers ${covers} s at that rate: enough for ${REPL_BACKLOG_COVER_SEC} s, rounded up to a power of two.`,
-        `The backlog fills as writes arrive, up to that size on each node, primaries and replicas: a replica keeps its own backlog for after a failover. The node with the least room has ${sizeText(room.leastFree)} free under maxmemory.`,
+        `The backlog fills as writes arrive, up to that size on each node, primaries and replicas: a replica keeps its own backlog for after a failover. The node with the least room has ${freeText(room.leastFree)} free under maxmemory.`,
       ].join(' '),
     };
   }
@@ -593,7 +597,7 @@ export class ConfigTuneKind implements ActionKindHandler {
         return {
           ok: false,
           blocker: stale(
-            `${node.address} has ${sizeText(Math.max(free, 0))} free under maxmemory, less than the ${sizeText(growth)} the larger backlog could take.`,
+            `${node.address} has ${freeText(free)} free under maxmemory, less than the ${sizeText(growth)} the larger backlog could take.`,
           )[0],
         };
       }
