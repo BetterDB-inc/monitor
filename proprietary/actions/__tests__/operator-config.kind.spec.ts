@@ -33,7 +33,12 @@ import forbiddenBody from './fixtures/hyperspike/api-403-name-not-in-role.json';
 import missingBody from './fixtures/hyperspike/api-404-missing.json';
 import conflictBody from './fixtures/hyperspike/api-409-stale-rv.json';
 
-const REF: ConnectionManagedBy = { kind: 'hyperspike', namespace: 'drift', name: 'vk', refreshSeconds: 30 };
+const REF: ConnectionManagedBy = {
+  kind: 'hyperspike',
+  namespace: 'drift',
+  name: 'vk',
+  refreshSeconds: 30,
+};
 const PATH = '/apis/hyperspike.io/v1/namespaces/drift/valkeys/vk';
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
@@ -64,7 +69,10 @@ function fake(fixture: unknown): Fake {
   const runIds = new Map<string, string>();
   const podOf = (id: string) => cr.status?.nodes?.find((node) => node.id === id)?.name as string;
   for (const node of nodes) {
-    const values: Record<string, string> = { 'slowlog-max-len': '128', 'slowlog-log-slower-than': '5000' };
+    const values: Record<string, string> = {
+      'slowlog-max-len': '128',
+      'slowlog-log-slower-than': '5000',
+    };
     for (const drift of cr.status?.configDrift ?? []) {
       if (drift.pod === podOf(node.id)) values[drift.directive] = drift.live;
     }
@@ -84,7 +92,10 @@ function fake(fixture: unknown): Fake {
       kube.patches.push(body);
       if (kube.patchError) throw kube.patchError;
       const current = kube.cr as HyperspikeValkey;
-      const patch = body as { metadata: { resourceVersion: string }; spec: { extraConfig: string } };
+      const patch = body as {
+        metadata: { resourceVersion: string };
+        spec: { extraConfig: string };
+      };
       if (patch.metadata.resourceVersion !== current.metadata.resourceVersion) {
         throw new KubeApiError(409, path, JSON.stringify(conflictBody));
       }
@@ -100,23 +111,31 @@ function fake(fixture: unknown): Fake {
 function clusterOf(f: Fake) {
   return {
     readSlotMoves: jest.fn(async () => ({ report: null, nodes: f.nodes }) as never),
-    callNode: jest.fn(async (_c: string, node: SlotMoveNode, args: readonly string[]): Promise<NodeCommandCall> => {
-      f.calls.push([node.id, ...args]);
-      const values = f.config.get(node.id) as Record<string, string>;
-      if (args[0] === 'INFO') {
-        return { status: 'replied', reply: `# Server\r\nvalkey_version:9.2.1\r\nrun_id:${f.runIds.get(node.id)}\r\n` } as NodeCommandCall;
-      }
-      if (args[1] === 'GET') return { status: 'replied', reply: [args[2], values[args[2]]] } as NodeCommandCall;
-      values[args[2]] = args[3];
-      return { status: 'replied', reply: 'OK' } as NodeCommandCall;
-    }),
+    callNode: jest.fn(
+      async (_c: string, node: SlotMoveNode, args: readonly string[]): Promise<NodeCommandCall> => {
+        f.calls.push([node.id, ...args]);
+        const values = f.config.get(node.id) as Record<string, string>;
+        if (args[0] === 'INFO') {
+          return {
+            status: 'replied',
+            reply: `# Server\r\nvalkey_version:9.2.1\r\nrun_id:${f.runIds.get(node.id)}\r\n`,
+          } as NodeCommandCall;
+        }
+        if (args[1] === 'GET')
+          return { status: 'replied', reply: [args[2], values[args[2]]] } as NodeCommandCall;
+        values[args[2]] = args[3];
+        return { status: 'replied', reply: 'OK' } as NodeCommandCall;
+      },
+    ),
   };
 }
 
 function setup(fixture: unknown, ref: ConnectionManagedBy | null = REF) {
   const f = fake(fixture);
   const cluster = clusterOf(f);
-  const storage = { listActions: jest.fn(async () => ({ items: [] as Action[], nextCursor: null })) };
+  const storage = {
+    listActions: jest.fn(async () => ({ items: [] as Action[], nextCursor: null })),
+  };
   const drift = new OperatorDriftService({
     kube: f.kube,
     managed: { managedBy: () => ref },
@@ -124,7 +143,14 @@ function setup(fixture: unknown, ref: ConnectionManagedBy | null = REF) {
     storage,
   });
   const support = {
-    shared: () => ({ connected: true, managedProvider: null, agent: false, memoryStorage: false, signIn: true, cloud: false }),
+    shared: () => ({
+      connected: true,
+      managedProvider: null,
+      agent: false,
+      memoryStorage: false,
+      signIn: true,
+      cloud: false,
+    }),
     clusterEnabled: () => true,
     flag: () => true,
   };
@@ -172,13 +198,23 @@ describe('hyperspike operator', () => {
     expect(mapPod('vk-1', cr, nodes)?.id).toBe(cr.status?.nodes?.[1].id);
     expect(mapPod('vk-9', cr, nodes)).toBeNull();
     // BetterDB does not see that node id: left unmapped, never guessed by name or order.
-    expect(mapPod('vk-1', cr, nodes.filter((_, index) => index !== 1))).toBeNull();
+    expect(
+      mapPod(
+        'vk-1',
+        cr,
+        nodes.filter((_, index) => index !== 1),
+      ),
+    ).toBeNull();
   });
 
   it('shows an unmapped pod read-only', () => {
     const cr = undeclaredSingle as unknown as HyperspikeValkey;
     const [entry] = driftEntriesOf(cr, []);
-    expect(entry).toMatchObject({ pod: 'vk-1', nodeId: null, readOnly: expect.stringContaining('matched') });
+    expect(entry).toMatchObject({
+      pod: 'vk-1',
+      nodeId: null,
+      readOnly: expect.stringContaining('matched'),
+    });
   });
 
   it.each([
@@ -219,7 +255,9 @@ describe('hyperspike operator', () => {
     expect(reconcilerOf(withLastApplied as unknown as HyperspikeValkey)).toBe('kubectl apply');
     expect(reconcilerOf(undeclaredSingle as unknown as HyperspikeValkey)).toBeNull();
     const argo = clone(undeclaredSingle) as unknown as HyperspikeValkey;
-    argo.metadata.annotations = { 'argocd.argoproj.io/tracking-id': 'app:hyperspike.io/Valkey:drift/vk' };
+    argo.metadata.annotations = {
+      'argocd.argoproj.io/tracking-id': 'app:hyperspike.io/Valkey:drift/vk',
+    };
     expect(reconcilerOf(argo)).toBe('Argo CD');
     const flux = clone(undeclaredSingle) as unknown as HyperspikeValkey;
     flux.metadata.labels = { 'kustomize.toolkit.fluxcd.io/name': 'apps' };
@@ -235,9 +273,21 @@ describe('hyperspike operator', () => {
 
 describe('OperatorDriftService', () => {
   it.each([
-    ['403 for a name the Role does not list', new KubeApiError(403, PATH, JSON.stringify(forbiddenBody)), 'forbidden'],
-    ['404 for a missing resource', new KubeApiError(404, PATH, JSON.stringify(missingBody)), 'not_found'],
-    ['an API that does not answer', new KubeUnreachableError('connect ECONNREFUSED'), 'unreachable'],
+    [
+      '403 for a name the Role does not list',
+      new KubeApiError(403, PATH, JSON.stringify(forbiddenBody)),
+      'forbidden',
+    ],
+    [
+      '404 for a missing resource',
+      new KubeApiError(404, PATH, JSON.stringify(missingBody)),
+      'not_found',
+    ],
+    [
+      'an API that does not answer',
+      new KubeUnreachableError('connect ECONNREFUSED'),
+      'unreachable',
+    ],
     ['no ServiceAccount', new KubeNotInClusterError('no pod'), 'not_in_cluster'],
     ['a 500', new KubeApiError(500, PATH, 'boom'), 'error'],
   ])('reports %s as its own state, not as no drift', async (_, error, status) => {
@@ -278,7 +328,13 @@ describe('OperatorDriftService', () => {
         configSetAction({
           id: 'act:own',
           title: 'Set commandlog-slow-execution-max-len to 128 on 10.0.0.2:6379',
-          payload: { source: 'drift', parameter: 'commandlog-slow-execution-max-len', target: '128', persist: false, nodes: [] },
+          payload: {
+            source: 'drift',
+            parameter: 'commandlog-slow-execution-max-len',
+            target: '128',
+            persist: false,
+            nodes: [],
+          },
         } as Partial<Action>),
       ],
       nextCursor: null,
@@ -294,14 +350,30 @@ describe('OperatorConfigKind', () => {
   it('proposes adding to the CR and reverting the one node, for drift it may act on', async () => {
     const { kind } = setup(undeclaredSingle);
     const drafts = await kind.discover('c1');
-    expect(drafts.map((each) => (each.payload as OperatorConfigPayload).mode)).toEqual(['add_to_cr', 'revert_node']);
+    expect(drafts.map((each) => (each.payload as OperatorConfigPayload).mode)).toEqual([
+      'add_to_cr',
+      'revert_node',
+    ]);
     const add = drafts[0].payload as OperatorConfigPayload;
-    expect(add).toMatchObject({ directive: 'slowlog-max-len', value: '256', applies: 'live', previous: null });
-    expect(add.candidates[0].extraConfigAfter).toBe('slowlog-log-slower-than 5000\nslowlog-max-len 256\n');
+    expect(add).toMatchObject({
+      directive: 'slowlog-max-len',
+      value: '256',
+      applies: 'live',
+      previous: null,
+    });
+    expect(add.candidates[0].extraConfigAfter).toBe(
+      'slowlog-log-slower-than 5000\nslowlog-max-len 256\n',
+    );
     expect(add.nodes).toHaveLength(6);
     expect(drafts[0].reason).toContain('all 6 nodes, not only the drifted ones');
     const revert = drafts[1];
-    expect(revert.commands).toEqual([{ nodeId: expect.any(String), address: '10.0.0.2:6379', command: 'CONFIG SET slowlog-max-len 128' }]);
+    expect(revert.commands).toEqual([
+      {
+        nodeId: expect.any(String),
+        address: '10.0.0.2:6379',
+        command: 'CONFIG SET slowlog-max-len 128',
+      },
+    ]);
   });
 
   it('asks for a pick when the drifted nodes hold different values', async () => {
@@ -311,10 +383,26 @@ describe('OperatorConfigKind', () => {
     expect(payload.value).toBeNull();
     expect(payload.candidates.map((each) => each.value)).toEqual(['256', '512']);
     const action = actionOf(add, { state: 'proposed' });
-    expect(kind.approvalBlockers(action, {})).toEqual([{ kind: 'unsupported', detail: 'Pick the value to set.' }]);
-    expect(kind.approvalBlockers(action, { value: '999' })[0].detail).toContain('not one of the values');
+    expect(kind.approvalBlockers(action, {})).toEqual([
+      { kind: 'unsupported', detail: 'Pick the value to set.' },
+    ]);
+    expect(kind.approvalBlockers(action, { value: '999' })[0].detail).toContain(
+      'not one of the values',
+    );
     expect(kind.approvalBlockers(action, { value: '512' })).toEqual([]);
     expect(kind.withApproval(action, { value: '512' }).value).toBe('512');
+  });
+
+  it('offers only per-node reverts when one drifted pod of the directive cannot be mapped', async () => {
+    const { kind, f } = setup(twoValues);
+    // BetterDB does not see the node vk-2 runs.
+    const vk2 = (f.kube.cr as HyperspikeValkey).status!.nodes!.find((node) => node.name === 'vk-2');
+    f.nodes = f.nodes.filter((node) => node.id !== vk2?.id);
+    const drafts = await kind.discover('c1');
+    expect(drafts.map((each) => (each.payload as OperatorConfigPayload).mode)).toEqual([
+      'revert_node',
+    ]);
+    expect((drafts[0].payload as OperatorConfigPayload).drift[0].pod).toBe('vk-1');
   });
 
   it('proposes nothing for read-only drift and nothing when unmanaged', async () => {
@@ -387,21 +475,29 @@ describe('OperatorConfigKind', () => {
     const rv = (f.kube.cr as HyperspikeValkey).metadata.resourceVersion;
     // The operator: applies the value everywhere and clears the drift once patched.
     const mergePatch = f.kube.mergePatch.bind(f.kube);
-    f.kube.mergePatch = async <T,>(path: string, body: unknown) => {
+    f.kube.mergePatch = async <T>(path: string, body: unknown) => {
       const out = await mergePatch<HyperspikeValkey>(path, body);
       const cr = f.kube.cr as HyperspikeValkey;
       for (const values of f.config.values()) values['slowlog-max-len'] = '256';
       cr.status!.configDrift = [];
       cr.status!.conditions = [
         ...cr.status!.conditions!.filter((each) => each.type !== 'ConfigApplied'),
-        { type: 'ConfigApplied', status: 'True', reason: 'Applied', observedGeneration: cr.metadata.generation },
+        {
+          type: 'ConfigApplied',
+          status: 'True',
+          reason: 'Applied',
+          observedGeneration: cr.metadata.generation,
+        },
       ];
       return out as T;
     };
     const ctx = context();
     const result = await kind.execute(actionOf(add), ctx);
     expect(f.kube.patches).toEqual([
-      { metadata: { resourceVersion: rv }, spec: { extraConfig: 'slowlog-log-slower-than 5000\nslowlog-max-len 256\n' } },
+      {
+        metadata: { resourceVersion: rv },
+        spec: { extraConfig: 'slowlog-log-slower-than 5000\nslowlog-max-len 256\n' },
+      },
     ]);
     expect(result.verified).toBe(true);
     expect(result.nodes.every((node) => node.status === 'done' && node.after === '256')).toBe(true);
@@ -430,7 +526,7 @@ describe('OperatorConfigKind', () => {
     const { kind, f } = setup(undeclaredSingle);
     const [add] = await kind.discover('c1');
     const mergePatch = f.kube.mergePatch.bind(f.kube);
-    f.kube.mergePatch = async <T,>(path: string, body: unknown) => {
+    f.kube.mergePatch = async <T>(path: string, body: unknown) => {
       const out = await mergePatch<T>(path, body);
       f.runIds.set(f.nodes[4].id, 'run-new');
       return out;
@@ -446,7 +542,9 @@ describe('OperatorConfigKind', () => {
     const result = await kind.execute(actionOf(add), context());
     expect(f.kube.patches).toHaveLength(1);
     expect(result.verified).toBe(false);
-    expect(result.nodes.filter((node) => node.status === 'done').map((node) => node.address)).toEqual(['10.0.0.2:6379']);
+    expect(
+      result.nodes.filter((node) => node.status === 'done').map((node) => node.address),
+    ).toEqual(['10.0.0.2:6379']);
     expect(result.warnings.join(' ')).toMatch(/did not report ConfigApplied.*still reports drift/);
   });
 
@@ -460,7 +558,10 @@ describe('OperatorConfigKind', () => {
       return out;
     });
     const result = await kind.execute(actionOf(revert), context());
-    expect(result).toMatchObject({ verified: true, nodes: [{ status: 'done', before: '256', after: '128' }] });
+    expect(result).toMatchObject({
+      verified: true,
+      nodes: [{ status: 'done', before: '256', after: '128' }],
+    });
     const sets = f.calls.filter((call) => call[2] === 'SET');
     expect(sets).toEqual([[f.nodes[1].id, 'CONFIG', 'SET', 'slowlog-max-len', '128']]);
     expect(f.kube.patches).toEqual([]);
@@ -475,21 +576,37 @@ describe('OperatorConfigKind', () => {
         nodes: [],
         verified: true,
         warnings: [],
-        operatorPatch: { resourceVersionBefore: '1', resourceVersionAfter: '2', generation: 4, diff: '' },
+        operatorPatch: {
+          resourceVersionBefore: '1',
+          resourceVersionAfter: '2',
+          generation: 4,
+          diff: '',
+        },
       },
     });
     const back = kind.revert(done) as ActionDraft;
     const payload = back.payload as OperatorConfigPayload;
-    expect(payload).toMatchObject({ mode: 'add_to_cr', value: '128', rollbackFrom: '256', applies: 'live' });
+    expect(payload).toMatchObject({
+      mode: 'add_to_cr',
+      value: '128',
+      rollbackFrom: '256',
+      applies: 'live',
+    });
     expect(payload.extraConfigBefore).toBe('slowlog-log-slower-than 5000\nslowlog-max-len 256\n');
-    expect(payload.candidates[0].extraConfigAfter).toBe('slowlog-log-slower-than 5000\nslowlog-max-len 128\n');
+    expect(payload.candidates[0].extraConfigAfter).toBe(
+      'slowlog-log-slower-than 5000\nslowlog-max-len 128\n',
+    );
     expect(back.reason).toContain('stays');
   });
 
   it('offers no rollback for a patch that never happened', async () => {
     const { kind } = setup(undeclaredSingle);
     const [add] = await kind.discover('c1');
-    expect(kind.revert(actionOf(add, { state: 'failed', result: { nodes: [], verified: false, warnings: [] } }))).toBeNull();
+    expect(
+      kind.revert(
+        actionOf(add, { state: 'failed', result: { nodes: [], verified: false, warnings: [] } }),
+      ),
+    ).toBeNull();
   });
 
   it('marks itself unsupported on an unmanaged connection', async () => {

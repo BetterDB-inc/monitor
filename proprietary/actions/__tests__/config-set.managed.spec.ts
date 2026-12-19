@@ -31,7 +31,15 @@ function setup(managed: boolean, values: Record<string, string>, endedAt: number
       verified: true,
       warnings: [],
       nodes: [
-        { nodeId: 'n2', address: '10.0.0.2:6379', status: 'done', message: null, before: '0', after: '100', at: endedAt },
+        {
+          nodeId: 'n2',
+          address: '10.0.0.2:6379',
+          status: 'done',
+          message: null,
+          before: '0',
+          after: '100',
+          at: endedAt,
+        },
       ],
     },
   } as Partial<Action>);
@@ -48,7 +56,10 @@ function setup(managed: boolean, values: Record<string, string>, endedAt: number
       readSlotMoves: async () => ({ report: null, nodes }) as never,
       callNode: async (_c, node, args): Promise<NodeCommandCall> =>
         args[0] === 'INFO'
-          ? ({ status: 'replied', reply: '# Server\r\nvalkey_version:9.2.1\r\n' } as NodeCommandCall)
+          ? ({
+              status: 'replied',
+              reply: '# Server\r\nvalkey_version:9.2.1\r\n',
+            } as NodeCommandCall)
           : ({ status: 'replied', reply: [args[2], values[node.id]] } as NodeCommandCall),
     },
     hazards: { getHazards: async () => [] },
@@ -63,7 +74,9 @@ function setup(managed: boolean, values: Record<string, string>, endedAt: number
 describe('ConfigSetKind on an operator-managed connection', () => {
   it('never runs CONFIG REWRITE there', () => {
     const { kind, done } = setup(true, {}, 0);
-    expect(kind.withApproval({ ...done, state: 'proposed' }, { persist: true }).persist).toBe(false);
+    expect(kind.withApproval({ ...done, state: 'proposed' }, { persist: true }).persist).toBe(
+      false,
+    );
     expect(setup(false, {}, 0).kind.withApproval(done, { persist: true }).persist).toBe(true);
   });
 
@@ -86,7 +99,9 @@ describe('ConfigSetKind on an operator-managed connection', () => {
     await kind.discover('c1');
     expect(storage.transitionAction).toHaveBeenCalledWith('act:fix', ['succeeded'], {
       state: 'succeeded',
-      result: expect.objectContaining({ warnings: [expect.stringContaining('still has the value')] }),
+      result: expect.objectContaining({
+        warnings: [expect.stringContaining('still has the value')],
+      }),
     });
   });
 

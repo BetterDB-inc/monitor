@@ -26,7 +26,11 @@ import type { ActionSupportSource } from './migration-cancel.kind';
 import { RefusedCommands, SupportCache } from './kind-support';
 import { CONFIG_ACTIONS_FLAG, configValueOf, type ConfigSetClusterPort } from './config-set.kind';
 import { configArg } from './config-drift';
-import { extraConfigValue, setExtraConfigDirective, unsafeValueReason } from '../operators/extra-config';
+import {
+  extraConfigValue,
+  setExtraConfigDirective,
+  unsafeValueReason,
+} from '../operators/extra-config';
 import {
   aliasesOf,
   appliesFor,
@@ -152,17 +156,21 @@ export class OperatorConfigKind implements ActionKindHandler {
     if (read.status !== 'ok') throw new Error(read.detail);
     const { ref, cr } = read;
     const nodes = (await this.deps.cluster.readSlotMoves(connectionId)).nodes;
-    const entries = driftEntriesOf(cr, nodes).filter((entry) => entry.readOnly === null);
+    const all = driftEntriesOf(cr, nodes).filter((entry) => !entry.declared);
+    const entries = all.filter((entry) => entry.readOnly === null);
     const drafts: ActionDraft[] = [];
     for (const directive of [...new Set(entries.map((entry) => entry.directive))].sort()) {
       const group = entries.filter((entry) => entry.directive === directive);
+      // The resource's value reaches every node, so it is offered only when BetterDB can act on
+      // every drifted pod of the directive; each pod it can act on still gets its own revert.
+      const whole = all.filter((entry) => entry.directive === directive).length === group.length;
       const drift = group.map((entry) => ({
         pod: entry.pod,
         nodeId: entry.nodeId as string,
         address: entry.address as string,
         live: entry.live,
       }));
-      const add = this.addDraft(ref, cr, directive, group[0].expected, drift, nodes);
+      const add = whole ? this.addDraft(ref, cr, directive, group[0].expected, drift, nodes) : null;
       if (add) drafts.push(add);
       for (const one of drift) {
         const revert = this.revertNodeDraft(ref, cr, directive, group[0].expected, one);
@@ -294,7 +302,10 @@ export class OperatorConfigKind implements ActionKindHandler {
       if (value === null) {
         blockers.push({ kind: 'unsupported', detail: 'Pick the value to set.' });
       } else if (!payload.candidates.some((each) => each.value === value)) {
-        blockers.push({ kind: 'unsupported', detail: `${value} is not one of the values offered.` });
+        blockers.push({
+          kind: 'unsupported',
+          detail: `${value} is not one of the values offered.`,
+        });
       }
       if (payload.reconciledBy && !(options.patchAnyway ?? payload.patchAnyway)) {
         blockers.push({
@@ -356,7 +367,9 @@ export class OperatorConfigKind implements ActionKindHandler {
     const same =
       payload.mode === 'add_to_cr'
         ? driftKey(now) === driftKey(payload.drift)
-        : now.some((each) => each.pod === payload.drift[0].pod && each.live === payload.drift[0].live);
+        : now.some(
+            (each) => each.pod === payload.drift[0].pod && each.live === payload.drift[0].live,
+          );
     if (!same) return stale(`The drift of ${payload.directive} changed since this was proposed.`);
     return [];
   }
@@ -413,7 +426,11 @@ export class OperatorConfigKind implements ActionKindHandler {
     const value = payload.value;
     const candidate = payload.candidates.find((each) => each.value === value);
     if (value === null || !candidate) {
-      return { nodes: [], verified: false, warnings: ['Nothing was changed: no value was picked.'] };
+      return {
+        nodes: [],
+        verified: false,
+        warnings: ['Nothing was changed: no value was picked.'],
+      };
     }
     const resourceVersion = read.cr.metadata.resourceVersion ?? '';
     const record: OperatorPatchRecord = {
@@ -497,11 +514,23 @@ export class OperatorConfigKind implements ActionKindHandler {
         let next: ActionNodeResult;
         if (runId !== null && runIds.get(node.id) && runId !== runIds.get(node.id)) {
           restarted.push(node.address);
-          next = result(node, 'failed', 'The node restarted while the change was applied.', entry.before, after);
+          next = result(
+            node,
+            'failed',
+            'The node restarted while the change was applied.',
+            entry.before,
+            after,
+          );
         } else if (after !== null && sameConfigValue(after, value)) {
           next = result(node, 'done', null, entry.before, after);
         } else {
-          next = result(node, 'maybe_sent', 'Waiting for the operator to apply it.', entry.before, after);
+          next = result(
+            node,
+            'maybe_sent',
+            'Waiting for the operator to apply it.',
+            entry.before,
+            after,
+          );
         }
         if (next.status !== entry.status || next.after !== entry.after) {
           results.set(node.id, next);
@@ -561,30 +590,53 @@ export class OperatorConfigKind implements ActionKindHandler {
       return { nodes: [entry], verified, warnings };
     };
     const node = await this.nodeOf(connectionId, planned.nodeId);
-    if (!node) return end(result('not_sent', 'The node is no longer in the cluster; nothing was sent.', null, null), false);
+    if (!node)
+      return end(
+        result('not_sent', 'The node is no longer in the cluster; nothing was sent.', null, null),
+        false,
+      );
     const before = await this.readNode(connectionId, node, payload.directive);
     if (before === null) {
-      return end(result('not_sent', `Could not read ${payload.directive}; nothing was sent.`, null, null), false);
+      return end(
+        result('not_sent', `Could not read ${payload.directive}; nothing was sent.`, null, null),
+        false,
+      );
     }
     if (from !== undefined && !sameConfigValue(before, from)) {
       return end(
-        result('failed', `The value is ${before} now, not ${from}; it changed since this was approved, so it was not changed.`, before, before),
+        result(
+          'failed',
+          `The value is ${before} now, not ${from}; it changed since this was approved, so it was not changed.`,
+          before,
+          before,
+        ),
         false,
       );
     }
     await context.note(result('maybe_sent', ACTION_SENDING_NOTE, before, null));
-    const set = await this.deps.cluster.callNode(connectionId, node, ['CONFIG', 'SET', payload.directive, target]);
+    const set = await this.deps.cluster.callNode(connectionId, node, [
+      'CONFIG',
+      'SET',
+      payload.directive,
+      target,
+    ]);
     if (set.status !== 'replied') {
       if (set.status === 'reply_error') {
         this.refused.note(connectionId, 'CONFIG SET', set.message);
         this.supportCache.clear(connectionId);
       }
       const status = set.status === 'reply_error' ? 'failed' : set.status;
-      return end(result(status, set.message, before, set.status === 'reply_error' ? before : null), false);
+      return end(
+        result(status, set.message, before, set.status === 'reply_error' ? before : null),
+        false,
+      );
     }
     const after = await this.readNode(connectionId, node, payload.directive);
     if (after === null || !sameConfigValue(after, target)) {
-      return end(result('failed', `The server stores ${after ?? 'no value'} for ${target}.`, before, after), false);
+      return end(
+        result('failed', `The server stores ${after ?? 'no value'} for ${target}.`, before, after),
+        false,
+      );
     }
     // A rollback puts the drift back on purpose: there is nothing to wait for.
     if (payload.rollbackFrom !== undefined) return end(result('done', null, before, after), true);
@@ -592,7 +644,9 @@ export class OperatorConfigKind implements ActionKindHandler {
     const waitMs = refreshMs(ref) + OPERATOR_REFRESH_MARGIN_MS;
     const deadline = this.now() + waitMs;
     let notedAt = this.now();
-    await context.note(result('maybe_sent', "Set; waiting for the operator's next drift check.", before, after));
+    await context.note(
+      result('maybe_sent', "Set; waiting for the operator's next drift check.", before, after),
+    );
     for (;;) {
       const current = await this.deps.drift.readCr(connectionId);
       const gone =
@@ -600,15 +654,15 @@ export class OperatorConfigKind implements ActionKindHandler {
         !driftOf(current.cr, payload.directive).some((each) => each.pod === payload.drift[0].pod);
       if (gone) return end(result('done', null, before, after), true);
       if (this.now() >= deadline) {
-        return end(
-          result('done', null, before, after),
-          false,
-          [`The value is set, but the operator still reported the drift after ${Math.round(waitMs / 1000)}s. Check its nodeStatusRefresh against the connection's drift check interval.`],
-        );
+        return end(result('done', null, before, after), false, [
+          `The value is set, but the operator still reported the drift after ${Math.round(waitMs / 1000)}s. Check its nodeStatusRefresh against the connection's drift check interval.`,
+        ]);
       }
       if (this.now() - notedAt >= PROGRESS_NOTE_MS) {
         notedAt = this.now();
-        await context.note(result('maybe_sent', "Set; waiting for the operator's next drift check.", before, after));
+        await context.note(
+          result('maybe_sent', "Set; waiting for the operator's next drift check.", before, after),
+        );
       }
       await this.sleep(this.pollMs);
     }
@@ -636,10 +690,17 @@ export class OperatorConfigKind implements ActionKindHandler {
     if (payload.value === null) return null;
     if (payload.mode === 'add_to_cr') {
       if (!action.result?.operatorPatch?.resourceVersionAfter) return null;
-      const after = payload.candidates.find((each) => each.value === payload.value)?.extraConfigAfter;
+      const after = payload.candidates.find(
+        (each) => each.value === payload.value,
+      )?.extraConfigAfter;
       const back = payload.previous ?? payload.expected;
       if (after === undefined) return null;
-      const edit = setExtraConfigDirective(after, payload.directive, back, aliasesOf(payload.directive));
+      const edit = setExtraConfigDirective(
+        after,
+        payload.directive,
+        back,
+        aliasesOf(payload.directive),
+      );
       if (!edit.ok || edit.change === 'unchanged') return null;
       const where = `${payload.namespace}/${payload.name}`;
       return {

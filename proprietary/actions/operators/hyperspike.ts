@@ -146,7 +146,10 @@ export function reconcilerOf(cr: HyperspikeValkey): string | null {
     ...Object.keys(cr.metadata.annotations ?? {}),
   ];
   if (keys.some((key) => key.startsWith('argocd.argoproj.io/'))) return 'Argo CD';
-  if (cr.metadata.labels?.['app.kubernetes.io/instance'] && keys.some((k) => k.includes('argocd'))) {
+  if (
+    cr.metadata.labels?.['app.kubernetes.io/instance'] &&
+    keys.some((k) => k.includes('argocd'))
+  ) {
     return 'Argo CD';
   }
   if (keys.some((key) => /(^|\.)fluxcd\.io\//.test(key))) return 'Flux';
@@ -221,7 +224,8 @@ export function statusOfError(
   ref: ConnectionManagedBy,
 ): { status: Exclude<OperatorDriftStatus, 'ok'>; detail: string } {
   const what = `Valkey ${ref.namespace}/${ref.name}`;
-  if (err instanceof KubeNotInClusterError) return { status: 'not_in_cluster', detail: err.message };
+  if (err instanceof KubeNotInClusterError)
+    return { status: 'not_in_cluster', detail: err.message };
   if (err instanceof KubeUnreachableError) {
     return { status: 'unreachable', detail: `Could not reach the Kubernetes API: ${err.message}` };
   }
