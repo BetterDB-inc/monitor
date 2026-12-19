@@ -16,6 +16,8 @@ import { WORKSPACE_STATUS, WorkspaceStatusService } from '../workspace/workspace
 import { ActorResolver } from './actor-resolver';
 import { resolveAuthSecret } from './auth-secret';
 import { BootstrapLock } from './bootstrap-lock';
+import { BOOTSTRAP_OWNER, BootstrapOwnerSeeder, resolveBootstrapOwner } from './bootstrap-owner';
+import type { BootstrapOwner } from './bootstrap-owner';
 import { BetterAuthController } from './better-auth.controller';
 import { BrokerStateStore } from './broker/broker-state.store';
 import { BrokerController } from './broker/broker.controller';
@@ -34,6 +36,10 @@ const DEFAULT_DATA_DIR = join(process.cwd(), 'data');
 
 const MEMORY_STORAGE_WARNING =
   'STORAGE_TYPE=memory: users and sessions are lost on restart; every restart returns to the register screen';
+
+const MEMORY_STORAGE_BOOTSTRAP_WARNING =
+  'STORAGE_TYPE=memory: users and sessions are lost on restart; every restart creates the owner ' +
+  'again from AUTH_BOOTSTRAP_*, with that password';
 
 const PUBLIC_URL_WARNING =
   'Running in production without AUTH_PUBLIC_URL. Session cookies are not marked Secure, because ' +
@@ -57,13 +63,14 @@ function warnAboutPublicUrl(config: WorkspaceConfig): void {
 async function buildBetterAuth(
   storage: StoragePort,
   config: WorkspaceConfig,
+  owner: BootstrapOwner | null,
 ): Promise<BetterAuthInstance> {
   if (hasRawDatabaseHandle(storage) === false) {
     throw new Error('Storage adapter does not expose a raw database handle');
   }
   const handle = storage.getRawDatabaseHandle();
   if (handle.kind === 'memory') {
-    logger.warn(MEMORY_STORAGE_WARNING);
+    logger.warn(owner === null ? MEMORY_STORAGE_WARNING : MEMORY_STORAGE_BOOTSTRAP_WARNING);
   }
   warnAboutPublicUrl(config);
   const secret = resolveAuthSecret(process.env, process.env.BETTERDB_DATA_DIR || DEFAULT_DATA_DIR);
@@ -88,12 +95,18 @@ export class WorkspaceAuthModule {
     if (config.enabled === true) {
       providers.push({
         provide: BETTER_AUTH,
-        useFactory: (storage: StoragePort) => {
-          return buildBetterAuth(storage, config);
+        useFactory: (storage: StoragePort, owner: BootstrapOwner | null) => {
+          return buildBetterAuth(storage, config, owner);
         },
-        inject: ['STORAGE_CLIENT'],
+        inject: ['STORAGE_CLIENT', BOOTSTRAP_OWNER],
       });
       providers.push({ provide: WORKSPACE_STATUS, useClass: WorkspaceStatusService });
+      providers.push({
+        provide: BOOTSTRAP_OWNER,
+        useFactory: () => {
+          return resolveBootstrapOwner(process.env);
+        },
+      });
       providers.push(
         BootstrapLock,
         MemberService,
@@ -101,6 +114,7 @@ export class WorkspaceAuthModule {
         PersonalTokenService,
         BrokerStateStore,
         BrokerUserResolver,
+        BootstrapOwnerSeeder,
       );
       controllers.push(
         BrokerController,

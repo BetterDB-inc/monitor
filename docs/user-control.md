@@ -16,6 +16,7 @@ variables mentioned here, see the
 ## Contents
 
 - [First run: claiming the workspace](#first-run-claiming-the-workspace)
+- [Creating the owner at startup](#creating-the-owner-at-startup)
 - [Roles and what each can do](#roles-and-what-each-can-do)
 - [Inviting people](#inviting-people)
 - [Managing members](#managing-members)
@@ -34,13 +35,125 @@ then closes — everyone else joins by invitation.
 
 Existing installs that upgrade with the default setting see the same register
 screen on first load; whoever registers first claims ownership, so do this step
-yourself right after upgrading.
+yourself right after upgrading. To skip this screen and have the owner created
+when the monitor starts, see
+[Creating the owner at startup](#creating-the-owner-at-startup).
 
 Set a real `AUTH_SECRET` (at least 32 characters) before going to production,
 especially when running more than one replica — otherwise sessions are
 invalidated whenever the process that generated the secret restarts. See the
 [Configuration Reference](configuration#security) for
 details.
+
+## Creating the owner at startup
+
+An install that is reachable before anyone registers, such as one behind an
+ingress, on a public host, or created by automation, can have its owner created
+at startup instead. Then no visitor can claim it, and nobody has to register by
+hand:
+
+```bash
+AUTH_BOOTSTRAP_EMAIL_FILE=/run/secrets/betterdb-bootstrap/email
+AUTH_BOOTSTRAP_PASSWORD_FILE=/run/secrets/betterdb-bootstrap/password
+```
+
+With Docker Compose, keep the two values in files next to the compose file and
+mount them as secrets. Add these lines to your existing service; its ports,
+storage and other settings stay as they are:
+
+```yaml
+services:
+  monitor:
+    image: betterdb/monitor
+    restart: unless-stopped
+    environment:
+      AUTH_BOOTSTRAP_EMAIL_FILE: /run/secrets/bootstrap_email
+      AUTH_BOOTSTRAP_PASSWORD_FILE: /run/secrets/bootstrap_password
+    secrets: [bootstrap_email, bootstrap_password]
+secrets:
+  bootstrap_email:
+    file: ./bootstrap-email.txt
+  bootstrap_password:
+    file: ./bootstrap-password.txt
+```
+
+When the workspace has no users, the monitor creates this account as the
+owner, with the `admin` role, before it starts accepting requests. The register
+screen is then closed from the first request. The name shown in the app is
+`AUTH_BOOTSTRAP_NAME`, or the part of the email before the `@`.
+
+- **It seeds, it does not sync.** Once any user exists, the variables do
+  nothing. Changing them later does not change the owner's password or create
+  another account. The one exception is an owner that a failed start left
+  half-created, without a password (possible with `turso` storage, which has no
+  transactions): when it is the only user and at least a minute old, it is
+  removed and created again, and the log says `Removed half-created bootstrap
+  owner`. Until then startup fails with `has no password yet` and the time
+  after which a restart clears it; Kubernetes, and Docker with a restart policy
+  such as `unless-stopped`, get there on their own. If such an owner has a different email (the variable was
+  changed after the failed start), startup fails and names it instead. Startup
+  also fails, naming them, when no user can sign in and they are not that one
+  half-created owner: several users (for example two instances with different
+  emails that both failed part-way), or a single user who is not the owner.
+  Nothing is deleted for you then.
+- **Prefer the `_FILE` forms.** They read the value from a file, such as a
+  mounted Kubernetes or Docker secret, so the password is not in the process
+  environment. `AUTH_BOOTSTRAP_EMAIL` and `AUTH_BOOTSTRAP_PASSWORD` take the
+  value directly. One trailing line ending is removed from the file and nothing
+  else.
+- **Startup fails** on every start, also once the owner exists, when only the
+  email or only the password is set (or only `AUTH_BOOTSTRAP_NAME`), when both
+  `X` and `X_FILE` are set, when a file cannot be read or is empty, or when user
+  control is off (`WORKSPACE_DISABLED`). The email and password themselves are
+  checked only when the owner is created: then startup also fails when the email
+  is not a valid address or the password is not 8 to 128 characters long.
+- **The files must be readable by the container's user** (UID 1001 in the
+  image). A Docker Compose file secret keeps the host file's permissions, so a
+  `0600` file owned by another user fails with `cannot read the file it names
+  (EACCES)`.
+
+### After the first start
+
+With `sqlite`, `postgres` or `turso` storage the seeded password stays valid
+until you change it. There is no screen for this yet, so change it through the
+API: sign in, then call `change-password` with the session cookie. Use the
+address the browser uses (`AUTH_PUBLIC_URL` when it is set; requests from any
+other origin are refused). In production the auth routes are under `/api/auth`.
+This reads both passwords without echoing them, and keeps them out of the shell
+history and out of command lines other users can see. Run it in `bash` (not
+`zsh`, whose `read` takes different options); it needs `jq`. A `401` means the
+current password is wrong, a `403` that `URL` is not the browser's address, and
+a `400` that the new password is not 8 to 128 characters long:
+
+```bash
+URL=https://monitor.example.com
+read -rp 'Email: ' EMAIL
+read -rsp 'Current password: ' CURRENT; echo
+read -rsp 'New password: ' NEW; echo
+export EMAIL CURRENT NEW
+jq -n '{email: env.EMAIL, password: env.CURRENT}' |
+  curl -sSf -o /dev/null -c cookies.txt -H "Origin: $URL" \
+    -H 'Content-Type: application/json' -d @- "$URL/api/auth/sign-in/email" &&
+jq -n '{currentPassword: env.CURRENT, newPassword: env.NEW, revokeOtherSessions: true}' |
+  curl -sSf -o /dev/null -b cookies.txt -H "Origin: $URL" \
+    -H 'Content-Type: application/json' -d @- "$URL/api/auth/change-password" &&
+echo 'Password changed'
+rm -f cookies.txt; unset EMAIL CURRENT NEW
+```
+
+Then remove the variables (or `auth.bootstrapAdmin.existingSecret` in the Helm
+chart) first, and only then delete the secret. A `_FILE` variable that points at
+a deleted file stops the next start, and a Kubernetes pod whose Secret is gone
+never starts.
+
+With `STORAGE_TYPE=memory` every start has no users, so the owner is created
+again on every start with the secret's password, and a password changed through
+the API lasts only until the next restart. Keep the variables and the secret in
+place: without them, a restart goes back to the register screen and the first
+visitor claims the workspace.
+
+The Helm chart sets this up from an existing Secret with
+`auth.bootstrapAdmin.existingSecret`.
 
 ## Roles and what each can do
 

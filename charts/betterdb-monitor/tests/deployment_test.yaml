@@ -25,3 +25,72 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].image
           value: betterdb/monitor:1.2.3
+
+  - it: sets no bootstrap owner by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_BOOTSTRAP_EMAIL_FILE
+          any: true
+      - isNull:
+          path: spec.template.spec.volumes
+
+  # The owner's login is read from mounted files, so it never sits in the
+  # container's environment.
+  - it: mounts the bootstrap owner Secret and points the _FILE variables at it
+    set:
+      auth.bootstrapAdmin.existingSecret: betterdb-owner
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_BOOTSTRAP_EMAIL_FILE
+            value: /run/secrets/betterdb-bootstrap/email
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_BOOTSTRAP_PASSWORD_FILE
+            value: /run/secrets/betterdb-bootstrap/password
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: bootstrap-owner
+            mountPath: /run/secrets/betterdb-bootstrap
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: bootstrap-owner
+            secret:
+              secretName: betterdb-owner
+
+  - it: uses the bootstrap owner Secret's custom keys
+    set:
+      auth.bootstrapAdmin.existingSecret: betterdb-owner
+      auth.bootstrapAdmin.emailKey: admin-email
+      auth.bootstrapAdmin.passwordKey: admin-password
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_BOOTSTRAP_EMAIL_FILE
+            value: /run/secrets/betterdb-bootstrap/admin-email
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTH_BOOTSTRAP_PASSWORD_FILE
+            value: /run/secrets/betterdb-bootstrap/admin-password
+
+  - it: mounts the bootstrap owner beside the offline license and the data volume
+    set:
+      auth.bootstrapAdmin.existingSecret: betterdb-owner
+      license.offline.existingSecret: betterdb-license
+      persistence.enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.volumes
+          count: 3
+      - lengthEqual:
+          path: spec.template.spec.containers[0].volumeMounts
+          count: 3
