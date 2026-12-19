@@ -66,9 +66,9 @@ there.
 up. It marks the action stale, which expires it so it is proposed again, when `extraConfig` or
 the drift group changed. `execute` re-reads once more, then sends a merge patch of only
 `spec.extraConfig` with `metadata.resourceVersion` from that read. A 409 ends the action as
-failed and is never retried. Success needs all of these within a timeout (`refreshSeconds` + 60s
-for a revert, 120s for a patch), with a progress note each poll so the 5-minute stale check is
-not hit:
+failed and is never retried. A `revert_node` is verified by reading the value back on the node
+and ends there; the drift entry clears at the operator's next check. A patch succeeds when all of
+these hold within 120s, with a progress note each poll so the 5-minute stale check is not hit:
 - `ConfigApplied` is True with `observedGeneration` at least the patched generation;
 - every node returns the value from `CONFIG GET`;
 - the drift entry is gone;
@@ -79,9 +79,10 @@ generation, diff). The approver is on the action row. CONFIG REWRITE is never se
 connection: `config_set` drops `persist` there.
 
 **Rollback** uses the existing revert flow. It creates a new action, gated and approved by the
-admin who asks for it. For `add_to_cr` it sets the line to the previous value, or to the start
-value when the line was newly added (never removing it, since removal rolls the pods). For
-`revert_node` it sets the node back.
+admin who asks for it. For `add_to_cr` it sets the line to the value `extraConfig` had before,
+or to the operator's expected value when the line was newly added (never removing it, since
+removal rolls the pods). For `revert_node` it sets the node back to the value it had before the
+action, and the operator reports the drift again.
 
 **Direct fixes on managed connections.** A `config_set` drift proposal there says the operator may
 revert it or report it as drift. After one operator refresh plus 60 seconds, a succeeded fix is
