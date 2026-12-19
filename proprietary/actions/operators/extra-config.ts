@@ -43,9 +43,19 @@ interface ParsedLine {
 function parseLine(raw: string, index: number): ParsedLine | null {
   const cr = raw.endsWith('\r');
   const line = cr ? raw.slice(0, -1) : raw;
-  const match = /^(\s*)(\S+)(\s*)(.*?)(\s*)$/.exec(line);
-  if (!match || match[2].startsWith('#')) return null;
-  const [, indent, word, gap, rest, tail] = match;
+  // Scanned rather than matched with one expression, which backtracks on long runs of spaces.
+  let at = 0;
+  while (at < line.length && /\s/.test(line[at])) at += 1;
+  const wordStart = at;
+  while (at < line.length && !/\s/.test(line[at])) at += 1;
+  const word = line.slice(wordStart, at);
+  if (word === '' || word.startsWith('#')) return null;
+  const gapStart = at;
+  while (at < line.length && /\s/.test(line[at])) at += 1;
+  const indent = line.slice(0, wordStart);
+  const gap = line.slice(gapStart, at);
+  const rest = line.slice(at).trimEnd();
+  const tail = line.slice(at + rest.length);
   const head = indent + word + gap;
   const parsed = { index, name: word.toLowerCase(), head, tail, cr };
   // The forms the operator applies live (hyperspike internal/resources/liveconfig.go liveLine).
@@ -129,7 +139,9 @@ export function setExtraConfigDirective(
   let edited: string;
   if (text === '') edited = added;
   else if (text.endsWith('\n')) edited = text + added;
-  else edited = text + eol + added;
+  // A last line without its ending gets only the newline: a CR added to it would change that
+  // line as the operator reads it, and a changed line it does not apply live restarts every pod.
+  else edited = text + '\n' + added;
   const line = edited.split('\n').length - 1;
   return {
     ok: true,
@@ -155,8 +167,14 @@ export function extraConfigValue(text: string, directive: string): string | null
 // A unified diff of one hunk, with a line of context on each side. Line endings are not shown.
 export function lineDiff(before: string, after: string): string {
   if (before === after) return '';
-  const a = before.split('\n');
-  const b = after.split('\n');
+  // The empty piece after a final newline is not a line.
+  const linesOf = (text: string) => {
+    const lines = text.split('\n');
+    if (lines[lines.length - 1] === '') lines.pop();
+    return lines;
+  };
+  const a = linesOf(before);
+  const b = linesOf(after);
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
   let endA = a.length;
@@ -167,10 +185,11 @@ export function lineDiff(before: string, after: string): string {
   }
   const show = (line: string) => line.replace(/\r$/, '');
   const from = Math.max(0, start - 1);
-  const out = [`@@ -${from + 1},${endA - from} +${from + 1},${endB - from} @@`];
+  const after1 = endA < a.length ? 1 : 0;
+  const out = [`@@ -${from + 1},${endA - from + after1} +${from + 1},${endB - from + after1} @@`];
   for (let i = from; i < start; i += 1) out.push(` ${show(a[i])}`);
   for (let i = start; i < endA; i += 1) out.push(`-${show(a[i])}`);
   for (let i = start; i < endB; i += 1) out.push(`+${show(b[i])}`);
-  if (endA < a.length && a[endA] !== '') out.push(` ${show(a[endA])}`);
+  if (after1) out.push(` ${show(a[endA])}`);
   return out.join('\n');
 }

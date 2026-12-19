@@ -142,6 +142,26 @@ describe('setExtraConfigDirective', () => {
   });
 });
 
+describe('setExtraConfigDirective on awkward text', () => {
+  it('keeps the last line of a CRLF file as it is when it has no line ending', () => {
+    const edit = setExtraConfigDirective(
+      'tcp-backlog 1024\r\nmaxmemory-policy allkeys-lru',
+      'slowlog-max-len',
+      '256',
+    );
+    expect(edit.ok && edit.text).toBe(
+      'tcp-backlog 1024\r\nmaxmemory-policy allkeys-lru\nslowlog-max-len 256\r\n',
+    );
+  });
+
+  it('reads a long line with a CR in it quickly', () => {
+    const line = `hz${' '.repeat(5000)}\r${' '.repeat(5000)}x`;
+    const started = Date.now();
+    setExtraConfigDirective(`${line}\n`, 'slowlog-max-len', '256');
+    expect(Date.now() - started).toBeLessThan(200);
+  });
+});
+
 describe('lineDiff', () => {
   it('shows an added line with the line before it', () => {
     expect(lineDiff('hz 20\n', 'hz 20\nslowlog-max-len 256\n')).toBe(
@@ -151,7 +171,13 @@ describe('lineDiff', () => {
 
   it('shows a changed line with context on both sides', () => {
     expect(lineDiff('a 1\nb 2\nc 3\n', 'a 1\nb 9\nc 3\n')).toBe(
-      '@@ -1,2 +1,2 @@\n a 1\n-b 2\n+b 9\n c 3',
+      '@@ -1,3 +1,3 @@\n a 1\n-b 2\n+b 9\n c 3',
+    );
+  });
+
+  it('shows no empty line for the newline added after a last line without one', () => {
+    expect(lineDiff('hz 20', 'hz 20\nslowlog-max-len 256\n')).toBe(
+      '@@ -1,1 +1,2 @@\n hz 20\n+slowlog-max-len 256',
     );
   });
 

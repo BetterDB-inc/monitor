@@ -21,6 +21,7 @@ import {
   KubeUnreachableError,
   type KubePort,
 } from '../operators/kube-client';
+import { setExtraConfigDirective } from '../operators/extra-config';
 import { OperatorDriftService } from '../operators/operator-drift.service';
 import { configSetAction } from './action-fixtures';
 import undeclaredSingle from './fixtures/hyperspike/v054-undeclared-single.json';
@@ -28,6 +29,7 @@ import twoValues from './fixtures/hyperspike/v054-undeclared-two-values.json';
 import resolvedA from './fixtures/hyperspike/v054-resolved-a.json';
 import restored from './fixtures/hyperspike/v054-declared-restored.json';
 import withLastApplied from './fixtures/hyperspike/v054-with-last-applied.json';
+import aliasInConfig from './fixtures/hyperspike/v054-alias-in-extraconfig.json';
 import olderOperator from './fixtures/hyperspike/v051-derived-no-drift-reporting.json';
 import forbiddenBody from './fixtures/hyperspike/api-403-name-not-in-role.json';
 import missingBody from './fixtures/hyperspike/api-404-missing.json';
@@ -231,9 +233,9 @@ describe('hyperspike operator', () => {
   });
 
   it.each([
-    ['maxmemory', 'BetterDB does not change'],
-    ['maxmemory-policy', 'BetterDB does not change'],
-    ['maxclients', 'BetterDB does not change'],
+    ['maxmemory', 'BetterDB does not offer to put'],
+    ['maxmemory-policy', 'BetterDB does not offer to put'],
+    ['maxclients', 'BetterDB does not offer to put'],
     ['hz', 'does not offer fixes'],
     ['slowlog-max-len', null],
     ['latency-monitor-threshold', null],
@@ -573,7 +575,17 @@ describe('OperatorConfigKind', () => {
     const done = actionOf(add, {
       state: 'succeeded',
       result: {
-        nodes: [],
+        nodes: [
+          {
+            nodeId: 'n1',
+            address: '10.0.0.1:6379',
+            status: 'done',
+            message: null,
+            before: '128',
+            after: '256',
+            at: 0,
+          },
+        ],
         verified: true,
         warnings: [],
         operatorPatch: {
@@ -649,5 +661,209 @@ describe('OperatorConfigKind', () => {
 
   it('ignores the restored state, which carries no drift entry', async () => {
     expect(await setup(restored).kind.discover('c1')).toEqual([]);
+  });
+});
+
+// The operator's side of a patch: the value on every node, the drift gone, ConfigApplied.
+function operatorApplies(f: Fake, value: string, applied: { status: string; message?: string }) {
+  const mergePatch = f.kube.mergePatch.bind(f.kube);
+  f.kube.mergePatch = async <T>(path: string, body: unknown) => {
+    const out = await mergePatch<HyperspikeValkey>(path, body);
+    const cr = f.kube.cr as HyperspikeValkey;
+    for (const values of f.config.values()) values['slowlog-max-len'] = value;
+    cr.status!.configDrift = [];
+    cr.status!.conditions = [
+      ...cr.status!.conditions!.filter((each) => each.type !== 'ConfigApplied'),
+      {
+        type: 'ConfigApplied',
+        status: applied.status,
+        reason: applied.status === 'True' ? 'Applied' : 'Failed',
+        message: applied.message,
+        observedGeneration: cr.metadata.generation,
+      },
+    ];
+    return out as T;
+  };
+}
+
+describe('OperatorConfigKind, after review', () => {
+  it('proposes nothing when extraConfig sets the directive under its other name', async () => {
+    const { kind } = setup(aliasInConfig);
+    expect(await kind.discover('c1')).toEqual([]);
+    const cr = clone(aliasInConfig) as HyperspikeValkey;
+    expect(driftEntriesOf(cr, nodesOf(cr))[0].readOnly).toContain(
+      'commandlog-slow-execution-max-len',
+    );
+  });
+
+  it('leaves out a pod the operator still lists but whose node no longer holds the value', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    f.config.get(f.nodes[1].id)!['slowlog-max-len'] = '128';
+    expect(await kind.discover('c1')).toEqual([]);
+  });
+
+  it('makes a new proposal when extraConfig changes, and a rejection covers only the same drift', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [before] = await kind.discover('c1');
+    (f.kube.cr as HyperspikeValkey).spec!.extraConfig = 'slowlog-log-slower-than 6000\n';
+    const [after] = await kind.discover('c1');
+    expect(after.findingKey).not.toBe(before.findingKey);
+    expect(kind.replaces(actionOf(before, { state: 'proposed' }), after)).toBe(true);
+    expect(kind.rejectionCovers(actionOf(before, { state: 'rejected' }), after)).toBe(true);
+    f.config.get(f.nodes[1].id)!['slowlog-max-len'] = '512';
+    (f.kube.cr as HyperspikeValkey).status!.configDrift![0].live = '512';
+    const [other] = await kind.discover('c1');
+    expect(kind.rejectionCovers(actionOf(before, { state: 'rejected' }), other)).toBe(false);
+  });
+
+  it('goes stale when a deployment tool starts managing the resource', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    (f.kube.cr as HyperspikeValkey).metadata.annotations = {
+      'kubectl.kubernetes.io/last-applied-configuration': '{}',
+    };
+    expect(await kind.validate(actionOf(add, { state: 'proposed' }))).toEqual([
+      { kind: 'stale', detail: expect.stringContaining('kubectl apply manages the resource now') },
+    ]);
+  });
+
+  it('does not patch when a drifted node holds another value by run time', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    f.config.get(f.nodes[1].id)!['slowlog-max-len'] = '128';
+    const result = await kind.execute(actionOf(add), context());
+    expect(f.kube.patches).toEqual([]);
+    expect(result.verified).toBe(false);
+    expect(result.warnings[0]).toContain('vk-1 has 128, not 256');
+    expect(result.nodes.every((node) => node.status === 'not_sent')).toBe(true);
+  });
+
+  it('reads the resource again when the answer to the patch is lost, and goes on when it holds it', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', { status: 'True' });
+    const applied = f.kube.mergePatch.bind(f.kube);
+    f.kube.mergePatch = async <T>(path: string, body: unknown) => {
+      await applied<T>(path, body);
+      throw new KubeUnreachableError('socket hang up');
+    };
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.verified).toBe(true);
+    expect(result.warnings[0]).toContain(
+      'answer was lost (socket hang up), but the resource holds it',
+    );
+    expect(result.operatorPatch?.resourceVersionAfter).not.toBeNull();
+  });
+
+  it('says nothing changed when the answer is lost and the resource is as it was', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    f.kube.patchError = new KubeApiError(503, PATH, 'unavailable');
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.nodes.every((node) => node.status === 'not_sent')).toBe(true);
+    expect(result.nodes[0].message).toContain('the resource is unchanged');
+    expect(kind.revert(actionOf(add, { state: 'failed', result }))).toBeNull();
+  });
+
+  it('keeps the action unsure, with a rollback, when the resource cannot be read after a lost answer', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    const applied = f.kube.mergePatch.bind(f.kube);
+    f.kube.mergePatch = async <T>(path: string, body: unknown) => {
+      await applied<T>(path, body);
+      f.kube.cr = new KubeUnreachableError('down');
+      throw new KubeUnreachableError('timed out');
+    };
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.verified).toBe(false);
+    expect(result.nodes.every((node) => node.status === 'maybe_sent')).toBe(true);
+    expect(result.warnings[0]).toContain('may have been applied');
+    expect(kind.revert(actionOf(add, { state: 'failed', result }))).not.toBeNull();
+  });
+
+  it('succeeds with a warning when ConfigApplied is False for another line', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', {
+      status: 'False',
+      message: 'latency-monitor-threshold: invalid value',
+    });
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.verified).toBe(true);
+    expect(result.warnings.join(' ')).toContain('ConfigApplied False: latency-monitor-threshold');
+  });
+
+  it('does not reuse what an earlier poll read when the resource cannot be read', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', { status: 'True' });
+    const callNode = f.nodes[0];
+    let reads = 0;
+    const get = f.kube.get.bind(f.kube);
+    f.kube.get = async <T>(path: string) => {
+      reads += 1;
+      // The read right before the change works; every one after it fails.
+      if (reads > 1) throw new KubeUnreachableError('down');
+      return get<T>(path);
+    };
+    const result = await kind.execute(actionOf(add), context());
+    expect(callNode).toBeDefined();
+    expect(result.verified).toBe(false);
+  });
+
+  it('treats a node whose run_id cannot be read as unsure, not as not restarted', async () => {
+    const { kind, f, cluster } = setup(undeclaredSingle);
+    const [add] = await kind.discover('c1');
+    operatorApplies(f, '256', { status: 'True' });
+    const callNode = cluster.callNode.getMockImplementation()!;
+    cluster.callNode.mockImplementation(async (c, node, args) =>
+      args[0] === 'INFO' && node.id === f.nodes[2].id
+        ? ({ status: 'not_sent', message: 'down' } as NodeCommandCall)
+        : callNode(c, node, args),
+    );
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.verified).toBe(false);
+    expect(result.nodes.find((node) => node.nodeId === f.nodes[2].id)?.status).toBe('maybe_sent');
+  });
+
+  it('does not fail on a restart when the operator release may restart pods', async () => {
+    const cr = clone(undeclaredSingle) as HyperspikeValkey;
+    cr.status!.workload!.operatorVersion = 'v0.9.0';
+    const { kind, f } = setup(cr);
+    const [add] = await kind.discover('c1');
+    expect((add.payload as OperatorConfigPayload).applies).toBe('may_restart');
+    operatorApplies(f, '256', { status: 'True' });
+    const applied = f.kube.mergePatch.bind(f.kube);
+    f.kube.mergePatch = async <T>(path: string, body: unknown) => {
+      const out = await applied<T>(path, body);
+      for (const node of f.nodes) f.runIds.set(node.id, `restarted-${node.id}`);
+      return out;
+    };
+    const result = await kind.execute(actionOf(add), context());
+    expect(result.verified).toBe(true);
+  });
+
+  it('sets the node back without waiting for the operator, which drops the entry later', async () => {
+    const { kind, f } = setup(undeclaredSingle);
+    const [, revert] = await kind.discover('c1');
+    let reads = 0;
+    const get = f.kube.get.bind(f.kube);
+    f.kube.get = async <T>(path: string) => {
+      reads += 1;
+      return get<T>(path);
+    };
+    const result = await kind.execute(actionOf(revert), context());
+    expect(result).toMatchObject({ verified: true, nodes: [{ status: 'done', after: '128' }] });
+    // The read right before the change only: no polling for the operator's next check.
+    expect(reads).toBe(1);
+    // The entry the operator still lists is not proposed again: the node holds 128 now.
+    expect(await kind.discover('c1')).toEqual([]);
+  });
+
+  it('keeps the diff of an edit that does not change the line count honest', () => {
+    const edit = setExtraConfigDirective('a 1\nslowlog-max-len 1\nc 3\n', 'slowlog-max-len', '2');
+    expect(edit.ok && edit.diff).toBe(
+      '@@ -1,3 +1,3 @@\n a 1\n-slowlog-max-len 1\n+slowlog-max-len 2\n c 3',
+    );
   });
 });

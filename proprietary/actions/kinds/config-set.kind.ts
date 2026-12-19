@@ -100,14 +100,18 @@ export const MANAGED_FIX_NOTE =
   "A Kubernetes operator runs this Valkey. It may set this back or report it as drift, and a pod it restarts starts with its own value. BetterDB checks the value again after the operator's next drift check.";
 export const MANAGED_RECHECK_PREFIX = "Checked again after the operator's drift check:";
 
+// config_tune has no check after the operator's: its note does not promise one.
+export const MANAGED_TUNE_NOTE =
+  'A Kubernetes operator runs this Valkey. It may set this back or report it as drift, and a pod it restarts starts with its own value: add the new value to the Valkey resource to keep it.';
+
 // The operator owns valkey.conf, so on a run that changed a node the note on the config file
 // gives way to one on the operator.
-export function withManagedNote(result: ActionResult): ActionResult {
+export function withManagedNote(result: ActionResult, note = MANAGED_FIX_NOTE): ActionResult {
   if (!result.verified || !result.nodes.some((each) => each.status === 'done')) return result;
   const warnings = result.warnings.filter(
     (each) => !each.startsWith('Not written to the config file.'),
   );
-  return { ...result, warnings: [...warnings, MANAGED_FIX_NOTE] };
+  return { ...result, warnings: [...warnings, note] };
 }
 
 export interface ConfigSetDeps {
@@ -754,17 +758,20 @@ export class ConfigSetKind implements ActionKindHandler {
     if (!ref || !transition) return;
     const now = this.now();
     const waitMs = (ref.refreshSeconds ?? OPERATOR_REFRESH_DEFAULT_SECONDS) * 1000 + 60_000;
-    const { items } = await this.deps.storage.listActions(connectionId, {
+    // Checked within a day of when the check is due, however long the operator's interval.
+    const window = waitMs + 24 * 60 * 60_000;
+    const items = await listAllActions(this.deps.storage, connectionId, {
       kinds: [this.kind],
       states: ['succeeded'],
-      createdFrom: now - ACTION_PROPOSAL_TTL_MS - 24 * 60 * 60_000,
-      limit: 50,
+      createdFrom: now - ACTION_PROPOSAL_TTL_MS - window,
     });
     const due = items.filter(
       (action) =>
         action.endedAt !== null &&
         action.endedAt <= now - waitMs &&
-        action.endedAt > now - 24 * 60 * 60_000 &&
+        action.endedAt > now - window &&
+        // A fix undone through BetterDB holds the old value on purpose.
+        action.revertedBy === null &&
         action.result !== null &&
         !action.result.warnings.some((each) => each.startsWith(MANAGED_RECHECK_PREFIX)),
     );
@@ -774,14 +781,19 @@ export class ConfigSetKind implements ActionKindHandler {
       const payload = action.payload as ConfigSetPayload;
       const result = action.result as ActionResult;
       const lost: string[] = [];
+      let unread = false;
       for (const entry of result.nodes.filter((each) => each.status === 'done')) {
         const node = nodes.find((each) => each.id === entry.nodeId);
         const value = node ? await this.readValue(connectionId, node, payload.parameter) : null;
-        const target = this.targetOf(payload, entry.nodeId);
-        if (value !== target) {
-          lost.push(`${entry.address} has ${value ?? 'no readable value'}, not ${target}`);
+        // A node that cannot be read now is tried again on a later pass, not reported as lost.
+        if (value === null) {
+          unread = true;
+          break;
         }
+        const target = this.targetOf(payload, entry.nodeId);
+        if (value !== target) lost.push(`${entry.address} has ${value}, not ${target}`);
       }
+      if (unread) continue;
       const line =
         lost.length === 0
           ? `${MANAGED_RECHECK_PREFIX} every node still has the value set.`

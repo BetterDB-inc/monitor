@@ -355,7 +355,8 @@ export function parseNodeAvailabilityZones(value: unknown): NodeAvailabilityZone
 }
 
 const DNS_LABEL = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
-const DNS_SUBDOMAIN = /^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/;
+// Dot-separated DNS labels, each starting and ending with a letter or digit.
+const DNS_SUBDOMAIN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
 
 /**
  * Check a managed-by setting. The namespace and name go into a Kubernetes API path, so each

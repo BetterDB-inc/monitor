@@ -1,7 +1,6 @@
 import { createHash } from 'crypto';
 import { Logger } from '@nestjs/common';
 import {
-  OPERATOR_REFRESH_DEFAULT_SECONDS,
   type Action,
   type ActionBlocker,
   type ActionKindSupport,
@@ -44,10 +43,9 @@ import type { CrRead, OperatorDriftService } from '../operators/operator-drift.s
 
 export const OPERATOR_PATCH_TIMEOUT_MS = 120_000;
 export const OPERATOR_POLL_MS = 2_000;
-// Past one operator refresh, the margin a revert waits for the drift entry to go.
-export const OPERATOR_REFRESH_MARGIN_MS = 60_000;
-// A note every so often while waiting, so the runner does not take the run for dead.
-const PROGRESS_NOTE_MS = 30_000;
+// Answers that say the API server did not apply a patch. Any other failure may have come after
+// it did, so the resource is read again.
+const PATCH_REFUSED = new Set([400, 401, 403, 404, 409, 422]);
 
 export interface OperatorConfigDeps {
   drift: OperatorDriftService;
@@ -80,10 +78,6 @@ function driftKey(drift: OperatorConfigPayload['drift']): string {
   return JSON.stringify(
     drift.map((each) => [each.pod, each.live]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
   );
-}
-
-function refreshMs(ref: ConnectionManagedBy): number {
-  return (ref.refreshSeconds ?? OPERATOR_REFRESH_DEFAULT_SECONDS) * 1000;
 }
 
 const APPLIES_TEXT: Record<OperatorConfigPayload['applies'], string> = {
@@ -163,7 +157,14 @@ export class OperatorConfigKind implements ActionKindHandler {
     const { ref, cr } = read;
     const nodes = (await this.deps.cluster.readSlotMoves(connectionId)).nodes;
     const all = driftEntriesOf(cr, nodes).filter((entry) => !entry.declared);
-    const entries = all.filter((entry) => entry.readOnly === null);
+    // The operator's list is as old as its last drift check, which can be minutes. A node that
+    // no longer holds the value it lists, such as one set back a moment ago, is left out.
+    const entries: typeof all = [];
+    for (const entry of all.filter((each) => each.readOnly === null)) {
+      const node = nodes.find((each) => each.id === entry.nodeId);
+      const value = node ? await this.readNode(connectionId, node, entry.directive) : null;
+      if (value !== null && sameConfigValue(value, entry.live)) entries.push(entry);
+    }
     const drafts: ActionDraft[] = [];
     for (const directive of [...new Set(entries.map((entry) => entry.directive))].sort()) {
       const group = entries.filter((entry) => entry.directive === directive);
@@ -211,7 +212,8 @@ export class OperatorConfigKind implements ActionKindHandler {
     const where = `${ref.namespace}/${ref.name}`;
     const pods = drift.map((each) => each.pod).join(', ');
     return {
-      findingKey: `operator:add:${directive}:${shortHash(driftKey(drift))}`,
+      // A new extraConfig or operator release changes the diff, so the proposal is made again.
+      findingKey: `operator:add:${directive}:${shortHash(`${driftKey(drift)}\n${applies}\n${extraConfig}`)}`,
       title: one
         ? `Add ${directive} ${configArg(one)} to Valkey ${where}`
         : `Add ${directive} to Valkey ${where}`,
@@ -300,6 +302,20 @@ export class OperatorConfigKind implements ActionKindHandler {
     return old.mode === 'add_to_cr' || old.drift[0]?.pod === next.drift[0]?.pod;
   }
 
+  // A rejected or rolled back proposal keeps quiet only the same drift: the same pods and
+  // values for an add, whatever extraConfig holds now, and the same value on the pod for a revert.
+  rejectionCovers(rejected: Action, draft: ActionDraft): boolean {
+    if (rejected.findingKey === draft.findingKey) return true;
+    const old = rejected.payload as OperatorConfigPayload;
+    const next = draft.payload as OperatorConfigPayload;
+    return (
+      old.mode === 'add_to_cr' &&
+      next.mode === 'add_to_cr' &&
+      old.directive === next.directive &&
+      driftKey(old.drift) === driftKey(next.drift)
+    );
+  }
+
   approvalBlockers(action: Action, options: ActionApproveOptions): ActionBlocker[] {
     const payload = action.payload as OperatorConfigPayload;
     const blockers: ActionBlocker[] = [];
@@ -358,6 +374,14 @@ export class OperatorConfigKind implements ActionKindHandler {
       const version = cr.status?.workload?.operatorVersion ?? null;
       if (appliesFor(payload.directive, version) !== payload.applies) {
         return stale('The operator release changed since this was proposed.');
+      }
+      const reconciledBy = reconcilerOf(cr);
+      if (reconciledBy !== payload.reconciledBy) {
+        return stale(
+          reconciledBy
+            ? `${reconciledBy} manages the resource now, and may put a patch back.`
+            : 'What manages the resource changed since this was proposed.',
+        );
       }
       if (payload.rollbackFrom !== undefined) return [];
     } else if (payload.rollbackFrom !== undefined) {
@@ -419,7 +443,7 @@ export class OperatorConfigKind implements ActionKindHandler {
     this.deps.drift.forget(action.connectionId);
     return payload.mode === 'add_to_cr'
       ? this.patch(action, payload, read, context)
-      : this.setNode(action, payload, read.ref, context);
+      : this.setNode(action, payload, context);
   }
 
   private async patch(
@@ -466,9 +490,7 @@ export class OperatorConfigKind implements ActionKindHandler {
     for (const node of nodes) {
       const before = await this.readNode(connectionId, node, payload.directive);
       runIds.set(node.id, await this.runIdOf(connectionId, node));
-      const entry = result(node, 'maybe_sent', ACTION_SENDING_NOTE, before, null);
-      results.set(node.id, entry);
-      await context.note(entry);
+      results.set(node.id, result(node, 'not_sent', null, before, before));
     }
     const done = (warnings: string[], verified: boolean): ActionResult => ({
       nodes: [...results.values()],
@@ -476,7 +498,41 @@ export class OperatorConfigKind implements ActionKindHandler {
       warnings,
       operatorPatch: record,
     });
+    // The operator's list can be minutes old. A drifted node that holds another value now, such
+    // as one set back since, would get the drifted value again with every other node.
+    const moved = payload.drift.flatMap((each) => {
+      const now = results.get(each.nodeId)?.before ?? null;
+      return now !== null && sameConfigValue(now, each.live)
+        ? []
+        : [
+            `${each.pod} has ${now === null ? 'no readable value' : configArg(now)}, not ${configArg(each.live)}`,
+          ];
+    });
+    if (moved.length > 0) {
+      return done(
+        [`Nothing was changed: ${moved.join('; ')}. The drift changed since this was approved.`],
+        false,
+      );
+    }
+    for (const node of nodes) {
+      const entry = { ...(results.get(node.id) as ActionNodeResult) };
+      const sending = {
+        ...entry,
+        status: 'maybe_sent' as const,
+        message: ACTION_SENDING_NOTE,
+        after: null,
+      };
+      results.set(node.id, sending);
+      await context.note(sending);
+    }
+    const notChanged = (message: string) => {
+      for (const [id, entry] of results) {
+        results.set(id, { ...entry, status: 'not_sent', message, after: entry.before });
+      }
+      return done([], false);
+    };
 
+    const warnings: string[] = [];
     let patched: HyperspikeValkey;
     try {
       patched = await this.deps.kube.mergePatch<HyperspikeValkey>(valkeyPath(read.ref), {
@@ -484,46 +540,86 @@ export class OperatorConfigKind implements ActionKindHandler {
         spec: { extraConfig: candidate.extraConfigAfter },
       });
     } catch (err) {
-      for (const [id, entry] of results) {
-        const message =
-          err instanceof KubeApiError && err.status === 409
-            ? 'The Valkey resource changed while it was being patched (409 Conflict); nothing was changed. BetterDB does not retry: approve it again once it is proposed again.'
-            : `The patch failed; nothing was changed: ${err instanceof Error ? err.message : String(err)}`;
-        results.set(id, { ...entry, status: 'not_sent', message, after: entry.before });
+      const text = err instanceof Error ? err.message : String(err);
+      if (err instanceof KubeApiError && err.status === 409) {
+        return notChanged(
+          'The Valkey resource changed while it was being patched (409 Conflict); nothing was changed. BetterDB does not retry: approve it again once it is proposed again.',
+        );
       }
-      return done([], false);
+      if (err instanceof KubeApiError && PATCH_REFUSED.has(err.status)) {
+        return notChanged(`The patch was refused; nothing was changed: ${text}`);
+      }
+      // The answer was lost, which can happen after the API server applied it: the resource
+      // says which.
+      const again = await this.deps.drift.readCr(connectionId);
+      const now = again.status === 'ok' ? (again.cr.spec?.extraConfig ?? '') : null;
+      if (again.status === 'ok' && now === candidate.extraConfigAfter) {
+        patched = again.cr;
+        warnings.push(`The patch's answer was lost (${text}), but the resource holds it.`);
+      } else if (
+        again.status === 'ok' &&
+        now === payload.extraConfigBefore &&
+        again.cr.metadata.resourceVersion === resourceVersion
+      ) {
+        return notChanged(`The patch failed; the resource is unchanged: ${text}`);
+      } else {
+        return done(
+          [
+            again.status === 'ok'
+              ? `The patch's answer was lost (${text}), and extraConfig now holds something else; check the Valkey resource.`
+              : `The patch's answer was lost (${text}), and the resource could not be read again (${again.detail}); it may have been applied.`,
+          ],
+          false,
+        );
+      }
     }
     record.resourceVersionAfter = patched.metadata.resourceVersion ?? null;
     record.generation = patched.metadata.generation ?? null;
 
+    // A release that restarts pods for this, or may, is not failed by a restart.
+    const restartsExpected = payload.applies !== 'live';
     const deadline = this.now() + this.patchTimeoutMs;
+    let observed = false;
     let applied = false;
+    let appliedMessage = '';
     let driftGone = false;
     let restarted: string[] = [];
     for (;;) {
+      // A failed read leaves nothing known about this poll; an earlier answer is not reused.
+      observed = false;
+      applied = false;
+      driftGone = false;
       const current = await this.deps.drift.readCr(connectionId);
       if (current.status === 'ok') {
         const condition = current.cr.status?.conditions?.find((c) => c.type === 'ConfigApplied');
-        applied =
-          condition?.status === 'True' &&
-          (condition.observedGeneration ?? 0) >= (record.generation ?? 0);
+        observed = (condition?.observedGeneration ?? 0) >= (record.generation ?? 0);
+        applied = observed && condition?.status === 'True';
+        appliedMessage = observed && !applied ? (condition?.message ?? '') : '';
         driftGone = driftOf(current.cr, payload.directive).length === 0;
       }
       restarted = [];
+      // Every node is read on every poll: one already set can still restart or change.
       for (const node of nodes) {
         const entry = results.get(node.id) as ActionNodeResult;
-        if (entry.status === 'done' || entry.status === 'failed') continue;
-        const [after, runId] = [
-          await this.readNode(connectionId, node, payload.directive),
-          await this.runIdOf(connectionId, node),
-        ];
+        if (entry.status === 'failed') continue;
+        const after = await this.readNode(connectionId, node, payload.directive);
+        const runId = await this.runIdOf(connectionId, node);
+        const baseline = runIds.get(node.id) ?? null;
         let next: ActionNodeResult;
-        if (runId !== null && runIds.get(node.id) && runId !== runIds.get(node.id)) {
+        if (runId !== null && baseline !== null && runId !== baseline && !restartsExpected) {
           restarted.push(node.address);
           next = result(
             node,
             'failed',
             'The node restarted while the change was applied.',
+            entry.before,
+            after,
+          );
+        } else if (runId === null || baseline === null) {
+          next = result(
+            node,
+            'maybe_sent',
+            'Could not read the run_id, so it is not known whether the node restarted.',
             entry.before,
             after,
           );
@@ -538,39 +634,52 @@ export class OperatorConfigKind implements ActionKindHandler {
             after,
           );
         }
-        if (next.status !== entry.status || next.after !== entry.after) {
+        if (
+          next.status !== entry.status ||
+          next.after !== entry.after ||
+          next.message !== entry.message
+        ) {
           results.set(node.id, next);
           await context.note(next);
         }
       }
       const allSet = [...results.values()].every((each) => each.status === 'done');
-      if ((allSet && applied && driftGone) || restarted.length > 0 || this.now() >= deadline) break;
+      if ((allSet && observed && driftGone) || restarted.length > 0 || this.now() >= deadline) {
+        break;
+      }
       await this.sleep(this.pollMs);
     }
     const allSet = [...results.values()].every((each) => each.status === 'done');
-    const warnings: string[] = [];
     if (restarted.length > 0) warnings.push(`Restarted unexpectedly: ${restarted.join(', ')}.`);
-    if (!applied) {
+    if (!observed) {
       warnings.push(
         `The operator did not report ConfigApplied for generation ${record.generation ?? '?'} within ${Math.round(this.patchTimeoutMs / 1000)}s.`,
+      );
+    } else if (!applied) {
+      // The condition covers every line of extraConfig and every pod, so another line can hold
+      // it False while this value is set everywhere.
+      warnings.push(
+        `The operator reports ConfigApplied False${appliedMessage ? `: ${appliedMessage}` : ''}. ${payload.directive} is ${allSet && driftGone ? 'set on every node, so the cause is elsewhere in extraConfig or a pod' : 'not yet set everywhere'}.`,
       );
     }
     if (!driftGone) warnings.push(`The operator still reports drift of ${payload.directive}.`);
     if (!allSet) {
       const missing = [...results.values()].filter((each) => each.status !== 'done');
       warnings.push(
-        `${missing.map((each) => each.address).join(', ')} did not report ${payload.directive} ${configArg(value)} in time.`,
+        `${missing.map((each) => each.address).join(', ')} did not report ${payload.directive} ${configArg(value)} in time${restartsExpected ? ' (the operator may still be restarting pods)' : ''}.`,
       );
     }
-    return done(warnings, allSet && applied && driftGone && restarted.length === 0);
+    return done(warnings, allSet && observed && driftGone && restarted.length === 0);
   }
 
-  // CONFIG SET on the one drifted node, through the same per-node path as config_set, then
-  // waiting for the operator's next check to drop the drift entry.
+  // CONFIG SET on the one drifted node, through the same per-node path as config_set, verified
+  // by reading it back. The operator drops its drift entry at its next check, which can be
+  // minutes away; the run does not wait for it, since the runner runs one action at a time.
+  // discover reads the node before proposing, so the entry still listed meanwhile is not
+  // proposed again.
   private async setNode(
     action: Action,
     payload: OperatorConfigPayload,
-    ref: ConnectionManagedBy,
     context: ActionRunContext,
   ): Promise<ActionResult> {
     const { connectionId } = action;
@@ -644,34 +753,7 @@ export class OperatorConfigKind implements ActionKindHandler {
         false,
       );
     }
-    // A rollback puts the drift back on purpose: there is nothing to wait for.
-    if (payload.rollbackFrom !== undefined) return end(result('done', null, before, after), true);
-
-    const waitMs = refreshMs(ref) + OPERATOR_REFRESH_MARGIN_MS;
-    const deadline = this.now() + waitMs;
-    let notedAt = this.now();
-    await context.note(
-      result('maybe_sent', "Set; waiting for the operator's next drift check.", before, after),
-    );
-    for (;;) {
-      const current = await this.deps.drift.readCr(connectionId);
-      const gone =
-        current.status === 'ok' &&
-        !driftOf(current.cr, payload.directive).some((each) => each.pod === payload.drift[0].pod);
-      if (gone) return end(result('done', null, before, after), true);
-      if (this.now() >= deadline) {
-        return end(result('done', null, before, after), false, [
-          `The value is set, but the operator still reported the drift after ${Math.round(waitMs / 1000)}s. Check its nodeStatusRefresh against the connection's drift check interval.`,
-        ]);
-      }
-      if (this.now() - notedAt >= PROGRESS_NOTE_MS) {
-        notedAt = this.now();
-        await context.note(
-          result('maybe_sent', "Set; waiting for the operator's next drift check.", before, after),
-        );
-      }
-      await this.sleep(this.pollMs);
-    }
+    return end(result('done', null, before, after), true);
   }
 
   async inPlace(action: Action): Promise<boolean | null> {
@@ -681,7 +763,11 @@ export class OperatorConfigKind implements ActionKindHandler {
       const read = await this.deps.drift.readCr(action.connectionId);
       if (read.status !== 'ok') return null;
       const set = extraConfigValue(read.cr.spec?.extraConfig ?? '', payload.directive);
-      return set !== null && sameConfigValue(set, payload.value);
+      return (
+        set !== null &&
+        sameConfigValue(set, payload.value) &&
+        driftOf(read.cr, payload.directive).length === 0
+      );
     }
     const node = await this.nodeOf(action.connectionId, payload.nodes[0].nodeId).catch(() => null);
     if (!node) return null;
@@ -690,12 +776,14 @@ export class OperatorConfigKind implements ActionKindHandler {
   }
 
   // A rollback is a new action. One that added a line to extraConfig sets that line to the
-  // value the nodes had before instead of removing it, since removing a line rolls the pods.
+  // operator's expected value instead of removing it, since removing a line rolls the pods.
   revert(action: Action): ActionDraft | null {
     const payload = action.payload as OperatorConfigPayload;
     if (payload.value === null) return null;
     if (payload.mode === 'add_to_cr') {
-      if (!action.result?.operatorPatch?.resourceVersionAfter) return null;
+      // Offered whenever the patch may have gone out: a lost answer or a restart mid-run keeps no
+      // record of it. The rollback runs only while extraConfig is what this patch left.
+      if (!action.result?.nodes.some((node) => node.status !== 'not_sent')) return null;
       const after = payload.candidates.find(
         (each) => each.value === payload.value,
       )?.extraConfigAfter;
@@ -712,7 +800,7 @@ export class OperatorConfigKind implements ActionKindHandler {
       return {
         findingKey: `revert:${action.id}`,
         title: `Set ${payload.directive} back to ${configArg(back)} in Valkey ${where}`,
-        reason: `Undoes action ${action.id}. ${payload.previous === null ? 'The line it added stays, set to the value the nodes had before, since removing it would restart the pods. ' : ''}${APPLIES_TEXT[payload.applies]}`,
+        reason: `Undoes action ${action.id}. ${payload.previous === null ? "The line it added stays, set to the operator's expected value, since removing it would restart the pods. " : ''}${APPLIES_TEXT[payload.applies]}`,
         nodeIds: payload.nodes.map((node) => node.nodeId),
         commands: [
           {

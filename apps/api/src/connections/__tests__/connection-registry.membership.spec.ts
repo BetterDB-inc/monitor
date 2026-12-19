@@ -1050,6 +1050,8 @@ describe('ConnectionRegistry membership', () => {
       ['a namespace with capitals and an underscore', { ...managedBy, namespace: 'Bad_NS' }, 'managedBy.namespace must be a Kubernetes namespace name'],
       ['a namespace with a slash', { ...managedBy, namespace: 'a/b' }, 'managedBy.namespace must be a Kubernetes namespace name'],
       ['a name that walks up the path', { ...managedBy, name: '../x' }, 'managedBy.name must be a Kubernetes object name'],
+      ['a name with an empty label', { ...managedBy, name: 'cache..prod' }, 'managedBy.name must be a Kubernetes object name'],
+      ['a label that ends with a dash', { ...managedBy, name: 'cache-.prod' }, 'managedBy.name must be a Kubernetes object name'],
       ['another operator', { ...managedBy, kind: 'opstree' }, 'managedBy.kind must be hyperspike'],
       ['a refresh interval of 0', { ...managedBy, refreshSeconds: 0 }, 'managedBy.refreshSeconds must be a whole number from 1 to 86400'],
       ['a fractional refresh interval', { ...managedBy, refreshSeconds: 1.5 }, 'managedBy.refreshSeconds must be a whole number from 1 to 86400'],

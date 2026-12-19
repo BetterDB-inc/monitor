@@ -1,3 +1,4 @@
+import type { RequestWithActor } from '../../auth/guards/actor.guard';
 import { BadRequestException, HttpException, HttpStatus, NotFoundException } from '@nestjs/common';
 import { ConnectionsController } from '../connections.controller';
 import { ROLES_KEY } from '../../auth/guards/roles.decorator';
@@ -278,19 +279,30 @@ describe('ConnectionsController.setNodeAvailabilityZones', () => {
 });
 
 describe('ConnectionsController.setManagedBy', () => {
+  const noSignIn = { actor: null } as unknown as RequestWithActor;
+
+  it('refuses a member who is not an admin and changes nothing', async () => {
+    const { controller, registry } = setup();
+    const member = { actor: { role: 'member' } } as unknown as RequestWithActor;
+    await expect(controller.setManagedBy('seed', { managedBy: null }, member)).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(registry.setManagedBy).not.toHaveBeenCalled();
+  });
+
   const managedBy = { kind: 'hyperspike' as const, namespace: 'valkey', name: 'cache' };
 
   it('forwards the setting to the registry', async () => {
     const { controller, registry } = setup();
 
-    await expect(controller.setManagedBy('seed', { managedBy })).resolves.toEqual({ success: true });
+    await expect(controller.setManagedBy('seed', { managedBy }, noSignIn)).resolves.toEqual({ success: true });
     expect(registry.setManagedBy).toHaveBeenCalledWith('seed', managedBy);
   });
 
   it('forwards null to clear the setting', async () => {
     const { controller, registry } = setup();
 
-    await expect(controller.setManagedBy('seed', { managedBy: null })).resolves.toEqual({ success: true });
+    await expect(controller.setManagedBy('seed', { managedBy: null }, noSignIn)).resolves.toEqual({ success: true });
     expect(registry.setManagedBy).toHaveBeenCalledWith('seed', null);
   });
 
@@ -300,7 +312,7 @@ describe('ConnectionsController.setManagedBy', () => {
       new BadRequestException('managedBy.name must be a Kubernetes object name'),
     );
 
-    await expect(controller.setManagedBy('seed', { managedBy: { ...managedBy, name: '../x' } })).rejects.toMatchObject({
+    await expect(controller.setManagedBy('seed', { managedBy: { ...managedBy, name: '../x' } }, noSignIn)).rejects.toMatchObject({
       status: 400,
       message: 'managedBy.name must be a Kubernetes object name',
     });
@@ -310,7 +322,7 @@ describe('ConnectionsController.setManagedBy', () => {
     const { controller, registry } = setup();
     (registry.setManagedBy as jest.Mock).mockRejectedValueOnce(new NotFoundException("Connection 'x' not found."));
 
-    await expect(controller.setManagedBy('x', { managedBy })).rejects.toMatchObject({ status: 404 });
+    await expect(controller.setManagedBy('x', { managedBy }, noSignIn)).rejects.toMatchObject({ status: 404 });
   });
 
   it.each([[undefined], ['valkey/cache'], [['valkey', 'cache']]])('rejects a body whose managedBy is %p', async (value) => {

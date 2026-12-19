@@ -67,7 +67,13 @@ export class InClusterKubeClient implements KubePort {
   private request<T>(method: 'GET' | 'PATCH', path: string, body?: unknown): Promise<T> {
     const url = new URL(path, this.server());
     const token = this.secret('token').toString('utf8').trim();
-    this.agent ??= new https.Agent({ ca: this.secret('ca.crt'), keepAlive: true });
+    // Set outright: NODE_TLS_REJECT_UNAUTHORIZED=0, which some installs set for Valkey's own
+    // TLS, would otherwise send the token to any server at the API's address.
+    this.agent ??= new https.Agent({
+      ca: this.secret('ca.crt'),
+      keepAlive: true,
+      rejectUnauthorized: true,
+    });
     const payload = body === undefined ? undefined : JSON.stringify(body);
     return new Promise<T>((resolve, reject) => {
       const req = https.request(

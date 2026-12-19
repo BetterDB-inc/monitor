@@ -1,6 +1,7 @@
 import {
   ACTION_ID_PREFIX,
   type ConfigSetPayload,
+  type ConfigTunePayload,
   type ConnectionManagedBy,
   type OperatorDriftEntry,
   type OperatorDriftRelated,
@@ -158,13 +159,18 @@ export class OperatorDriftService {
     connectionId: string,
   ): Promise<(OperatorDriftRelated & { key: string })[]> {
     const { items } = await this.deps.storage.listActions(connectionId, {
-      kinds: ['config_set'],
+      kinds: ['config_set', 'config_tune'],
       states: ['proposed', 'approved', 'running'],
       limit: 50,
     });
     return items.flatMap((action) => {
-      const payload = action.payload as ConfigSetPayload;
-      const key = payload.source === 'drift' ? driftParameterOf(payload.parameter)?.name : null;
+      // A limit config_tune raises shows as drift once it is set, as BetterDB's own change.
+      const key =
+        action.kind === 'config_tune'
+          ? (action.payload as ConfigTunePayload).parameter.toLowerCase()
+          : (action.payload as ConfigSetPayload).source === 'drift'
+            ? driftParameterOf((action.payload as ConfigSetPayload).parameter)?.name
+            : null;
       if (!key || !action.id.startsWith(ACTION_ID_PREFIX)) return [];
       return [
         {

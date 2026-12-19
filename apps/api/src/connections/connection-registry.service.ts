@@ -1361,9 +1361,11 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         await this.persistLearnedHostKey(current);
       }
 
-      // Update credential status to valid after successful reconnection
+      // Update credential status to valid after successful reconnection. The managing operator
+      // is taken as stored now: it can be set while the reconnect runs.
       this.configs.set(id, {
         ...this.withLiveTopology(id, current),
+        managedBy: this.configs.get(id)?.managedBy,
         credentialStatus: 'valid',
         credentialError: undefined,
       });

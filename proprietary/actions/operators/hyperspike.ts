@@ -6,6 +6,7 @@ import type {
   OperatorDriftStatus,
 } from '@betterdb/shared';
 import { driftParameterOf } from '../kinds/config-drift';
+import { extraConfigValue } from './extra-config';
 import { KubeApiError, KubeNotInClusterError, KubeUnreachableError } from './kube-client';
 
 // The hyperspike valkey-operator (github.com/hyperspike/valkey-operator), hyperspike.io/v1
@@ -154,6 +155,10 @@ export function reconcilerOf(cr: HyperspikeValkey): string | null {
   }
   if (keys.some((key) => /(^|\.)fluxcd\.io\//.test(key))) return 'Flux';
   if (cr.metadata.labels?.['app.kubernetes.io/managed-by'] === 'Helm') return 'Helm';
+  // Argo CD's label tracking sets only this label.
+  if (cr.metadata.labels?.['app.kubernetes.io/instance']) {
+    return 'A deployment tool (the resource has an app.kubernetes.io/instance label, which Argo CD uses)';
+  }
   if (cr.metadata.annotations?.['kubectl.kubernetes.io/last-applied-configuration']) {
     return 'kubectl apply';
   }
@@ -181,16 +186,27 @@ export function readOnlyReason(
   entry: { directive: string; declared?: boolean },
   mapped: boolean,
   operatorVersion: string | null,
+  extraConfig = '',
 ): string | null {
   const directive = entry.directive.toLowerCase();
   if (OPERATOR_READ_ONLY.has(directive)) {
-    return `BetterDB does not change ${directive}; set it in the Valkey resource yourself.`;
+    return `BetterDB does not offer to put ${directive} in the Valkey resource or set it back; set it there yourself.${
+      directive === 'maxclients'
+        ? ' A raise BetterDB made to it shows here until the resource has the new value.'
+        : ''
+    }`;
   }
   if (!driftParameterOf(directive)) {
     return `BetterDB does not offer fixes for ${directive}.`;
   }
   if (appliesFor(directive, operatorVersion) === 'restart') {
     return `The operator restarts the pods to change ${directive}.`;
+  }
+  // The operator does not match the two names of one setting: a line under the other name is
+  // reported as drift on every pod although the node runs what extraConfig says.
+  const alias = aliasesOf(directive).find((name) => extraConfigValue(extraConfig, name) !== null);
+  if (alias) {
+    return `extraConfig sets this as ${alias}, which the operator does not match to ${directive}, so it reports drift the node does not have.`;
   }
   if (entry.declared) {
     return 'extraConfig sets this directive and the node refused to have it set back. Check the node.';
@@ -214,7 +230,7 @@ export function driftEntriesOf(
       declared: each.declared === true,
       nodeId: node?.id ?? null,
       address: node?.address ?? null,
-      readOnly: readOnlyReason(each, node !== null, version),
+      readOnly: readOnlyReason(each, node !== null, version, cr.spec?.extraConfig ?? ''),
     };
   });
 }
@@ -230,7 +246,13 @@ export function statusOfError(
     return { status: 'unreachable', detail: `Could not reach the Kubernetes API: ${err.message}` };
   }
   if (err instanceof KubeApiError) {
-    if (err.status === 403 || err.status === 401) {
+    if (err.status === 401) {
+      return {
+        status: 'forbidden',
+        detail: `The Kubernetes API did not accept BetterDB's ServiceAccount token for ${what}. Check that the pod mounts a current token.`,
+      };
+    }
+    if (err.status === 403) {
       return {
         status: 'forbidden',
         detail: `BetterDB's ServiceAccount may not read ${what}. Grant get and patch on it, limited by resourceNames (see the Helm chart's hyperspikeOperator values). A name the Role does not list is refused the same way.`,

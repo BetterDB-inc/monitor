@@ -42,6 +42,7 @@ import {
 } from './config-rollout';
 import {
   CONFIG_ACTIONS_FLAG,
+  MANAGED_TUNE_NOTE,
   withManagedNote,
   type ConfigSetManagedSource,
 } from './config-set.kind';
@@ -898,7 +899,7 @@ export class ConfigTuneKind implements ActionKindHandler {
       },
       context,
     );
-    return managed ? withManagedNote(result) : result;
+    return managed ? withManagedNote(result, MANAGED_TUNE_NOTE) : result;
   }
 
   revert(action: Action): ActionDraft | null {

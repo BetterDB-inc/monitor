@@ -13,7 +13,7 @@ import {
   replicaBufferParameter,
   replicaLimitOf,
 } from '../kinds/config-tune.kind';
-import { MANAGED_FIX_NOTE } from '../kinds/config-set.kind';
+import { MANAGED_TUNE_NOTE } from '../kinds/config-set.kind';
 import { migrationCancelAction } from './action-fixtures';
 
 const MIB = 1024 * 1024;
@@ -455,7 +455,7 @@ describe('ConfigTuneKind', () => {
       );
       expect(result.verified).toBe(true);
       expect(sent.some(([, command]) => command === 'CONFIG REWRITE')).toBe(false);
-      expect(result.warnings).toEqual([MANAGED_FIX_NOTE]);
+      expect(result.warnings).toEqual([MANAGED_TUNE_NOTE]);
     });
 
     it('stops at a node whose limit changed after the proposal was checked', async () => {
