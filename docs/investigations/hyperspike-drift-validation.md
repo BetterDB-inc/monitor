@@ -40,7 +40,13 @@ drift proposals for the same parameter instead of repeating them.
 - the directive is in BetterDB's `CONFIG_DRIFT_PARAMETERS` and the operator applies it live;
 - it is not `maxmemory`, `maxmemory-policy` or `maxclients`;
 - the entry is not `declared` (the operator owns those);
+- `extraConfig` does not already set the directive under another name (an alias such as
+  `commandlog-slow-execution-max-len` for `slowlog-max-len`); such an entry is read-only;
 - its pod is mapped.
+
+Discover then reads each drifted node and proposes only the entries whose node still holds the
+value the operator lists, so a node already set back is not proposed again before the
+operator's next check.
 
 Every other entry is shown read-only with the reason. On v0.5.4 that leaves the slowlog and
 latency thresholds and the listpack and intset encoding sizes, 10 directives in all.
@@ -59,20 +65,40 @@ safe word.
 **Approval.** The card shows the diff, the nodes it reaches, and "applies live", "restarts pods"
 or "may restart pods". A new optional handler hook, `approvalBlockers`, refuses an approval
 without a value chosen, or without "patch anyway" when Argo CD, Flux, Helm or a kubectl
-`last-applied-configuration` is on the CR. "Copy diff" is always offered and is the default
+`last-applied-configuration` is on the CR. That blocker also says that if the tool removes a
+line BetterDB added, the operator restarts every pod. "Copy diff" is always offered and is the default
 there.
 
 **Execute.** `validate` re-reads the CR, both at approval and when the runner picks the action
 up. It marks the action stale, which expires it so it is proposed again, when `extraConfig` or
-the drift group changed. `execute` re-reads once more, then sends a merge patch of only
-`spec.extraConfig` with `metadata.resourceVersion` from that read. A 409 ends the action as
-failed and is never retried. A `revert_node` is verified by reading the value back on the node
-and ends there; the drift entry clears at the operator's next check. A patch succeeds when all of
-these hold within 120s, with a progress note each poll so the 5-minute stale check is not hit:
-- `ConfigApplied` is True with `observedGeneration` at least the patched generation;
+the drift group changed, or when the cluster's node set differs from the proposal's (a node
+joined or left). When the change applies live, `execute` reads every node's `run_id` first and
+patches nothing if one cannot be read. Right before the PATCH it reads the CR again and uses that
+`resourceVersion`, so an operator status write in between no longer causes a 409; a changed
+`extraConfig` or node set in that read is stale as above. A 409 that still happens ends the
+action as failed and is never retried.
+
+When the PATCH answer is lost (a timeout or a 5xx), `execute` re-reads the CR for up to about
+15s. If the new `extraConfig` shows up, the run continues to verification. If not, the action
+ends unsure ("may have been applied") with Revert offered; it never records "nothing changed" for
+a lost answer.
+
+A `revert_node` is verified by reading the value back on the node and ends there; the drift
+entry clears at the operator's next check. A patch is verified for up to 120s. Each poll reads
+the node list again and matches nodes by cluster node id, so a pod that comes back with a new IP
+is followed. It succeeds when all of these hold:
+- `observedGeneration` is at least the patch's generation;
 - every node returns the value from `CONFIG GET`;
 - the drift entry is gone;
-- every node keeps its `run_id`, so none restarted.
+- when the change applies live, every node keeps its `run_id`, so none restarted. When the
+  release restarts pods, or may, a restart is tolerated.
+
+`ConfigApplied` True at that generation is the clean case. `ConfigApplied` False at that
+generation (another `extraConfig` line it could not apply) with everything else true succeeds
+with a warning. A progress note is written whenever a node's state changes, not on each poll,
+and that keeps the 5-minute stale check from firing. The 120s limit is fixed, so a rolling
+restart of a large cluster (more than about 9 pods at some 13s each) may end unverified even
+though it completes.
 
 The result keeps per-node before/after and `operatorPatch` (resourceVersion before and after,
 generation, diff). The approver is on the action row. CONFIG REWRITE is never sent on a managed
@@ -81,7 +107,9 @@ connection: `config_set` drops `persist` there.
 **Rollback** uses the existing revert flow. It creates a new action, gated and approved by the
 admin who asks for it. For `add_to_cr` it sets the line to the value `extraConfig` had before,
 or to the operator's expected value when the line was newly added (never removing it, since
-removal rolls the pods). For `revert_node` it sets the node back to the value it had before the
+removal rolls the pods). It runs only while `extraConfig` is exactly what the patch left, and
+expires otherwise. Since it undoes BetterDB's own patch, it is not blocked by an operator release
+change or by a deployment tool that appeared since. For `revert_node` it sets the node back to the value it had before the
 action, and the operator reports the drift again.
 
 **Direct fixes on managed connections.** A `config_set` drift proposal there says the operator may
