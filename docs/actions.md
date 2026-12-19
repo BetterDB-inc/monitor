@@ -22,6 +22,7 @@ Actions need a Pro licence (the same feature as [Anomaly Detection](anomaly-dete
   - [Demote an empty primary](#demote-an-empty-primary)
   - [Apply a recommended config change](#apply-a-recommended-config-change)
   - [Raise a limit a detector names](#raise-a-limit-a-detector-names)
+  - [Fix drift the Valkey operator reports](#fix-drift-the-valkey-operator-reports)
 - [Not handled](#not-handled)
 - [Safety rules](#safety-rules)
 - [Requirements](#requirements)
@@ -199,6 +200,7 @@ The nodes of a cluster each keep their own configuration, and they drift apart: 
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`.
 - **Highest mode:** Auto. On Auto, `CONFIG REWRITE` is not run.
 - It needs a signed-in admin. An install without sign-in can see the proposals but not approve them.
+- **On a connection an operator runs** (see the next kind), the proposal says the operator may set the value back or report it as drift. **Also run CONFIG REWRITE** is not offered and never sent there. One operator drift check plus a minute after a fix succeeded, BetterDB reads each node it changed again and compares it with the value approved, not with the other nodes, which would miss an operator that set every node back. The result is added to the action's warnings in History.
 
 ### Raise a limit a detector names
 
@@ -224,6 +226,28 @@ Some detectors find a limit set too low for the load the cluster has. This kind 
 - **Stop proposing this.** Rejecting a proposal offers to stop proposing that limit on this cluster, listed in the Settings tab like the drift parameters.
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`, the same as config changes. It needs a signed-in admin.
 - **Highest mode:** Approve. A raised limit never runs on Auto: it spends memory on every node, so an admin decides each one.
+
+### Fix drift the Valkey operator reports
+
+For a Valkey run by the [hyperspike valkey-operator](https://github.com/hyperspike/valkey-operator) v0.5.3 or later, which reports config drift in its `Valkey` resource (`status.configDrift`). BetterDB reads that list and offers two fixes for each drifted directive:
+
+- **Add it to the resource.** Sets the directive to the drifted value in `spec.extraConfig`. The operator then sets it on **every** node, not only the drifted one, and keeps it when pods restart. When the drifted nodes hold different values, you pick one at approval.
+- **Set the node back.** `CONFIG SET <directive> <expected>` on the drifted node only, the value the operator expects. The resource is left as it is.
+
+Setting it up:
+
+1. Run BetterDB in the same Kubernetes cluster, installed with its Helm chart and `hyperspikeOperator.enabled=true`, listing each resource in `hyperspikeOperator.valkeys` (namespace and name), and `BETTERDB_CONFIG_ACTIONS=true` in `extraEnv`. The chart gives BetterDB's ServiceAccount `get` and `patch` on those resources only, by name. BetterDB uses its own ServiceAccount and never accepts a kubeconfig or token.
+2. On the Actions page, **Settings**, mark the connection as managed by the hyperspike valkey-operator, with the namespace, the resource name and the operator's drift check interval (its `nodeStatusRefresh`, 5 minutes by default; BetterDB cannot read it).
+
+What it does:
+
+- **Reads** the resource with `GET` every time the Actions page is open and on each proposal tick (the Role has no `watch`). The inbox shows each drifted pod, the node it runs (matched by the cluster node id the operator reports in `status.nodes`; a pod that cannot be matched is shown as **unmapped**), the expected and live value, and links to BetterDB's own drift proposal for the same parameter. A missing resource, a permission error, an API that does not answer, BetterDB not running in a pod, and an operator that does not report drift are each shown as such, never as "no drift". The operator only checks the directives it applies live, so an empty list does not mean nothing else differs.
+- **Offers fixes only** for directives BetterDB already allows in drift fixes and the operator applies live: the slowlog and latency thresholds and the encoding sizes. `maxmemory`, `maxmemory-policy`, `maxclients` and everything else are shown read only, as is drift the operator could not set back (`declared`).
+- **The approval** shows the exact diff, every node it reaches, and whether it **applies live** or **restarts pods**. BetterDB knows which directives apply live for valkey-operator v0.5.0 to v0.5.4; for any other release it says **may restart pods**. When Argo CD, Flux, Helm or `kubectl apply` manages the resource, a direct patch may be put back: the card defaults to **Copy diff**, and patching needs **Patch the resource anyway**.
+- **Runs:** reads the resource again and stops, without patching, when `extraConfig` or the drift changed since the approval; it is proposed again for a new approval. Otherwise a JSON merge patch of only `spec.extraConfig`, with the `resourceVersion` it just read. A `409 Conflict` ends the action as failed and is not retried. The editor keeps every other byte of `extraConfig` (comments, order, blank lines, other directives), edits the last line that sets the directive, and refuses an edit it cannot make safely: a line that uses another name for the directive, a form the operator does not apply live, or a value that is not one word of letters, digits and `. _ : + -`.
+- **Verifies** within 2 minutes: `ConfigApplied` is `True` for the patched generation, every node reads back the value, the drift entry is gone, and no node restarted (its `run_id` is unchanged). Each node's result is recorded, also when it times out. Setting a node back waits up to one drift check interval plus a minute for the entry to go. The action keeps the approver, the diff, the `resourceVersion` before and after, and each node's value before and after.
+- **Revert** creates a new action. Undoing an added line sets it to the value the nodes had before instead of removing it, since removing a line restarts every pod.
+- **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`. It needs a signed-in admin, and cluster mode.
 
 ## Not handled
 
@@ -288,7 +312,8 @@ All routes take the `x-connection-id` header. Changes need the admin role.
 | `PUT /actions/kinds/:kind/mode` | `{ "mode": "observe" \| "recommend" \| "approve" \| "auto", "confirmName": "...", "confirmAddress": "host:port" }` (`confirmName` and `confirmAddress` only for Auto: the `connectionName` and `connectionAddress` from `GET /actions/kinds`) | The kind. Auto is checked in this order: `409` with `blockedBy` `mode_ceiling` for a kind that never runs on Auto; `409` with the kind's own support reason when its own support limits it; `409` `auto_flag_off` when the install flag is off; `402` when the licence does not include Auto; `409` `auto_no_sign_in` on an install without sign-in; `409` `no_sign_in` for a request that is not from a signed-in web session, such as an API token; then `400` for a `confirmName` or `confirmAddress` that does not match. `400` for an unknown mode. Slot moves are turned to Auto on the Cluster page, through `PUT /anomaly/placement/mode`. Through this route, Auto for slot moves answers `402` when the licence does not include placement Auto, `409` with `blockedBy` when placement support blocks it, and otherwise `400`, since this route does not pass the signed-in session on |
 | `GET /actions/inbox` | `open` (`true` by default), `kind` (comma list), `cursor`, `limit` (up to 200) | `{ items, nextCursor, openCount }` |
 | `GET /actions/:id` | | The action, with a fresh safety check while it is open |
-| `POST /actions/:id/approve` | `{ "persist": true \| false }` | The approved action. `403` with the blockers, `409` when it is not proposed or its problem is gone |
+| `GET /actions/operator-drift` | | The drift the operator reports on the connection's Valkey resource: `status`, `detail`, `entries`, `conditions`, `operatorVersion`, `reconciledBy` |
+| `POST /actions/:id/approve` | `{ "persist": true \| false, "value": "...", "patchAnyway": true }` (`value` and `patchAnyway` for a drift fix on the Valkey resource) | The approved action. `403` with the blockers, `409` when it is not proposed or its problem is gone |
 | `POST /actions/:id/reject` | `{ "reason": "...", "ignore": true }` (both optional; the reason up to 500 characters) | The rejected action. With `ignore`, the parameter of a config drift fix is no longer proposed on this cluster. `400` for a kind that offers no such choice |
 | `POST /actions/:id/ignore` | | Stops proposing what a config drift fix changed, for example after a revert. `400` for a kind that offers no such choice |
 | `GET /actions/ignores` | | What is no longer proposed on this cluster: `kind`, `key`, `label`, `createdAt`, `createdBy` |
