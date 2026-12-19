@@ -1,0 +1,58 @@
+{{- /*
+BetterDB reads the config drift the hyperspike valkey-operator reports on a
+Valkey resource and, once an admin approves, patches its spec.extraConfig.
+It may get and patch only the Valkey resources listed, by name: no list, no
+watch, no other resource. Off by default.
+*/ -}}
+{{- if .Values.hyperspikeOperator.enabled }}
+{{- if not .Values.hyperspikeOperator.valkeys }}
+{{- fail "hyperspikeOperator.enabled needs at least one entry in hyperspikeOperator.valkeys (namespace and name)." }}
+{{- end }}
+{{- $byNamespace := dict }}
+{{- range .Values.hyperspikeOperator.valkeys }}
+{{- $names := get $byNamespace .namespace | default list }}
+{{- $_ := set $byNamespace .namespace (append $names .name | uniq) }}
+{{- end }}
+{{- range $namespace := keys $byNamespace | sortAlpha }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "betterdb-monitor.fullname" $ }}-hyperspike
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "betterdb-monitor.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: ["hyperspike.io"]
+    resources: ["valkeys"]
+    resourceNames:
+      {{- range get $byNamespace $namespace | sortAlpha }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "betterdb-monitor.fullname" $ }}-hyperspike
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "betterdb-monitor.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "betterdb-monitor.fullname" $ }}-hyperspike
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "betterdb-monitor.fullname" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "betterdb-monitor.fullname" . }}
+  labels:
+    {{- include "betterdb-monitor.labels" . | nindent 4 }}
+automountServiceAccountToken: true
+{{- end }}

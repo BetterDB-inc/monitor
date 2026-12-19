@@ -237,6 +237,18 @@ extraEnv: []
 # Extra envFrom sources (ConfigMaps/Secrets) passed through verbatim.
 extraEnvFrom: []
 
+# Lets BetterDB read the config drift the hyperspike valkey-operator reports on
+# a Valkey resource, and patch that resource's spec.extraConfig once an admin
+# approves (see docs/actions.md). The chart then gives BetterDB a ServiceAccount
+# and, in each namespace listed, a Role with get and patch on those Valkey
+# resources only, by name. Also set BETTERDB_CONFIG_ACTIONS=true in extraEnv,
+# and mark the connection as managed in BetterDB's Actions settings.
+hyperspikeOperator:
+  enabled: false
+  valkeys: []
+  #  - namespace: valkey
+  #    name: my-valkey
+
 podAnnotations: {}
 podLabels: {}
 
