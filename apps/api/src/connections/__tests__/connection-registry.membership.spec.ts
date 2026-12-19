@@ -1011,6 +1011,117 @@ describe('ConnectionRegistry membership', () => {
     });
   });
 
+  describe('managed by', () => {
+    const managedBy = { kind: 'hyperspike' as const, namespace: 'valkey', name: 'cache', refreshSeconds: 60 };
+    const child = { id: 'auto', membership: { seedId: 'seed', nodeId: 'a', origin: 'auto' as const, source: 'cluster' as const } };
+
+    it('stores the setting on the connection', async () => {
+      const { registry, storage } = build();
+      put(registry, seed);
+
+      await registry.setManagedBy('seed', managedBy);
+
+      expect(storage.updateConnection).toHaveBeenLastCalledWith('seed', { managedBy });
+      expect(registry.getManagedBy('seed')).toEqual(managedBy);
+    });
+
+    it('stores a setting without a refresh interval', async () => {
+      const { registry, storage } = build();
+      put(registry, seed);
+
+      await registry.setManagedBy('seed', { kind: 'hyperspike', namespace: 'valkey', name: 'cache' });
+
+      expect(storage.updateConnection).toHaveBeenLastCalledWith('seed', {
+        managedBy: { kind: 'hyperspike', namespace: 'valkey', name: 'cache' },
+      });
+    });
+
+    it('clears the setting when given null', async () => {
+      const { registry, storage } = build();
+      put(registry, { ...seed, managedBy });
+
+      await registry.setManagedBy('seed', null);
+
+      expect(storage.updateConnection).toHaveBeenLastCalledWith('seed', { managedBy: undefined });
+      expect(registry.getManagedBy('seed')).toBeUndefined();
+    });
+
+    it.each([
+      ['a namespace with capitals and an underscore', { ...managedBy, namespace: 'Bad_NS' }, 'managedBy.namespace must be a Kubernetes namespace name'],
+      ['a namespace with a slash', { ...managedBy, namespace: 'a/b' }, 'managedBy.namespace must be a Kubernetes namespace name'],
+      ['a name that walks up the path', { ...managedBy, name: '../x' }, 'managedBy.name must be a Kubernetes object name'],
+      ['another operator', { ...managedBy, kind: 'opstree' }, 'managedBy.kind must be hyperspike'],
+      ['a refresh interval of 0', { ...managedBy, refreshSeconds: 0 }, 'managedBy.refreshSeconds must be a whole number from 1 to 86400'],
+      ['a fractional refresh interval', { ...managedBy, refreshSeconds: 1.5 }, 'managedBy.refreshSeconds must be a whole number from 1 to 86400'],
+      ['a string', 'valkey/cache', 'managedBy must be an object'],
+    ])('rejects %s without storing it', async (_case, value, message) => {
+      const { registry, storage } = build();
+      put(registry, seed);
+
+      const update = registry.setManagedBy('seed', value);
+      await expect(update).rejects.toBeInstanceOf(BadRequestException);
+      await expect(update).rejects.toThrow(message);
+
+      expect(storage.updateConnection).not.toHaveBeenCalled();
+      expect(registry.getManagedBy('seed')).toBeUndefined();
+    });
+
+    it('rejects an unknown connection', async () => {
+      const { registry } = build();
+
+      await expect(registry.setManagedBy('missing', managedBy)).rejects.toThrow("Connection 'missing' not found.");
+    });
+
+    it.each([
+      ['an agent connection', { id: 'remote', host: 'agent', port: 0 }],
+      ['an external connection', { id: 'remote', connectionType: 'external' as const }],
+    ])('rejects %s', async (_case, config) => {
+      const { registry, storage } = build();
+      put(registry, config);
+
+      await expect(registry.setManagedBy('remote', managedBy)).rejects.toThrow(
+        'The managing operator can only be set on a direct connection',
+      );
+
+      expect(storage.updateConnection).not.toHaveBeenCalled();
+    });
+
+    it('keeps the stored setting when the storage write fails', async () => {
+      const { registry, storage } = build();
+      put(registry, seed);
+      storage.updateConnection.mockRejectedValueOnce(new Error('disk full'));
+
+      await expect(registry.setManagedBy('seed', managedBy)).rejects.toThrow('disk full');
+
+      expect(registry.getManagedBy('seed')).toBeUndefined();
+    });
+
+    it('stores a setting made through a cluster member on its seed', async () => {
+      const { registry, storage } = build();
+      put(registry, seed);
+      put(registry, child);
+
+      await registry.setManagedBy('auto', managedBy);
+
+      expect(storage.updateConnection).toHaveBeenLastCalledWith('seed', { managedBy });
+      expect(registry.getConfig('auto')?.managedBy).toBeUndefined();
+      expect(registry.getManagedBy('auto')).toEqual(managedBy);
+    });
+
+    it('lists the setting on the seed and on its members, and leaves it out elsewhere', () => {
+      const { registry } = build();
+      put(registry, { ...seed, managedBy });
+      put(registry, child);
+      put(registry, { id: 'other' });
+
+      const listed = registry.list();
+
+      expect(listed.find((connection) => connection.id === 'seed')).toMatchObject({ managedBy });
+      expect(listed.find((connection) => connection.id === 'auto')).toMatchObject({ managedBy });
+      expect(listed.find((connection) => connection.id === 'other')).not.toHaveProperty('managedBy');
+    });
+  });
+
   it('serialises work under the same seed lock', async () => {
     const { registry } = build();
     const order: string[] = [];

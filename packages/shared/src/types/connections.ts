@@ -499,6 +499,8 @@ export interface ConnectionStatus {
   autoRegisterNodes?: boolean;
   membership?: TopologyMembership;
   agentIdentity?: AgentIdentity;
+  /** The Kubernetes operator that runs this Valkey, set on the seed. */
+  managedBy?: ConnectionManagedBy;
   nodeAvailabilityZones?: NodeAvailabilityZones;
   capabilities?: ConnectionCapabilities;
   runtimeCapabilities?: import('./health').RuntimeCapabilities;

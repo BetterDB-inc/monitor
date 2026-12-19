@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Inject, Optional, NotFoundException, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
-import { AgentIdentity, TopologyMembership, ConnectionStatus, CreateConnectionRequest, CredentialStatus, TestConnectionResponse, DatabaseConnectionConfig, DatabaseConnectionType, NodeAvailabilityZones, normalizeNodeAvailabilityZones, tlsConfigStatus } from '@betterdb/shared';
+import { AgentIdentity, TopologyMembership, ConnectionStatus, CreateConnectionRequest, CredentialStatus, TestConnectionResponse, DatabaseConnectionConfig, DatabaseConnectionType, ConnectionManagedBy, NodeAvailabilityZones, normalizeManagedBy, normalizeNodeAvailabilityZones, tlsConfigStatus } from '@betterdb/shared';
 import { StoragePort } from '../common/interfaces/storage-port.interface';
 import { DatabasePort } from '../common/interfaces/database-port.interface';
 import { UnifiedDatabaseAdapter } from '../database/adapters/unified.adapter';
@@ -1242,6 +1242,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
           // Capabilities unavailable
         }
       }
+      const managedBy = this.zoneMapOwner(config).managedBy;
 
       result.push({
         id: config.id,
@@ -1279,6 +1280,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         autoRegisterNodes: config.autoRegisterNodes,
         membership: config.membership,
         nodeAvailabilityZones: this.zoneMapOwner(config).nodeAvailabilityZones,
+        ...(managedBy ? { managedBy } : {}),
         ...(config.agentIdentity ? { agentIdentity: config.agentIdentity } : {}),
       });
     }
@@ -1296,6 +1298,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       membership: live.membership,
       autoRegisterNodes: live.autoRegisterNodes,
       nodeAvailabilityZones: live.nodeAvailabilityZones,
+      managedBy: live.managedBy,
     };
   }
 
@@ -1804,6 +1807,44 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       const owner = this.configs.get(ownerId);
       if (owner) {
         this.configs.set(ownerId, { ...owner, nodeAvailabilityZones });
+      }
+    });
+  }
+
+  getManagedBy(id?: string): ConnectionManagedBy | undefined {
+    const config = this.getConfig(id);
+    return config ? this.zoneMapOwner(config).managedBy : undefined;
+  }
+
+  async setManagedBy(id: string, value: unknown | null): Promise<void> {
+    const requested = this.configs.get(id);
+    if (!requested) {
+      throw new NotFoundException(`Connection '${id}' not found.`);
+    }
+    let managedBy: ConnectionManagedBy | undefined;
+    if (value !== null && value !== undefined) {
+      const result = normalizeManagedBy(value);
+      if (!result.ok) {
+        throw new BadRequestException(result.error);
+      }
+      managedBy = result.managedBy;
+    }
+    const requestedOwner = this.zoneMapOwner(requested);
+    if (requestedOwner.connectionType === 'external' || requestedOwner.host === 'agent') {
+      throw new BadRequestException('The managing operator can only be set on a direct connection');
+    }
+    const ownerId = requestedOwner.id;
+    await this.withSeedLock(ownerId, async () => {
+      if (!this.configs.has(id)) {
+        throw new NotFoundException(`Connection '${id}' not found.`);
+      }
+      if (!this.configs.has(ownerId)) {
+        throw new NotFoundException(`Connection '${ownerId}' not found.`);
+      }
+      await this.storage.updateConnection(ownerId, { managedBy });
+      const owner = this.configs.get(ownerId);
+      if (owner) {
+        this.configs.set(ownerId, { ...owner, managedBy });
       }
     });
   }

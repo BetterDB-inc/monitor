@@ -12,7 +12,7 @@ import {
 } from '../../external-metrics/discovered-instances.store';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
-import { DismissDiscoveredDto, SetNodeAvailabilityZonesDto } from '../../common/dto/connections.dto';
+import { DismissDiscoveredDto, SetManagedByDto, SetNodeAvailabilityZonesDto } from '../../common/dto/connections.dto';
 import type { DatabaseConnectionConfig } from '@betterdb/shared';
 
 interface AdapterStub {
@@ -33,6 +33,7 @@ function setup(opts: SetupOptions = {}) {
     get: jest.fn().mockReturnValue(adapter),
     setAutoRegister: jest.fn(),
     setNodeAvailabilityZones: jest.fn(),
+    setManagedBy: jest.fn(),
     setDefault: jest.fn(),
     list: jest.fn().mockReturnValue([]),
     getDefaultId: jest.fn().mockReturnValue(null),
@@ -273,6 +274,53 @@ describe('ConnectionsController.setNodeAvailabilityZones', () => {
 
   it('accepts a body with a zone map', async () => {
     await expect(validate(plainToInstance(SetNodeAvailabilityZonesDto, { zones }))).resolves.toEqual([]);
+  });
+});
+
+describe('ConnectionsController.setManagedBy', () => {
+  const managedBy = { kind: 'hyperspike' as const, namespace: 'valkey', name: 'cache' };
+
+  it('forwards the setting to the registry', async () => {
+    const { controller, registry } = setup();
+
+    await expect(controller.setManagedBy('seed', { managedBy })).resolves.toEqual({ success: true });
+    expect(registry.setManagedBy).toHaveBeenCalledWith('seed', managedBy);
+  });
+
+  it('forwards null to clear the setting', async () => {
+    const { controller, registry } = setup();
+
+    await expect(controller.setManagedBy('seed', { managedBy: null })).resolves.toEqual({ success: true });
+    expect(registry.setManagedBy).toHaveBeenCalledWith('seed', null);
+  });
+
+  it('passes a validation rejection through as 400', async () => {
+    const { controller, registry } = setup();
+    (registry.setManagedBy as jest.Mock).mockRejectedValueOnce(
+      new BadRequestException('managedBy.name must be a Kubernetes object name'),
+    );
+
+    await expect(controller.setManagedBy('seed', { managedBy: { ...managedBy, name: '../x' } })).rejects.toMatchObject({
+      status: 400,
+      message: 'managedBy.name must be a Kubernetes object name',
+    });
+  });
+
+  it('passes an unknown connection through as 404', async () => {
+    const { controller, registry } = setup();
+    (registry.setManagedBy as jest.Mock).mockRejectedValueOnce(new NotFoundException("Connection 'x' not found."));
+
+    await expect(controller.setManagedBy('x', { managedBy })).rejects.toMatchObject({ status: 404 });
+  });
+
+  it.each([[undefined], ['valkey/cache'], [['valkey', 'cache']]])('rejects a body whose managedBy is %p', async (value) => {
+    const errors = await validate(plainToInstance(SetManagedByDto, { managedBy: value }));
+
+    expect(errors.map((error) => error.property)).toEqual(['managedBy']);
+  });
+
+  it.each([[managedBy], [null]])('accepts a body whose managedBy is %p', async (value) => {
+    await expect(validate(plainToInstance(SetManagedByDto, { managedBy: value }))).resolves.toEqual([]);
   });
 });
 

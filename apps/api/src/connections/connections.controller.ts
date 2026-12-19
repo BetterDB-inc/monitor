@@ -18,6 +18,7 @@ import {
   SuccessResponseDto,
   SetAutoRegisterDto,
   SetNodeAvailabilityZonesDto,
+  SetManagedByDto,
 } from '../common/dto/connections.dto';
 import { withTimeout } from '../common/utils/with-timeout';
 
@@ -276,6 +277,24 @@ export class ConnectionsController {
     @Body() body: SetNodeAvailabilityZonesDto,
   ): Promise<SuccessResponseDto> {
     await this.registry.setNodeAvailabilityZones(id, body.zones);
+    return { success: true };
+  }
+
+  @Patch(':id/managed-by')
+  @ApiOperation({
+    summary: 'Set the Kubernetes operator that runs a connection',
+    description:
+      'Names the hyperspike valkey-operator Valkey resource (namespace and name) that runs this connection, so BetterDB can read the config drift the operator reports on it. null clears it. Set through a cluster member, the setting is stored on its seed connection.',
+  })
+  @ApiParam({ name: 'id', description: 'Connection ID' })
+  @ApiResponse({ status: 200, description: 'Managing operator updated', type: SuccessResponseDto })
+  @ApiResponse({ status: 400, description: 'Invalid operator kind, namespace, name or refresh interval' })
+  @ApiResponse({ status: 404, description: 'Connection not found' })
+  async setManagedBy(
+    @Param('id') id: string,
+    @Body() body: SetManagedByDto,
+  ): Promise<SuccessResponseDto> {
+    await this.registry.setManagedBy(id, body.managedBy);
     return { success: true };
   }
 
