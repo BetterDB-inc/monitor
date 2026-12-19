@@ -17,13 +17,18 @@ const { api, access } = vi.hoisted(() => ({
     ignores: vi.fn(),
     ignore: vi.fn(),
     removeIgnore: vi.fn(),
+    operatorDrift: vi.fn(),
   },
   access: { canMutate: true, licensed: true },
 }));
 
 vi.mock('../api/actions', () => ({ actionsApi: api }));
 vi.mock('../hooks/useConnection', () => ({
-  useConnection: () => ({ currentConnection: { id: 'conn-1' } }),
+  useConnection: () => ({
+    currentConnection: { id: 'conn-1' },
+    connections: [{ id: 'conn-1' }],
+    refreshConnections: vi.fn(),
+  }),
 }));
 vi.mock('../hooks/useLicense', () => ({
   useLicense: () => ({ hasFeature: () => access.licensed }),
@@ -172,6 +177,7 @@ describe('Actions page', () => {
     api.setMode.mockResolvedValue(kind());
     api.ignores.mockResolvedValue([]);
     api.ignore.mockResolvedValue({});
+    api.operatorDrift.mockResolvedValue({ status: 'not_managed', entries: [] });
     api.removeIgnore.mockResolvedValue({ removed: true });
   });
 

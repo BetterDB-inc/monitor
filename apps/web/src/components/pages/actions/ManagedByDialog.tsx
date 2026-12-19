@@ -57,7 +57,9 @@ export function ManagedByDialog({
       setOperator(managedBy ? managedBy.kind : 'none');
       setNamespace(managedBy?.namespace ?? '');
       setName(managedBy?.name ?? '');
-      setRefreshSeconds(managedBy?.refreshSeconds === undefined ? '' : String(managedBy.refreshSeconds));
+      setRefreshSeconds(
+        managedBy?.refreshSeconds === undefined ? '' : String(managedBy.refreshSeconds),
+      );
       setError(null);
     }
   }
@@ -129,8 +131,8 @@ export function ManagedByDialog({
               <option value="hyperspike">Hyperspike valkey-operator</option>
             </select>
             <p className="text-xs text-muted-foreground mt-1">
-              BetterDB reads drift from the Valkey resource with its own ServiceAccount. It needs get
-              and patch on that resource; see the Helm chart's hyperspikeOperator values.
+              BetterDB reads drift from the Valkey resource with its own ServiceAccount. It needs
+              get and patch on that resource; see the Helm chart's hyperspikeOperator values.
             </p>
           </div>
           {operator === 'hyperspike' && (
@@ -190,12 +192,7 @@ export function ManagedByDialog({
         )}
         <DialogFooter>
           {managedBy && (
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => send(null)}
-              disabled={saving}
-            >
+            <Button type="button" variant="outline" onClick={() => send(null)} disabled={saving}>
               Not managed
             </Button>
           )}

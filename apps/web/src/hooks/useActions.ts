@@ -8,8 +8,9 @@ import {
   type ActionMode,
   type ActionView,
   type InboxPage,
+  type OperatorDriftView,
 } from '@betterdb/shared';
-import { actionsApi } from '../api/actions';
+import { actionsApi, type ApproveOptions } from '../api/actions';
 import { useLicense } from './useLicense';
 
 export const ACTIONS_FAST_POLL_MS = 10_000;
@@ -119,6 +120,17 @@ export function useActionIgnores(connectionId: string | undefined, enabled = tru
   });
 }
 
+// The operator's drift: read with GET, every 30 seconds, only on managed connections.
+export function useOperatorDrift(connectionId: string | undefined, enabled = true) {
+  const active = useLicensed() && enabled && !!connectionId;
+  return useQuery<OperatorDriftView, Error>({
+    queryKey: ['operator-drift', connectionId],
+    queryFn: ({ signal }) => actionsApi.operatorDrift(connectionId as string, signal),
+    enabled: active,
+    refetchInterval: 30_000,
+  });
+}
+
 export function useActionView(
   connectionId: string | undefined,
   id: string | null,
@@ -150,9 +162,8 @@ export function useActionMutations(connectionId: string | undefined) {
     ]);
   };
   const settled = () => settledFor(connectionId);
-  const approve = useMutation<Action, Error, { id: string; persist?: boolean }>({
-    mutationFn: ({ id, persist }) =>
-      actionsApi.approve(connectionId as string, id, persist === undefined ? {} : { persist }),
+  const approve = useMutation<Action, Error, { id: string } & ApproveOptions>({
+    mutationFn: ({ id, ...options }) => actionsApi.approve(connectionId as string, id, options),
     onSettled: settled,
   });
   const reject = useMutation<Action, Error, { id: string; reason?: string; ignore?: boolean }>({

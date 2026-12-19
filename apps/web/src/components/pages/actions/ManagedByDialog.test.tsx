@@ -11,7 +11,12 @@ import { ManagedByDialog, ManagedBySetting } from './ManagedByDialog';
 
 const fetchApiMock = vi.mocked(fetchApi);
 
-const managedBy = { kind: 'hyperspike' as const, namespace: 'valkey', name: 'cache', refreshSeconds: 60 };
+const managedBy = {
+  kind: 'hyperspike' as const,
+  namespace: 'valkey',
+  name: 'cache',
+  refreshSeconds: 60,
+};
 
 function renderDialog(overrides: Partial<Parameters<typeof ManagedByDialog>[0]> = {}) {
   const props = {
@@ -55,8 +60,13 @@ describe('ManagedByDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     await waitFor(() => expect(props.onOpenChange).toHaveBeenCalledWith(false));
-    expect(fetchApiMock).toHaveBeenCalledWith('/connections/conn-1/managed-by', expect.objectContaining({ method: 'PATCH' }));
-    expect(sentBody()).toEqual({ managedBy: { kind: 'hyperspike', namespace: 'valkey', name: 'cache' } });
+    expect(fetchApiMock).toHaveBeenCalledWith(
+      '/connections/conn-1/managed-by',
+      expect.objectContaining({ method: 'PATCH' }),
+    );
+    expect(sentBody()).toEqual({
+      managedBy: { kind: 'hyperspike', namespace: 'valkey', name: 'cache' },
+    });
     expect(props.onSaved).toHaveBeenCalledTimes(1);
   });
 
@@ -88,7 +98,11 @@ describe('ManagedByDialog', () => {
   it.each([
     ['Namespace', 'Bad_NS', 'managedBy.namespace must be a Kubernetes namespace name'],
     ['Valkey resource name', '../x', 'managedBy.name must be a Kubernetes object name'],
-    [/Drift check interval/, '1.5', 'managedBy.refreshSeconds must be a whole number from 1 to 86400'],
+    [
+      /Drift check interval/,
+      '1.5',
+      'managedBy.refreshSeconds must be a whole number from 1 to 86400',
+    ],
   ])('shows why %s %p is rejected and sends nothing', (label, value, message) => {
     const props = renderDialog({ managedBy });
     fireEvent.change(screen.getByLabelText(label), { target: { value } });
@@ -128,7 +142,10 @@ describe('ManagedBySetting', () => {
   });
 
   it('opens the dialog', () => {
-    mockUseConnection.mockReturnValue({ connections: [{ id: 'conn-1', managedBy }], refreshConnections: vi.fn() });
+    mockUseConnection.mockReturnValue({
+      connections: [{ id: 'conn-1', managedBy }],
+      refreshConnections: vi.fn(),
+    });
     render(<ManagedBySetting connectionId="conn-1" />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Change' }));

@@ -16,6 +16,9 @@ import { useActionMutations, useActionView } from '../../../hooks/useActions';
 import { formatTimeAgo } from '../../../lib/formatters';
 import { BlockerList, StateBadge } from './ActionBadges';
 import { errorMessage, nodeCountOf, refusalBlockers } from './action-text';
+import { useConnection } from '../../../hooks/useConnection';
+import { OperatorConfigDetails } from './OperatorConfigDetails';
+import { operatorPayloadOf } from './operator-config-text';
 
 export const RECOMMEND_MODE_NOTE =
   'This kind is in Recommend mode. Change it in Settings to run actions.';
@@ -87,6 +90,12 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
   const action = fresh ?? listed;
   const { approve, reject } = useActionMutations(connectionId);
   const [persist, setPersist] = useState(false);
+  const operator = operatorPayloadOf(action);
+  const [value, setValue] = useState<string | null>(operator?.value ?? null);
+  const [patchAnyway, setPatchAnyway] = useState(false);
+  const { connections } = useConnection();
+  // An operator owns valkey.conf on a managed connection: BetterDB never rewrites it there.
+  const managed = connections.some((each) => each.id === connectionId && !!each.managedBy);
   const [confirming, setConfirming] = useState(false);
   const [rejecting, setRejecting] = useState(false);
   const [reason, setReason] = useState('');
@@ -128,7 +137,10 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
     try {
       await approve.mutateAsync({
         id: action.id,
-        ...(isConfigKind(action.kind) && action.revertOf === null ? { persist } : {}),
+        ...(isConfigKind(action.kind) && action.revertOf === null && !managed ? { persist } : {}),
+        ...(operator && action.revertOf === null && operator.mode === 'add_to_cr'
+          ? { ...(value !== null ? { value } : {}), patchAnyway }
+          : {}),
       });
       setConfirming(false);
     } catch (err) {
@@ -171,6 +183,18 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
           <p className="text-sm text-muted-foreground" data-testid="action-auto-note">
             {autoNote}
           </p>
+        )}
+        {operator && (
+          <OperatorConfigDetails
+            payload={operator}
+            value={action.state === 'proposed' ? value : operator.value}
+            onValue={action.state === 'proposed' ? setValue : undefined}
+            patchAnyway={patchAnyway}
+            onPatchAnyway={
+              action.state === 'proposed' && action.revertOf === null ? setPatchAnyway : undefined
+            }
+            disabled={!canMutate}
+          />
         )}
         {gate && action.state === 'proposed' && (
           <BlockerList blockers={gate.blockers} warnings={gate.warnings} />
@@ -217,7 +241,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
         )}
         {action.state === 'proposed' && (
           <>
-            {isConfigKind(action.kind) && action.revertOf === null && (
+            {isConfigKind(action.kind) && action.revertOf === null && !managed && (
               <label className="flex items-start gap-2 text-sm">
                 <input
                   type="checkbox"
@@ -310,11 +334,17 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
             </DialogDescription>
           </DialogHeader>
           <CommandBlock action={action} />
+          {operator && (
+            <OperatorConfigDetails
+              payload={operator}
+              value={operator.mode === 'add_to_cr' ? value : operator.value}
+            />
+          )}
           {isConfigKind(action.kind) && (
             <p className="text-sm">
               {(
                 action.revertOf === null
-                  ? persist
+                  ? persist && !managed
                   : (action.payload as { persist?: boolean }).persist
               )
                 ? action.revertOf === null
