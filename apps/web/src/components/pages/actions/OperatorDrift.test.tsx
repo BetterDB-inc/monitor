@@ -179,7 +179,7 @@ describe('OperatorConfigDetails', () => {
           candidates: [{ value: '128', extraConfigAfter: '', diff: '-slowlog-max-len 256' }],
           drift: [],
           reconciledBy: 'Flux',
-          rollbackFrom: 'hz 20\nslowlog-max-len 256\n',
+          rollbackFrom: '256',
         }}
         value="128"
       />,

@@ -181,6 +181,13 @@ const operatorPayload: OperatorConfigPayload = {
   patchAnyway: false,
 };
 
+// What revert() makes of a patch that added slowlog-max-len 256: the line set back to 128.
+const ROLLBACK_CANDIDATE = {
+  value: '128',
+  extraConfigAfter: 'slowlog-max-len 128\n',
+  diff: '@@ -1,1 +1,1 @@\n-slowlog-max-len 256\n+slowlog-max-len 128',
+};
+
 function operatorView(
   payload: Partial<OperatorConfigPayload> = {},
   overrides: Partial<ActionView> = {},
@@ -644,6 +651,18 @@ describe('Actions page', () => {
       );
     });
 
+    it('keeps the patch button off while patch anyway is not ticked for a managed resource', async () => {
+      showOnly(operatorView({ value: '256', reconciledBy: 'Argo CD' }));
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(
+        within(dialog).getByRole('button', { name: 'Patch the resource (reaches 3 nodes)' }),
+      ).toBeDisabled();
+      expect(dialog).toHaveTextContent('tick the box on the card');
+    });
+
     it('lets the value be picked in the dialog and shows it in the command', async () => {
       showOnly(operatorView());
       renderPage();
@@ -698,7 +717,7 @@ describe('Actions page', () => {
         operatorView(
           {
             value: '128',
-            candidates: [operatorPayload.candidates[0]],
+            candidates: [ROLLBACK_CANDIDATE],
             drift: [],
             reconciledBy: 'Argo CD',
             rollbackFrom: '256',
@@ -709,6 +728,7 @@ describe('Actions page', () => {
       renderPage();
       await screen.findByText('Add slowlog-max-len to the Valkey resource');
       expect(screen.getByTestId('operator-config')).toHaveTextContent('Sets it back on every node');
+      expect(screen.getByTestId('operator-config-diff')).toHaveTextContent('+slowlog-max-len 128');
       fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
       const dialog = await screen.findByRole('dialog');
       const note = within(dialog).getByTestId('operator-config-anyway');
@@ -720,7 +740,7 @@ describe('Actions page', () => {
     it('sends neither a value nor patch-anyway for a revert', async () => {
       showOnly(
         operatorView(
-          { value: '128', candidates: [operatorPayload.candidates[0]], rollbackFrom: '256' },
+          { value: '128', candidates: [ROLLBACK_CANDIDATE], rollbackFrom: '256' },
           { revertOf: 'act:original' },
         ),
       );

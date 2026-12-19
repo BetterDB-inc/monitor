@@ -373,7 +373,7 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
                 ? `This undoes BetterDB's own patch, so it runs although ${operator.reconciledBy} manages the resource; ${operator.reconciledBy} may put the patch back.`
                 : patchesAnyway
                   ? `Patch the resource anyway is ticked: BetterDB patches it although ${operator.reconciledBy} manages it, and ${operator.reconciledBy} may put the patch back. If it does and removes the line BetterDB added, the operator restarts every pod.`
-                  : `Patch the resource anyway is not ticked, so the approval will be refused. Copy the diff into the source ${operator.reconciledBy} applies instead.`}
+                  : `Patch the resource anyway is not ticked, so BetterDB will not patch it. Copy the diff into the source ${operator.reconciledBy} applies instead, or tick the box on the card.`}
             </p>
           )}
           {isConfigKind(action.kind) && (
@@ -392,7 +392,13 @@ export function ActionCard({ item, connectionId, kind, canMutate, highlighted }:
             <Button
               onClick={onApprove}
               disabled={
-                approve.isPending || (operator?.mode === 'add_to_cr' && patchValue === null)
+                approve.isPending ||
+                (operator?.mode === 'add_to_cr' && patchValue === null) ||
+                // The server refuses it without the box ticked on the card.
+                (operator?.mode === 'add_to_cr' &&
+                  action.revertOf === null &&
+                  !!operator.reconciledBy &&
+                  !patchesAnyway)
               }
             >
               {operator?.mode === 'add_to_cr'
