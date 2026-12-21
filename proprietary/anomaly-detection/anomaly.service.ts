@@ -877,6 +877,25 @@ export interface ClientRefusalHeld {
   lastAt: number;
 }
 
+// A primary whose replication backlog covers too few seconds of writes, for config_tune.
+export interface BacklogHeld {
+  nodeAddr: string;
+  level: 'warning' | 'critical';
+  // The first poll of this hold at warning or above, against this backlog size.
+  since: number;
+  // The last poll that read the coverage short.
+  lastAt: number;
+  coverageSec: number;
+  bytesPerSecEwma: number;
+  // The highest write rate read in the hold, in bytes per second.
+  bytesPerSecPeak: number;
+  // The repl-backlog-size the coverage was judged against, in bytes.
+  replBacklogSize: number;
+}
+
+// A backlog hold counts for config_tune only while polls keep reading it.
+export const BACKLOG_HELD_MS = 5 * 60_000;
+
 // Refusals at maxclients count for config_tune for this long after the last ones were seen.
 export const CLIENT_REFUSAL_HOLD_MS = 60 * 60_000;
 // A large-reply finding counts for config_tune only while polls keep reading it.
@@ -1378,6 +1397,9 @@ export class AnomalyService
   private replicationStream = new ReplicationStreamTracker();
   private backlogCoverage = new Map<string, BacklogCoverageState>();
   private backlogCoverageEventIds = new Map<string, string>();
+  // Primaries whose backlog coverage is held at warning or above, by state key: what
+  // config_tune raises repl-backlog-size for.
+  private backlogHeld = new Map<string, BacklogHeld>();
   private staleBacklogEventIds = new Map<string, string[]>();
   private openEventsAdopted = new Set<string>();
   private readonly openEventsRetry = new Map<string, { at: number; delayMs: number }>();
@@ -2150,6 +2172,7 @@ export class AnomalyService
     this.replicationStream.forget(connectionId);
     this.backlogCoverage.delete(connectionId);
     this.backlogCoverageEventIds.delete(connectionId);
+    this.backlogHeld.delete(connectionId);
     this.staleBacklogEventIds.delete(connectionId);
     this.resyncEscalation.delete(connectionId);
     for (const key of this.divergenceKeysOf(connectionId)) {
@@ -15461,6 +15484,7 @@ export class AnomalyService
         throw err;
       }
     }
+    this.noteBacklogHeld(key, nodeAddr ?? `${ctx.host}:${ctx.port}`, coverage.level, coverageSec, sample);
     if (step.cleared) await this.settleBacklogCoverageEvent(key);
     if (backlogCoverageRecovered(coverageSec)) {
       await this.settleEvents(this.staleBacklogEventIds, key);
@@ -15505,6 +15529,58 @@ export class AnomalyService
     }
     if (pending.length > 0) this.resyncEscalationEvents.set(key, pending);
     else this.resyncEscalationEvents.delete(key);
+  }
+
+  // A primary held at warning or above keeps its hold, with the highest write rate read in it,
+  // until the coverage recovers. A poll that cannot judge the coverage keeps the hold as it was;
+  // a new backlog size starts it again, since the pressure was judged against the old one.
+  private noteBacklogHeld(
+    key: string,
+    nodeAddr: string,
+    level: BacklogCoverageLevel,
+    coverageSec: number | null,
+    sample: ReplicationStreamSample,
+  ): void {
+    if (level === 'none' || sample.role !== 'primary') {
+      this.backlogHeld.delete(key);
+      return;
+    }
+    const { replBacklogSize, bytesPerSec, bytesPerSecEwma } = sample;
+    if (
+      coverageSec === null ||
+      !Number.isFinite(coverageSec) ||
+      replBacklogSize === null ||
+      bytesPerSec === null ||
+      bytesPerSecEwma === null
+    ) {
+      return;
+    }
+    const previous = this.backlogHeld.get(key);
+    const going = previous !== undefined && previous.replBacklogSize === replBacklogSize;
+    const rate = Math.max(bytesPerSec, bytesPerSecEwma);
+    this.backlogHeld.set(key, {
+      nodeAddr,
+      level,
+      since: going ? previous.since : sample.timestamp,
+      lastAt: sample.timestamp,
+      coverageSec,
+      bytesPerSecEwma,
+      bytesPerSecPeak: going ? Math.max(previous.bytesPerSecPeak, rate) : rate,
+      replBacklogSize,
+    });
+  }
+
+  /**
+   * Primaries of this connection's cluster (the seed and its members) whose replication backlog
+   * covers less than a minute of writes, with when that began, the highest write rate read since
+   * and the backlog size it was judged against, in bytes.
+   */
+  backlogPressure(connectionId: string): BacklogHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    const now = Date.now();
+    return [...this.backlogHeld]
+      .filter(([key, held]) => peers.has(connectionOfStateKey(key)) && now - held.lastAt <= BACKLOG_HELD_MS)
+      .map(([, held]) => ({ ...held }));
   }
 
   private async emitBacklogCoverageRisk(
@@ -15734,6 +15810,7 @@ export class AnomalyService
     return [
       this.backlogCoverage,
       this.backlogCoverageEventIds,
+      this.backlogHeld,
       this.staleBacklogEventIds,
       this.resyncEscalation,
       this.resyncEscalationEvents,

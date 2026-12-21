@@ -1,0 +1,131 @@
+suite: hyperspike operator access
+templates:
+  - templates/hyperspike-rbac.yaml
+  - templates/deployment.yaml
+tests:
+  - it: creates nothing and leaves the pod's ServiceAccount alone by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/hyperspike-rbac.yaml
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+        template: templates/deployment.yaml
+
+  - it: refuses to turn on without a Valkey to name
+    set:
+      hyperspikeOperator.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: hyperspikeOperator.enabled needs at least one entry in hyperspikeOperator.valkeys (namespace and name).
+        template: templates/hyperspike-rbac.yaml
+
+  - it: grants only get and patch on the named Valkeys, one Role per namespace
+    set:
+      hyperspikeOperator.enabled: true
+      hyperspikeOperator.valkeys:
+        - { namespace: team-b, name: cache }
+        - { namespace: team-a, name: vk }
+        - { namespace: team-a, name: other }
+    template: templates/hyperspike-rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 5
+      - isKind:
+          of: Role
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: team-a
+        documentIndex: 0
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["hyperspike.io"]
+              resources: ["valkeys"]
+              resourceNames: ["other", "vk"]
+              verbs: ["get", "patch"]
+        documentIndex: 0
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["hyperspike.io"]
+              resources: ["valkeys"]
+              resourceNames: ["cache"]
+              verbs: ["get", "patch"]
+        documentIndex: 2
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: RELEASE-NAME-betterdb-monitor
+              namespace: NAMESPACE
+        documentIndex: 1
+      - isKind:
+          of: ServiceAccount
+        documentIndex: 4
+
+  - it: runs the pod as the ServiceAccount with its token mounted
+    set:
+      hyperspikeOperator.enabled: true
+      hyperspikeOperator.valkeys:
+        - { namespace: drift, name: vk }
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: RELEASE-NAME-betterdb-monitor
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: true
+
+  - it: renders values from a release before the hyperspikeOperator block (--reuse-values)
+    set:
+      hyperspikeOperator: null
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/hyperspike-rbac.yaml
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+        template: templates/deployment.yaml
+
+  - it: quotes a namespace that looks like a number
+    set:
+      hyperspikeOperator.enabled: true
+      hyperspikeOperator.valkeys:
+        - { namespace: "123", name: vk }
+    release:
+      namespace: "1e3"
+    template: templates/hyperspike-rbac.yaml
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: "123"
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: "123"
+        documentIndex: 1
+      - equal:
+          path: subjects[0].namespace
+          value: "1e3"
+        documentIndex: 1
+  - it: names the Role after the release namespace, so two releases of one name do not collide
+    release:
+      name: betterdb
+      namespace: staging
+    set:
+      hyperspikeOperator.enabled: true
+      hyperspikeOperator.valkeys:
+        - { namespace: valkey, name: vk }
+    template: templates/hyperspike-rbac.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: betterdb-betterdb-monitor-staging-hyperspike
+        documentIndex: 0
+      - equal:
+          path: roleRef.name
+          value: betterdb-betterdb-monitor-staging-hyperspike
+        documentIndex: 1

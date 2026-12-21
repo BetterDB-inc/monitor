@@ -19,12 +19,26 @@ import { ConfigTuneKind } from './kinds/config-tune.kind';
 import { SlotStateResetKind } from './kinds/slot-state-reset.kind';
 import { PrimaryDemoteKind } from './kinds/primary-demote.kind';
 import { BgsaveRetryKind } from './kinds/bgsave-retry.kind';
+import { OperatorConfigKind } from './kinds/operator-config.kind';
+import { InClusterKubeClient } from './operators/kube-client';
+import { OPERATOR_DRIFT, OperatorDriftService } from './operators/operator-drift.service';
 
 @Module({
   imports: [StorageModule, ActivityModule, HealthModule, AnomalyModule],
   controllers: [ActionsController],
   providers: [
     ActionSupportReader,
+    { provide: InClusterKubeClient, useFactory: () => new InClusterKubeClient() },
+    {
+      provide: OPERATOR_DRIFT,
+      useFactory: (
+        kube: InClusterKubeClient,
+        anomaly: AnomalyService,
+        storage: StoragePort,
+        support: ActionSupportReader,
+      ) => new OperatorDriftService({ kube, managed: support, cluster: anomaly, storage }),
+      inject: [InClusterKubeClient, AnomalyService, 'STORAGE_CLIENT', ActionSupportReader],
+    },
     {
       provide: ACTION_KINDS_REGISTRY,
       useFactory: (
@@ -32,16 +46,32 @@ import { BgsaveRetryKind } from './kinds/bgsave-retry.kind';
         storage: StoragePort,
         support: ActionSupportReader,
         hazards: ConfigHazardService,
+        drift: OperatorDriftService,
+        kube: InClusterKubeClient,
       ): ActionKindHandler[] => [
         new MigrationCancelKind({ cluster: anomaly, storage, support }),
-        new ConfigSetKind({ cluster: anomaly, hazards, support, storage }),
+        new ConfigSetKind({ cluster: anomaly, hazards, support, storage, managed: drift }),
         new NodeForgetKind({ cluster: anomaly, support }),
-        new ConfigTuneKind({ cluster: anomaly, findings: anomaly, support, storage }),
+        new ConfigTuneKind({
+          cluster: anomaly,
+          findings: anomaly,
+          support,
+          storage,
+          managed: drift,
+        }),
         new SlotStateResetKind({ cluster: anomaly, support }),
         new PrimaryDemoteKind({ cluster: anomaly, support }),
         new BgsaveRetryKind({ cluster: anomaly, support, storage }),
+        new OperatorConfigKind({ drift, kube, cluster: anomaly, support }),
       ],
-      inject: [AnomalyService, 'STORAGE_CLIENT', ActionSupportReader, ConfigHazardService],
+      inject: [
+        AnomalyService,
+        'STORAGE_CLIENT',
+        ActionSupportReader,
+        ConfigHazardService,
+        OPERATOR_DRIFT,
+        InClusterKubeClient,
+      ],
     },
     ActionsService,
     ActionRunnerService,

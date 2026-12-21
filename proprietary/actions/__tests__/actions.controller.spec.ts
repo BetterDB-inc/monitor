@@ -8,6 +8,7 @@ import { WORKSPACE_CONFIG, type WorkspaceConfig } from '@app/auth/workspace-conf
 import { LicenseGuard, Feature } from '@proprietary/licenses';
 import { ActionsController } from '../actions.controller';
 import { ActionsService } from '../actions.service';
+import { OPERATOR_DRIFT, type OperatorDriftService } from '../operators/operator-drift.service';
 import { configSetAction } from './action-fixtures';
 
 const ID = 'act:0b5c1f9e-3f1a-4c1d-9d1e-2f3a4b5c6d7e';
@@ -87,15 +88,18 @@ describe('ActionsController', () => {
     let app: NestFastifyApplication;
     let actions: ReturnType<typeof service>;
     let signedIn: Actor | undefined;
+    let drift: { view: jest.Mock };
     const headers = { 'x-connection-id': 'c1' };
 
     beforeEach(async () => {
       actions = service();
+      drift = { view: jest.fn().mockResolvedValue({ status: 'not_managed', entries: [] }) };
       signedIn = actor('admin');
       const mod = await Test.createTestingModule({
         controllers: [ActionsController],
         providers: [
           { provide: ActionsService, useValue: actions },
+          { provide: OPERATOR_DRIFT, useValue: drift },
           { provide: WORKSPACE_CONFIG, useValue: { enabled: true } as WorkspaceConfig },
           { provide: APP_GUARD, useClass: MutationGuard },
         ],
@@ -143,7 +147,33 @@ describe('ActionsController', () => {
       expect(actions.approve).toHaveBeenCalledWith('c1', ID, { persist: true }, expect.anything());
     });
 
+    it('passes the value and patch-anyway choices through', async () => {
+      await app.inject({
+        method: 'POST',
+        url: `/actions/${encodeURIComponent(ID)}/approve`,
+        headers,
+        payload: { value: '256', patchAnyway: true },
+      });
+      expect(actions.approve).toHaveBeenCalledWith(
+        'c1',
+        ID,
+        { value: '256', patchAnyway: true },
+        expect.anything(),
+      );
+    });
+
+    it("reads the operator's drift for the connection's seed", async () => {
+      actions.seedOf.mockReturnValueOnce('seed');
+      const res = await app.inject({ method: 'GET', url: '/actions/operator-drift', headers });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ status: 'not_managed', entries: [] });
+      expect(drift.view).toHaveBeenCalledWith('seed');
+    });
+
     it.each([
+      ['POST', `/actions/${encodeURIComponent(ID)}/approve`, { value: 256 }],
+      ['POST', `/actions/${encodeURIComponent(ID)}/approve`, { value: 'x'.repeat(65) }],
+      ['POST', `/actions/${encodeURIComponent(ID)}/approve`, { patchAnyway: 'yes' }],
       ['PUT', '/actions/kinds/config_set/mode', { mode: 'turbo' }],
       ['PUT', '/actions/kinds/config_set/mode', {}],
       ['PUT', '/actions/kinds/delete_everything/mode', { mode: 'approve' }],
@@ -258,7 +288,10 @@ describe('ActionsController', () => {
     });
 
     it('refuses a member on every write itself, since cloud mode has no mutation guard', async () => {
-      const controller = new ActionsController(actions as unknown as ActionsService);
+      const controller = new ActionsController(
+        actions as unknown as ActionsService,
+        drift as unknown as OperatorDriftService,
+      );
       const member = { actor: actor('member'), ip: '' };
       await expect(
         controller.setMode('seed', 'migration_cancel', { mode: 'observe' }, member),

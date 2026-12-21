@@ -1,5 +1,6 @@
 import type { ActorVia } from './workspace';
 import type { PlacementMode } from './placement.types';
+import type { OperatorConfigPayload, OperatorPatchRecord } from './operator-drift.types';
 
 export type ActionMode = PlacementMode;
 
@@ -10,7 +11,8 @@ export type NativeActionKind =
   | 'config_tune'
   | 'slot_state_reset'
   | 'primary_demote'
-  | 'bgsave_retry';
+  | 'bgsave_retry'
+  | 'operator_config';
 export type ActionKind = NativeActionKind | 'slot_move';
 
 export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
@@ -21,6 +23,7 @@ export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
   'slot_state_reset',
   'primary_demote',
   'bgsave_retry',
+  'operator_config',
 ];
 export const ACTION_KINDS: readonly ActionKind[] = [
   'slot_move',
@@ -31,6 +34,7 @@ export const ACTION_KINDS: readonly ActionKind[] = [
   'slot_state_reset',
   'primary_demote',
   'bgsave_retry',
+  'operator_config',
 ];
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
@@ -104,7 +108,8 @@ export type ActionSupportReason =
   // Auto needs sign-in, even for a kind an install without sign-in may approve.
   | 'auto_no_sign_in'
   // Auto was turned on for another address than the one this connection points at now.
-  | 'host_changed';
+  | 'host_changed'
+  | 'not_operator_managed';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;
@@ -149,6 +154,8 @@ export interface ActionResult {
   nodes: ActionNodeResult[];
   verified: boolean;
   warnings: string[];
+  /** An operator_config action that patched the custom resource. */
+  operatorPatch?: OperatorPatchRecord;
 }
 
 export interface MigrationCancelPayload {
@@ -200,7 +207,7 @@ export interface ActionIgnoreView extends ActionIgnore {
 
 // A limit a detector names, raised to a value BetterDB works out from a fixed formula and set
 // on every node of the cluster. Values are stored as the server reports them (bytes).
-export type ConfigTuneId = 'cob_replica' | 'commandlog_reply' | 'maxclients';
+export type ConfigTuneId = 'cob_replica' | 'commandlog_reply' | 'maxclients' | 'repl_backlog';
 
 export interface ConfigTunePayload {
   tuneId: ConfigTuneId;
@@ -260,7 +267,8 @@ export type ActionPayload =
   | ConfigTunePayload
   | SlotStateResetPayload
   | PrimaryDemotePayload
-  | BgsaveRetryPayload;
+  | BgsaveRetryPayload
+  | OperatorConfigPayload;
 
 export interface Action {
   id: string;

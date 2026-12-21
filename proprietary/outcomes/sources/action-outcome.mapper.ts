@@ -20,6 +20,7 @@ const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
   slot_state_reset: 'slot_state_reset',
   primary_demote: 'primary_demote',
   bgsave_retry: 'bgsave_retry',
+  operator_config: 'config_change',
 };
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
@@ -62,6 +63,9 @@ function succeededDetail(action: Action): string {
     }
     const refused = Math.max(0, Math.round(((action.endedAt ?? since) - since) / 60_000));
     return `A snapshot on ${address} succeeded and writes are accepted again, after about ${refused} minute${refused === 1 ? '' : 's'} of refused writes.`;
+  }
+  if (action.kind === 'operator_config' && action.result?.operatorPatch) {
+    return 'The Valkey resource was patched; every node runs the value and the drift is gone.';
   }
   const nodes = action.result?.nodes ?? [];
   // A run found in place after a restart can hold a node that was sent the command but whose

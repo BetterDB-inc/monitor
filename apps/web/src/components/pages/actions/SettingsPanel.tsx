@@ -15,6 +15,7 @@ import {
 import { useActionIgnores, useActionMutations } from '../../../hooks/useActions';
 import { formatDateTime } from '../../../lib/formatters';
 import { errorMessage } from './action-text';
+import { ManagedBySetting } from './ManagedByDialog';
 
 const MODE_LABELS: Record<ActionMode, string> = {
   observe: 'Observe',
@@ -325,6 +326,7 @@ export function SettingsPanel({ connectionId, kinds, canMutate }: SettingsPanelP
       {!canMutate && (
         <p className="text-sm text-muted-foreground">Only an admin can change modes.</p>
       )}
+      <ManagedBySetting connectionId={connectionId} canMutate={canMutate} />
       {kinds.map((status) => (
         <KindRow
           key={status.kind}

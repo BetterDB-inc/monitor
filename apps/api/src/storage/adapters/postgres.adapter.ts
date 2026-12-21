@@ -13,6 +13,7 @@ import {
   parseMembership,
   parseTlsConfig,
   parseNodeAvailabilityZones,
+  parseManagedBy,
   readStoredAutoOptIn,
   readStoredPlacementMode,
   placementAutoFieldsOf,
@@ -2789,6 +2790,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS auto_register_nodes BOOLEAN;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS membership TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_availability_zones TEXT;
+      ALTER TABLE connections ADD COLUMN IF NOT EXISTS managed_by TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_username TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_password TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_password_encrypted BOOLEAN;
@@ -8080,8 +8082,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
     await this.pool.query(
       `
-      INSERT INTO connections (id, name, host, port, username, password, password_encrypted, node_username, node_password, node_password_encrypted, db_index, tls, tls_config, auth_mode, ssh_tunnel, connection_type, auto_register_nodes, membership, node_availability_zones, is_default, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+      INSERT INTO connections (id, name, host, port, username, password, password_encrypted, node_username, node_password, node_password_encrypted, db_index, tls, tls_config, auth_mode, ssh_tunnel, connection_type, auto_register_nodes, membership, node_availability_zones, managed_by, is_default, created_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
       ON CONFLICT(id) DO UPDATE SET
         name = EXCLUDED.name,
         host = EXCLUDED.host,
@@ -8101,6 +8103,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         auto_register_nodes = EXCLUDED.auto_register_nodes,
         membership = EXCLUDED.membership,
         node_availability_zones = EXCLUDED.node_availability_zones,
+        managed_by = EXCLUDED.managed_by,
         is_default = EXCLUDED.is_default,
         updated_at = EXCLUDED.updated_at
     `,
@@ -8125,6 +8128,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         config.autoRegisterNodes ?? null,
         config.membership ? JSON.stringify(config.membership) : null,
         config.nodeAvailabilityZones ? JSON.stringify(config.nodeAvailabilityZones) : null,
+        config.managedBy ? JSON.stringify(config.managedBy) : null,
         config.isDefault || false,
         config.createdAt,
         config.updatedAt || null,
@@ -8160,6 +8164,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           : row.auto_register_nodes,
       membership: parseMembership(row.membership),
       nodeAvailabilityZones: parseNodeAvailabilityZones(row.node_availability_zones),
+      managedBy: parseManagedBy(row.managed_by),
       isDefault: row.is_default,
       createdAt: Number(row.created_at),
       updatedAt: row.updated_at ? Number(row.updated_at) : undefined,
@@ -8196,6 +8201,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           : row.auto_register_nodes,
       membership: parseMembership(row.membership),
       nodeAvailabilityZones: parseNodeAvailabilityZones(row.node_availability_zones),
+      managedBy: parseManagedBy(row.managed_by),
       isDefault: row.is_default,
       createdAt: Number(row.created_at),
       updatedAt: row.updated_at ? Number(row.updated_at) : undefined,
@@ -8267,6 +8273,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if ('nodeAvailabilityZones' in updates) {
       setClauses.push(`node_availability_zones = $${paramIndex++}`);
       params.push(updates.nodeAvailabilityZones ? JSON.stringify(updates.nodeAvailabilityZones) : null);
+    }
+    if ('managedBy' in updates) {
+      setClauses.push(`managed_by = $${paramIndex++}`);
+      params.push(updates.managedBy ? JSON.stringify(updates.managedBy) : null);
     }
 
     if (setClauses.length === 0) return;
