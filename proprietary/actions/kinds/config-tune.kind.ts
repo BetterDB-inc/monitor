@@ -670,7 +670,7 @@ export class ConfigTuneKind implements ActionKindHandler {
       reason: [
         `${where} holds ${mib(worst.usedMemory)} of data in ${mib(worst.rss)} of memory: its allocator has ${mib(worst.fragBytes)} it cannot use (ratio ${worst.ratio.toFixed(2)}), for at least 30 minutes${held.length > 1 ? `, as do ${held.length - 1} other node${held.length === 2 ? '' : 's'} (${addressesOf(held.filter((each) => each !== worst)).join(', ')})` : ''}.`,
         'Active defrag moves live data into fewer pages and gives the rest back to the system. While it runs it uses up to a quarter of a CPU on the node (active-defrag-cycle-max), and stops by itself once less than 100 MB is fragmented; nodes that are not fragmented do nothing.',
-        `This turns ${ACTIVE_DEFRAG_PARAMETER} on every node, so the cluster stays uniform. Turning it off again does not undo what it gave back.`,
+        `This sets ${ACTIVE_DEFRAG_PARAMETER} yes on every node, so the cluster stays uniform. Turning it off again does not undo what it gave back.`,
       ].join(' '),
     };
   }

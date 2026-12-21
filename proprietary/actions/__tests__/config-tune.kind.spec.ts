@@ -1240,6 +1240,7 @@ describe('active defragmentation', () => {
       '10.0.0.1:6379 holds 246 MiB of data in 1126 MiB of memory: its allocator has 845 MiB it cannot use (ratio 4.44), for at least 30 minutes, as do 1 other node (10.0.0.2:6379).',
     );
     expect(draft.reason).toContain('stops by itself once less than 100 MB is fragmented');
+    expect(draft.reason).toContain('This sets activedefrag yes on every node');
   });
 
   it('waits 30 minutes from the first read', async () => {
