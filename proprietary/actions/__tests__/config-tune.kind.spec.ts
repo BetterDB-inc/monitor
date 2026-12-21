@@ -1151,6 +1151,7 @@ describe('replication backlog size', () => {
 
 describe('active defragmentation', () => {
   const GIB = 1024 * MIB;
+  const DAY = 24 * 60 * 60_000;
 
   function defragSetup(
     options: {
@@ -1158,6 +1159,7 @@ describe('active defragmentation', () => {
       held?: Array<{ nodeAddr?: string; since?: number; lastAt?: number; fragBytes?: number }>;
       allocators?: Record<string, string>;
       cpuCritical?: boolean;
+      actions?: Action[];
     } = {},
   ) {
     const values: Record<string, string> = { n1: 'no', n2: 'no', n3: 'no', ...options.values };
@@ -1213,7 +1215,12 @@ describe('active defragmentation', () => {
       cpuCritical: jest.fn((_connectionId: string) => options.cpuCritical ?? false),
     };
     const storage = {
-      listActions: jest.fn(async () => ({ items: [], nextCursor: null })),
+      listActions: jest.fn(async (_connectionId: string, params: { states?: string[] }) => ({
+        items: (options.actions ?? []).filter(
+          (action) => !params.states || params.states.includes(action.state),
+        ),
+        nextCursor: null,
+      })),
       listActionIgnores: jest.fn(async () => []),
     };
     const kind = new ConfigTuneKind({ cluster, findings, support, storage, now: () => NOW });
@@ -1254,6 +1261,55 @@ describe('active defragmentation', () => {
       await defragSetup({ values: { n1: 'yes', n2: 'yes', n3: 'yes' } }).kind.discover('conn-1'),
     ).toEqual([]);
     expect(await defragSetup({ allocators: { n3: 'libc' } }).kind.discover('conn-1')).toEqual([]);
+  });
+
+  it('does not propose it for 30 days after a node refused it', async () => {
+    const refused = (endedAt: number, message: string) =>
+      migrationCancelAction({
+        kind: 'config_tune',
+        state: 'failed',
+        endedAt,
+        payload: {
+          tuneId: 'activedefrag',
+          parameter: 'activedefrag',
+          target: 'yes',
+          persist: false,
+          nodes: [],
+          evidence: {},
+        } satisfies ConfigTunePayload,
+        result: {
+          nodes: [
+            {
+              nodeId: 'n1',
+              address: '10.0.0.1:6379',
+              status: 'failed',
+              message,
+              before: 'no',
+              after: 'no',
+              at: endedAt,
+            },
+          ],
+          verified: false,
+          warnings: [],
+        },
+      });
+    const refusal =
+      "ERR CONFIG SET failed (possibly related to argument 'activedefrag') - Active defragmentation cannot be enabled: it requires a Valkey server compiled with a modified Jemalloc.";
+    // Two days ago: past the 24-hour settle, still held back.
+    const { kind } = defragSetup({ actions: [refused(NOW - 2 * DAY, refusal)] });
+    const [blocker] = await kind.validate(await proposedDefrag(defragSetup().kind));
+    expect(blocker.kind).toBe('stale');
+    expect(blocker.detail).toContain('does not propose it again for 30 days');
+    expect(await kind.discover('conn-1')).toEqual([]);
+    // Another failure, or a refusal more than 30 days ago, does not hold it back.
+    expect(
+      await defragSetup({ actions: [refused(NOW - 2 * DAY, 'connection reset')] }).kind.discover(
+        'conn-1',
+      ),
+    ).toHaveLength(1);
+    expect(
+      await defragSetup({ actions: [refused(NOW - 31 * DAY, refusal)] }).kind.discover('conn-1'),
+    ).toHaveLength(1);
   });
 
   it('waits while a CPU or load check is at CRITICAL', async () => {

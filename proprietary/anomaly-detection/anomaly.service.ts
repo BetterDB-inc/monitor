@@ -860,6 +860,9 @@ export const FRAGMENTED_BYTES_MIN = 256 * 1024 * 1024;
 // A node not read again for this long holds nothing; a node in a fan-out sweep may wait a few
 // polls between reads.
 export const FRAGMENTED_SEEN_MS = 10 * 60_000;
+// A CRITICAL CPU or load event counts for cpuCritical this long: nothing resolves those events
+// when the load passes.
+export const CPU_CRITICAL_RECENT_MS = 10 * 60_000;
 
 // In the loop config_tune is for, the server cuts the replica off and it comes back for a new
 // full sync, which can take minutes: pressure seen again within this long still counts as one
@@ -6615,10 +6618,13 @@ export class AnomalyService
   }
 
   /**
-   * Whether a CPU or load check of this connection's cluster is at CRITICAL now: an open
-   * CRITICAL cpu_utilization or load_saturation event, or a load level held at critical.
+   * Whether a CPU or load check of this connection's cluster is at CRITICAL now: a load level
+   * held at critical, or a CRITICAL load_saturation or absolute (control-plane) cpu_utilization
+   * event in the last 10 minutes. A relative CPU spike is not saturation, and those events stay
+   * open until someone resolves them, so older ones do not count.
    */
   cpuCritical(connectionId: string): boolean {
+    const now = Date.now();
     return this.slotMovePeersOf(connectionId).some(
       (peer) =>
         this.loadSaturationState.get(peer)?.ackedLevel === 'critical' ||
@@ -6626,8 +6632,10 @@ export class AnomalyService
           (event) =>
             !event.resolved &&
             event.severity === AnomalySeverity.CRITICAL &&
-            (event.metricType === MetricType.CPU_UTILIZATION ||
-              event.metricType === MetricType.LOAD_SATURATION),
+            now - event.timestamp <= CPU_CRITICAL_RECENT_MS &&
+            (event.metricType === MetricType.LOAD_SATURATION ||
+              (event.metricType === MetricType.CPU_UTILIZATION &&
+                isControlPlaneSaturationEvent(event))),
         ),
     );
   }

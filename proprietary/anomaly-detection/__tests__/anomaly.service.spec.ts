@@ -10422,19 +10422,33 @@ describe('AnomalyService', () => {
       expect((service as any).fragmentedHeld.size).toBe(0);
     });
 
-    it('reports a CPU or load check of the cluster at CRITICAL', () => {
+    it('reports a CPU or load check of the cluster at CRITICAL, for 10 minutes', () => {
       expect(service.cpuCritical('conn-1')).toBe(false);
       (service as any).loadSaturationState.set('conn-1', { ackedLevel: 'critical' });
       expect(service.cpuCritical('conn-1')).toBe(true);
       (service as any).loadSaturationState.set('conn-1', { ackedLevel: 'warning' });
-      (service as any).recentAnomaliesByConnection.set('conn-1', [
-        { metricType: MetricType.CPU_UTILIZATION, severity: AnomalySeverity.CRITICAL, resolved: true },
-      ]);
-      expect(service.cpuCritical('conn-1')).toBe(false);
-      (service as any).recentAnomaliesByConnection.set('conn-1', [
-        { metricType: MetricType.CPU_UTILIZATION, severity: AnomalySeverity.CRITICAL, resolved: false },
-      ]);
+      const event = (overrides: Record<string, unknown>) => ({
+        metricType: MetricType.CPU_UTILIZATION,
+        severity: AnomalySeverity.CRITICAL,
+        resolved: false,
+        timestamp: now,
+        syntheticPattern: AnomalyPattern.CONTROL_PLANE_SATURATION,
+        ...overrides,
+      });
+      const withEvents = (...events: Record<string, unknown>[]) =>
+        (service as any).recentAnomaliesByConnection.set('conn-1', events);
+      withEvents(event({}));
       expect(service.cpuCritical('conn-1')).toBe(true);
+      withEvents(event({ metricType: MetricType.LOAD_SATURATION, syntheticPattern: undefined }));
+      expect(service.cpuCritical('conn-1')).toBe(true);
+      // Resolved, older than 10 minutes (nothing resolves them when the load passes), or a
+      // relative CPU spike: none counts.
+      withEvents(
+        event({ resolved: true }),
+        event({ timestamp: now - 10 * 60_000 - 1 }),
+        event({ syntheticPattern: undefined }),
+      );
+      expect(service.cpuCritical('conn-1')).toBe(false);
     });
 
     it('holds no failed snapshot for a replica, and drops it with the connection', async () => {

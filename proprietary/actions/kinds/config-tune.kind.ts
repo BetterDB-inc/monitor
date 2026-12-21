@@ -71,6 +71,10 @@ export const REPL_BACKLOG_FLOOR_BYTES = 16 * 1024 * 1024;
 export const REPL_BACKLOG_CAP_BYTES = 1024 * 1024 * 1024;
 // Active defrag is proposed once a node has been fragmented past the thresholds this long.
 export const ACTIVE_DEFRAG_HOLD_MS = 30 * 60_000;
+// After a node refused activedefrag (a server without Valkey's or Redis's own jemalloc, which
+// still reports jemalloc), it is not proposed again on the cluster for this long.
+export const ACTIVE_DEFRAG_REFUSED_MS = 30 * 24 * 60 * 60_000;
+const ACTIVE_DEFRAG_REFUSAL = /active defragmentation cannot be enabled/i;
 
 const COB_PARAMETER = 'client-output-buffer-limit';
 const REPLY_THRESHOLD_PARAMETER = 'commandlog-reply-larger-than';
@@ -625,6 +629,15 @@ export class ConfigTuneKind implements ActionKindHandler {
         )[0],
       };
     }
+    const refusedAt = await this.defragRefusedAt(connectionId);
+    if (refusedAt !== null) {
+      return {
+        ok: false,
+        blocker: stale(
+          `A node refused ${ACTIVE_DEFRAG_PARAMETER} on ${new Date(refusedAt).toISOString()}: its server is not built with the jemalloc active defrag needs, although it reports jemalloc. BetterDB does not propose it again for 30 days.`,
+        )[0],
+      };
+    }
     if (this.deps.findings.cpuCritical(connectionId)) {
       return {
         ok: false,
@@ -673,6 +686,29 @@ export class ConfigTuneKind implements ActionKindHandler {
         `This sets ${ACTIVE_DEFRAG_PARAMETER} yes on every node, so the cluster stays uniform. Turning it off again does not undo what it gave back.`,
       ].join(' '),
     };
+  }
+
+  // When a run of this tune was last refused by a server that cannot defrag, within the time it
+  // holds proposals back; null when none was.
+  private async defragRefusedAt(connectionId: string): Promise<number | null> {
+    const { items } = await this.deps.storage.listActions(connectionId, {
+      kinds: [this.kind],
+      states: ['failed'],
+      createdFrom: this.now() - ACTIVE_DEFRAG_REFUSED_MS,
+      limit: 50,
+    });
+    const ends = items
+      .filter(
+        (action) =>
+          action.revertOf === null &&
+          (action.payload as ConfigTunePayload).tuneId === 'activedefrag' &&
+          (action.result?.nodes ?? []).some((node) =>
+            ACTIVE_DEFRAG_REFUSAL.test(node.message ?? ''),
+          ),
+      )
+      .map((action) => action.endedAt ?? action.createdAt)
+      .filter((endedAt) => endedAt >= this.now() - ACTIVE_DEFRAG_REFUSED_MS);
+    return ends.length > 0 ? Math.max(...ends) : null;
   }
 
   // Whether every node has room under maxmemory for the backlog to grow by the given bytes.
