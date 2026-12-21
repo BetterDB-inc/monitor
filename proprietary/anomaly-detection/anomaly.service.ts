@@ -834,8 +834,6 @@ export interface FailedSnapshotHeld {
   // The first poll that read rdb_last_bgsave_status:err, and the latest.
   since: number;
   lastAt: number;
-  // The node's fork memory check is at CRITICAL: a fork may get the server killed.
-  forkRiskCritical: boolean;
 }
 
 // A failed snapshot not read again for this long holds nothing.
@@ -1381,7 +1379,7 @@ export class AnomalyService
   // by state key, with when that began: what config_tune raises the limit for.
   private cobHeld = new Map<string, CobHeld>();
   // Primaries whose last snapshot failed, by state key: what bgsave_retry retries.
-  private failedSnapshotHeld = new Map<string, Omit<FailedSnapshotHeld, 'forkRiskCritical'>>();
+  private failedSnapshotHeld = new Map<string, FailedSnapshotHeld>();
   // Per connection, for config_tune.
   private largeReplyHeld = new Map<string, LargeReplyHeld>();
   private clientRefusalHeld = new Map<string, ClientRefusalHeld>();
@@ -6521,8 +6519,7 @@ export class AnomalyService
 
   /**
    * Primaries of this connection's cluster (the seed and its members), or the standalone node,
-   * whose last snapshot failed, with when that was first read and whether a fork there is at
-   * CRITICAL memory risk.
+   * whose last snapshot failed, with when that was first read.
    */
   failedSnapshots(connectionId: string): FailedSnapshotHeld[] {
     const peers = new Set(this.slotMovePeersOf(connectionId));
@@ -6532,10 +6529,23 @@ export class AnomalyService
         ([key, held]) =>
           peers.has(connectionOfStateKey(key)) && now - held.lastAt <= FAILED_SNAPSHOT_SEEN_MS,
       )
-      .map(([key, held]) => ({
-        ...held,
-        forkRiskCritical: this.forkMemoryState.get(key)?.ackedLevel === 'critical',
-      }));
+      .map(([, held]) => ({ ...held }));
+  }
+
+  /**
+   * Whether the fork memory check of the node at this address is at CRITICAL, as read by this
+   * connection's cluster (the seed and its members): through the fan-out, or as a member's own
+   * node. False when no connection reads that node.
+   */
+  forkRiskCritical(connectionId: string, nodeAddr: string): boolean {
+    return this.slotMovePeersOf(connectionId).some((peer) => {
+      const config = this.connectionRegistry.getConfig(peer);
+      const keys = [
+        topologyStateKey(peer, nodeAddr),
+        ...(config && `${config.host}:${config.port}` === nodeAddr ? [peer] : []),
+      ];
+      return keys.some((key) => this.forkMemoryState.get(key)?.ackedLevel === 'critical');
+    });
   }
 
   private seedCobReads(ctx: ConnectionContext): CobReads {

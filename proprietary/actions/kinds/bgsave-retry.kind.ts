@@ -38,6 +38,8 @@ export const BGSAVE_RETRY_NOTE_EVERY_MS = 30_000;
 
 export interface BgsaveRetryClusterPort {
   failedSnapshots(connectionId: string): FailedSnapshotHeld[];
+  // The fork memory check of the node at the address is at CRITICAL, for a node read.
+  forkRiskCritical(connectionId: string, nodeAddr: string): boolean;
   // With `runId`, the command goes out only on a socket whose INFO server shows that run_id.
   callNode(
     connectionId: string,
@@ -152,6 +154,7 @@ interface SnapshotRead {
   inProgress: boolean;
   // An RDB child runs: inProgress without an AOF rewrite.
   rdbSaving: boolean;
+  clusterEnabled: boolean;
   lastSaveAt: number;
   pending: number;
   lastSaveDurationSec: number;
@@ -166,6 +169,9 @@ type RetryJudgement =
       // Null when CONFIG GET could not be read: the writes are taken as refused, and when
       // the server retries by itself is not known.
       savePoints: { seconds: number; changes: number }[] | null;
+      // The node's cluster node id, which locks and slot moves go by; its address when
+      // standalone.
+      nodeId: string;
     }
   // `replicas`: the replicas of a primary held back for them, which are retried first.
   | { ok: false; blocker: ActionBlocker; replicas?: string[] };
@@ -309,6 +315,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
         status: info.rdb_last_bgsave_status,
         inProgress: info.rdb_bgsave_in_progress === '1' || info.aof_rewrite_in_progress === '1',
         rdbSaving: info.rdb_bgsave_in_progress === '1',
+        clusterEnabled: info.cluster_enabled === '1',
         lastSaveAt,
         pending: number('rdb_changes_since_last_save') ?? 0,
         lastSaveDurationSec: Math.max(0, number('rdb_last_bgsave_time_sec') ?? 0),
@@ -379,7 +386,6 @@ export class BgsaveRetryKind implements ActionKindHandler {
   // node judged before: another one at the address is not it.
   private async judge(
     connectionId: string,
-    finding: FailedSnapshotHeld | undefined,
     address: string,
     expected: { runId?: string; primary?: string } = {},
   ): Promise<RetryJudgement> {
@@ -427,7 +433,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
         );
       }
     }
-    if (finding?.forkRiskCritical) {
+    if (this.deps.cluster.forkRiskCritical(connectionId, address)) {
       return blocked(
         'unknown',
         `The fork memory check of ${address} is at CRITICAL: a snapshot may get the server killed.`,
@@ -448,7 +454,15 @@ export class BgsaveRetryKind implements ActionKindHandler {
         };
       }
     }
-    return { ok: true, read: node, savePoints };
+    let nodeId = address;
+    if (node.clusterEnabled) {
+      const myId = await this.call(connectionId, address, ['CLUSTER', 'MYID']);
+      if (myId.status !== 'replied' || typeof myId.reply !== 'string' || !myId.reply) {
+        return blocked('unknown', `Could not read CLUSTER MYID on ${address}.`);
+      }
+      nodeId = myId.reply;
+    }
+    return { ok: true, read: node, savePoints, nodeId };
   }
 
   // Tries since the node's last snapshot that succeeded that sent BGSAVE, and when the last
@@ -494,7 +508,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
       if (seen.has(finding.nodeAddr)) continue;
       seen.add(finding.nodeAddr);
       if (now - finding.since < BGSAVE_RETRY_FIRST_MS) continue;
-      const judged = await this.judge(connectionId, finding, finding.nodeAddr);
+      const judged = await this.judge(connectionId, finding.nodeAddr);
       if (judged.ok) {
         const draft = await this.draftAfterWait(connectionId, finding, judged, finding.nodeAddr);
         if (draft) drafts.push(draft);
@@ -504,7 +518,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
       for (const replica of judged.replicas ?? []) {
         if (seen.has(replica)) continue;
         seen.add(replica);
-        const judgedReplica = await this.judge(connectionId, undefined, replica, {
+        const judgedReplica = await this.judge(connectionId, replica, {
           primary: finding.nodeAddr,
         });
         if (!judgedReplica.ok) continue;
@@ -574,8 +588,8 @@ export class BgsaveRetryKind implements ActionKindHandler {
         '. If it succeeds, writes are accepted at once. If the disk still fails, it fails as before and nothing else changes' +
         (attempt > 1 ? `; this is try ${attempt} since the last good snapshot` : '') +
         '.',
-      nodeIds: [address],
-      commands: [{ nodeId: address, address, command: BGSAVE_RETRY_COMMAND }],
+      nodeIds: [judged.nodeId],
+      commands: [{ nodeId: judged.nodeId, address, command: BGSAVE_RETRY_COMMAND }],
       payload,
     };
   }
@@ -611,26 +625,21 @@ export class BgsaveRetryKind implements ActionKindHandler {
         '. If the disk still fails, it fails as before and nothing else changes' +
         (attempt > 1 ? `; this is try ${attempt} since the last good snapshot` : '') +
         '.',
-      nodeIds: [address],
-      commands: [{ nodeId: address, address, command: BGSAVE_RETRY_COMMAND }],
+      nodeIds: [judged.nodeId],
+      commands: [{ nodeId: judged.nodeId, address, command: BGSAVE_RETRY_COMMAND }],
       payload,
     };
   }
 
-  private findingOf(connectionId: string, address: string): FailedSnapshotHeld | undefined {
-    return this.deps.cluster
-      .failedSnapshots(connectionId)
-      .find((finding) => finding.nodeAddr === address);
-  }
-
   private async judgeNow(action: Action): Promise<RetryJudgement> {
     const payload = action.payload as BgsaveRetryPayload;
-    const judged = await this.judge(
-      action.connectionId,
-      this.findingOf(action.connectionId, payload.address),
-      payload.address,
-      { runId: payload.runId, primary: payload.primaryAddress },
-    );
+    const judged = await this.judge(action.connectionId, payload.address, {
+      runId: payload.runId,
+      primary: payload.primaryAddress,
+    });
+    if (judged.ok && action.nodeIds[0] !== undefined && judged.nodeId !== action.nodeIds[0]) {
+      return blocked('stale', `${payload.address} is another cluster node now.`);
+    }
     if (judged.ok && judged.read.lastSaveAt !== payload.lastSaveAt) {
       return blocked(
         'stale',

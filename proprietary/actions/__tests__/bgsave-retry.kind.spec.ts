@@ -35,6 +35,8 @@ interface NodeState {
   save: string;
   ignoreErrors: string;
   configRefused: boolean;
+  // Its cluster node id in cluster mode; null when standalone.
+  clusterId: string | null;
   // What the next BGSAVE does: start a snapshot that ends ok or err after `saveMs`, or be
   // refused with `refusal`.
   bgsave: { ends: 'ok' | 'err'; saveMs: number; savedSec?: number } | { refusal: string };
@@ -52,6 +54,8 @@ interface Options {
   mode?: ReturnType<BgsaveRetrySupportSource['serverMode']>;
   agent?: boolean;
   infoUnreadable?: boolean;
+  // Addresses whose fork memory check is at CRITICAL.
+  forkRisk?: string[];
 }
 
 function setup(options: Options = {}) {
@@ -68,6 +72,7 @@ function setup(options: Options = {}) {
     stopWrites: 'yes',
     save: '3600 1 300 100 60 10000',
     ignoreErrors: 'no',
+    clusterId: null,
     configRefused: false,
     bgsave: { ends: 'ok', saveMs: 7_000 },
     ...overrides,
@@ -106,6 +111,8 @@ function setup(options: Options = {}) {
       `rdb_last_bgsave_status:${each.status}`,
       `rdb_last_bgsave_time_sec:${each.lastSaveDurationSec}`,
       `aof_rewrite_in_progress:${each.aofRewrite ? 1 : 0}`,
+      '# Cluster',
+      `cluster_enabled:${each.clusterId !== null ? 1 : 0}`,
       '# Replication',
       `role:${each.role}`,
       ...(each === node && replica
@@ -121,10 +128,12 @@ function setup(options: Options = {}) {
             nodeAddr: ADDRESS,
             since: NOW - BGSAVE_RETRY_FIRST_MS,
             lastAt: NOW,
-            forkRiskCritical: false,
             ...options.finding,
           },
         ],
+    ),
+    forkRiskCritical: jest.fn((_connectionId: string, address: string) =>
+      (options.forkRisk ?? []).includes(address),
     ),
     callNode: jest.fn(
       async (
@@ -161,6 +170,11 @@ function setup(options: Options = {}) {
                 ? each.ignoreErrors
                 : each.stopWrites;
           return { status: 'replied', reply: [name, value] };
+        }
+        if (args[0] === 'CLUSTER' && args[1] === 'MYID') {
+          return each.clusterId
+            ? { status: 'replied', reply: each.clusterId }
+            : { status: 'reply_error', message: 'ERR This instance has cluster support disabled' };
         }
         if (args[0] === 'BGSAVE') {
           if ('refusal' in each.bgsave)
@@ -385,7 +399,7 @@ describe('BgsaveRetryKind', () => {
       for (const options of [
         { node: { inProgress: true } },
         { node: { aofRewrite: true } },
-        { finding: { forkRiskCritical: true } },
+        { forkRisk: [ADDRESS] },
         { node: { lastSaveAt: NOW / 1000 - 3550 } },
       ]) {
         const { kind } = setup(options);
@@ -398,7 +412,6 @@ describe('BgsaveRetryKind', () => {
         nodeAddr: ADDRESS,
         since: NOW - BGSAVE_RETRY_FIRST_MS,
         lastAt: NOW,
-        forkRiskCritical: false,
       };
       expect(
         await setup({ findings: [finding, { ...finding }] }).kind.discover('conn-1'),
@@ -521,6 +534,10 @@ describe('BgsaveRetryKind', () => {
       expect(await setup({ replica: {}, replicaDown: true }).kind.discover('conn-1')).toEqual([]);
     });
 
+    it('waits while the fork memory check of the replica is at CRITICAL', async () => {
+      expect(await setup({ replica: {}, forkRisk: [REPLICA] }).kind.discover('conn-1')).toEqual([]);
+    });
+
     it('backs off on the replica as on a primary', async () => {
       const history = [
         tried(NOW - 4 * 60_000, 'failed', { address: REPLICA, runId: REPLICA_RUN_ID }),
@@ -550,6 +567,41 @@ describe('BgsaveRetryKind', () => {
       replica!.role = 'master';
       const [blocker] = await kind.validate(action);
       expect(blocker).toEqual({ kind: 'stale', detail: `${REPLICA} is not a replica now.` });
+    });
+  });
+
+  describe('in a cluster', () => {
+    const ID = 'c'.repeat(40);
+    const REPLICA_ID = 'd'.repeat(40);
+
+    it('names the node by its cluster node id, which locks and slot moves go by', async () => {
+      const [draft] = await setup({ node: { clusterId: ID } }).kind.discover('conn-1');
+      expect(draft.nodeIds).toEqual([ID]);
+      expect(draft.commands).toEqual([{ nodeId: ID, address: ADDRESS, command: 'BGSAVE' }]);
+      const [replicaDraft] = await setup({
+        node: { clusterId: ID },
+        replica: { clusterId: REPLICA_ID },
+      }).kind.discover('conn-1');
+      expect(replicaDraft.nodeIds).toEqual([REPLICA_ID]);
+    });
+
+    it('is stale when another cluster node answers at the address', async () => {
+      const { kind, node } = setup({ node: { clusterId: ID } });
+      const action = await proposed(kind);
+      node.clusterId = 'e'.repeat(40);
+      const [blocker] = await kind.validate(action);
+      expect(blocker).toEqual({ kind: 'stale', detail: `${ADDRESS} is another cluster node now.` });
+    });
+
+    it('waits while CLUSTER MYID cannot be read', async () => {
+      const { kind, node } = setup({ node: { clusterId: ID } });
+      const action = await proposed(kind);
+      node.clusterId = '';
+      const [blocker] = await kind.validate(action);
+      expect(blocker).toEqual({
+        kind: 'unknown',
+        detail: `Could not read CLUSTER MYID on ${ADDRESS}.`,
+      });
     });
   });
 

@@ -144,10 +144,10 @@ On Redis 8.4+, add the [Redis slot migrations](#redis-slot-migrations) rule too.
 
 ### Actions: retry a failed snapshot
 
-The `bgsave_retry` action on the [Actions page](actions.md#retry-a-failed-snapshot) reads `INFO` and `CONFIG GET stop-writes-on-bgsave-error` and `CONFIG GET save` on a primary whose last snapshot failed, the same and `CONFIG GET replica-ignore-disk-write-errors` on each replica it lists, and sends `BGSAVE` to the primary or to a replica of it whose snapshot failed too, only with `BETTERDB_PERSISTENCE_ACTIONS=true`. The base rule set above already has `+info` and `+config|get`:
+The `bgsave_retry` action on the [Actions page](actions.md#retry-a-failed-snapshot) reads `INFO` and `CONFIG GET stop-writes-on-bgsave-error` and `CONFIG GET save` on a primary whose last snapshot failed, the same and `CONFIG GET replica-ignore-disk-write-errors` on each replica it lists, and `CLUSTER MYID` on each node it sends to in cluster mode, and sends `BGSAVE` to the primary or to a replica of it whose snapshot failed too, only with `BETTERDB_PERSISTENCE_ACTIONS=true`. The base rule set above already has `+info`, `+config|get` and `+cluster|myid`:
 
 ```
-+info +config|get +bgsave
++info +config|get +cluster|myid +bgsave
 ```
 
 Without `+config|get` the action still runs, but takes writes as refused and cannot tell when the server would try a snapshot by itself.

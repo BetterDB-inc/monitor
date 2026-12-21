@@ -10317,7 +10317,7 @@ describe('AnomalyService', () => {
       now += 30_000;
       await poll();
       expect(service.failedSnapshots('conn-1')).toEqual([
-        { nodeAddr: 'localhost:6379', since: first, lastAt: now, forkRiskCritical: false },
+        { nodeAddr: 'localhost:6379', since: first, lastAt: now },
       ]);
 
       // Not read again for 5 minutes: it holds nothing, and a later read starts over.
@@ -10365,6 +10365,21 @@ describe('AnomalyService', () => {
         message: `10.0.0.3:6379 answered as run_id ${'b'.repeat(40)}, not ${'a'.repeat(40)}; BGSAVE was not sent`,
       });
       expect(calls).toEqual([['INFO', 'server']]);
+    });
+
+    it('reads the fork memory check of a node by its address, own or through the fan-out', async () => {
+      // The connection's own node is found by the address it is registered with.
+      ((service as any).connectionRegistry.getConfig as jest.Mock).mockImplementation((id: string) =>
+        id === 'conn-1' ? { id, host: 'localhost', port: 6379 } : null,
+      );
+      expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(false);
+      (service as any).forkMemoryState.set('conn-1', { ackedLevel: 'critical', ackedKind: 'live-fork-oom' });
+      expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(true);
+      expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(false);
+      (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { ackedLevel: 'critical', ackedKind: 'live-fork-oom' });
+      expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(true);
+      (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { ackedLevel: 'warning', ackedKind: 'live-fork-oom' });
+      expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(false);
     });
 
     it('holds no failed snapshot for a replica, and drops it with the connection', async () => {
