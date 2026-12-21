@@ -236,7 +236,8 @@ export interface PrimaryDemotePayload {
   ownerEpoch: number;
 }
 
-// A primary whose last snapshot failed and that refuses writes for it, sent one BGSAVE.
+// A primary whose last snapshot failed and that refuses writes for it, or a replica of it whose
+// snapshot failed too, sent one BGSAVE.
 export interface BgsaveRetryPayload {
   address: string;
   // INFO server run_id when proposed: a restarted node, or another node at the address, is
@@ -248,6 +249,8 @@ export interface BgsaveRetryPayload {
   lastSaveAt: number;
   // Tries since that snapshot, this one included.
   attempt: number;
+  // Set on a replica, retried before its primary: it would stop on the primary's next write.
+  primaryAddress?: string;
 }
 
 export type ActionPayload =

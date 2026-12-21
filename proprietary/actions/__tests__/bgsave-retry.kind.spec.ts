@@ -15,6 +15,8 @@ import { migrationCancelAction } from './action-fixtures';
 const NOW = 1_800_000_000_000;
 const ADDRESS = '10.0.0.3:6379';
 const RUN_ID = 'a'.repeat(40);
+const REPLICA = '10.0.0.6:6379';
+const REPLICA_RUN_ID = 'f'.repeat(40);
 // The last snapshot that succeeded: 10 minutes before NOW.
 const LAST_SAVE = NOW / 1000 - 600;
 
@@ -29,14 +31,19 @@ interface NodeState {
   lastSaveDurationSec: number;
   stopWrites: string;
   save: string;
+  ignoreErrors: string;
   configRefused: boolean;
   // What the next BGSAVE does: start a snapshot that ends ok or err after `saveMs`, or be
   // refused with `refusal`.
-  bgsave: { ends: 'ok' | 'err'; saveMs: number } | { refusal: string };
+  bgsave: { ends: 'ok' | 'err'; saveMs: number; savedSec?: number } | { refusal: string };
 }
 
 interface Options {
   node?: Partial<NodeState>;
+  // A replica the primary lists, at REPLICA.
+  replica?: Partial<NodeState>;
+  // The primary lists the replica, which does not answer.
+  replicaDown?: boolean;
   finding?: Partial<FailedSnapshotHeld>;
   findings?: FailedSnapshotHeld[];
   history?: Action[];
@@ -47,7 +54,7 @@ interface Options {
 
 function setup(options: Options = {}) {
   let clock = NOW;
-  const node: NodeState = {
+  const fresh = (overrides: Partial<NodeState> = {}): NodeState => ({
     runId: RUN_ID,
     role: 'master',
     status: 'err',
@@ -58,39 +65,50 @@ function setup(options: Options = {}) {
     lastSaveDurationSec: 1,
     stopWrites: 'yes',
     save: '3600 1 300 100 60 10000',
+    ignoreErrors: 'no',
     configRefused: false,
     bgsave: { ends: 'ok', saveMs: 7_000 },
-    ...options.node,
-  };
-  let saveEndsAt: number | null = null;
-  let saveEnds: 'ok' | 'err' = 'ok';
+    ...overrides,
+  });
+  const node = fresh(options.node);
+  const nodes = new Map<string, NodeState>([[ADDRESS, node]]);
+  const replica = options.replica
+    ? fresh({ runId: REPLICA_RUN_ID, role: 'slave', ...options.replica })
+    : null;
+  if (replica) nodes.set(REPLICA, replica);
+  if (options.replicaDown) nodes.delete(REPLICA);
   // A snapshot that started ends when the clock passes its end.
+  const saves = new Map<NodeState, { endsAt: number; ends: 'ok' | 'err'; savedSec: number }>();
   const settle = () => {
-    if (saveEndsAt !== null && clock >= saveEndsAt) {
-      node.inProgress = false;
-      node.status = saveEnds;
-      node.lastSaveDurationSec = 7;
-      if (saveEnds === 'ok') {
-        node.lastSaveAt = Math.floor(clock / 1000);
-        node.pending = 0;
+    for (const [each, save] of saves) {
+      if (clock < save.endsAt) continue;
+      each.inProgress = false;
+      each.status = save.ends;
+      each.lastSaveDurationSec = save.savedSec;
+      if (save.ends === 'ok') {
+        each.lastSaveAt = Math.floor(clock / 1000);
+        each.pending = 0;
       }
-      saveEndsAt = null;
+      saves.delete(each);
     }
   };
-  const info = () =>
+  const info = (each: NodeState) =>
     [
       '# Server',
-      `run_id:${node.runId}`,
+      `run_id:${each.runId}`,
       `server_time_usec:${clock * 1000}`,
       '# Persistence',
-      `rdb_changes_since_last_save:${node.pending}`,
-      `rdb_bgsave_in_progress:${node.inProgress ? 1 : 0}`,
-      `rdb_last_save_time:${node.lastSaveAt}`,
-      `rdb_last_bgsave_status:${node.status}`,
-      `rdb_last_bgsave_time_sec:${node.lastSaveDurationSec}`,
-      `aof_rewrite_in_progress:${node.aofRewrite ? 1 : 0}`,
+      `rdb_changes_since_last_save:${each.pending}`,
+      `rdb_bgsave_in_progress:${each.inProgress ? 1 : 0}`,
+      `rdb_last_save_time:${each.lastSaveAt}`,
+      `rdb_last_bgsave_status:${each.status}`,
+      `rdb_last_bgsave_time_sec:${each.lastSaveDurationSec}`,
+      `aof_rewrite_in_progress:${each.aofRewrite ? 1 : 0}`,
       '# Replication',
-      `role:${node.role}`,
+      `role:${each.role}`,
+      ...(each === node && replica
+        ? [`slave0:ip=10.0.0.6,port=6379,state=online,offset=100,lag=0`]
+        : []),
     ].join('\r\n');
   const sent: string[] = [];
   const cluster = {
@@ -115,30 +133,38 @@ function setup(options: Options = {}) {
         settle();
         const command = args.join(' ');
         sent.push(`${target.address} ${command}`);
+        const each = nodes.get(target.address);
+        if (!each) return { status: 'not_sent', message: 'connect ECONNREFUSED' };
         if (args[0] === 'INFO') {
           if (options.infoUnreadable)
             return { status: 'not_sent', message: 'connect ECONNREFUSED' };
-          return { status: 'replied', reply: info() };
+          return { status: 'replied', reply: info(each) };
         }
         if (args[0] === 'CONFIG') {
-          if (node.configRefused) {
+          if (each.configRefused) {
             return {
               status: 'reply_error',
               message: "NOPERM User monitor has no permissions to run the 'config|get' command",
             };
           }
           const name = args[2];
-          return {
-            status: 'replied',
-            reply: [name, name === 'save' ? node.save : node.stopWrites],
-          };
+          const value =
+            name === 'save'
+              ? each.save
+              : name === 'replica-ignore-disk-write-errors'
+                ? each.ignoreErrors
+                : each.stopWrites;
+          return { status: 'replied', reply: [name, value] };
         }
         if (args[0] === 'BGSAVE') {
-          if ('refusal' in node.bgsave)
-            return { status: 'reply_error', message: node.bgsave.refusal };
-          node.inProgress = true;
-          saveEnds = node.bgsave.ends;
-          saveEndsAt = clock + node.bgsave.saveMs;
+          if ('refusal' in each.bgsave)
+            return { status: 'reply_error', message: each.bgsave.refusal };
+          each.inProgress = true;
+          saves.set(each, {
+            endsAt: clock + each.bgsave.saveMs,
+            ends: each.bgsave.ends,
+            savedSec: each.bgsave.savedSec ?? 7,
+          });
           return { status: 'replied', reply: 'Background saving started' };
         }
         return { status: 'replied', reply: 'OK' };
@@ -180,6 +206,7 @@ function setup(options: Options = {}) {
   return {
     kind,
     node,
+    replica,
     sent,
     notes,
     context,
@@ -394,6 +421,85 @@ describe('BgsaveRetryKind', () => {
     });
   });
 
+  describe('a replica whose snapshot failed too', () => {
+    it('is retried first, and the primary waits for it', async () => {
+      const { kind } = setup({ replica: {} });
+      const drafts = await kind.discover('conn-1');
+      expect(drafts).toHaveLength(1);
+      const [draft] = drafts;
+      expect(draft.title).toBe(`Retry the snapshot on ${REPLICA}, a replica of ${ADDRESS}`);
+      expect(draft.commands).toEqual([{ nodeId: REPLICA, address: REPLICA, command: 'BGSAVE' }]);
+      expect(draft.payload).toEqual({
+        address: REPLICA,
+        runId: REPLICA_RUN_ID,
+        since: NOW - BGSAVE_RETRY_FIRST_MS,
+        lastSaveAt: LAST_SAVE,
+        attempt: 1,
+        primaryAddress: ADDRESS,
+      });
+      expect(draft.reason).toContain(`${REPLICA} stops on the first one it applies`);
+      expect(draft.reason).toContain('replica-ignore-disk-write-errors');
+    });
+
+    it('holds an open proposal for the primary, naming the replica', async () => {
+      const { kind, replica } = setup({ replica: { status: 'ok' } });
+      const action = await proposed(kind);
+      replica!.status = 'err';
+      const [blocker] = await kind.validate(action);
+      expect(blocker.kind).toBe('unknown');
+      expect(blocker.detail).toContain(
+        `The last snapshot on ${REPLICA}, a replica of ${ADDRESS}, failed too`,
+      );
+    });
+
+    it('does not hold the primary when the replica would not stop', async () => {
+      for (const replica of [
+        { status: 'ok' as const },
+        { ignoreErrors: 'yes' },
+        { stopWrites: 'no' },
+        { save: '' },
+      ]) {
+        const [draft] = await setup({ replica }).kind.discover('conn-1');
+        expect(draft.title).toBe(`Retry the snapshot on ${ADDRESS}`);
+      }
+    });
+
+    it('proposes nothing while a replica the primary lists cannot be read', async () => {
+      expect(await setup({ replica: {}, replicaDown: true }).kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('backs off on the replica as on a primary', async () => {
+      const history = [
+        tried(NOW - 4 * 60_000, 'failed', { address: REPLICA, runId: REPLICA_RUN_ID }),
+      ];
+      expect(await setup({ replica: {}, history }).kind.discover('conn-1')).toEqual([]);
+    });
+
+    it('lets the primary be proposed once the replica saved', async () => {
+      const { kind, context } = setup({ replica: {} });
+      const replicaAction = await proposed(kind);
+      const result = await kind.execute(replicaAction, context);
+      expect(result.verified).toBe(true);
+      expect(result.nodes[0]).toEqual(
+        expect.objectContaining({
+          message: `Snapshot saved in 7 s; it can apply the writes of ${ADDRESS} again.`,
+          before: 'last snapshot failed',
+          after: 'snapshot saved',
+        }),
+      );
+      const [next] = await kind.discover('conn-1');
+      expect(next.title).toBe(`Retry the snapshot on ${ADDRESS}`);
+    });
+
+    it('is stale once the node is no longer a replica', async () => {
+      const { kind, replica } = setup({ replica: {} });
+      const action = await proposed(kind);
+      replica!.role = 'master';
+      const [blocker] = await kind.validate(action);
+      expect(blocker).toEqual({ kind: 'stale', detail: `${REPLICA} is not a replica now.` });
+    });
+  });
+
   describe('validate', () => {
     it('is stale once the snapshot succeeded, the node restarted, or writes are accepted', async () => {
       const cases: Array<(node: NodeState) => void> = [
@@ -445,6 +551,16 @@ describe('BgsaveRetryKind', () => {
       ]);
       expect(notes[0]).toEqual(expect.objectContaining({ status: 'maybe_sent' }));
       expect(sent.filter((command) => !/INFO|CONFIG|BGSAVE/.test(command))).toEqual([]);
+    });
+
+    it('says a snapshot that took less than a second did', async () => {
+      const { kind, context } = setup({
+        node: { bgsave: { ends: 'ok', saveMs: 1_000, savedSec: 0 } },
+      });
+      const result = await kind.execute(await proposed(kind), context);
+      expect(result.nodes[0].message).toBe(
+        'Snapshot saved in under a second; writes are accepted again.',
+      );
     });
 
     it('fails when the snapshot fails again, and says when the next try comes', async () => {

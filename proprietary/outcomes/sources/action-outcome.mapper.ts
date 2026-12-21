@@ -53,9 +53,12 @@ function succeededDetail(action: Action): string {
     return `Made ${address} a replica of ${ownerAddress}; ${syncing ? 'it was still syncing a minute later' : 'it was in sync right after'}.`;
   }
   if (action.kind === 'bgsave_retry') {
-    const { address, since } = action.payload as BgsaveRetryPayload;
+    const { address, since, primaryAddress } = action.payload as BgsaveRetryPayload;
     if (action.result?.verified !== true) {
       return `The run was finished after an interruption: a snapshot on ${address} succeeded since, but the run's own check did not see it end.`;
+    }
+    if (primaryAddress) {
+      return `A snapshot on ${address} succeeded, so it no longer stops on the writes of ${primaryAddress}.`;
     }
     const refused = Math.max(0, Math.round(((action.endedAt ?? since) - since) / 60_000));
     return `A snapshot on ${address} succeeded and writes are accepted again, after about ${refused} minute${refused === 1 ? '' : 's'} of refused writes.`;

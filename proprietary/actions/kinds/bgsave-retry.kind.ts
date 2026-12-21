@@ -120,8 +120,13 @@ const minutesText = (ms: number) => {
   return `${minutes} minute${minutes === 1 ? '' : 's'}`;
 };
 
+// INFO reports whole seconds, so 0 is a snapshot that took less than one.
 const durationText = (seconds: number) =>
-  seconds < 120 ? `${Math.round(seconds)} s` : `${Math.round(seconds / 60)} minutes`;
+  seconds < 1
+    ? 'under a second'
+    : seconds < 120
+      ? `${Math.round(seconds)} s`
+      : `${Math.round(seconds / 60)} minutes`;
 
 const timeText = (unixSec: number) => new Date(unixSec * 1000).toISOString();
 
@@ -136,6 +141,9 @@ const nodeAt = (address: string): SlotMoveNode => ({
 
 interface SnapshotRead {
   runId: string;
+  role: string;
+  // The replicas a primary lists in INFO replication, as ip:port.
+  replicas: string[];
   status: string;
   inProgress: boolean;
   lastSaveAt: number;
@@ -153,18 +161,32 @@ type RetryJudgement =
       // the server retries by itself is not known.
       savePoints: { seconds: number; changes: number }[] | null;
     }
-  | { ok: false; blocker: ActionBlocker };
+  // `replicas`: the replicas of a primary held back for them, which are retried first.
+  | { ok: false; blocker: ActionBlocker; replicas?: string[] };
 
 const blocked = (kind: ActionBlocker['kind'], detail: string): RetryJudgement => ({
   ok: false,
   blocker: { kind, detail },
 });
 
+// The replicas of an INFO replication reply: slaveN:ip=…,port=…,state=…
+const replicasOf = (info: Record<string, string>): string[] =>
+  Object.entries(info)
+    .filter(([field]) => /^slave\d+$/.test(field))
+    .flatMap(([, value]) => {
+      const parts = new Map(
+        value.split(',').map((part) => part.split('=') as [string, string | undefined]),
+      );
+      const ip = parts.get('ip');
+      const port = parts.get('port');
+      return ip && port ? [`${ip}:${port}`] : [];
+    });
+
 export class BgsaveRetryKind implements ActionKindHandler {
   readonly kind = 'bgsave_retry' as const;
   readonly label = 'Retry a failed snapshot';
   readonly description =
-    'Sends BGSAVE to a primary that refuses writes with MISCONF because its last snapshot failed, so that writes are accepted again once the snapshot succeeds.';
+    "Sends BGSAVE to a primary that refuses writes with MISCONF because its last snapshot failed, so that writes are accepted again once the snapshot succeeds; first to each replica of it whose snapshot failed too, which would stop on the primary's next write.";
   readonly anonymousApprove = false;
   readonly modeCeiling = 'auto' as const;
   // The node's cluster can be fine, and a standalone node has none; the node must answer,
@@ -275,6 +297,8 @@ export class BgsaveRetryKind implements ActionKindHandler {
       role: info.role ?? '',
       read: {
         runId: info.run_id,
+        role: info.role ?? '',
+        replicas: replicasOf(info),
         status: info.rdb_last_bgsave_status,
         inProgress: info.rdb_bgsave_in_progress === '1' || info.aof_rewrite_in_progress === '1',
         lastSaveAt,
@@ -285,46 +309,96 @@ export class BgsaveRetryKind implements ActionKindHandler {
     };
   }
 
-  // Whether the node still refuses writes for a failed snapshot and may be sent BGSAVE now,
-  // on fresh reads. `runId` is the node judged before: another one at the address is not it.
+  // The settings that decide whether a failed snapshot refuses writes, and on a replica whether
+  // it crashes on its primary's next write. Null for each one that could not be read.
+  private async readSettings(
+    connectionId: string,
+    address: string,
+    replica: boolean,
+  ): Promise<{ stopWrites: string | null; save: string | null; ignoreErrors: string | null }> {
+    const get = async (name: string) => {
+      const call = await this.call(connectionId, address, ['CONFIG', 'GET', name]);
+      return call.status === 'replied' ? configValue(call.reply, name) : null;
+    };
+    return {
+      stopWrites: await get('stop-writes-on-bgsave-error'),
+      save: await get('save'),
+      ignoreErrors: replica ? await get('replica-ignore-disk-write-errors') : null,
+    };
+  }
+
+  // Why the replica's failed snapshot is harmless, or null when it crashes the replica on its
+  // primary's next write: with stop-writes-on-bgsave-error and save points set, Valkey and Redis
+  // stop a replica that cannot persist the writes it applies, unless
+  // replica-ignore-disk-write-errors is yes. Unknown settings count as the defaults.
+  private static harmless(settings: {
+    stopWrites: string | null;
+    save: string | null;
+    ignoreErrors: string | null;
+  }): string | null {
+    if (settings.stopWrites === 'no') return 'stop-writes-on-bgsave-error is no';
+    if (settings.save !== null && savePointsOf(settings.save).length === 0) {
+      return 'it has no save points';
+    }
+    if (settings.ignoreErrors === 'yes') return 'replica-ignore-disk-write-errors is yes';
+    return null;
+  }
+
+  // The replicas of a primary that would crash on its next write, or why that is not known.
+  private async crashingReplicas(
+    connectionId: string,
+    replicas: readonly string[],
+  ): Promise<string[] | { problem: string }> {
+    const crashing: string[] = [];
+    for (const address of replicas) {
+      const read = await this.readSnapshot(connectionId, address);
+      if ('problem' in read) return read;
+      if (read.read.status !== 'err') continue;
+      const settings = await this.readSettings(connectionId, address, true);
+      if (BgsaveRetryKind.harmless(settings) === null) crashing.push(address);
+    }
+    return crashing;
+  }
+
+  // Whether the node still has a failed snapshot that refuses writes, or on a replica of
+  // `primary` that would crash it, and may be sent BGSAVE now, on fresh reads. `runId` is the
+  // node judged before: another one at the address is not it.
   private async judge(
     connectionId: string,
     finding: FailedSnapshotHeld | undefined,
     address: string,
-    runId?: string,
+    expected: { runId?: string; primary?: string } = {},
   ): Promise<RetryJudgement> {
     const read = await this.readSnapshot(connectionId, address);
     if ('problem' in read) return blocked('unknown', read.problem);
     const { read: node, role } = read;
-    if (runId !== undefined && node.runId !== runId) {
+    const replica = expected.primary !== undefined;
+    if (expected.runId !== undefined && node.runId !== expected.runId) {
       return blocked('stale', `${address} restarted, or another node answers there now.`);
     }
-    if (role !== 'master') return blocked('stale', `${address} is not a primary now.`);
+    if (role !== (replica ? 'slave' : 'master')) {
+      return blocked('stale', `${address} is not a ${replica ? 'replica' : 'primary'} now.`);
+    }
     if (node.status !== 'err') {
       return blocked('stale', `The last snapshot on ${address} succeeded.`);
     }
     if (node.inProgress) {
       return blocked('unknown', `A snapshot or an AOF rewrite is running on ${address}.`);
     }
-    const stopWrites = await this.call(connectionId, address, [
-      'CONFIG',
-      'GET',
-      'stop-writes-on-bgsave-error',
-    ]);
-    const save = await this.call(connectionId, address, ['CONFIG', 'GET', 'save']);
-    const stopValue =
-      stopWrites.status === 'replied'
-        ? configValue(stopWrites.reply, 'stop-writes-on-bgsave-error')
-        : null;
-    const saveValue = save.status === 'replied' ? configValue(save.reply, 'save') : null;
-    if (stopValue === 'no') {
+    const settings = await this.readSettings(connectionId, address, replica);
+    if (replica) {
+      const harmless = BgsaveRetryKind.harmless(settings);
+      if (harmless) {
+        return blocked('stale', `${address} does not stop on its primary's writes: ${harmless}.`);
+      }
+    } else if (settings.stopWrites === 'no') {
       return blocked(
         'stale',
         `${address} accepts writes: stop-writes-on-bgsave-error is no, so the failed snapshot does not refuse them.`,
       );
     }
-    const savePoints = saveValue === null ? null : savePointsOf(saveValue);
-    if (savePoints?.length === 0) {
+    const savePoints = settings.save === null ? null : savePointsOf(settings.save);
+    if (!replica && savePoints?.length === 0) {
       return blocked(
         'stale',
         `${address} accepts writes: it has no save points, so the failed snapshot does not refuse them.`,
@@ -344,6 +418,21 @@ export class BgsaveRetryKind implements ActionKindHandler {
         'unknown',
         `The fork memory check of ${address} is at CRITICAL: a snapshot may get the server killed.`,
       );
+    }
+    if (!replica) {
+      // Writes accepted again reach the replicas: one that cannot persist them stops.
+      const crashing = await this.crashingReplicas(connectionId, node.replicas);
+      if ('problem' in crashing) return blocked('unknown', crashing.problem);
+      if (crashing.length > 0) {
+        return {
+          ok: false,
+          blocker: {
+            kind: 'unknown',
+            detail: `The last snapshot on ${crashing.join(', ')}, a replica of ${address}, failed too: it would stop on the first write ${address} accepts again (Valkey and Redis stop a replica that cannot persist the writes it applies). BetterDB retries the replica's snapshot first.`,
+          },
+          replicas: crashing,
+        };
+      }
     }
     return { ok: true, read: node, savePoints };
   }
@@ -382,16 +471,45 @@ export class BgsaveRetryKind implements ActionKindHandler {
       seen.add(finding.nodeAddr);
       if (now - finding.since < BGSAVE_RETRY_FIRST_MS) continue;
       const judged = await this.judge(connectionId, finding, finding.nodeAddr);
-      if (!judged.ok) continue;
-      const { tries, lastEndedAt } = await this.triesOf(
-        connectionId,
-        finding.nodeAddr,
-        judged.read,
-      );
-      if (lastEndedAt !== null && now - lastEndedAt < bgsaveRetryWait(tries)) continue;
-      drafts.push(this.draftOf(finding, judged, tries + 1));
+      if (judged.ok) {
+        const draft = await this.draftAfterWait(connectionId, finding, judged, finding.nodeAddr);
+        if (draft) drafts.push(draft);
+        continue;
+      }
+      // The primary waits for its replicas that would stop: their snapshots go first.
+      for (const replica of judged.replicas ?? []) {
+        if (seen.has(replica)) continue;
+        seen.add(replica);
+        const judgedReplica = await this.judge(connectionId, undefined, replica, {
+          primary: finding.nodeAddr,
+        });
+        if (!judgedReplica.ok) continue;
+        const draft = await this.draftAfterWait(
+          connectionId,
+          finding,
+          judgedReplica,
+          replica,
+          finding.nodeAddr,
+        );
+        if (draft) drafts.push(draft);
+      }
     }
     return drafts;
+  }
+
+  // The draft for the node, or null while the wait after its last try lasts.
+  private async draftAfterWait(
+    connectionId: string,
+    finding: FailedSnapshotHeld,
+    judged: Extract<RetryJudgement, { ok: true }>,
+    address: string,
+    primary?: string,
+  ): Promise<ActionDraft | null> {
+    const { tries, lastEndedAt } = await this.triesOf(connectionId, address, judged.read);
+    if (lastEndedAt !== null && this.now() - lastEndedAt < bgsaveRetryWait(tries)) return null;
+    return primary === undefined
+      ? this.draftOf(finding, judged, tries + 1)
+      : this.replicaDraftOf(finding, judged, tries + 1, address, primary);
   }
 
   private draftOf(
@@ -438,6 +556,43 @@ export class BgsaveRetryKind implements ActionKindHandler {
     };
   }
 
+  private replicaDraftOf(
+    finding: FailedSnapshotHeld,
+    judged: Extract<RetryJudgement, { ok: true }>,
+    attempt: number,
+    address: string,
+    primary: string,
+  ): ActionDraft {
+    const { read } = judged;
+    const payload: BgsaveRetryPayload = {
+      address,
+      runId: read.runId,
+      since: finding.since,
+      lastSaveAt: read.lastSaveAt,
+      attempt,
+      primaryAddress: primary,
+    };
+    return {
+      findingKey: `bgsave:${address}:${read.runId}:${read.lastSaveAt}:${attempt}`,
+      title: `Retry the snapshot on ${address}, a replica of ${primary}`,
+      reason:
+        `${primary} has refused writes with MISCONF since BetterDB first read it at ${new Date(finding.since).toISOString()}, because its last snapshot failed. ` +
+        `The last snapshot on its replica ${address} failed too, last succeeding at ${timeText(read.lastSaveAt)}. ` +
+        `Once ${primary} accepts writes again, ${address} stops on the first one it applies: Valkey and Redis stop a replica that cannot persist its primary's writes (unless replica-ignore-disk-write-errors is yes). ` +
+        `So BetterDB retries the snapshot of ${address} first, and of ${primary} once no replica of it would stop. ` +
+        'BGSAVE starts one now: the server forks and writes the snapshot in the background' +
+        (read.lastSaveDurationSec > 0
+          ? `, which took ${durationText(read.lastSaveDurationSec)} last time`
+          : '') +
+        '. If the disk still fails, it fails as before and nothing else changes' +
+        (attempt > 1 ? `; this is try ${attempt} since the last good snapshot` : '') +
+        '.',
+      nodeIds: [address],
+      commands: [{ nodeId: address, address, command: BGSAVE_RETRY_COMMAND }],
+      payload,
+    };
+  }
+
   private findingOf(connectionId: string, address: string): FailedSnapshotHeld | undefined {
     return this.deps.cluster
       .failedSnapshots(connectionId)
@@ -450,7 +605,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
       action.connectionId,
       this.findingOf(action.connectionId, payload.address),
       payload.address,
-      payload.runId,
+      { runId: payload.runId, primary: payload.primaryAddress },
     );
     if (judged.ok && judged.read.lastSaveAt !== payload.lastSaveAt) {
       return blocked(
@@ -487,7 +642,8 @@ export class BgsaveRetryKind implements ActionKindHandler {
     const payload = action.payload as BgsaveRetryPayload;
     const { address } = payload;
     const results: ActionNodeResult[] = [];
-    const before = 'last snapshot failed, writes refused';
+    const replica = payload.primaryAddress !== undefined;
+    const before = replica ? 'last snapshot failed' : 'last snapshot failed, writes refused';
     const record = async (
       status: ActionNodeStatus,
       message: string | null,
@@ -571,8 +727,10 @@ export class BgsaveRetryKind implements ActionKindHandler {
         if (read.read.status === 'ok' && read.read.lastSaveAt > payload.lastSaveAt) {
           await record(
             'done',
-            `Snapshot saved in ${durationText(read.read.lastSaveDurationSec)}; writes are accepted again.`,
-            'snapshot saved, writes accepted',
+            replica
+              ? `Snapshot saved in ${durationText(read.read.lastSaveDurationSec)}; it can apply the writes of ${payload.primaryAddress} again.`
+              : `Snapshot saved in ${durationText(read.read.lastSaveDurationSec)}; writes are accepted again.`,
+            replica ? 'snapshot saved' : 'snapshot saved, writes accepted',
           );
           return ended(true);
         }

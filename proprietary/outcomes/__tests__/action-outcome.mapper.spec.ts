@@ -1,4 +1,4 @@
-import type { Action, ActionNodeResult } from '@betterdb/shared';
+import type { Action, ActionNodeResult, BgsaveRetryPayload } from '@betterdb/shared';
 import { actionOutcomeOf } from '../sources/action-outcome.mapper';
 
 const NOW = Date.UTC(2026, 11, 1, 12, 0);
@@ -266,6 +266,20 @@ describe('actionOutcomeOf', () => {
         verdict: 'improved',
         detail:
           'A snapshot on 10.0.0.3:6379 succeeded and writes are accepted again, after about 12 minutes of refused writes.',
+      });
+    });
+
+    it('says a replica no longer stops on the writes of its primary', () => {
+      const replica = retry();
+      replica.payload = {
+        ...(replica.payload as BgsaveRetryPayload),
+        address: '10.0.0.6:6379',
+        primaryAddress: '10.0.0.3:6379',
+      };
+      expect(actionOutcomeOf(replica)).toMatchObject({
+        verdict: 'improved',
+        detail:
+          'A snapshot on 10.0.0.6:6379 succeeded, so it no longer stops on the writes of 10.0.0.3:6379.',
       });
     });
 

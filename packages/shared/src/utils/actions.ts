@@ -90,6 +90,7 @@ export const BgsaveRetryPayloadSchema = z.object({
   since: z.number().int(),
   lastSaveAt: z.number().int(),
   attempt: z.number().int().min(1),
+  primaryAddress: z.string().min(1).optional(),
 });
 
 export const ActionNodeResultSchema = z.object({
