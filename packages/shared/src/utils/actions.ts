@@ -4,6 +4,7 @@ import type {
   ActionNodeResult,
   ActionPayload,
   ActionResult,
+  BgsaveRetryPayload,
   ConfigSetPayload,
   ConfigTunePayload,
   MigrationCancelPayload,
@@ -83,6 +84,14 @@ export const PrimaryDemotePayloadSchema = z.object({
   ownerEpoch: z.number().int(),
 });
 
+export const BgsaveRetryPayloadSchema = z.object({
+  address: z.string().min(1),
+  runId: z.string().min(1),
+  since: z.number().int(),
+  lastSaveAt: z.number().int(),
+  attempt: z.number().int().min(1),
+});
+
 export const ActionNodeResultSchema = z.object({
   nodeId: z.string(),
   address: z.string(),
@@ -111,6 +120,9 @@ export function parseActionPayload(kind: NativeActionKind, value: unknown): Acti
   }
   if (kind === 'primary_demote') {
     return PrimaryDemotePayloadSchema.parse(value) as PrimaryDemotePayload;
+  }
+  if (kind === 'bgsave_retry') {
+    return BgsaveRetryPayloadSchema.parse(value) as BgsaveRetryPayload;
   }
   return ConfigSetPayloadSchema.parse(value) as ConfigSetPayload;
 }

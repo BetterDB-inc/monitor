@@ -33,6 +33,8 @@ const AUTO_SENDS: Partial<Record<ActionKind, string>> = {
     'CLUSTER SETSLOT <slot> STABLE to the primary of a replica that still flags slots after a move; the primary passes it on to its replicas.',
   primary_demote:
     'CLUSTER REPLICATE <owner> on a primary that owns no slots and holds no keys, in the shard of the primary that owns its slots.',
+  bgsave_retry:
+    'BGSAVE on a primary that refuses writes because its last snapshot failed, no sooner than 2 minutes after the failure and then 5, 10, 20, 40 and 60 minutes after each try that failed.',
 };
 
 function autoRules(status: ActionKindStatus): string[] {

@@ -18,6 +18,7 @@ import { NodeForgetKind } from './kinds/node-forget.kind';
 import { ConfigTuneKind } from './kinds/config-tune.kind';
 import { SlotStateResetKind } from './kinds/slot-state-reset.kind';
 import { PrimaryDemoteKind } from './kinds/primary-demote.kind';
+import { BgsaveRetryKind } from './kinds/bgsave-retry.kind';
 
 @Module({
   imports: [StorageModule, ActivityModule, HealthModule, AnomalyModule],
@@ -38,6 +39,7 @@ import { PrimaryDemoteKind } from './kinds/primary-demote.kind';
         new ConfigTuneKind({ cluster: anomaly, findings: anomaly, support, storage }),
         new SlotStateResetKind({ cluster: anomaly, support }),
         new PrimaryDemoteKind({ cluster: anomaly, support }),
+        new BgsaveRetryKind({ cluster: anomaly, support, storage }),
       ],
       inject: [AnomalyService, 'STORAGE_CLIENT', ActionSupportReader, ConfigHazardService],
     },

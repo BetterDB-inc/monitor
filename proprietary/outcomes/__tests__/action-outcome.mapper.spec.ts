@@ -232,6 +232,59 @@ describe('actionOutcomeOf', () => {
     });
   });
 
+  describe('bgsave_retry', () => {
+    const retry = (overrides: Partial<Action> = {}) =>
+      action({
+        kind: 'bgsave_retry',
+        findingKey: 'bgsave:10.0.0.3:6379:r1:1700000000:1',
+        title: 'Retry the snapshot on 10.0.0.3:6379',
+        payload: {
+          address: '10.0.0.3:6379',
+          runId: 'r1',
+          since: 1_000,
+          lastSaveAt: 1_700_000_000,
+          attempt: 1,
+        },
+        result: {
+          nodes: [
+            {
+              ...node('10.0.0.3:6379', 'done'),
+              message: 'Snapshot saved in 7 s; writes are accepted again.',
+              after: 'snapshot saved, writes accepted',
+            },
+          ],
+          verified: true,
+          warnings: [],
+        },
+        endedAt: 1_000 + 12 * 60_000,
+        ...overrides,
+      });
+
+    it('counts a snapshot the run saw succeed as improved, with how long writes were refused', () => {
+      expect(actionOutcomeOf(retry())).toMatchObject({
+        kind: 'bgsave_retry',
+        verdict: 'improved',
+        detail:
+          'A snapshot on 10.0.0.3:6379 succeeded and writes are accepted again, after about 12 minutes of refused writes.',
+      });
+    });
+
+    it('does not credit a run finished after an interruption', () => {
+      expect(
+        actionOutcomeOf(retry({ result: { nodes: [], verified: false, warnings: [] } })),
+      ).toMatchObject({ verdict: 'not_measured' });
+    });
+
+    it('reports a snapshot that failed again as failed with its message', () => {
+      const message =
+        "10.0.0.3:6379: The snapshot failed again; check the node's log and its disk.";
+      expect(actionOutcomeOf(retry({ state: 'failed', message }))).toMatchObject({
+        verdict: 'failed',
+        detail: message,
+      });
+    });
+  });
+
   it('maps every field of a config change that ran, never as improved', () => {
     expect(actionOutcomeOf(action())).toEqual({
       id: 'action:act:1',

@@ -29,6 +29,7 @@ export const OUTCOME_KIND_LABELS: Record<OutcomeActionKind, string> = {
   node_forget: 'Ghost node forgotten',
   slot_state_reset: 'Slot flags cleared',
   primary_demote: 'Empty primary demoted',
+  bgsave_retry: 'Snapshot retried',
   scale_out: 'Shards added',
   scale_in: 'Shards removed',
 };

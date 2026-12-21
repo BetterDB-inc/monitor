@@ -1,5 +1,6 @@
 import type {
   Action,
+  BgsaveRetryPayload,
   NativeActionKind,
   NodeForgetPayload,
   PrimaryDemotePayload,
@@ -18,6 +19,7 @@ const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
   config_tune: 'config_change',
   slot_state_reset: 'slot_state_reset',
   primary_demote: 'primary_demote',
+  bgsave_retry: 'bgsave_retry',
 };
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
@@ -50,6 +52,14 @@ function succeededDetail(action: Action): string {
     );
     return `Made ${address} a replica of ${ownerAddress}; ${syncing ? 'it was still syncing a minute later' : 'it was in sync right after'}.`;
   }
+  if (action.kind === 'bgsave_retry') {
+    const { address, since } = action.payload as BgsaveRetryPayload;
+    if (action.result?.verified !== true) {
+      return `The run was finished after an interruption: a snapshot on ${address} succeeded since, but the run's own check did not see it end.`;
+    }
+    const refused = Math.max(0, Math.round(((action.endedAt ?? since) - since) / 60_000));
+    return `A snapshot on ${address} succeeded and writes are accepted again, after about ${refused} minute${refused === 1 ? '' : 's'} of refused writes.`;
+  }
   const nodes = action.result?.nodes ?? [];
   // A run found in place after a restart can hold a node that was sent the command but whose
   // answer was never stored: it counts as set.
@@ -66,8 +76,13 @@ function succeededDetail(action: Action): string {
 // forgotten the id, is not measured.
 function verdictOfSucceeded(action: Action): OutcomeVerdict {
   // Cleared flags are improved when the run read the replica again and found none left; a
-  // demoted primary when the run read it again as a replica of the owner.
-  if (action.kind === 'slot_state_reset' || action.kind === 'primary_demote') {
+  // demoted primary when the run read it again as a replica of the owner; a retried snapshot
+  // when the run read it succeed.
+  if (
+    action.kind === 'slot_state_reset' ||
+    action.kind === 'primary_demote' ||
+    action.kind === 'bgsave_retry'
+  ) {
     return action.result?.verified === true ? 'improved' : 'not_measured';
   }
   if (action.kind !== 'node_forget') return 'not_measured';

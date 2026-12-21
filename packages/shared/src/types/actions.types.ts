@@ -9,7 +9,8 @@ export type NativeActionKind =
   | 'node_forget'
   | 'config_tune'
   | 'slot_state_reset'
-  | 'primary_demote';
+  | 'primary_demote'
+  | 'bgsave_retry';
 export type ActionKind = NativeActionKind | 'slot_move';
 
 export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
@@ -19,6 +20,7 @@ export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
   'config_tune',
   'slot_state_reset',
   'primary_demote',
+  'bgsave_retry',
 ];
 export const ACTION_KINDS: readonly ActionKind[] = [
   'slot_move',
@@ -28,6 +30,7 @@ export const ACTION_KINDS: readonly ActionKind[] = [
   'config_tune',
   'slot_state_reset',
   'primary_demote',
+  'bgsave_retry',
 ];
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
@@ -233,13 +236,28 @@ export interface PrimaryDemotePayload {
   ownerEpoch: number;
 }
 
+// A primary whose last snapshot failed and that refuses writes for it, sent one BGSAVE.
+export interface BgsaveRetryPayload {
+  address: string;
+  // INFO server run_id when proposed: a restarted node, or another node at the address, is
+  // not the one judged.
+  runId: string;
+  // When the failed snapshot was first read, in ms.
+  since: number;
+  // rdb_last_save_time, the last snapshot that succeeded, in seconds.
+  lastSaveAt: number;
+  // Tries since that snapshot, this one included.
+  attempt: number;
+}
+
 export type ActionPayload =
   | MigrationCancelPayload
   | ConfigSetPayload
   | NodeForgetPayload
   | ConfigTunePayload
   | SlotStateResetPayload
-  | PrimaryDemotePayload;
+  | PrimaryDemotePayload
+  | BgsaveRetryPayload;
 
 export interface Action {
   id: string;

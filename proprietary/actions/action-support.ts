@@ -171,6 +171,18 @@ export class ActionSupportReader {
     return flagOn(this.config, name);
   }
 
+  // What the connection points at, from what it reported when it connected.
+  serverMode(connectionId: string): 'cluster' | 'standalone' | 'sentinel' | 'proxy' | null {
+    try {
+      const capabilities = this.registry.get(connectionId).getCapabilities();
+      if (capabilities.isSentinel === true) return 'sentinel';
+      if (capabilities.isProxy === true) return 'proxy';
+      return capabilities.clusterEnabled === true ? 'cluster' : 'standalone';
+    } catch {
+      return null;
+    }
+  }
+
   // The name an admin types to turn on Auto, and where the connection points.
   connectionOf(connectionId: string): { name: string; host: string; port: number } {
     const config = this.registry.getConfig(connectionId);

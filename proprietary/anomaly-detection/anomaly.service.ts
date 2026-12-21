@@ -827,6 +827,20 @@ export interface CobHeld {
   limit: { hard: number; soft: number; seconds: number };
 }
 
+// A primary whose last snapshot failed, for bgsave_retry: with save points set and
+// stop-writes-on-bgsave-error on, it refuses every write until a snapshot succeeds.
+export interface FailedSnapshotHeld {
+  nodeAddr: string;
+  // The first poll that read rdb_last_bgsave_status:err, and the latest.
+  since: number;
+  lastAt: number;
+  // The node's fork memory check is at CRITICAL: a fork may get the server killed.
+  forkRiskCritical: boolean;
+}
+
+// A failed snapshot not read again for this long holds nothing.
+export const FAILED_SNAPSHOT_SEEN_MS = 5 * 60_000;
+
 // In the loop config_tune is for, the server cuts the replica off and it comes back for a new
 // full sync, which can take minutes: pressure seen again within this long still counts as one
 // hold.
@@ -1347,6 +1361,8 @@ export class AnomalyService
   // Primaries whose replica buffer is held at CRITICAL, or past the soft limit for its seconds,
   // by state key, with when that began: what config_tune raises the limit for.
   private cobHeld = new Map<string, CobHeld>();
+  // Primaries whose last snapshot failed, by state key: what bgsave_retry retries.
+  private failedSnapshotHeld = new Map<string, Omit<FailedSnapshotHeld, 'forkRiskCritical'>>();
   // Per connection, for config_tune.
   private largeReplyHeld = new Map<string, LargeReplyHeld>();
   private clientRefusalHeld = new Map<string, ClientRefusalHeld>();
@@ -2095,6 +2111,9 @@ export class AnomalyService
     const hadCobState = this.cobState.delete(connectionId);
     for (const key of [...this.cobHeld.keys()]) {
       if (connectionOfStateKey(key) === connectionId) this.cobHeld.delete(key);
+    }
+    for (const key of [...this.failedSnapshotHeld.keys()]) {
+      if (connectionOfStateKey(key) === connectionId) this.failedSnapshotHeld.delete(key);
     }
     this.cobLimitCache.delete(connectionId);
     this.cobLimitRecheck.delete(connectionId);
@@ -2928,6 +2947,7 @@ export class AnomalyService
 
       // Persistence-child stall detection (stuck BGSAVE / AOF rewrite) — state-based, not z-score
       await this.detectPersistenceStall(info, ctx, timestamp);
+      this.noteFailedSnapshot(ctx.connectionId, `${ctx.host}:${ctx.port}`, info, timestamp);
 
       // Fork-based-save COW/OOM memory-risk (valkey-io/valkey#3609): projected
       // peak RSS (used_memory_rss + COW growth) approaching total system memory
@@ -6447,6 +6467,52 @@ export class AnomalyService
     return [...this.cobHeld]
       .filter(([key, held]) => peers.has(connectionOfStateKey(key)) && now - held.lastAt <= cobHoldGap(held))
       .map(([, held]) => ({ ...held, limit: { ...held.limit } }));
+  }
+
+  // A primary whose INFO persistence reads rdb_last_bgsave_status:err is held from the first
+  // such read; ok, or the node read as a replica, ends the hold. A read without the field
+  // (a Sentinel, a proxy) leaves it as it was.
+  private noteFailedSnapshot(
+    key: string,
+    nodeAddr: string,
+    info: Record<string, string>,
+    timestamp: number,
+  ): void {
+    const status = info['rdb_last_bgsave_status'];
+    if (status === undefined || status === '') return;
+    if (status !== 'err' || info['role'] !== 'master') {
+      this.failedSnapshotHeld.delete(key);
+      return;
+    }
+    const previous = this.failedSnapshotHeld.get(key);
+    const going =
+      previous !== undefined &&
+      previous.nodeAddr === nodeAddr &&
+      timestamp - previous.lastAt <= FAILED_SNAPSHOT_SEEN_MS;
+    this.failedSnapshotHeld.set(key, {
+      nodeAddr,
+      since: going ? previous.since : timestamp,
+      lastAt: timestamp,
+    });
+  }
+
+  /**
+   * Primaries of this connection's cluster (the seed and its members), or the standalone node,
+   * whose last snapshot failed, with when that was first read and whether a fork there is at
+   * CRITICAL memory risk.
+   */
+  failedSnapshots(connectionId: string): FailedSnapshotHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    const now = Date.now();
+    return [...this.failedSnapshotHeld]
+      .filter(
+        ([key, held]) =>
+          peers.has(connectionOfStateKey(key)) && now - held.lastAt <= FAILED_SNAPSHOT_SEEN_MS,
+      )
+      .map(([key, held]) => ({
+        ...held,
+        forkRiskCritical: this.forkMemoryState.get(key)?.ackedLevel === 'critical',
+      }));
   }
 
   private seedCobReads(ctx: ConnectionContext): CobReads {
@@ -15678,6 +15744,7 @@ export class AnomalyService
       this.cobLimitCache,
       this.cobLimitRecheck,
       this.cobHeld,
+      this.failedSnapshotHeld,
       this.fanoutNodeEventIds,
       this.restoredCobLevel,
     ];
@@ -16412,6 +16479,7 @@ export class AnomalyService
       if (target.nodeId) this.recordNodeReshardSnapshot(ctx, key, self, info, timestamp);
       this.adoptNodeOpenEvents(ctx.connectionId, key, target.addr);
       await this.detectForkMemoryRisk(info, nodeCtx, timestamp, target.addr);
+      this.noteFailedSnapshot(key, target.addr, info, timestamp);
       await this.detectCobPressure(info, nodeCtx, timestamp, target.addr, cob);
       // A cluster primary whose own CLUSTER NODES line could not be read is
       // skipped: without it the shard is unknown.

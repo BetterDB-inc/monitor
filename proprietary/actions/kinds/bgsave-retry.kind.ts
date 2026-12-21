@@ -1,0 +1,620 @@
+import type {
+  Action,
+  ActionBlocker,
+  ActionKindSupport,
+  ActionNodeResult,
+  ActionListParams,
+  ActionNodeStatus,
+  ActionPage,
+  ActionResult,
+  ActionSupportIssue,
+  BgsaveRetryPayload,
+} from '@betterdb/shared';
+import type { FailedSnapshotHeld, NodeCommandCall } from '../../anomaly-detection/anomaly.service';
+import type { SlotMoveNode } from '../../placement/placement-runner';
+import { judgeActionSupport } from '../action-support';
+import type { ActionDraft, ActionKindHandler, ActionRunContext } from '../action-kind';
+import { ACTION_SENDING_NOTE } from '../action-kind';
+import type { ActionSupportSource } from './migration-cancel.kind';
+import { RefusedCommands, SupportCache } from './kind-support';
+
+export const PERSISTENCE_ACTIONS_FLAG = 'BETTERDB_PERSISTENCE_ACTIONS';
+export const BGSAVE_RETRY_COMMAND = 'BGSAVE';
+// A failed snapshot is first retried once it has been read for this long.
+export const BGSAVE_RETRY_FIRST_MS = 2 * 60_000;
+// After the nth try that failed, the next waits the nth of these, the last one from then on.
+export const BGSAVE_RETRY_BACKOFF_MS = [5, 10, 20, 40, 60].map((minutes) => minutes * 60_000);
+// A save point due within this long is left to the server, which retries by itself then.
+export const BGSAVE_RETRY_DUE_SOON_SEC = 60;
+// After BGSAVE, how long the run reads the node for the snapshot to end, at the least, and
+// how often. A node whose last snapshot took longer gets three times that.
+export const BGSAVE_RETRY_WATCH_MS = 10 * 60_000;
+export const BGSAVE_RETRY_WATCH_EVERY_MS = 5_000;
+// While the snapshot runs, the run notes its progress this often, so it is not taken for a
+// run a restart stopped.
+export const BGSAVE_RETRY_NOTE_EVERY_MS = 30_000;
+
+export interface BgsaveRetryClusterPort {
+  failedSnapshots(connectionId: string): FailedSnapshotHeld[];
+  callNode(
+    connectionId: string,
+    node: SlotMoveNode,
+    args: readonly string[],
+  ): Promise<NodeCommandCall>;
+}
+
+export interface BgsaveRetrySupportSource extends ActionSupportSource {
+  // What the connection points at, from its capabilities; null before the first connect.
+  serverMode(connectionId: string): 'cluster' | 'standalone' | 'sentinel' | 'proxy' | null;
+  connectionOf(connectionId: string): { host: string; port: number };
+}
+
+export interface BgsaveRetryStorage {
+  listActions(connectionId: string, params: ActionListParams): Promise<ActionPage>;
+}
+
+export interface BgsaveRetryDeps {
+  cluster: BgsaveRetryClusterPort;
+  support: BgsaveRetrySupportSource;
+  storage: BgsaveRetryStorage;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+// INFO as a record of its fields; null when the reply is not text.
+const infoOf = (reply: unknown): Record<string, string> | null => {
+  if (typeof reply !== 'string') return null;
+  const fields: Record<string, string> = {};
+  for (const line of reply.split(/\r?\n/)) {
+    const at = line.indexOf(':');
+    if (at > 0 && !line.startsWith('#')) fields[line.slice(0, at)] = line.slice(at + 1).trim();
+  }
+  return fields;
+};
+
+// The value of a CONFIG GET <name> reply, or null.
+const configValue = (reply: unknown, name: string): string | null => {
+  if (!Array.isArray(reply)) return null;
+  for (let i = 0; i + 1 < reply.length; i += 2) {
+    if (String(reply[i]).toLowerCase() === name) return String(reply[i + 1]);
+  }
+  return null;
+};
+
+// The save points of a `save` value: seconds and changes, in pairs.
+export function savePointsOf(value: string): { seconds: number; changes: number }[] {
+  const numbers = value.trim().split(/\s+/).filter(Boolean).map(Number);
+  const points: { seconds: number; changes: number }[] = [];
+  for (let i = 0; i + 1 < numbers.length; i += 2) {
+    if (Number.isFinite(numbers[i]) && Number.isFinite(numbers[i + 1])) {
+      points.push({ seconds: numbers[i], changes: numbers[i + 1] });
+    }
+  }
+  return points;
+}
+
+// The save point the server will try on its own within `soonSec`, or null. The server tries
+// one once `changes` writes are pending and `seconds` have passed since the last snapshot that
+// succeeded; writes refused for the failed one are not counted.
+export function savePointDue(
+  points: readonly { seconds: number; changes: number }[],
+  pending: number,
+  sinceLastSaveSec: number,
+  soonSec: number = BGSAVE_RETRY_DUE_SOON_SEC,
+): { seconds: number; changes: number } | null {
+  return (
+    points.find(
+      (point) => pending >= point.changes && sinceLastSaveSec >= point.seconds - soonSec,
+    ) ?? null
+  );
+}
+
+// How long the next try waits after `tries` tries that failed.
+export function bgsaveRetryWait(tries: number): number {
+  if (tries <= 0) return BGSAVE_RETRY_FIRST_MS;
+  return BGSAVE_RETRY_BACKOFF_MS[Math.min(tries, BGSAVE_RETRY_BACKOFF_MS.length) - 1];
+}
+
+const minutesText = (ms: number) => {
+  const minutes = Math.round(ms / 60_000);
+  return `${minutes} minute${minutes === 1 ? '' : 's'}`;
+};
+
+const durationText = (seconds: number) =>
+  seconds < 120 ? `${Math.round(seconds)} s` : `${Math.round(seconds / 60)} minutes`;
+
+const timeText = (unixSec: number) => new Date(unixSec * 1000).toISOString();
+
+// A node at an address, as the node reads dial it.
+const nodeAt = (address: string): SlotMoveNode => ({
+  id: address,
+  role: 'master',
+  state: 'healthy',
+  slots: [],
+  address,
+});
+
+interface SnapshotRead {
+  runId: string;
+  status: string;
+  inProgress: boolean;
+  lastSaveAt: number;
+  pending: number;
+  lastSaveDurationSec: number;
+  // The server's clock, in seconds; ours when it does not report it.
+  serverNow: number;
+}
+
+type RetryJudgement =
+  | {
+      ok: true;
+      read: SnapshotRead;
+      // Null when CONFIG GET could not be read: the writes are taken as refused, and when
+      // the server retries by itself is not known.
+      savePoints: { seconds: number; changes: number }[] | null;
+    }
+  | { ok: false; blocker: ActionBlocker };
+
+const blocked = (kind: ActionBlocker['kind'], detail: string): RetryJudgement => ({
+  ok: false,
+  blocker: { kind, detail },
+});
+
+export class BgsaveRetryKind implements ActionKindHandler {
+  readonly kind = 'bgsave_retry' as const;
+  readonly label = 'Retry a failed snapshot';
+  readonly description =
+    'Sends BGSAVE to a primary that refuses writes with MISCONF because its last snapshot failed, so that writes are accepted again once the snapshot succeeds.';
+  readonly anonymousApprove = false;
+  readonly modeCeiling = 'auto' as const;
+  // The node's cluster can be fine, and a standalone node has none; the node must answer,
+  // which the checks require.
+  readonly gateChecks = { clusterState: false, allNodesReachable: false };
+
+  private readonly refused: RefusedCommands;
+  private readonly supportCache = new SupportCache<ActionKindSupport>();
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+
+  constructor(private readonly deps: BgsaveRetryDeps) {
+    this.now = deps.now ?? Date.now;
+    this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.refused = new RefusedCommands(this.now);
+  }
+
+  support(connectionId: string): Promise<ActionKindSupport> {
+    return this.supportCache.read(connectionId, this.now(), async () => {
+      const { support } = this.deps;
+      const shared = support.shared(connectionId);
+      const issues: ActionSupportIssue[] = [];
+      // A managed service on a private address is known only from INFO server.
+      let server: Record<string, string> | null | undefined;
+      if (shared.connected) {
+        if (shared.agent) {
+          issues.push({
+            reason: 'needs_node_access',
+            detail:
+              'This kind reads INFO and CONFIG GET on the node to find what to propose, which a read-only agent cannot do.',
+          });
+        }
+        const mode = support.serverMode(connectionId);
+        if (mode === 'sentinel' || mode === 'proxy') {
+          issues.push({
+            reason: 'not_cluster',
+            detail: `This connection points at ${mode === 'sentinel' ? 'a Sentinel' : 'valkey-proxy'}, which takes no snapshots; BetterDB retries them on the connections of the data nodes.`,
+          });
+        } else if (!shared.agent) {
+          const { host, port } = support.connectionOf(connectionId);
+          const call = await this.deps.cluster
+            .callNode(connectionId, nodeAt(`${host}:${port}`), ['INFO', 'server'])
+            .catch(() => null);
+          server = call?.status === 'replied' ? infoOf(call.reply) : null;
+          if (server === null) {
+            // Without it a managed service on a private address cannot be ruled out.
+            issues.push({
+              reason: 'server_version',
+              detail: 'The server version of the node could not be read.',
+            });
+          }
+        }
+        const refused = this.refused.issueOf(connectionId);
+        if (refused) issues.push(refused);
+      }
+      return judgeActionSupport(support.shared(connectionId, server ? [server] : []), {
+        anonymousApprove: false,
+        flag: {
+          on: support.flag(PERSISTENCE_ACTIONS_FLAG),
+          name: PERSISTENCE_ACTIONS_FLAG,
+          detail: `Set ${PERSISTENCE_ACTIONS_FLAG}=true to let BetterDB retry a failed snapshot.`,
+        },
+        issues,
+      });
+    });
+  }
+
+  // A command to a node; a refusal is kept as an ACL issue.
+  private async call(
+    connectionId: string,
+    address: string,
+    args: readonly string[],
+  ): Promise<NodeCommandCall> {
+    const call = await this.deps.cluster.callNode(connectionId, nodeAt(address), args);
+    if (call.status === 'reply_error') {
+      this.refused.note(
+        connectionId,
+        args[0] === 'CONFIG' ? args.slice(0, 2).join(' ') : args[0],
+        call.message,
+      );
+      this.supportCache.clear(connectionId);
+    }
+    return call;
+  }
+
+  // INFO on the node, the sections the checks need.
+  private async readSnapshot(
+    connectionId: string,
+    address: string,
+  ): Promise<{ read: SnapshotRead; role: string } | { problem: string }> {
+    const call = await this.call(connectionId, address, ['INFO']);
+    const info = call.status === 'replied' ? infoOf(call.reply) : null;
+    if (!info) {
+      return {
+        problem: `Could not read INFO on ${address}${'message' in call ? ` (${call.message})` : ''}.`,
+      };
+    }
+    const number = (field: string) => {
+      const value = Number(info[field]);
+      return Number.isFinite(value) ? value : null;
+    };
+    const serverUsec = number('server_time_usec');
+    const lastSaveAt = number('rdb_last_save_time');
+    if (!info.run_id || !info.rdb_last_bgsave_status || lastSaveAt === null) {
+      return { problem: `INFO on ${address} does not report its snapshots.` };
+    }
+    return {
+      role: info.role ?? '',
+      read: {
+        runId: info.run_id,
+        status: info.rdb_last_bgsave_status,
+        inProgress: info.rdb_bgsave_in_progress === '1' || info.aof_rewrite_in_progress === '1',
+        lastSaveAt,
+        pending: number('rdb_changes_since_last_save') ?? 0,
+        lastSaveDurationSec: Math.max(0, number('rdb_last_bgsave_time_sec') ?? 0),
+        serverNow: serverUsec !== null ? serverUsec / 1e6 : this.now() / 1000,
+      },
+    };
+  }
+
+  // Whether the node still refuses writes for a failed snapshot and may be sent BGSAVE now,
+  // on fresh reads. `runId` is the node judged before: another one at the address is not it.
+  private async judge(
+    connectionId: string,
+    finding: FailedSnapshotHeld | undefined,
+    address: string,
+    runId?: string,
+  ): Promise<RetryJudgement> {
+    const read = await this.readSnapshot(connectionId, address);
+    if ('problem' in read) return blocked('unknown', read.problem);
+    const { read: node, role } = read;
+    if (runId !== undefined && node.runId !== runId) {
+      return blocked('stale', `${address} restarted, or another node answers there now.`);
+    }
+    if (role !== 'master') return blocked('stale', `${address} is not a primary now.`);
+    if (node.status !== 'err') {
+      return blocked('stale', `The last snapshot on ${address} succeeded.`);
+    }
+    if (node.inProgress) {
+      return blocked('unknown', `A snapshot or an AOF rewrite is running on ${address}.`);
+    }
+    const stopWrites = await this.call(connectionId, address, [
+      'CONFIG',
+      'GET',
+      'stop-writes-on-bgsave-error',
+    ]);
+    const save = await this.call(connectionId, address, ['CONFIG', 'GET', 'save']);
+    const stopValue =
+      stopWrites.status === 'replied'
+        ? configValue(stopWrites.reply, 'stop-writes-on-bgsave-error')
+        : null;
+    const saveValue = save.status === 'replied' ? configValue(save.reply, 'save') : null;
+    if (stopValue === 'no') {
+      return blocked(
+        'stale',
+        `${address} accepts writes: stop-writes-on-bgsave-error is no, so the failed snapshot does not refuse them.`,
+      );
+    }
+    const savePoints = saveValue === null ? null : savePointsOf(saveValue);
+    if (savePoints?.length === 0) {
+      return blocked(
+        'stale',
+        `${address} accepts writes: it has no save points, so the failed snapshot does not refuse them.`,
+      );
+    }
+    if (savePoints) {
+      const due = savePointDue(savePoints, node.pending, node.serverNow - node.lastSaveAt);
+      if (due) {
+        return blocked(
+          'unknown',
+          `${address} tries a snapshot by itself within a minute (save point ${due.seconds} ${due.changes}).`,
+        );
+      }
+    }
+    if (finding?.forkRiskCritical) {
+      return blocked(
+        'unknown',
+        `The fork memory check of ${address} is at CRITICAL: a snapshot may get the server killed.`,
+      );
+    }
+    return { ok: true, read: node, savePoints };
+  }
+
+  // Tries since the node's last snapshot that succeeded that sent BGSAVE, and when the last
+  // one ended. A try that sent nothing does not count.
+  private async triesOf(
+    connectionId: string,
+    address: string,
+    read: SnapshotRead,
+  ): Promise<{ tries: number; lastEndedAt: number | null }> {
+    const { items } = await this.deps.storage.listActions(connectionId, {
+      kinds: [this.kind],
+      states: ['succeeded', 'failed'],
+      limit: 50,
+    });
+    const tries = items.filter((action) => {
+      const payload = action.payload as BgsaveRetryPayload;
+      return (
+        payload.address === address &&
+        payload.runId === read.runId &&
+        payload.lastSaveAt === read.lastSaveAt &&
+        (action.result?.nodes ?? []).some((node) => node.status !== 'not_sent')
+      );
+    });
+    const ends = tries.map((action) => action.endedAt ?? action.createdAt);
+    return { tries: tries.length, lastEndedAt: ends.length > 0 ? Math.max(...ends) : null };
+  }
+
+  async discover(connectionId: string): Promise<ActionDraft[]> {
+    const now = this.now();
+    const seen = new Set<string>();
+    const drafts: ActionDraft[] = [];
+    for (const finding of this.deps.cluster.failedSnapshots(connectionId)) {
+      if (seen.has(finding.nodeAddr)) continue;
+      seen.add(finding.nodeAddr);
+      if (now - finding.since < BGSAVE_RETRY_FIRST_MS) continue;
+      const judged = await this.judge(connectionId, finding, finding.nodeAddr);
+      if (!judged.ok) continue;
+      const { tries, lastEndedAt } = await this.triesOf(
+        connectionId,
+        finding.nodeAddr,
+        judged.read,
+      );
+      if (lastEndedAt !== null && now - lastEndedAt < bgsaveRetryWait(tries)) continue;
+      drafts.push(this.draftOf(finding, judged, tries + 1));
+    }
+    return drafts;
+  }
+
+  private draftOf(
+    finding: FailedSnapshotHeld,
+    judged: Extract<RetryJudgement, { ok: true }>,
+    attempt: number,
+  ): ActionDraft {
+    const { read, savePoints } = judged;
+    const address = finding.nodeAddr;
+    const payload: BgsaveRetryPayload = {
+      address,
+      runId: read.runId,
+      since: finding.since,
+      lastSaveAt: read.lastSaveAt,
+      attempt,
+    };
+    const sinceSave = read.serverNow - read.lastSaveAt;
+    // When the server would try by itself: the first save point it can reach. One that needs
+    // more writes than are pending never comes, as the writes are refused.
+    const reachable = (savePoints ?? []).filter((point) => read.pending >= point.changes);
+    const own =
+      savePoints === null
+        ? 'BetterDB could not read its save points, so when it would try again by itself is not known. '
+        : reachable.length === 0
+          ? `It tries again by itself only when a save point is due, and none can be: each needs more writes than the ${read.pending} pending, and writes are refused. `
+          : `It tries again by itself only when a save point is due, in about ${durationText(Math.max(0, Math.min(...reachable.map((point) => point.seconds)) - sinceSave))}. `;
+    return {
+      findingKey: `bgsave:${address}:${read.runId}:${read.lastSaveAt}:${attempt}`,
+      title: `Retry the snapshot on ${address}`,
+      reason:
+        `The last snapshot on ${address} failed, and it has refused writes with MISCONF since BetterDB first read it at ${new Date(finding.since).toISOString()}. ` +
+        `Its last snapshot that succeeded was at ${timeText(read.lastSaveAt)}. ` +
+        own +
+        'BGSAVE starts one now: the server forks and writes the snapshot in the background' +
+        (read.lastSaveDurationSec > 0
+          ? `, which took ${durationText(read.lastSaveDurationSec)} last time`
+          : '') +
+        '. If it succeeds, writes are accepted at once. If the disk still fails, it fails as before and nothing else changes' +
+        (attempt > 1 ? `; this is try ${attempt} since the last good snapshot` : '') +
+        '.',
+      nodeIds: [address],
+      commands: [{ nodeId: address, address, command: BGSAVE_RETRY_COMMAND }],
+      payload,
+    };
+  }
+
+  private findingOf(connectionId: string, address: string): FailedSnapshotHeld | undefined {
+    return this.deps.cluster
+      .failedSnapshots(connectionId)
+      .find((finding) => finding.nodeAddr === address);
+  }
+
+  private async judgeNow(action: Action): Promise<RetryJudgement> {
+    const payload = action.payload as BgsaveRetryPayload;
+    const judged = await this.judge(
+      action.connectionId,
+      this.findingOf(action.connectionId, payload.address),
+      payload.address,
+      payload.runId,
+    );
+    if (judged.ok && judged.read.lastSaveAt !== payload.lastSaveAt) {
+      return blocked(
+        'stale',
+        `A snapshot on ${payload.address} succeeded since this was proposed.`,
+      );
+    }
+    return judged;
+  }
+
+  async validate(action: Action): Promise<ActionBlocker[]> {
+    let judged: RetryJudgement;
+    try {
+      judged = await this.judgeNow(action);
+    } catch {
+      return [{ kind: 'unknown', detail: 'Could not read the node.' }];
+    }
+    return judged.ok ? [] : [judged.blocker];
+  }
+
+  // After an interrupted run: a snapshot succeeded since the one the action was proposed for.
+  async inPlace(action: Action): Promise<boolean | null> {
+    const payload = action.payload as BgsaveRetryPayload;
+    try {
+      const read = await this.readSnapshot(action.connectionId, payload.address);
+      if ('problem' in read || read.read.runId !== payload.runId) return null;
+      return read.read.status === 'ok' && read.read.lastSaveAt > payload.lastSaveAt;
+    } catch {
+      return null;
+    }
+  }
+
+  async execute(action: Action, context: ActionRunContext): Promise<ActionResult> {
+    const payload = action.payload as BgsaveRetryPayload;
+    const { address } = payload;
+    const results: ActionNodeResult[] = [];
+    const before = 'last snapshot failed, writes refused';
+    const record = async (
+      status: ActionNodeStatus,
+      message: string | null,
+      after: string | null,
+    ) => {
+      const result: ActionNodeResult = {
+        nodeId: address,
+        address,
+        status,
+        message,
+        before,
+        after,
+        at: context.now(),
+      };
+      results.splice(0, results.length, result);
+      await context.note(result);
+    };
+    const ended = (verified: boolean, warnings: string[] = []): ActionResult => ({
+      nodes: results,
+      verified,
+      warnings,
+    });
+
+    let judged: RetryJudgement;
+    try {
+      judged = await this.judgeNow(action);
+    } catch (err) {
+      await record(
+        'not_sent',
+        `Could not read ${address} (${err instanceof Error ? err.message : String(err)}); nothing was sent.`,
+        null,
+      );
+      return ended(false);
+    }
+    if (!judged.ok) {
+      await record('not_sent', `${judged.blocker.detail} Nothing was sent.`, null);
+      return ended(false);
+    }
+
+    await record('maybe_sent', ACTION_SENDING_NOTE, null);
+    const call = await this.call(action.connectionId, address, [BGSAVE_RETRY_COMMAND]);
+    if (call.status === 'reply_error') {
+      // A child that started since the check: the server refused, so nothing was sent.
+      if (/another child process|already in progress/i.test(call.message)) {
+        await record('not_sent', `${call.message} BGSAVE did not start.`, before);
+        return ended(false);
+      }
+      await record('failed', call.message, before);
+      return ended(false);
+    }
+    if (call.status === 'not_sent') {
+      await record('not_sent', call.message, null);
+      return ended(false);
+    }
+    // Sent: an answer, or none in time, after which the snapshot may still have started.
+    const startedAt = this.now();
+    const watchMs = Math.max(BGSAVE_RETRY_WATCH_MS, 3 * judged.read.lastSaveDurationSec * 1000);
+    await record(
+      'done',
+      call.status === 'replied'
+        ? 'BGSAVE started; waiting for the snapshot to end.'
+        : `${call.message}. Waiting for the snapshot to end.`,
+      null,
+    );
+    let notedAt = startedAt;
+    let unread: string | null = null;
+    for (;;) {
+      await this.sleep(BGSAVE_RETRY_WATCH_EVERY_MS);
+      const elapsed = this.now() - startedAt;
+      const read = await this.readSnapshot(action.connectionId, address).catch((err: unknown) => ({
+        problem: err instanceof Error ? err.message : String(err),
+      }));
+      if ('problem' in read) {
+        unread = read.problem;
+      } else if (read.read.runId !== payload.runId) {
+        await record('done', `${address} restarted while the snapshot ran.`, null);
+        return ended(false, [
+          `${address} restarted; BetterDB could not tell whether the snapshot succeeded.`,
+        ]);
+      } else if (!read.read.inProgress) {
+        if (read.read.status === 'ok' && read.read.lastSaveAt > payload.lastSaveAt) {
+          await record(
+            'done',
+            `Snapshot saved in ${durationText(read.read.lastSaveDurationSec)}; writes are accepted again.`,
+            'snapshot saved, writes accepted',
+          );
+          return ended(true);
+        }
+        if (read.read.status === 'err') {
+          await record(
+            'failed',
+            `The snapshot failed again; check the node's log and its disk. BetterDB tries again in ${minutesText(bgsaveRetryWait(payload.attempt))} at the earliest.`,
+            before,
+          );
+          return ended(false);
+        }
+        unread = null;
+      } else {
+        unread = null;
+      }
+      if (elapsed >= watchMs) break;
+      if (this.now() - notedAt >= BGSAVE_RETRY_NOTE_EVERY_MS) {
+        notedAt = this.now();
+        await record(
+          'done',
+          `BGSAVE sent; still saving after ${durationText(elapsed / 1000)}.`,
+          null,
+        );
+      }
+    }
+    await record('done', `Still saving after ${durationText(watchMs / 1000)}.`, null);
+    return ended(false, [
+      unread
+        ? `${unread} BetterDB could not confirm that the snapshot succeeded.`
+        : `The snapshot on ${address} had not ended after ${durationText(watchMs / 1000)}.`,
+    ]);
+  }
+
+  revert(): ActionDraft | null {
+    return null;
+  }
+
+  replaces(existing: Action, draft: ActionDraft): boolean {
+    return (
+      existing.findingKey !== draft.findingKey &&
+      (existing.payload as BgsaveRetryPayload).address ===
+        (draft.payload as BgsaveRetryPayload).address
+    );
+  }
+}

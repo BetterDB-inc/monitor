@@ -10306,6 +10306,50 @@ describe('AnomalyService', () => {
       expect(persistenceEvents()).toHaveLength(2);
     });
 
+    it('holds a failed snapshot of a primary for bgsave_retry from its first read until ok', async () => {
+      mockPersistence({ rdb_last_bgsave_status: 'ok' });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+
+      mockPersistence({ rdb_last_bgsave_status: 'err' });
+      await poll();
+      const first = now;
+      now += 30_000;
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([
+        { nodeAddr: 'localhost:6379', since: first, lastAt: now, forkRiskCritical: false },
+      ]);
+
+      // Not read again for 5 minutes: it holds nothing, and a later read starts over.
+      now += 5 * 60_000 + 1;
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([
+        expect.objectContaining({ since: now, lastAt: now }),
+      ]);
+
+      now += 1_000;
+      mockPersistence({ rdb_last_bgsave_status: 'ok' });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+    });
+
+    it('holds no failed snapshot for a replica, and drops it with the connection', async () => {
+      mockPersistence({ rdb_last_bgsave_status: 'err' });
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...(await (dbClient.getInfoParsed as jest.Mock)()),
+        server: { role: 'slave' },
+      });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+
+      mockPersistence({ rdb_last_bgsave_status: 'err' });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toHaveLength(1);
+      (service as any).onConnectionRemoved('conn-1');
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+    });
+
     it('fires CRITICAL with the time-ceiling reason when elapsed crosses the crit ceiling', async () => {
       // Distinct from a frozen-progress stall: keys may still be advancing, so
       // the event reports the duration ceiling rather than "no progress".
