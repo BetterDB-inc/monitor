@@ -35,8 +35,24 @@ function createMockSource(overrides: Record<string, jest.Mock> = {}) {
   } as any;
 }
 
+/**
+ * Pipeline double that runs each queued `call` through `target.call`, so a
+ * command sent with callRoutedByKey (EXISTS + the command) is asserted on
+ * `target.call` like any other.
+ */
+function routedPipeline(target: { call: jest.Mock }) {
+  const queued: Array<() => Promise<unknown>> = [];
+  const pipeline: Record<string, unknown> = {
+    exists: jest.fn(() => { queued.push(() => Promise.resolve(1)); return pipeline; }),
+    call: jest.fn((...args: unknown[]) => { queued.push(() => target.call(...args)); return pipeline; }),
+    zadd: jest.fn(() => pipeline),
+    exec: jest.fn(() => Promise.all(queued.map(run => run().then(r => [null, r], e => [e, null])))),
+  };
+  return pipeline;
+}
+
 function createMockTarget() {
-  return {
+  const target: any = {
     set: jest.fn().mockResolvedValue('OK'),
     del: jest.fn().mockResolvedValue(1),
     rename: jest.fn().mockResolvedValue('OK'),
@@ -44,11 +60,9 @@ function createMockTarget() {
     pexpire: jest.fn().mockResolvedValue(1),
     call: jest.fn().mockResolvedValue('OK'),
     callBuffer: jest.fn().mockResolvedValue(Buffer.from('OK')),
-    pipeline: jest.fn().mockReturnValue({
-      zadd: jest.fn().mockReturnThis(),
-      exec: jest.fn().mockResolvedValue([]),
-    }),
-  } as any;
+  };
+  target.pipeline = jest.fn(() => routedPipeline(target));
+  return target;
 }
 
 describe('type-handlers / migrateKey', () => {
@@ -88,7 +102,7 @@ describe('type-handlers / migrateKey', () => {
       expect(source.hscanBuffer).toHaveBeenCalled();
       // Writes to temp key then renames atomically
       expect(target.call).toHaveBeenCalledWith('HSET', expect.stringContaining('__betterdb_mig_'), expect.any(Buffer), expect.any(Buffer));
-      expect(target.call).toHaveBeenCalledWith('EVAL', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'hash:1', '-1');
+      expect(target.call).toHaveBeenCalledWith('eval', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'hash:1', '-1');
     });
   });
 
@@ -98,8 +112,8 @@ describe('type-handlers / migrateKey', () => {
 
       expect(result.ok).toBe(true);
       expect(source.lrangeBuffer).toHaveBeenCalled();
-      expect(target.call).toHaveBeenCalledWith('RPUSH', expect.stringContaining('__betterdb_mig_'), expect.any(Buffer), expect.any(Buffer));
-      expect(target.call).toHaveBeenCalledWith('EVAL', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'list:1', '-1');
+      expect(target.call).toHaveBeenCalledWith('rpush', expect.stringContaining('__betterdb_mig_'), expect.any(Buffer), expect.any(Buffer));
+      expect(target.call).toHaveBeenCalledWith('eval', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'list:1', '-1');
     });
   });
 
@@ -111,8 +125,8 @@ describe('type-handlers / migrateKey', () => {
 
       expect(result.ok).toBe(true);
       expect(source.smembersBuffer).toHaveBeenCalledWith('set:1');
-      expect(target.call).toHaveBeenCalledWith('SADD', expect.stringContaining('__betterdb_mig_'), expect.any(Buffer), expect.any(Buffer));
-      expect(target.call).toHaveBeenCalledWith('EVAL', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'set:1', '-1');
+      expect(target.call).toHaveBeenCalledWith('sadd', expect.stringContaining('__betterdb_mig_'), expect.any(Buffer), expect.any(Buffer));
+      expect(target.call).toHaveBeenCalledWith('eval', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'set:1', '-1');
     });
 
     it('should use SSCAN for large sets (>10K members)', async () => {
@@ -122,7 +136,7 @@ describe('type-handlers / migrateKey', () => {
 
       expect(result.ok).toBe(true);
       expect(source.sscanBuffer).toHaveBeenCalled();
-      expect(target.call).toHaveBeenCalledWith('EVAL', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'set:big', '-1');
+      expect(target.call).toHaveBeenCalledWith('eval', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'set:big', '-1');
     });
   });
 
@@ -134,7 +148,7 @@ describe('type-handlers / migrateKey', () => {
 
       expect(result.ok).toBe(true);
       expect(source.callBuffer).toHaveBeenCalledWith('ZRANGE', 'zset:1', '0', '-1', 'WITHSCORES');
-      expect(target.call).toHaveBeenCalledWith('EVAL', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'zset:1', '-1');
+      expect(target.call).toHaveBeenCalledWith('eval', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'zset:1', '-1');
     });
 
     it('should use callBuffer ZSCAN for large sorted sets (>10K members)', async () => {
@@ -144,7 +158,7 @@ describe('type-handlers / migrateKey', () => {
 
       expect(result.ok).toBe(true);
       expect(source.callBuffer).toHaveBeenCalledWith('ZSCAN', 'zset:big', '0', 'COUNT', '1000');
-      expect(target.call).toHaveBeenCalledWith('EVAL', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'zset:big', '-1');
+      expect(target.call).toHaveBeenCalledWith('eval', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'zset:big', '-1');
     });
   });
 
@@ -155,9 +169,9 @@ describe('type-handlers / migrateKey', () => {
       expect(result.ok).toBe(true);
       expect(source.callBuffer).toHaveBeenCalledWith('XRANGE', 'stream:1', '-', '+', 'COUNT', '1000');
       expect(target.callBuffer).toHaveBeenCalledWith(
-        'XADD', expect.stringContaining('__betterdb_mig_'), '1-0', Buffer.from('field'), Buffer.from('value'),
+        'xadd', expect.stringContaining('__betterdb_mig_'), '1-0', Buffer.from('field'), Buffer.from('value'),
       );
-      expect(target.call).toHaveBeenCalledWith('EVAL', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'stream:1', '-1');
+      expect(target.call).toHaveBeenCalledWith('eval', expect.any(String), '2', expect.stringContaining('__betterdb_mig_'), 'stream:1', '-1');
     });
   });
 
@@ -191,6 +205,7 @@ describe('type-handlers / migrateKey', () => {
     }
 
     interface ClaimPipeline {
+      exists: jest.Mock;
       call: jest.Mock<ClaimPipeline, unknown[]>;
       exec: jest.Mock<Promise<Array<[Error | null, unknown]>>, []>;
     }
@@ -199,6 +214,8 @@ describe('type-handlers / migrateKey', () => {
     function claimPipeline(reply: unknown): ClaimPipeline {
       const queued: unknown[][] = [];
       const pipeline: ClaimPipeline = {
+        // XGROUP is sent as EXISTS + XGROUP (callRoutedByKey): hand that to target.call.
+        exists: jest.fn((key: unknown) => (routedPipeline(target).exists as jest.Mock)(key)),
         call: jest.fn((...args: unknown[]) => {
           queued.push(args);
           return pipeline;
@@ -226,14 +243,14 @@ describe('type-handlers / migrateKey', () => {
       expect(result.ok).toBe(true);
       expect(result.warning).toBeUndefined();
       const tmp = expect.stringContaining('__betterdb_mig_');
-      expect(target.call).toHaveBeenCalledWith('XSETID', tmp, '5-0', 'ENTRIESADDED', '5', 'MAXDELETEDID', '5-0');
-      expect(target.call).toHaveBeenCalledWith('XGROUP', 'CREATE', tmp, 'workers', '3-0', 'ENTRIESREAD', '3');
-      expect(target.call).toHaveBeenCalledWith('XGROUP', 'CREATECONSUMER', tmp, 'workers', 'idle-consumer');
+      expect(target.call).toHaveBeenCalledWith('xsetid', tmp, '5-0', 'ENTRIESADDED', '5', 'MAXDELETEDID', '5-0');
+      expect(target.call).toHaveBeenCalledWith('xgroup', 'CREATE', tmp, 'workers', '3-0', 'ENTRIESREAD', '3');
+      expect(target.call).toHaveBeenCalledWith('xgroup', 'CREATECONSUMER', tmp, 'workers', 'idle-consumer');
       expect(claims.call).toHaveBeenCalledWith(
-        'XCLAIM', tmp, 'workers', 'c1', '0', '2-0', 'IDLE', '1234', 'RETRYCOUNT', '2', 'FORCE', 'JUSTID',
+        'xclaim', tmp, 'workers', 'c1', '0', '2-0', 'IDLE', '1234', 'RETRYCOUNT', '2', 'FORCE', 'JUSTID',
       );
 
-      const evalIndex = target.call.mock.calls.findIndex((c: unknown[]) => c[0] === 'EVAL');
+      const evalIndex = target.call.mock.calls.findIndex((c: unknown[]) => c[0] === 'eval');
       expect(target.call.mock.invocationCallOrder[evalIndex]).toBeGreaterThan(claims.exec.mock.invocationCallOrder[0]);
     });
 
@@ -265,9 +282,9 @@ describe('type-handlers / migrateKey', () => {
 
       expect(result.ok).toBe(true);
       const tmp = expect.stringContaining('__betterdb_mig_');
-      expect(target.call).toHaveBeenCalledWith('XGROUP', 'CREATE', tmp, '__betterdb_mig_placeholder', '0', 'MKSTREAM');
-      expect(target.call).toHaveBeenCalledWith('XGROUP', 'DESTROY', tmp, '__betterdb_mig_placeholder');
-      expect(target.call).toHaveBeenCalledWith('EVAL', expect.any(String), '2', tmp, 'jobs', '-1');
+      expect(target.call).toHaveBeenCalledWith('xgroup', 'CREATE', tmp, '__betterdb_mig_placeholder', '0', 'MKSTREAM');
+      expect(target.call).toHaveBeenCalledWith('xgroup', 'DESTROY', tmp, '__betterdb_mig_placeholder');
+      expect(target.call).toHaveBeenCalledWith('eval', expect.any(String), '2', tmp, 'jobs', '-1');
     });
 
     it('skips a stream deleted since SCAN without writing anything', async () => {
@@ -291,7 +308,7 @@ describe('type-handlers / migrateKey', () => {
 
     it('falls back to plain XSETID and XGROUP CREATE on targets older than 7.0', async () => {
       target.call = jest.fn().mockImplementation((cmd: string, ...args: string[]) => {
-        if ((cmd === 'XSETID' && args.includes('ENTRIESADDED')) || (cmd === 'XGROUP' && args.includes('ENTRIESREAD'))) {
+        if ((cmd === 'xsetid' && args.includes('ENTRIESADDED')) || (cmd === 'xgroup' && args.includes('ENTRIESREAD'))) {
           return Promise.reject(new Error('ERR syntax error'));
         }
         return Promise.resolve('OK');
@@ -301,13 +318,13 @@ describe('type-handlers / migrateKey', () => {
 
       expect(result.ok).toBe(true);
       const tmp = expect.stringContaining('__betterdb_mig_');
-      expect(target.call).toHaveBeenCalledWith('XSETID', tmp, '5-0');
-      expect(target.call).toHaveBeenCalledWith('XGROUP', 'CREATE', tmp, 'workers', '3-0');
+      expect(target.call).toHaveBeenCalledWith('xsetid', tmp, '5-0');
+      expect(target.call).toHaveBeenCalledWith('xgroup', 'CREATE', tmp, 'workers', '3-0');
     });
 
     it('deletes the temp key and fails the key when a group cannot be recreated', async () => {
       target.call = jest.fn().mockImplementation((cmd: string) =>
-        cmd === 'XGROUP' ? Promise.reject(new Error('OOM command not allowed')) : Promise.resolve('OK'),
+        cmd === 'xgroup' ? Promise.reject(new Error('OOM command not allowed')) : Promise.resolve('OK'),
       );
 
       const result = await migrateKey(source, target, 'jobs', 'stream');
@@ -319,7 +336,7 @@ describe('type-handlers / migrateKey', () => {
 
     it('deletes a directly written stream when its metadata cannot be recreated', async () => {
       target.call = jest.fn().mockImplementation((cmd: string) =>
-        cmd === 'XGROUP' ? Promise.reject(new Error('OOM command not allowed')) : Promise.resolve('OK'),
+        cmd === 'xgroup' ? Promise.reject(new Error('OOM command not allowed')) : Promise.resolve('OK'),
       );
 
       const result = await migrateKey(source, target, 'user:{}:jobs', 'stream');
@@ -331,13 +348,13 @@ describe('type-handlers / migrateKey', () => {
     it('deletes a directly written empty stream when its metadata cannot be recreated', async () => {
       source.callBuffer.mockImplementation(() => Promise.resolve([]));
       target.call = jest.fn().mockImplementation((cmd: string) =>
-        cmd === 'XSETID' ? Promise.reject(new Error('OOM command not allowed')) : Promise.resolve('OK'),
+        cmd === 'xsetid' ? Promise.reject(new Error('OOM command not allowed')) : Promise.resolve('OK'),
       );
 
       const result = await migrateKey(source, target, 'user:{}:jobs', 'stream');
 
       expect(result.ok).toBe(false);
-      expect(target.call).toHaveBeenCalledWith('XGROUP', 'CREATE', 'user:{}:jobs', '__betterdb_mig_placeholder', '0', 'MKSTREAM');
+      expect(target.call).toHaveBeenCalledWith('xgroup', 'CREATE', 'user:{}:jobs', '__betterdb_mig_placeholder', '0', 'MKSTREAM');
       expect(target.del).toHaveBeenLastCalledWith('user:{}:jobs');
     });
 
@@ -348,7 +365,7 @@ describe('type-handlers / migrateKey', () => {
 
       expect(result.ok).toBe(false);
       expect(result.error).toContain('NOPERM');
-      expect(target.call).not.toHaveBeenCalledWith('EVAL', expect.anything(), '2', expect.anything(), 'jobs', expect.anything());
+      expect(target.call).not.toHaveBeenCalledWith('eval', expect.anything(), '2', expect.anything(), 'jobs', expect.anything());
       expect(target.del).toHaveBeenCalledWith(expect.stringContaining('__betterdb_mig_'));
     });
   });
@@ -372,7 +389,7 @@ describe('type-handlers / migrateKey', () => {
       expect(result.ok).toBe(true);
       // TTL is passed to Lua EVAL as the ARGV[1] parameter
       expect(target.call).toHaveBeenCalledWith(
-        'EVAL', expect.any(String), '2',
+        'eval', expect.any(String), '2',
         expect.stringContaining('__betterdb_mig_'), 'hash:ttl', '60000',
       );
     });
@@ -417,7 +434,7 @@ describe('type-handlers / migrateKey', () => {
 
       expect(result.ok).toBe(false);
       expect(result.error).toContain('OOM');
-      expect(target.call).not.toHaveBeenCalledWith('EVAL', expect.anything(), expect.anything(), expect.anything(), 'z', expect.anything());
+      expect(target.call).not.toHaveBeenCalledWith('eval', expect.anything(), expect.anything(), expect.anything(), 'z', expect.anything());
       expect(target.del).toHaveBeenCalledWith(expect.stringContaining('__betterdb_mig_'));
     });
 
