@@ -10449,6 +10449,9 @@ describe('AnomalyService', () => {
         event({ syntheticPattern: undefined }),
       );
       expect(service.cpuCritical('conn-1')).toBe(false);
+      // A control-plane saturation episode still running counts after its one event is old.
+      (service as any).controlPlaneState.set('conn-1', { episodeActive: true });
+      expect(service.cpuCritical('conn-1')).toBe(true);
     });
 
     it('holds no failed snapshot for a replica, and drops it with the connection', async () => {

@@ -6619,7 +6619,8 @@ export class AnomalyService
 
   /**
    * Whether a CPU or load check of this connection's cluster is at CRITICAL now: a load level
-   * held at critical, or a CRITICAL load_saturation or absolute (control-plane) cpu_utilization
+   * held at critical, a control-plane saturation episode still running (its event is raised once
+   * per episode), or a CRITICAL load_saturation or absolute (control-plane) cpu_utilization
    * event in the last 10 minutes. A relative CPU spike is not saturation, and those events stay
    * open until someone resolves them, so older ones do not count.
    */
@@ -6628,6 +6629,7 @@ export class AnomalyService
     return this.slotMovePeersOf(connectionId).some(
       (peer) =>
         this.loadSaturationState.get(peer)?.ackedLevel === 'critical' ||
+        this.controlPlaneState.get(peer)?.episodeActive === true ||
         this.recentEventsOf(peer).some(
           (event) =>
             !event.resolved &&
