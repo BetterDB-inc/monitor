@@ -18,6 +18,7 @@ const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
   config_tune: 'config_change',
   slot_state_reset: 'slot_state_reset',
   primary_demote: 'primary_demote',
+  operator_config: 'config_change',
 };
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
@@ -49,6 +50,9 @@ function succeededDetail(action: Action): string {
       node.message?.includes('still syncing'),
     );
     return `Made ${address} a replica of ${ownerAddress}; ${syncing ? 'it was still syncing a minute later' : 'it was in sync right after'}.`;
+  }
+  if (action.kind === 'operator_config' && action.result?.operatorPatch) {
+    return 'The Valkey resource was patched; every node runs the value and the drift is gone.';
   }
   const nodes = action.result?.nodes ?? [];
   // A run found in place after a restart can hold a node that was sent the command but whose

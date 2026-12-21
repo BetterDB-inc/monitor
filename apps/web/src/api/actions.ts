@@ -7,7 +7,14 @@ import type {
   ActionMode,
   ActionView,
   InboxPage,
+  OperatorDriftView,
 } from '@betterdb/shared';
+
+export interface ApproveOptions {
+  persist?: boolean;
+  value?: string;
+  patchAnyway?: boolean;
+}
 
 export interface InboxParams {
   open: boolean;
@@ -59,7 +66,7 @@ export const actionsApi = {
       signal,
       headers: { 'x-connection-id': connectionId },
     }),
-  approve: (connectionId: string, id: string, options: { persist?: boolean } = {}) =>
+  approve: (connectionId: string, id: string, options: ApproveOptions = {}) =>
     fetchApi<Action>(`${actionPath(id)}/approve`, {
       method: 'POST',
       headers: { 'x-connection-id': connectionId },
@@ -70,6 +77,11 @@ export const actionsApi = {
       method: 'POST',
       headers: { 'x-connection-id': connectionId },
       body: JSON.stringify({ ...(reason ? { reason } : {}), ...(ignore ? { ignore: true } : {}) }),
+    }),
+  operatorDrift: (connectionId: string, signal?: AbortSignal) =>
+    fetchApi<OperatorDriftView>('/actions/operator-drift', {
+      signal,
+      headers: { 'x-connection-id': connectionId },
     }),
   ignores: (connectionId: string, signal?: AbortSignal) =>
     fetchApi<ActionIgnoreView[]>('/actions/ignores', {

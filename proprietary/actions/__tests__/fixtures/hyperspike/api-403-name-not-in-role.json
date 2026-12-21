@@ -1,0 +1,14 @@
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "valkeys.hyperspike.io \"other\" is forbidden: User \"system:serviceaccount:drift:bdb-test\" cannot get resource \"valkeys\" in API group \"hyperspike.io\" in the namespace \"drift\"",
+  "reason": "Forbidden",
+  "details": {
+    "name": "other",
+    "group": "hyperspike.io",
+    "kind": "valkeys"
+  },
+  "code": 403
+}

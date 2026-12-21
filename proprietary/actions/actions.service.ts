@@ -814,6 +814,10 @@ export class ActionsService {
       return { status: 'stale', message: 'Nobody decided in time.' };
     }
     // A revert undoes a change that already ran, so lowering the kind's mode must not block it.
+    const refused = handler.approvalBlockers?.(action, options) ?? [];
+    if (refused.length > 0) {
+      return { status: 'blocked', blockedBy: refused[0].kind, blockers: refused };
+    }
     const gate = await this.gateFor(action, handler, { ignoreMode: action.revertOf !== null });
     const gateDecisions = [...action.gateDecisions, gate];
     if (!gate.allowed) {

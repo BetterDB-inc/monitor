@@ -231,6 +231,25 @@ export class AgentIdentityDto implements AgentIdentity {
   role?: 'primary' | 'replica';
 }
 
+export class ConnectionManagedByDto {
+  @ApiProperty({ description: 'The operator that runs this Valkey', enum: ['hyperspike'], example: 'hyperspike' })
+  kind: 'hyperspike';
+
+  @ApiProperty({ description: 'Kubernetes namespace of the Valkey resource', example: 'valkey' })
+  namespace: string;
+
+  @ApiProperty({ description: 'Name of the hyperspike.io/v1 Valkey resource', example: 'cache' })
+  name: string;
+
+  @ApiPropertyOptional({
+    description: 'How often the operator checks the nodes for drift (its nodeStatusRefresh), in seconds; BetterDB cannot read it. 300 when not set',
+    minimum: 1,
+    maximum: 86400,
+    example: 300,
+  })
+  refreshSeconds?: number;
+}
+
 /**
  * DTO for connection status
  */
@@ -306,6 +325,12 @@ export class ConnectionStatusDto implements ConnectionStatus {
     example: { '10.0.0.1:7001': 'us-east-1a' },
   })
   nodeAvailabilityZones?: Record<string, string>;
+
+  @ApiPropertyOptional({
+    description: 'The Kubernetes operator resource that runs this Valkey; a cluster member carries the setting of its seed',
+    type: ConnectionManagedByDto,
+  })
+  managedBy?: ConnectionManagedByDto;
 }
 
 /**
@@ -497,6 +522,17 @@ export class SetNodeAvailabilityZonesDto {
   })
   @IsObject()
   zones: Record<string, string>;
+}
+
+export class SetManagedByDto {
+  @ApiProperty({
+    description: 'The Kubernetes operator resource that runs this Valkey; null clears it',
+    nullable: true,
+    type: ConnectionManagedByDto,
+  })
+  @ValidateIf((_, value) => value !== null)
+  @IsObject()
+  managedBy: ConnectionManagedByDto | null;
 }
 
 /**
