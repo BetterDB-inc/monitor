@@ -235,6 +235,8 @@ For a Valkey run by the [hyperspike valkey-operator](https://github.com/hyperspi
 - **Add it to the resource.** Sets the directive to the drifted value in `spec.extraConfig`. The operator then sets it on **every** node, not only the drifted one, and keeps it when pods restart. When the drifted nodes hold different values, you pick one at approval.
 - **Set the node back.** `CONFIG SET <directive> <expected>` on the drifted node only, the value the operator expects. The resource is left as it is.
 
+It is off by default. On a connection not marked as managed (step 2 below), BetterDB never calls the Kubernetes API, the Actions page shows no operator drift, and every other kind works as before. With steps 1 and 2 done but not step 3, BetterDB shows the drift and the proposed fixes, and nothing can be approved. Marking a connection also changes [Apply a recommended config change](#apply-a-recommended-config-change) and [Raise a limit a detector names](#raise-a-limit-a-detector-names) on it: they no longer offer CONFIG REWRITE, and they say the operator may set the value back.
+
 Setting it up:
 
 1. Run BetterDB in the same Kubernetes cluster, installed with its Helm chart and `hyperspikeOperator.enabled=true`, listing each resource in `hyperspikeOperator.valkeys` (namespace and name), and `BETTERDB_CONFIG_ACTIONS=true` in `extraEnv`. It also needs durable storage: the chart defaults to `storage.type=memory`, which holds every kind at Recommend, so set `storage.type=postgres` with `storage.url` (or `storage.existingSecret`). The chart gives BetterDB's ServiceAccount `get` and `patch` on those resources only, by name. BetterDB uses its own ServiceAccount and never accepts a kubeconfig or token.
