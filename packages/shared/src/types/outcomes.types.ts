@@ -24,6 +24,7 @@ export type OutcomeActionKind =
   | 'node_forget'
   | 'slot_state_reset'
   | 'primary_demote'
+  | 'bgsave_retry'
   | 'scale_out'
   | 'scale_in';
 
@@ -38,6 +39,7 @@ export const OUTCOME_ACTION_KINDS: readonly OutcomeActionKind[] = [
   'node_forget',
   'slot_state_reset',
   'primary_demote',
+  'bgsave_retry',
   'scale_out',
   'scale_in',
 ];

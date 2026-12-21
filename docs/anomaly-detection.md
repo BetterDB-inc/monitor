@@ -843,7 +843,7 @@ Default noise floors (see [Spike/Drop Detection](#3-spikedrop-detection)):
 **Why anomalies matter**: A stuck or failing save can block writes, drive copy-on-write memory growth, or leave you without a recent backup
 **Typical baseline**: Idle (no save in progress) most of the time
 **Source**: `INFO persistence` (`rdb_bgsave_in_progress`, `current_save_keys_processed`/`current_save_keys_total`, `rdb_current_bgsave_time_sec`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, `aof_current_rewrite_time_sec`, `aof_last_bgrewrite_status`)
-**Detection method**: State-based detector (not z-score based). Emits CRITICAL on frozen key progress, an elapsed-time ceiling, or an `ok` to `err` status transition, and WARNING on a long-running-but-advancing child. See the [PERSISTENCE_STALL pattern](#persistence_stall) for thresholds.
+**Detection method**: State-based detector (not z-score based). Emits CRITICAL on frozen key progress, an elapsed-time ceiling, or an `ok` to `err` status transition, and WARNING on a long-running-but-advancing child. See the [PERSISTENCE_STALL pattern](#persistence_stall) for thresholds. A primary whose `rdb_last_bgsave_status` reads `err` is also held per node, the connection's own and the other primaries of its cluster, from the first such read until it reads `ok`, the node is read as a replica, or it has not been read for 5 minutes. That hold is what [Retry a failed snapshot](actions.md#retry-a-failed-snapshot) acts on; the event itself is unchanged.
 
 ### replication_divergence
 **What it measures**: Bytes each connected replica is behind the primary, and how many seconds that is at the current write rate

@@ -11,6 +11,7 @@ export type NativeActionKind =
   | 'config_tune'
   | 'slot_state_reset'
   | 'primary_demote'
+  | 'bgsave_retry'
   | 'operator_config';
 export type ActionKind = NativeActionKind | 'slot_move';
 
@@ -21,6 +22,7 @@ export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
   'config_tune',
   'slot_state_reset',
   'primary_demote',
+  'bgsave_retry',
   'operator_config',
 ];
 export const ACTION_KINDS: readonly ActionKind[] = [
@@ -31,6 +33,7 @@ export const ACTION_KINDS: readonly ActionKind[] = [
   'config_tune',
   'slot_state_reset',
   'primary_demote',
+  'bgsave_retry',
   'operator_config',
 ];
 
@@ -240,6 +243,27 @@ export interface PrimaryDemotePayload {
   ownerEpoch: number;
 }
 
+// A primary whose last snapshot failed and that refuses writes for it, or a replica of it whose
+// snapshot failed too, sent one BGSAVE.
+export interface BgsaveRetryPayload {
+  address: string;
+  // INFO server run_id when proposed: a restarted node, or another node at the address, is
+  // not the one judged.
+  runId: string;
+  // When the failed snapshot was first read, in ms.
+  since: number;
+  // rdb_last_save_time, the last snapshot that succeeded, in seconds.
+  lastSaveAt: number;
+  // Tries since that snapshot, this one included.
+  attempt: number;
+  // Set on a replica, retried before its primary: it would stop on the primary's next write.
+  primaryAddress?: string;
+}
+
+// How a bgsave_retry run that left the snapshot running starts its message: the run is not
+// verified, and its outcome is not measured, as the run did not see how the snapshot ended.
+export const BGSAVE_STILL_SAVING = 'BGSAVE started; still saving after';
+
 export type ActionPayload =
   | MigrationCancelPayload
   | ConfigSetPayload
@@ -247,6 +271,7 @@ export type ActionPayload =
   | ConfigTunePayload
   | SlotStateResetPayload
   | PrimaryDemotePayload
+  | BgsaveRetryPayload
   | OperatorConfigPayload;
 
 export interface Action {

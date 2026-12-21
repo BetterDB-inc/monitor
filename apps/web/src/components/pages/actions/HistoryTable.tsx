@@ -35,6 +35,7 @@ const KIND_FILTERS: Array<{ value: string; label: string }> = [
   { value: 'node_forget', label: 'Forget a ghost node' },
   { value: 'slot_state_reset', label: 'Clear stale slot flags on a replica' },
   { value: 'primary_demote', label: 'Demote an empty primary' },
+  { value: 'bgsave_retry', label: 'Retry a failed snapshot' },
   { value: 'operator_config', label: 'Fix drift the Valkey operator reports' },
   { value: 'cache_threshold_adjust', label: 'Cache threshold' },
   { value: 'cache_tool_ttl_adjust', label: 'Cache tool TTL' },

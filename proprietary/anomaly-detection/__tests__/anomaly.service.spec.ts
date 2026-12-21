@@ -10306,6 +10306,98 @@ describe('AnomalyService', () => {
       expect(persistenceEvents()).toHaveLength(2);
     });
 
+    it('holds a failed snapshot of a primary for bgsave_retry from its first read until ok', async () => {
+      mockPersistence({ rdb_last_bgsave_status: 'ok' });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+
+      mockPersistence({ rdb_last_bgsave_status: 'err' });
+      await poll();
+      const first = now;
+      now += 30_000;
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([
+        { nodeAddr: 'localhost:6379', since: first, lastAt: now },
+      ]);
+
+      // Not read again for 5 minutes: it holds nothing, and a later read starts over.
+      now += 5 * 60_000 + 1;
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([
+        expect.objectContaining({ since: now, lastAt: now }),
+      ]);
+
+      now += 1_000;
+      mockPersistence({ rdb_last_bgsave_status: 'ok' });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+    });
+
+    it('sends a command pinned to a run_id only on a socket that shows that run_id', async () => {
+      const calls: string[][] = [];
+      let runId = 'a'.repeat(40);
+      const client = {
+        call: jest.fn(async (...args: string[]) => {
+          calls.push(args);
+          return args[0] === 'INFO' ? `# Server\r\nrun_id:${runId}\r\n` : 'Background saving started';
+        }),
+      };
+      (service as any).clusterDiscovery = {
+        onNodeClientOnce: jest.fn(
+          async (_node: unknown, _connectionId: string, _timeoutMs: number, run: (c: unknown) => unknown) =>
+            run(client),
+        ),
+      };
+      const node = { id: '10.0.0.3:6379', role: 'master' as const, state: 'healthy' as const, slots: [], address: '10.0.0.3:6379' };
+
+      expect(await service.callNode('conn-1', node, ['BGSAVE'], 'a'.repeat(40))).toEqual({
+        status: 'replied',
+        reply: 'Background saving started',
+      });
+      expect(calls).toEqual([['INFO', 'server'], ['BGSAVE']]);
+
+      // Another node behind the same address: nothing is sent.
+      calls.length = 0;
+      runId = 'b'.repeat(40);
+      expect(await service.callNode('conn-1', node, ['BGSAVE'], 'a'.repeat(40))).toEqual({
+        status: 'not_sent',
+        message: `10.0.0.3:6379 answered as run_id ${'b'.repeat(40)}, not ${'a'.repeat(40)}; BGSAVE was not sent`,
+      });
+      expect(calls).toEqual([['INFO', 'server']]);
+    });
+
+    it('reads the fork memory check of a node by its address, own or through the fan-out', async () => {
+      // The connection's own node is found by the address it is registered with.
+      ((service as any).connectionRegistry.getConfig as jest.Mock).mockImplementation((id: string) =>
+        id === 'conn-1' ? { id, host: 'localhost', port: 6379 } : null,
+      );
+      expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(false);
+      (service as any).forkMemoryState.set('conn-1', { ackedLevel: 'critical', ackedKind: 'live-fork-oom' });
+      expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(true);
+      expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(false);
+      (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { ackedLevel: 'critical', ackedKind: 'live-fork-oom' });
+      expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(true);
+      (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { ackedLevel: 'warning', ackedKind: 'live-fork-oom' });
+      expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(false);
+    });
+
+    it('holds no failed snapshot for a replica, and drops it with the connection', async () => {
+      mockPersistence({ rdb_last_bgsave_status: 'err' });
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...(await (dbClient.getInfoParsed as jest.Mock)()),
+        server: { role: 'slave' },
+      });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+
+      mockPersistence({ rdb_last_bgsave_status: 'err' });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toHaveLength(1);
+      (service as any).onConnectionRemoved('conn-1');
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+    });
+
     it('fires CRITICAL with the time-ceiling reason when elapsed crosses the crit ceiling', async () => {
       // Distinct from a frozen-progress stall: keys may still be advancing, so
       // the event reports the duration ceiling rather than "no progress".

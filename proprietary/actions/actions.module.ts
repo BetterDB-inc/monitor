@@ -18,6 +18,7 @@ import { NodeForgetKind } from './kinds/node-forget.kind';
 import { ConfigTuneKind } from './kinds/config-tune.kind';
 import { SlotStateResetKind } from './kinds/slot-state-reset.kind';
 import { PrimaryDemoteKind } from './kinds/primary-demote.kind';
+import { BgsaveRetryKind } from './kinds/bgsave-retry.kind';
 import { OperatorConfigKind } from './kinds/operator-config.kind';
 import { InClusterKubeClient } from './operators/kube-client';
 import { OPERATOR_DRIFT, OperatorDriftService } from './operators/operator-drift.service';
@@ -60,6 +61,7 @@ import { OPERATOR_DRIFT, OperatorDriftService } from './operators/operator-drift
         }),
         new SlotStateResetKind({ cluster: anomaly, support }),
         new PrimaryDemoteKind({ cluster: anomaly, support }),
+        new BgsaveRetryKind({ cluster: anomaly, support, storage }),
         new OperatorConfigKind({ drift, kube, cluster: anomaly, support }),
       ],
       inject: [

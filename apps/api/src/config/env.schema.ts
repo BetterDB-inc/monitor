@@ -392,6 +392,12 @@ export const envSchema = z
       .transform((v) => v === 'true')
       .describe('Allow admins to approve changes to cluster membership on the Actions page'),
 
+    BETTERDB_PERSISTENCE_ACTIONS: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to approve retrying a failed snapshot on the Actions page'),
+
     BETTERDB_ACTIONS_AUTO: z
       .string()
       .default('false')

@@ -627,7 +627,13 @@ export class ActionsService {
       // An action approved after the opt-in may have been proposed before it.
       createdFrom: Math.max(optIn.at - ACTION_PROPOSAL_TTL_MS, now - ACTION_BREAKER_LOOKBACK_MS),
     });
-    const drop = nativeAutoDrop({ optInAt: optIn.at, issues: support.issues, recent, now });
+    const drop = nativeAutoDrop({
+      optInAt: optIn.at,
+      issues: support.issues,
+      recent,
+      now,
+      countsAgainst: handler.countsAgainstAuto?.bind(handler),
+    });
     if (!drop) return false;
     const dropped = await this.storage.dropActionAuto(seedId, handler.kind, optIn.at, {
       ...drop,
