@@ -35,6 +35,8 @@ export const BGSAVE_RETRY_WATCH_EVERY_MS = 5_000;
 // While the snapshot runs, the run notes its progress this often, so it is not taken for a
 // run a restart stopped.
 export const BGSAVE_RETRY_NOTE_EVERY_MS = 30_000;
+// The warning of a run whose last read of the watch failed: the server may have died.
+export const BGSAVE_LAST_READ_FAILED = 'BetterDB could not read the node at the end of the watch.';
 
 export interface BgsaveRetryClusterPort {
   failedSnapshots(connectionId: string): FailedSnapshotHeld[];
@@ -810,7 +812,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
       );
       return ended(false, [
         `The snapshot on ${address} had not ended after ${durationText(watchMs / 1000)}${judged.read.lastSaveDurationSec > 0 ? `; the last one took ${durationText(judged.read.lastSaveDurationSec)}` : ''}.`,
-        ...(unread ? [`${unread} BetterDB could not read the node at the end of the watch.`] : []),
+        ...(unread ? [`${unread} ${BGSAVE_LAST_READ_FAILED}`] : []),
       ]);
     }
     await record('done', `Still saving after ${durationText(watchMs / 1000)}.`, null);
@@ -835,14 +837,18 @@ export class BgsaveRetryKind implements ActionKindHandler {
     );
     if (!left) return null;
     const payload = action.payload as BgsaveRetryPayload;
+    // When the last read failed, the fork may have got the server killed: it comes back with
+    // another run_id and its snapshot status reset, so any later try on the address counts it.
+    const unread = (action.result?.warnings ?? []).some((warning) =>
+      warning.endsWith(BGSAVE_LAST_READ_FAILED),
+    );
     return ended.some((other) => {
       const later = other.payload as BgsaveRetryPayload;
       return (
         other.id !== action.id &&
         (other.startedAt ?? other.createdAt) > (action.startedAt ?? action.createdAt) &&
         later.address === payload.address &&
-        later.runId === payload.runId &&
-        later.lastSaveAt === payload.lastSaveAt
+        (unread || (later.runId === payload.runId && later.lastSaveAt === payload.lastSaveAt))
       );
     });
   }

@@ -2,6 +2,7 @@ import type { Action, ActionNodeResult, BgsaveRetryPayload } from '@betterdb/sha
 import type { FailedSnapshotHeld, NodeCommandCall } from '../../anomaly-detection/anomaly.service';
 import type { SlotMoveNode } from '../../placement/placement-runner';
 import {
+  BGSAVE_LAST_READ_FAILED,
   BGSAVE_RETRY_FIRST_MS,
   BGSAVE_RETRY_WATCH_MS,
   BgsaveRetryKind,
@@ -480,6 +481,30 @@ describe('BgsaveRetryKind', () => {
       expect(kind.countsAgainstAuto(first, [first, again])).toBe(true);
       // Any other run is left to the shared rule.
       expect(kind.countsAgainstAuto(again, [first, again])).toBeNull();
+    });
+
+    it('counts it on any later try on the node when its last read failed', () => {
+      const { kind } = setup();
+      // The fork may have killed the server: it came back with another run_id and failed again.
+      const unread = { ...left(30 * 60_000), id: 'act:unread' };
+      unread.result = {
+        ...unread.result!,
+        warnings: ['…', `connect ECONNREFUSED ${BGSAVE_LAST_READ_FAILED}`],
+      };
+      const afterRestart = {
+        ...tried(NOW - 5 * 60_000, 'failed', {
+          runId: 'b'.repeat(40),
+          lastSaveAt: LAST_SAVE + 900,
+        }),
+        id: 'act:restart',
+        startedAt: NOW - 6 * 60_000,
+      };
+      expect(kind.countsAgainstAuto(unread, [unread])).toBe(false);
+      expect(kind.countsAgainstAuto(unread, [unread, afterRestart])).toBe(true);
+      // A run whose last read succeeded still needs the same snapshot.
+      expect(kind.countsAgainstAuto({ ...left(30 * 60_000), id: 'act:read' }, [afterRestart])).toBe(
+        false,
+      );
     });
 
     it('waits from when its snapshot ended, not from when the run stopped', async () => {
