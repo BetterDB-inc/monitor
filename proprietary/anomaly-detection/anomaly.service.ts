@@ -14239,23 +14239,36 @@ export class AnomalyService
     return watch ? isStuckSlotMigration(watch, jobName) : null;
   }
 
+  // With `runId`, the command goes out only on a socket whose INFO server shows that run_id:
+  // behind a VIP each socket may reach another node.
   async callNode(
     connectionId: string,
     node: SlotMoveNode,
     args: readonly string[],
+    runId?: string,
   ): Promise<NodeCommandCall> {
     const budget = AnomalyService.FANOUT_COMMAND_TIMEOUT_MS;
     const name = args.slice(0, 2).join(' ');
     const timedOut = `${name} did not answer within ${budget}ms`;
     let sent = false;
+    let otherNode: string | null = null;
     try {
-      const reply = await this.writeShard(connectionId, node, timedOut, (client) => {
+      const reply = await this.writeShard(connectionId, node, timedOut, async (client) => {
+        if (runId !== undefined) {
+          const server = String(await client.call('INFO', 'server'));
+          const answered = /^run_id:(\S+)/m.exec(server)?.[1] ?? 'unknown';
+          if (answered !== runId) {
+            otherNode = `${node.address} answered as run_id ${answered}, not ${runId}; ${name} was not sent`;
+            throw new Error(otherNode);
+          }
+        }
         sent = true;
         return client.call(args[0], ...args.slice(1));
       });
       return { status: 'replied', reply };
     } catch (err) {
       const late = err instanceof Error && err.message === timedOut;
+      if (otherNode !== null) return { status: 'not_sent', message: otherNode };
       if (!sent) {
         return {
           status: 'not_sent',

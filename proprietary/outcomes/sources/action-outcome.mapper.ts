@@ -9,7 +9,7 @@ import type {
   OutcomeRecord,
   OutcomeVerdict,
 } from '@betterdb/shared';
-import { actionNodeMayHaveChanged } from '@betterdb/shared';
+import { actionNodeMayHaveChanged, BGSAVE_STILL_SAVING } from '@betterdb/shared';
 import { outcomeId } from '../outcome-source';
 
 const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
@@ -58,6 +58,12 @@ function succeededDetail(action: Action): string {
     if (action.result?.verified !== true) {
       return `The run was finished after an interruption: a snapshot on ${address} succeeded since, but the run's own check did not see it end.`;
     }
+    const left = (action.result?.nodes ?? []).find((node) =>
+      node.message?.startsWith(BGSAVE_STILL_SAVING),
+    );
+    if (left) {
+      return `BGSAVE started a snapshot on ${address} that was still running when the run stopped watching after 2 minutes, so how it ended is not part of this record.`;
+    }
     if (primaryAddress) {
       return `A snapshot on ${address} succeeded, so it no longer stops on the writes of ${primaryAddress}.`;
     }
@@ -84,7 +90,13 @@ function succeededDetail(action: Action): string {
 function verdictOfSucceeded(action: Action): OutcomeVerdict {
   // Cleared flags are improved when the run read the replica again and found none left; a
   // demoted primary when the run read it again as a replica of the owner; a retried snapshot
-  // when the run read it succeed.
+  // when the run read it succeed. A snapshot the run left running is not measured.
+  if (
+    action.kind === 'bgsave_retry' &&
+    (action.result?.nodes ?? []).some((node) => node.message?.startsWith(BGSAVE_STILL_SAVING))
+  ) {
+    return 'not_measured';
+  }
   if (
     action.kind === 'slot_state_reset' ||
     action.kind === 'primary_demote' ||

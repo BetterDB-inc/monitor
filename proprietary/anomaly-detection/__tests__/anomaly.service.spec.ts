@@ -10334,6 +10334,39 @@ describe('AnomalyService', () => {
       expect(service.failedSnapshots('conn-1')).toEqual([]);
     });
 
+    it('sends a command pinned to a run_id only on a socket that shows that run_id', async () => {
+      const calls: string[][] = [];
+      let runId = 'a'.repeat(40);
+      const client = {
+        call: jest.fn(async (...args: string[]) => {
+          calls.push(args);
+          return args[0] === 'INFO' ? `# Server\r\nrun_id:${runId}\r\n` : 'Background saving started';
+        }),
+      };
+      (service as any).clusterDiscovery = {
+        onNodeClientOnce: jest.fn(
+          async (_node: unknown, _connectionId: string, _timeoutMs: number, run: (c: unknown) => unknown) =>
+            run(client),
+        ),
+      };
+      const node = { id: '10.0.0.3:6379', role: 'master' as const, state: 'healthy' as const, slots: [], address: '10.0.0.3:6379' };
+
+      expect(await service.callNode('conn-1', node, ['BGSAVE'], 'a'.repeat(40))).toEqual({
+        status: 'replied',
+        reply: 'Background saving started',
+      });
+      expect(calls).toEqual([['INFO', 'server'], ['BGSAVE']]);
+
+      // Another node behind the same address: nothing is sent.
+      calls.length = 0;
+      runId = 'b'.repeat(40);
+      expect(await service.callNode('conn-1', node, ['BGSAVE'], 'a'.repeat(40))).toEqual({
+        status: 'not_sent',
+        message: `10.0.0.3:6379 answered as run_id ${'b'.repeat(40)}, not ${'a'.repeat(40)}; BGSAVE was not sent`,
+      });
+      expect(calls).toEqual([['INFO', 'server']]);
+    });
+
     it('holds no failed snapshot for a replica, and drops it with the connection', async () => {
       mockPersistence({ rdb_last_bgsave_status: 'err' });
       (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({

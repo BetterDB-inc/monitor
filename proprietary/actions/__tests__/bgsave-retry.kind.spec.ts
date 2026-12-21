@@ -10,6 +10,8 @@ import {
   savePointsOf,
   type BgsaveRetrySupportSource,
 } from '../kinds/bgsave-retry.kind';
+import { BGSAVE_STILL_SAVING } from '@betterdb/shared';
+import { ACTION_SENDING_NOTE } from '../action-kind';
 import { migrationCancelAction } from './action-fixtures';
 
 const NOW = 1_800_000_000_000;
@@ -129,12 +131,16 @@ function setup(options: Options = {}) {
         _connectionId: string,
         target: SlotMoveNode,
         args: readonly string[],
+        runId?: string,
       ): Promise<NodeCommandCall> => {
         settle();
         const command = args.join(' ');
-        sent.push(`${target.address} ${command}`);
         const each = nodes.get(target.address);
         if (!each) return { status: 'not_sent', message: 'connect ECONNREFUSED' };
+        if (runId !== undefined && each.runId !== runId) {
+          return { status: 'not_sent', message: `answered as run_id ${each.runId}` };
+        }
+        sent.push(`${target.address} ${command}`);
         if (args[0] === 'INFO') {
           if (options.infoUnreadable)
             return { status: 'not_sent', message: 'connect ECONNREFUSED' };
@@ -367,9 +373,12 @@ describe('BgsaveRetryKind', () => {
       }
     });
 
-    it('takes writes as refused when CONFIG GET is refused', async () => {
-      const [draft] = await setup({ node: { configRefused: true } }).kind.discover('conn-1');
+    it('takes writes as refused when CONFIG GET is refused, and stays supported', async () => {
+      const { kind } = setup({ node: { configRefused: true } });
+      const [draft] = await kind.discover('conn-1');
       expect(draft.reason).toContain('could not read its save points');
+      // A refused CONFIG GET only leaves the settings unknown: it does not hold the kind.
+      expect((await kind.support('conn-1')).maxMode).toBe('approve');
     });
 
     it('waits while a child runs, a fork is risky, or the server is about to try itself', async () => {
@@ -593,27 +602,42 @@ describe('BgsaveRetryKind', () => {
       expect(bgsaves(sent)).toEqual([]);
     });
 
-    it('ends unverified when the snapshot is still running at the end of the watch', async () => {
+    it('stops watching after 2 minutes and leaves a running snapshot to the next check', async () => {
       const { kind, notes, context } = setup({
-        node: { bgsave: { ends: 'ok', saveMs: BGSAVE_RETRY_WATCH_MS * 2 } },
+        node: { lastSaveDurationSec: 400, bgsave: { ends: 'ok', saveMs: 15 * 60_000 } },
       });
+      const started = context.now();
       const result = await kind.execute(await proposed(kind), context);
-      expect(result.verified).toBe(false);
-      expect(result.nodes[0]).toEqual(
-        expect.objectContaining({ status: 'done', message: 'Still saving after 10 minutes.' }),
+      // The runner runs one action at a time: a long watch would hold every other one.
+      expect(context.now() - started).toBeLessThanOrEqual(BGSAVE_RETRY_WATCH_MS + 5_000);
+      expect(result.verified).toBe(true);
+      expect(result.nodes[0].message).toBe(
+        `${BGSAVE_STILL_SAVING} 2 minutes; BetterDB stops watching so other actions can run, and the next check reads how it ended.`,
       );
+      expect(result.warnings).toEqual([
+        `The snapshot on ${ADDRESS} had not ended after 2 minutes; the last one took 7 minutes.`,
+      ]);
       // Progress is noted while it waits, so the run is not taken for one a restart stopped.
       expect(
         notes.filter((note) => note.message?.startsWith('BGSAVE sent; still saving')).length,
-      ).toBeGreaterThan(10);
+      ).toBeGreaterThanOrEqual(3);
     });
 
-    it('watches three times as long as the last snapshot took when that is longer', async () => {
-      const { kind, context } = setup({
-        node: { lastSaveDurationSec: 400, bgsave: { ends: 'ok', saveMs: 15 * 60_000 } },
+    it('sends BGSAVE only on a socket that reaches the node judged', async () => {
+      const { kind, node, sent, context } = setup();
+      const action = await proposed(kind);
+      // Behind a VIP, the socket of the send lands on another node.
+      const judged = node.runId;
+      const result = await kind.execute(action, {
+        ...context,
+        note: async (each) => {
+          await context.note(each);
+          if (each.message === ACTION_SENDING_NOTE) node.runId = 'e'.repeat(40);
+        },
       });
-      const result = await kind.execute(await proposed(kind), context);
-      expect(result.verified).toBe(true);
+      expect(bgsaves(sent)).toEqual([]);
+      expect(result.nodes[0].status).toBe('not_sent');
+      expect(judged).toBe(RUN_ID);
     });
 
     it('does not claim success when the node restarted while saving', async () => {

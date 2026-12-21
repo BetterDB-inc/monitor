@@ -283,6 +283,17 @@ describe('actionOutcomeOf', () => {
       });
     });
 
+    it('does not measure a snapshot the run left running', () => {
+      const left = retry();
+      left.result!.nodes[0].message =
+        'BGSAVE started; still saving after 2 minutes; BetterDB stops watching so other actions can run, and the next check reads how it ended.';
+      expect(actionOutcomeOf(left)).toMatchObject({
+        verdict: 'not_measured',
+        detail:
+          'BGSAVE started a snapshot on 10.0.0.3:6379 that was still running when the run stopped watching after 2 minutes, so how it ended is not part of this record.',
+      });
+    });
+
     it('does not credit a run finished after an interruption', () => {
       expect(
         actionOutcomeOf(retry({ result: { nodes: [], verified: false, warnings: [] } })),

@@ -10,6 +10,7 @@ import type {
   ActionSupportIssue,
   BgsaveRetryPayload,
 } from '@betterdb/shared';
+import { BGSAVE_STILL_SAVING } from '@betterdb/shared';
 import type { FailedSnapshotHeld, NodeCommandCall } from '../../anomaly-detection/anomaly.service';
 import type { SlotMoveNode } from '../../placement/placement-runner';
 import { judgeActionSupport } from '../action-support';
@@ -26,9 +27,10 @@ export const BGSAVE_RETRY_FIRST_MS = 2 * 60_000;
 export const BGSAVE_RETRY_BACKOFF_MS = [5, 10, 20, 40, 60].map((minutes) => minutes * 60_000);
 // A save point due within this long is left to the server, which retries by itself then.
 export const BGSAVE_RETRY_DUE_SOON_SEC = 60;
-// After BGSAVE, how long the run reads the node for the snapshot to end, at the least, and
-// how often. A node whose last snapshot took longer gets three times that.
-export const BGSAVE_RETRY_WATCH_MS = 10 * 60_000;
+// After BGSAVE, how long the run reads the node for the snapshot to end, and how often. The
+// runner runs one action at a time, so a longer snapshot is left to run on its own: the next
+// pass of the proposer reads how it ended.
+export const BGSAVE_RETRY_WATCH_MS = 2 * 60_000;
 export const BGSAVE_RETRY_WATCH_EVERY_MS = 5_000;
 // While the snapshot runs, the run notes its progress this often, so it is not taken for a
 // run a restart stopped.
@@ -36,10 +38,12 @@ export const BGSAVE_RETRY_NOTE_EVERY_MS = 30_000;
 
 export interface BgsaveRetryClusterPort {
   failedSnapshots(connectionId: string): FailedSnapshotHeld[];
+  // With `runId`, the command goes out only on a socket whose INFO server shows that run_id.
   callNode(
     connectionId: string,
     node: SlotMoveNode,
     args: readonly string[],
+    runId?: string,
   ): Promise<NodeCommandCall>;
 }
 
@@ -259,8 +263,9 @@ export class BgsaveRetryKind implements ActionKindHandler {
     connectionId: string,
     address: string,
     args: readonly string[],
+    runId?: string,
   ): Promise<NodeCommandCall> {
-    const call = await this.deps.cluster.callNode(connectionId, nodeAt(address), args);
+    const call = await this.deps.cluster.callNode(connectionId, nodeAt(address), args, runId);
     if (call.status === 'reply_error') {
       this.refused.note(
         connectionId,
@@ -316,8 +321,14 @@ export class BgsaveRetryKind implements ActionKindHandler {
     address: string,
     replica: boolean,
   ): Promise<{ stopWrites: string | null; save: string | null; ignoreErrors: string | null }> {
+    // Not through call(): a refused CONFIG GET only leaves the setting unknown, which the
+    // checks allow for, and must not hold the kind at Observe.
     const get = async (name: string) => {
-      const call = await this.call(connectionId, address, ['CONFIG', 'GET', name]);
+      const call = await this.deps.cluster.callNode(connectionId, nodeAt(address), [
+        'CONFIG',
+        'GET',
+        name,
+      ]);
       return call.status === 'replied' ? configValue(call.reply, name) : null;
     };
     return {
@@ -684,7 +695,13 @@ export class BgsaveRetryKind implements ActionKindHandler {
     }
 
     await record('maybe_sent', ACTION_SENDING_NOTE, null);
-    const call = await this.call(action.connectionId, address, [BGSAVE_RETRY_COMMAND]);
+    // On the socket of the node judged: behind a VIP another socket may reach another node.
+    const call = await this.call(
+      action.connectionId,
+      address,
+      [BGSAVE_RETRY_COMMAND],
+      judged.read.runId,
+    );
     if (call.status === 'reply_error') {
       // A child that started since the check: the server refused, so nothing was sent.
       if (/another child process|already in progress/i.test(call.message)) {
@@ -700,7 +717,9 @@ export class BgsaveRetryKind implements ActionKindHandler {
     }
     // Sent: an answer, or none in time, after which the snapshot may still have started.
     const startedAt = this.now();
-    const watchMs = Math.max(BGSAVE_RETRY_WATCH_MS, 3 * judged.read.lastSaveDurationSec * 1000);
+    const watchMs = BGSAVE_RETRY_WATCH_MS;
+    // The server answered that the snapshot started, or a read showed it running.
+    let saving = call.status === 'replied';
     await record(
       'done',
       call.status === 'replied'
@@ -745,6 +764,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
         unread = null;
       } else {
         unread = null;
+        saving = true;
       }
       if (elapsed >= watchMs) break;
       if (this.now() - notedAt >= BGSAVE_RETRY_NOTE_EVERY_MS) {
@@ -755,6 +775,17 @@ export class BgsaveRetryKind implements ActionKindHandler {
           null,
         );
       }
+    }
+    if (saving && unread === null) {
+      // The command did what it does: a snapshot runs. How it ends is read by the next pass.
+      await record(
+        'done',
+        `${BGSAVE_STILL_SAVING} ${durationText(watchMs / 1000)}; BetterDB stops watching so other actions can run, and the next check reads how it ended.`,
+        null,
+      );
+      return ended(true, [
+        `The snapshot on ${address} had not ended after ${durationText(watchMs / 1000)}${judged.read.lastSaveDurationSec > 0 ? `; the last one took ${durationText(judged.read.lastSaveDurationSec)}` : ''}.`,
+      ]);
     }
     await record('done', `Still saving after ${durationText(watchMs / 1000)}.`, null);
     return ended(false, [
