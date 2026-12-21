@@ -16,7 +16,12 @@ import type {
   BacklogHeld,
   ClientRefusalHeld,
   CobHeld,
+  FragmentedHeld,
   LargeReplyHeld,
+} from '../../anomaly-detection/anomaly.service';
+import {
+  FRAGMENTED_BYTES_MIN,
+  FRAGMENTED_RATIO_MIN,
 } from '../../anomaly-detection/anomaly.service';
 import { canonicalEndpoint } from '../../anomaly-detection/ghost-membership-detector';
 import type { SlotMoveNode } from '../../placement/placement-runner';
@@ -64,17 +69,21 @@ export const MAXCLIENTS_CAP_FACTOR = 2;
 export const REPL_BACKLOG_COVER_SEC = 75;
 export const REPL_BACKLOG_FLOOR_BYTES = 16 * 1024 * 1024;
 export const REPL_BACKLOG_CAP_BYTES = 1024 * 1024 * 1024;
+// Active defrag is proposed once a node has been fragmented past the thresholds this long.
+export const ACTIVE_DEFRAG_HOLD_MS = 30 * 60_000;
 
 const COB_PARAMETER = 'client-output-buffer-limit';
 const REPLY_THRESHOLD_PARAMETER = 'commandlog-reply-larger-than';
 const MAXCLIENTS_PARAMETER = 'maxclients';
 const REPL_BACKLOG_PARAMETER = 'repl-backlog-size';
+const ACTIVE_DEFRAG_PARAMETER = 'activedefrag';
 
 const TUNE_IDS: readonly ConfigTuneId[] = [
   'cob_replica',
   'commandlog_reply',
   'maxclients',
   'repl_backlog',
+  'activedefrag',
 ];
 
 const IGNORE_LABELS: Record<ConfigTuneId, string> = {
@@ -82,6 +91,7 @@ const IGNORE_LABELS: Record<ConfigTuneId, string> = {
   commandlog_reply: 'Large-reply log threshold',
   maxclients: 'Client limit (maxclients)',
   repl_backlog: 'Replication backlog size',
+  activedefrag: 'Active defragmentation',
 };
 
 export interface ConfigTuneFindings {
@@ -89,6 +99,9 @@ export interface ConfigTuneFindings {
   largeReplyPressure(connectionId: string): LargeReplyHeld[];
   clientRefusals(connectionId: string): ClientRefusalHeld[];
   backlogPressure(connectionId: string): BacklogHeld[];
+  fragmentedNodes(connectionId: string): FragmentedHeld[];
+  // A CPU or load check of the cluster is at CRITICAL now.
+  cpuCritical(connectionId: string): boolean;
 }
 
 export interface ConfigTuneStorage {
@@ -144,6 +157,7 @@ const PARAMETERS: Record<ConfigTuneId, ConfigRolloutParameter> = {
   commandlog_reply: plainConfigParameter(REPLY_THRESHOLD_PARAMETER),
   maxclients: plainConfigParameter(MAXCLIENTS_PARAMETER),
   repl_backlog: plainConfigParameter(REPL_BACKLOG_PARAMETER),
+  activedefrag: plainConfigParameter(ACTIVE_DEFRAG_PARAMETER),
 };
 
 // Hard and soft limits doubled, each at most 1 GiB, soft never above hard; the seconds stay.
@@ -244,7 +258,7 @@ type TuneRead =
 type PlainTune =
   | {
       ok: true;
-      target: number;
+      target: number | string;
       evidence: Record<string, number>;
       title: string;
       reason: string;
@@ -322,12 +336,20 @@ export class ConfigTuneKind implements ActionKindHandler {
       );
   }
 
+  // The nodes fragmented past the thresholds for the hold time, to the last read that saw it.
+  private fragmentedHeldLong(connectionId: string): FragmentedHeld[] {
+    return this.deps.findings
+      .fragmentedNodes(connectionId)
+      .filter((each) => each.lastAt - each.since >= ACTIVE_DEFRAG_HOLD_MS);
+  }
+
   // Whether the detector a tune answers holds anything on the cluster now.
   private pressured(tuneId: ConfigTuneId, connectionId: string): boolean {
     const { findings } = this.deps;
     if (tuneId === 'cob_replica') return findings.cobPressure(connectionId).length > 0;
     if (tuneId === 'commandlog_reply') return findings.largeReplyPressure(connectionId).length > 0;
     if (tuneId === 'repl_backlog') return findings.backlogPressure(connectionId).length > 0;
+    if (tuneId === 'activedefrag') return findings.fragmentedNodes(connectionId).length > 0;
     return findings.clientRefusals(connectionId).length > 0;
   }
 
@@ -338,7 +360,9 @@ export class ConfigTuneKind implements ActionKindHandler {
         ? this.heldAt(connectionId, null).length > 0
         : tuneId === 'repl_backlog'
           ? this.backlogHeldAt(connectionId, null).length > 0
-          : this.pressured(tuneId, connectionId),
+          : tuneId === 'activedefrag'
+            ? this.fragmentedHeldLong(connectionId).length > 0
+            : this.pressured(tuneId, connectionId),
     );
     if (due.length === 0) return [];
     const ignores = await this.deps.storage.listActionIgnores(connectionId, this.kind);
@@ -380,6 +404,8 @@ export class ConfigTuneKind implements ActionKindHandler {
         .largeReplyPressure(connectionId)
         .some((each) => raisedReplyThreshold(each.thresholdBytes, each.worstBytes) !== null);
     }
+    // A setting turned on, not a limit raised: nothing to work out before every node is read.
+    if (tuneId === 'activedefrag') return true;
     if (tuneId === 'repl_backlog') {
       return this.backlogHeldAt(connectionId, null).some(
         (each) => raisedBacklogSize(each.replBacklogSize, each.bytesPerSecPeak) !== null,
@@ -436,6 +462,7 @@ export class ConfigTuneKind implements ActionKindHandler {
     currentText: string,
     nodes: readonly SlotMoveNode[],
   ): Promise<PlainTune> {
+    if (tuneId === 'activedefrag') return this.defragTune(connectionId, currentText, nodes);
     const current = Number(currentText);
     if (tuneId === 'repl_backlog') return this.backlogTune(connectionId, current, nodes);
     if (tuneId === 'commandlog_reply') {
@@ -567,6 +594,83 @@ export class ConfigTuneKind implements ActionKindHandler {
           ? `This raises it on every node to ${sizeText(target)}, the most BetterDB sets, which covers ${covers} s at that rate.`
           : `This raises it on every node to ${sizeText(target)}, which covers ${covers} s at that rate: enough for ${REPL_BACKLOG_COVER_SEC} s, rounded up to a power of two.`,
         `The backlog fills as writes arrive, up to that size on each node, primaries and replicas: a replica keeps its own backlog for after a failover. The node with the least room has ${freeText(room.leastFree)} free under maxmemory.`,
+      ].join(' '),
+    };
+  }
+
+  // Active defrag on every node, for a node whose allocator has held much more than its live
+  // data for the hold time. Only when it is off everywhere: on and still fragmented means it
+  // cannot keep up, which its CPU bounds decide and a person should look at.
+  private async defragTune(
+    connectionId: string,
+    current: string,
+    nodes: readonly SlotMoveNode[],
+  ): Promise<PlainTune> {
+    const held = this.fragmentedHeldLong(connectionId);
+    if (held.length === 0) {
+      return {
+        ok: false,
+        blocker: unknown(
+          `No node has been fragmented past ratio ${FRAGMENTED_RATIO_MIN} and ${sizeText(FRAGMENTED_BYTES_MIN)} for 30 minutes yet.`,
+        )[0],
+      };
+    }
+    if (current !== 'no') {
+      return {
+        ok: false,
+        blocker: stale(
+          current === 'yes'
+            ? `${ACTIVE_DEFRAG_PARAMETER} is already on: it cannot keep up with the fragmentation, which its CPU bounds (active-defrag-cycle-max) decide.`
+            : `${ACTIVE_DEFRAG_PARAMETER} reads ${current}.`,
+        )[0],
+      };
+    }
+    if (this.deps.findings.cpuCritical(connectionId)) {
+      return {
+        ok: false,
+        blocker: unknown(
+          'A CPU or load check of the cluster is at CRITICAL: active defrag would add to it.',
+        )[0],
+      };
+    }
+    // The server refuses activedefrag without Valkey's own jemalloc.
+    for (const node of nodes) {
+      const call = await this.deps.cluster.callNode(connectionId, node, ['INFO', 'memory']);
+      const info =
+        call.status === 'replied' && typeof call.reply === 'string'
+          ? (InfoParser.parse(call.reply) as Record<string, Record<string, unknown>>)
+          : null;
+      const allocator = info?.memory?.mem_allocator;
+      if (typeof allocator !== 'string') {
+        return { ok: false, blocker: unknown(`Could not read the memory of ${node.address}.`)[0] };
+      }
+      if (!allocator.startsWith('jemalloc')) {
+        return {
+          ok: false,
+          blocker: stale(
+            `${node.address} runs the ${allocator} allocator; active defrag needs the jemalloc Valkey is built with.`,
+          )[0],
+        };
+      }
+    }
+    const worst = held.reduce((most, each) => (each.fragBytes > most.fragBytes ? each : most));
+    const mib = (bytes: number) => `${Math.round(bytes / MIB)} MiB`;
+    const where = canonicalEndpoint(worst.nodeAddr) || worst.nodeAddr;
+    return {
+      ok: true,
+      target: 'yes',
+      evidence: {
+        ratio: Math.round(worst.ratio * 100) / 100,
+        fragBytes: worst.fragBytes,
+        usedMemory: worst.usedMemory,
+        rss: worst.rss,
+        nodesFragmented: held.length,
+      },
+      title: 'Turn on active defragmentation',
+      reason: [
+        `${where} holds ${mib(worst.usedMemory)} of data in ${mib(worst.rss)} of memory: its allocator has ${mib(worst.fragBytes)} it cannot use (ratio ${worst.ratio.toFixed(2)}), for at least 30 minutes${held.length > 1 ? `, as do ${held.length - 1} other node${held.length === 2 ? '' : 's'} (${addressesOf(held.filter((each) => each !== worst)).join(', ')})` : ''}.`,
+        'Active defrag moves live data into fewer pages and gives the rest back to the system. While it runs it uses up to a quarter of a CPU on the node (active-defrag-cycle-max), and stops by itself once less than 100 MB is fragmented; nodes that are not fragmented do nothing.',
+        `This turns ${ACTIVE_DEFRAG_PARAMETER} on every node, so the cluster stays uniform. Turning it off again does not undo what it gave back.`,
       ].join(' '),
     };
   }
@@ -882,7 +986,9 @@ export class ConfigTuneKind implements ActionKindHandler {
             ? `No command keeps crossing ${REPLY_THRESHOLD_PARAMETER} any more.`
             : payload.tuneId === 'repl_backlog'
               ? 'No primary of the cluster has a backlog that covers too few seconds of writes any more.'
-              : `No connection has been refused at ${MAXCLIENTS_PARAMETER} in the last hour.`,
+              : payload.tuneId === 'activedefrag'
+                ? 'No node of the cluster is fragmented past the thresholds any more.'
+                : `No connection has been refused at ${MAXCLIENTS_PARAMETER} in the last hour.`,
       );
     }
     let ignores: ActionIgnore[];

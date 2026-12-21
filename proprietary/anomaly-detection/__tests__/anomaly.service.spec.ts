@@ -10382,6 +10382,61 @@ describe('AnomalyService', () => {
       expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(false);
     });
 
+    it('holds a jemalloc node fragmented past both thresholds from its first read', async () => {
+      const memoryWith = async (memory: Record<string, string>) => {
+        mockPersistence({});
+        const base = await (dbClient.getInfoParsed as jest.Mock)();
+        (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+          ...base,
+          memory: { ...base.memory, mem_allocator: 'jemalloc-5.3.0', used_memory_rss: '1181116006', ...memory },
+        });
+        await poll();
+      };
+      const MIB = 1024 * 1024;
+      const fragmented = { allocator_frag_ratio: '4.44', allocator_frag_bytes: String(845 * MIB) };
+
+      await memoryWith(fragmented);
+      const first = now;
+      now += 60_000;
+      await memoryWith(fragmented);
+      expect(service.fragmentedNodes('conn-1')).toEqual([
+        expect.objectContaining({ nodeAddr: 'localhost:6379', since: first, lastAt: now, ratio: 4.44, fragBytes: 845 * MIB }),
+      ]);
+
+      // Either threshold alone is not enough, and a read under it starts over.
+      now += 60_000;
+      await memoryWith({ allocator_frag_ratio: '4.44', allocator_frag_bytes: String(100 * MIB) });
+      expect(service.fragmentedNodes('conn-1')).toEqual([]);
+      await memoryWith({ allocator_frag_ratio: '1.2', allocator_frag_bytes: String(900 * MIB) });
+      expect(service.fragmentedNodes('conn-1')).toEqual([]);
+      // Another allocator is never held: active defrag needs jemalloc.
+      await memoryWith({ ...fragmented, mem_allocator: 'libc' });
+      expect(service.fragmentedNodes('conn-1')).toEqual([]);
+
+      await memoryWith(fragmented);
+      expect(service.fragmentedNodes('conn-1')).toEqual([expect.objectContaining({ since: now })]);
+      // Not read for 10 minutes: nothing held.
+      now += 10 * 60_000 + 1;
+      expect(service.fragmentedNodes('conn-1')).toEqual([]);
+      (service as any).onConnectionRemoved('conn-1');
+      expect((service as any).fragmentedHeld.size).toBe(0);
+    });
+
+    it('reports a CPU or load check of the cluster at CRITICAL', () => {
+      expect(service.cpuCritical('conn-1')).toBe(false);
+      (service as any).loadSaturationState.set('conn-1', { ackedLevel: 'critical' });
+      expect(service.cpuCritical('conn-1')).toBe(true);
+      (service as any).loadSaturationState.set('conn-1', { ackedLevel: 'warning' });
+      (service as any).recentAnomaliesByConnection.set('conn-1', [
+        { metricType: MetricType.CPU_UTILIZATION, severity: AnomalySeverity.CRITICAL, resolved: true },
+      ]);
+      expect(service.cpuCritical('conn-1')).toBe(false);
+      (service as any).recentAnomaliesByConnection.set('conn-1', [
+        { metricType: MetricType.CPU_UTILIZATION, severity: AnomalySeverity.CRITICAL, resolved: false },
+      ]);
+      expect(service.cpuCritical('conn-1')).toBe(true);
+    });
+
     it('holds no failed snapshot for a replica, and drops it with the connection', async () => {
       mockPersistence({ rdb_last_bgsave_status: 'err' });
       (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({

@@ -4,6 +4,7 @@ import type { SlotMoveNode } from '../../placement/placement-runner';
 import type { ActionSupportSource } from '../kinds/migration-cancel.kind';
 import type { ConfigClusterPort } from '../kinds/config-rollout';
 import {
+  ACTIVE_DEFRAG_HOLD_MS,
   COB_LIMIT_CAP_BYTES,
   CONFIG_TUNE_HOLD_MS,
   ConfigTuneKind,
@@ -124,6 +125,8 @@ function setup(
     largeReplyPressure: jest.fn((_connectionId: string) => []),
     clientRefusals: jest.fn((_connectionId: string) => []),
     backlogPressure: jest.fn((_connectionId: string) => []),
+    fragmentedNodes: jest.fn((_connectionId: string) => []),
+    cpuCritical: jest.fn((_connectionId: string) => false),
   };
   const storage = {
     listActions: jest.fn(async () => ({ items: options.actions ?? [], nextCursor: null })),
@@ -595,6 +598,8 @@ describe('ConfigTuneKind, plain limits', () => {
             ],
       ),
       backlogPressure: jest.fn((_connectionId: string) => []),
+      fragmentedNodes: jest.fn((_connectionId: string) => []),
+      cpuCritical: jest.fn((_connectionId: string) => false),
     };
     const storage = {
       listActions: jest.fn(async (_connectionId: string, params: { states?: string[] }) => ({
@@ -969,6 +974,8 @@ describe('replication backlog size', () => {
           replBacklogSize: each.size ?? 10 * MIB,
         })),
       ),
+      fragmentedNodes: jest.fn((_connectionId: string) => []),
+      cpuCritical: jest.fn((_connectionId: string) => false),
     };
     const storage = {
       listActions: jest.fn(async (_connectionId: string, params: { states?: string[] }) => ({
@@ -1130,6 +1137,166 @@ describe('replication backlog size', () => {
   });
 
   const proposedTune = async (kind: ConfigTuneKind) => {
+    const [draft] = await kind.discover('conn-1');
+    return migrationCancelAction({
+      connectionId: 'conn-1',
+      kind: 'config_tune',
+      findingKey: draft.findingKey,
+      nodeIds: draft.nodeIds,
+      commands: draft.commands,
+      payload: draft.payload,
+    });
+  };
+});
+
+describe('active defragmentation', () => {
+  const GIB = 1024 * MIB;
+
+  function defragSetup(
+    options: {
+      values?: Record<string, string>;
+      held?: Array<{ nodeAddr?: string; since?: number; lastAt?: number; fragBytes?: number }>;
+      allocators?: Record<string, string>;
+      cpuCritical?: boolean;
+    } = {},
+  ) {
+    const values: Record<string, string> = { n1: 'no', n2: 'no', n3: 'no', ...options.values };
+    const cluster: jest.Mocked<ConfigClusterPort> = {
+      readSlotMoves: jest.fn().mockResolvedValue({
+        report: { jobViews: [], finishedJobs: [], failed: [] },
+        nodes: NODES,
+      }),
+      callNode: jest.fn(async (_connectionId, target, args): Promise<NodeCommandCall> => {
+        if (args[0] === 'INFO' && args[1] === 'server') {
+          return { status: 'replied', reply: '# Server\r\nvalkey_version:9.2.2\r\n' };
+        }
+        if (args[0] === 'INFO' && args[1] === 'memory') {
+          const allocator = options.allocators?.[target.id] ?? 'jemalloc-5.3.0';
+          return { status: 'replied', reply: `# Memory\r\nmem_allocator:${allocator}\r\n` };
+        }
+        if (args[1] === 'GET') return { status: 'replied', reply: [args[2], values[target.id]] };
+        if (args[1] === 'SET') {
+          values[target.id] = args[3];
+          return { status: 'replied', reply: 'OK' };
+        }
+        return { status: 'replied', reply: 'OK' };
+      }),
+    };
+    const support: ActionSupportSource = {
+      shared: () => ({
+        connected: true,
+        managedProvider: null,
+        agent: false,
+        memoryStorage: false,
+        signIn: true,
+      }),
+      clusterEnabled: () => true,
+      flag: () => true,
+    };
+    const findings = {
+      cobPressure: jest.fn((_connectionId: string) => []),
+      largeReplyPressure: jest.fn((_connectionId: string) => []),
+      clientRefusals: jest.fn((_connectionId: string) => []),
+      backlogPressure: jest.fn((_connectionId: string) => []),
+      fragmentedNodes: jest.fn((_connectionId: string) =>
+        (options.held ?? [{}]).map((each) => ({
+          nodeAddr: each.nodeAddr ?? '10.0.0.1:6379',
+          since: each.since ?? NOW - ACTIVE_DEFRAG_HOLD_MS,
+          lastAt: each.lastAt ?? NOW,
+          ratio: 4.44,
+          fragBytes: each.fragBytes ?? 845 * MIB,
+          usedMemory: 246 * MIB,
+          rss: 1.1 * GIB,
+          allocator: 'jemalloc-5.3.0',
+        })),
+      ),
+      cpuCritical: jest.fn((_connectionId: string) => options.cpuCritical ?? false),
+    };
+    const storage = {
+      listActions: jest.fn(async () => ({ items: [], nextCursor: null })),
+      listActionIgnores: jest.fn(async () => []),
+    };
+    const kind = new ConfigTuneKind({ cluster, findings, support, storage, now: () => NOW });
+    const context = { now: () => NOW, note: async (_result: ActionNodeResult) => {} };
+    return { kind, values, findings, context };
+  }
+
+  it('turns it on on every node for a node fragmented for 30 minutes, with the numbers', async () => {
+    const { kind } = defragSetup({
+      held: [{}, { nodeAddr: '10.0.0.2:6379', fragBytes: 300 * MIB }],
+    });
+    const [draft] = await kind.discover('conn-1');
+    expect(draft.title).toBe('Turn on active defragmentation on 3 nodes');
+    expect(draft.payload).toMatchObject({
+      tuneId: 'activedefrag',
+      parameter: 'activedefrag',
+      target: 'yes',
+      evidence: { ratio: 4.44, fragBytes: 845 * MIB, usedMemory: 246 * MIB, nodesFragmented: 2 },
+    });
+    expect(draft.commands.map((each) => each.command)).toEqual(
+      Array(3).fill('CONFIG SET activedefrag yes'),
+    );
+    expect(draft.reason).toContain(
+      '10.0.0.1:6379 holds 246 MiB of data in 1126 MiB of memory: its allocator has 845 MiB it cannot use (ratio 4.44), for at least 30 minutes, as do 1 other node (10.0.0.2:6379).',
+    );
+    expect(draft.reason).toContain('stops by itself once less than 100 MB is fragmented');
+  });
+
+  it('waits 30 minutes from the first read', async () => {
+    const { kind } = defragSetup({ held: [{ since: NOW - ACTIVE_DEFRAG_HOLD_MS + 1 }] });
+    expect(await kind.discover('conn-1')).toEqual([]);
+  });
+
+  it('proposes nothing when a node already has it on, or does not run jemalloc', async () => {
+    expect(await defragSetup({ values: { n2: 'yes' } }).kind.discover('conn-1')).toEqual([]);
+    expect(
+      await defragSetup({ values: { n1: 'yes', n2: 'yes', n3: 'yes' } }).kind.discover('conn-1'),
+    ).toEqual([]);
+    expect(await defragSetup({ allocators: { n3: 'libc' } }).kind.discover('conn-1')).toEqual([]);
+  });
+
+  it('waits while a CPU or load check is at CRITICAL', async () => {
+    const { kind, findings } = defragSetup();
+    const action = await proposedDefrag(kind);
+    findings.cpuCritical.mockReturnValue(true);
+    const [blocker] = await kind.validate(action);
+    expect(blocker).toEqual({
+      kind: 'unknown',
+      detail: 'A CPU or load check of the cluster is at CRITICAL: active defrag would add to it.',
+    });
+    expect(await defragSetup({ cpuCritical: true }).kind.discover('conn-1')).toEqual([]);
+  });
+
+  it('is stale once no node is fragmented, or it was turned on', async () => {
+    const { kind, findings, values } = defragSetup();
+    const action = await proposedDefrag(kind);
+    values.n1 = 'yes';
+    values.n2 = 'yes';
+    values.n3 = 'yes';
+    expect((await kind.validate(action))[0].kind).toBe('stale');
+    findings.fragmentedNodes.mockReturnValue([]);
+    expect(await kind.validate(action)).toEqual([
+      {
+        kind: 'stale',
+        detail: 'No node of the cluster is fragmented past the thresholds any more.',
+      },
+    ]);
+  });
+
+  it('sets it on every node, reads it back, and reverts it', async () => {
+    const { kind, values, context } = defragSetup();
+    const action = await proposedDefrag(kind);
+    const result = await kind.execute(action, context);
+    expect(result.nodes.map((each) => each.status)).toEqual(['done', 'done', 'done']);
+    expect(Object.values(values)).toEqual(['yes', 'yes', 'yes']);
+    const revert = kind.revert({ ...action, state: 'succeeded', result } as Action);
+    expect(revert?.commands.map((each) => each.command)).toEqual(
+      Array(3).fill('CONFIG SET activedefrag no'),
+    );
+    expect(kind.ignoreLabelOf('activedefrag')).toBe('Active defragmentation');
+  });
+
+  const proposedDefrag = async (kind: ConfigTuneKind) => {
     const [draft] = await kind.discover('conn-1');
     return migrationCancelAction({
       connectionId: 'conn-1',

@@ -839,6 +839,28 @@ export interface FailedSnapshotHeld {
 // A failed snapshot not read again for this long holds nothing.
 export const FAILED_SNAPSHOT_SEEN_MS = 5 * 60_000;
 
+// A node whose allocator holds much more memory than its live data, for config_tune's
+// activedefrag: jemalloc's own fragmentation, which active defrag acts on, not the RSS ratio,
+// which also counts memory the allocator does not own.
+export interface FragmentedHeld {
+  nodeAddr: string;
+  // The first read that saw it, and the latest.
+  since: number;
+  lastAt: number;
+  ratio: number;
+  fragBytes: number;
+  usedMemory: number;
+  rss: number;
+  allocator: string;
+}
+
+export const FRAGMENTED_RATIO_MIN = 1.5;
+// Under this much a node is left alone: active defrag itself ignores less than 100 MB.
+export const FRAGMENTED_BYTES_MIN = 256 * 1024 * 1024;
+// A node not read again for this long holds nothing; a node in a fan-out sweep may wait a few
+// polls between reads.
+export const FRAGMENTED_SEEN_MS = 10 * 60_000;
+
 // In the loop config_tune is for, the server cuts the replica off and it comes back for a new
 // full sync, which can take minutes: pressure seen again within this long still counts as one
 // hold.
@@ -1380,6 +1402,9 @@ export class AnomalyService
   private cobHeld = new Map<string, CobHeld>();
   // Primaries whose last snapshot failed, by state key: what bgsave_retry retries.
   private failedSnapshotHeld = new Map<string, FailedSnapshotHeld>();
+  // Nodes whose allocator fragmentation is past the thresholds, by state key: what config_tune
+  // turns active defrag on for.
+  private fragmentedHeld = new Map<string, FragmentedHeld>();
   // Per connection, for config_tune.
   private largeReplyHeld = new Map<string, LargeReplyHeld>();
   private clientRefusalHeld = new Map<string, ClientRefusalHeld>();
@@ -2134,6 +2159,9 @@ export class AnomalyService
     }
     for (const key of [...this.failedSnapshotHeld.keys()]) {
       if (connectionOfStateKey(key) === connectionId) this.failedSnapshotHeld.delete(key);
+    }
+    for (const key of [...this.fragmentedHeld.keys()]) {
+      if (connectionOfStateKey(key) === connectionId) this.fragmentedHeld.delete(key);
     }
     this.cobLimitCache.delete(connectionId);
     this.cobLimitRecheck.delete(connectionId);
@@ -2969,6 +2997,7 @@ export class AnomalyService
       // Persistence-child stall detection (stuck BGSAVE / AOF rewrite) — state-based, not z-score
       await this.detectPersistenceStall(info, ctx, timestamp);
       this.noteFailedSnapshot(ctx.connectionId, `${ctx.host}:${ctx.port}`, info, timestamp);
+      this.noteFragmentation(ctx.connectionId, `${ctx.host}:${ctx.port}`, info, timestamp);
 
       // Fork-based-save COW/OOM memory-risk (valkey-io/valkey#3609): projected
       // peak RSS (used_memory_rss + COW growth) approaching total system memory
@@ -6530,6 +6559,77 @@ export class AnomalyService
           peers.has(connectionOfStateKey(key)) && now - held.lastAt <= FAILED_SNAPSHOT_SEEN_MS,
       )
       .map(([, held]) => ({ ...held }));
+  }
+
+  // A jemalloc node whose allocator_frag_ratio and allocator_frag_bytes are both past the
+  // thresholds is held from the first such read; a read under either ends the hold. A read
+  // without the fields (a proxy, an allocator that does not report them) leaves it as it was.
+  private noteFragmentation(
+    key: string,
+    nodeAddr: string,
+    info: Record<string, string>,
+    timestamp: number,
+  ): void {
+    const ratio = this.parseNumber(info['allocator_frag_ratio']);
+    const fragBytes = this.parseNumber(info['allocator_frag_bytes']);
+    const allocator = info['mem_allocator'] ?? '';
+    if (ratio === null || fragBytes === null) return;
+    if (
+      !allocator.startsWith('jemalloc') ||
+      ratio < FRAGMENTED_RATIO_MIN ||
+      fragBytes < FRAGMENTED_BYTES_MIN
+    ) {
+      this.fragmentedHeld.delete(key);
+      return;
+    }
+    const previous = this.fragmentedHeld.get(key);
+    const going =
+      previous !== undefined &&
+      previous.nodeAddr === nodeAddr &&
+      timestamp - previous.lastAt <= FRAGMENTED_SEEN_MS;
+    this.fragmentedHeld.set(key, {
+      nodeAddr,
+      since: going ? previous.since : timestamp,
+      lastAt: timestamp,
+      ratio,
+      fragBytes,
+      usedMemory: this.parseNumber(info['used_memory']) ?? 0,
+      rss: this.parseNumber(info['used_memory_rss']) ?? 0,
+      allocator,
+    });
+  }
+
+  /**
+   * Nodes of this connection's cluster (the seed and its members, and the primaries the fan-out
+   * reads) whose allocator holds much more than their live data, with when that was first read.
+   */
+  fragmentedNodes(connectionId: string): FragmentedHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    const now = Date.now();
+    return [...this.fragmentedHeld]
+      .filter(
+        ([key, held]) =>
+          peers.has(connectionOfStateKey(key)) && now - held.lastAt <= FRAGMENTED_SEEN_MS,
+      )
+      .map(([, held]) => ({ ...held }));
+  }
+
+  /**
+   * Whether a CPU or load check of this connection's cluster is at CRITICAL now: an open
+   * CRITICAL cpu_utilization or load_saturation event, or a load level held at critical.
+   */
+  cpuCritical(connectionId: string): boolean {
+    return this.slotMovePeersOf(connectionId).some(
+      (peer) =>
+        this.loadSaturationState.get(peer)?.ackedLevel === 'critical' ||
+        this.recentEventsOf(peer).some(
+          (event) =>
+            !event.resolved &&
+            event.severity === AnomalySeverity.CRITICAL &&
+            (event.metricType === MetricType.CPU_UTILIZATION ||
+              event.metricType === MetricType.LOAD_SATURATION),
+        ),
+    );
   }
 
   /**
@@ -15845,6 +15945,7 @@ export class AnomalyService
       this.cobLimitRecheck,
       this.cobHeld,
       this.failedSnapshotHeld,
+      this.fragmentedHeld,
       this.fanoutNodeEventIds,
       this.restoredCobLevel,
     ];
@@ -16580,6 +16681,7 @@ export class AnomalyService
       this.adoptNodeOpenEvents(ctx.connectionId, key, target.addr);
       await this.detectForkMemoryRisk(info, nodeCtx, timestamp, target.addr);
       this.noteFailedSnapshot(key, target.addr, info, timestamp);
+      this.noteFragmentation(key, target.addr, info, timestamp);
       await this.detectCobPressure(info, nodeCtx, timestamp, target.addr, cob);
       // A cluster primary whose own CLUSTER NODES line could not be read is
       // skipped: without it the shard is unknown.
