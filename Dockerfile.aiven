@@ -39,7 +39,7 @@ COPY packages/agent-cache/package.json ./packages/agent-cache/
 COPY packages/valkey-search-kit/package.json ./packages/valkey-search-kit/
 
 # Install dependencies (excluding entitlement workspace). Includes devDeps needed
-# for the build; the no-ai variant strips them again in the cleanup stage below.
+# for the build; the prod-deps stage below reinstalls without them for runtime.
 RUN pnpm install --frozen-lockfile --filter '!@app/entitlement'
 
 # Copy source code (excluding entitlement app)
@@ -57,6 +57,25 @@ RUN ln -sf ../apps/api/node_modules proprietary/node_modules
 # Build api, web, and their dependency graphs (exclude entitlement). The "..."
 # suffix pulls in @betterdb/shared plus the agent-memory dependency chain.
 RUN pnpm --filter "api..." --filter "web..." build
+
+# ============================================
+# Production Dependencies (shared by both variants)
+# ============================================
+# Reinstall only what api needs at runtime: api plus its workspace dependency chain
+# (shared, agent-memory, agent-cache, valkey-search-kit), without devDependencies.
+# The builder's node_modules also carries web's toolchain and every package's
+# devDeps (vite, vitest, eslint, ...); nothing at runtime imports them, but they
+# would ship in the image and show up in vulnerability scans. --offline reuses the
+# builder's pnpm store, so this needs no network.
+#
+# agent-cache takes iovalkey as a peer dependency, and pnpm does not link a workspace
+# package's peers into its own node_modules (the builder only had it there as an
+# agent-cache devDep). Hoisting it to /app/node_modules lets agent-cache's dist
+# resolve it the way an installed consumer would.
+FROM builder AS prod-deps
+RUN rm -rf node_modules apps/*/node_modules packages/*/node_modules && \
+    pnpm install --frozen-lockfile --prod --offline --filter 'api...' \
+        --config.public-hoist-pattern=iovalkey
 
 # ============================================
 # RedisShake Build Stage (shared by both variants)
@@ -100,10 +119,10 @@ FROM node:26-alpine AS cleanup
 
 WORKDIR /app
 
-# Copy node_modules from builder
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/apps/api/node_modules ./apps/api/node_modules
-COPY --from=builder /app/packages/shared/node_modules ./packages/shared/node_modules
+# Copy production node_modules (devDeps already excluded by prod-deps)
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=prod-deps /app/apps/api/node_modules ./apps/api/node_modules
+COPY --from=prod-deps /app/packages/shared/node_modules ./packages/shared/node_modules
 
 # Remove AI dependencies, devDependencies, and build tools (~150MB+ savings)
 # AI packages are only needed when AI_ENABLED=true
@@ -230,10 +249,10 @@ CMD ["node", "apps/api/dist/apps/api/src/main.js"]
 # ============================================
 FROM runtime-base AS production
 
-# node_modules straight from builder (includes AI packages + native modules)
-COPY --chown=betterdb:nodejs --from=builder /app/node_modules ./node_modules
-COPY --chown=betterdb:nodejs --from=builder /app/apps/api/node_modules ./apps/api/node_modules
-COPY --chown=betterdb:nodejs --from=builder /app/packages/shared/node_modules ./packages/shared/node_modules
+# Production node_modules (includes AI packages + native modules, no devDeps)
+COPY --chown=betterdb:nodejs --from=prod-deps /app/node_modules ./node_modules
+COPY --chown=betterdb:nodejs --from=prod-deps /app/apps/api/node_modules ./apps/api/node_modules
+COPY --chown=betterdb:nodejs --from=prod-deps /app/packages/shared/node_modules ./packages/shared/node_modules
 
 # Package files for module resolution
 COPY --chown=betterdb:nodejs package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -249,10 +268,10 @@ COPY --chown=betterdb:nodejs --from=builder /app/packages/shared/dist ./packages
 # no production deps, so it needs no node_modules.
 COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-memory/package.json ./packages/agent-memory/
 COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-memory/dist ./packages/agent-memory/dist
-COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-memory/node_modules ./packages/agent-memory/node_modules
+COPY --chown=betterdb:nodejs --from=prod-deps /app/packages/agent-memory/node_modules ./packages/agent-memory/node_modules
 COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-cache/package.json ./packages/agent-cache/
 COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-cache/dist ./packages/agent-cache/dist
-COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-cache/node_modules ./packages/agent-cache/node_modules
+COPY --chown=betterdb:nodejs --from=prod-deps /app/packages/agent-cache/node_modules ./packages/agent-cache/node_modules
 COPY --chown=betterdb:nodejs --from=builder /app/packages/valkey-search-kit/package.json ./packages/valkey-search-kit/
 COPY --chown=betterdb:nodejs --from=builder /app/packages/valkey-search-kit/dist ./packages/valkey-search-kit/dist
 
@@ -299,10 +318,10 @@ COPY --chown=betterdb:nodejs --from=builder /app/packages/shared/dist ./packages
 # no dependencies so it carries no node_modules of its own.
 COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-memory/package.json ./packages/agent-memory/
 COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-memory/dist ./packages/agent-memory/dist
-COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-memory/node_modules ./packages/agent-memory/node_modules
+COPY --chown=betterdb:nodejs --from=prod-deps /app/packages/agent-memory/node_modules ./packages/agent-memory/node_modules
 COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-cache/package.json ./packages/agent-cache/
 COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-cache/dist ./packages/agent-cache/dist
-COPY --chown=betterdb:nodejs --from=builder /app/packages/agent-cache/node_modules ./packages/agent-cache/node_modules
+COPY --chown=betterdb:nodejs --from=prod-deps /app/packages/agent-cache/node_modules ./packages/agent-cache/node_modules
 COPY --chown=betterdb:nodejs --from=builder /app/packages/valkey-search-kit/package.json ./packages/valkey-search-kit/
 COPY --chown=betterdb:nodejs --from=builder /app/packages/valkey-search-kit/dist ./packages/valkey-search-kit/dist
 
