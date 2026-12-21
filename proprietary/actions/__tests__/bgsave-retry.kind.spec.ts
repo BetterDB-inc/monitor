@@ -430,6 +430,31 @@ describe('BgsaveRetryKind', () => {
     });
   });
 
+  describe('a try that left its snapshot running', () => {
+    // Started 17 minutes ago; the run stopped watching 2 minutes in, and the snapshot failed
+    // after 15 minutes.
+    const left = (startedAgo: number) => {
+      const action = tried(NOW - startedAgo + 2 * 60_000);
+      action.startedAt = NOW - startedAgo;
+      action.result!.nodes[0] = {
+        ...action.result!.nodes[0],
+        status: 'done',
+        message: `${BGSAVE_STILL_SAVING} 2 minutes; BetterDB stops watching so other actions can run, and the next check reads how it ended.`,
+      };
+      return action;
+    };
+
+    it('waits from when its snapshot ended, not from when the run stopped', async () => {
+      const node = { lastSaveDurationSec: 15 * 60 };
+      // The run ended 15 minutes ago, but the snapshot only 2 minutes ago: the 5 have not passed.
+      expect(await setup({ node, history: [left(17 * 60_000)] }).kind.discover('conn-1')).toEqual(
+        [],
+      );
+      const [next] = await setup({ node, history: [left(20 * 60_000)] }).kind.discover('conn-1');
+      expect((next.payload as BgsaveRetryPayload).attempt).toBe(2);
+    });
+  });
+
   describe('a replica whose snapshot failed too', () => {
     it('is retried first, and the primary waits for it', async () => {
       const { kind } = setup({ replica: {} });
@@ -610,7 +635,8 @@ describe('BgsaveRetryKind', () => {
       const result = await kind.execute(await proposed(kind), context);
       // The runner runs one action at a time: a long watch would hold every other one.
       expect(context.now() - started).toBeLessThanOrEqual(BGSAVE_RETRY_WATCH_MS + 5_000);
-      expect(result.verified).toBe(true);
+      // Not seen to end: not verified, so the runner ends it Failed.
+      expect(result.verified).toBe(false);
       expect(result.nodes[0].message).toBe(
         `${BGSAVE_STILL_SAVING} 2 minutes; BetterDB stops watching so other actions can run, and the next check reads how it ended.`,
       );

@@ -150,6 +150,8 @@ interface SnapshotRead {
   replicas: string[];
   status: string;
   inProgress: boolean;
+  // An RDB child runs: inProgress without an AOF rewrite.
+  rdbSaving: boolean;
   lastSaveAt: number;
   pending: number;
   lastSaveDurationSec: number;
@@ -306,6 +308,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
         replicas: replicasOf(info),
         status: info.rdb_last_bgsave_status,
         inProgress: info.rdb_bgsave_in_progress === '1' || info.aof_rewrite_in_progress === '1',
+        rdbSaving: info.rdb_bgsave_in_progress === '1',
         lastSaveAt,
         pending: number('rdb_changes_since_last_save') ?? 0,
         lastSaveDurationSec: Math.max(0, number('rdb_last_bgsave_time_sec') ?? 0),
@@ -469,7 +472,17 @@ export class BgsaveRetryKind implements ActionKindHandler {
         (action.result?.nodes ?? []).some((node) => node.status !== 'not_sent')
       );
     });
-    const ends = tries.map((action) => action.endedAt ?? action.createdAt);
+    // A try that left its snapshot running ended when the snapshot did: the read says how long
+    // the last one took, set whether it succeeded or failed, and judge() reads no child running.
+    const ends = tries.map((action) => {
+      const ended = action.endedAt ?? action.createdAt;
+      const left = (action.result?.nodes ?? []).some((node) =>
+        node.message?.startsWith(BGSAVE_STILL_SAVING),
+      );
+      return left
+        ? Math.max(ended, (action.startedAt ?? action.createdAt) + read.lastSaveDurationSec * 1000)
+        : ended;
+    });
     return { tries: tries.length, lastEndedAt: ends.length > 0 ? Math.max(...ends) : null };
   }
 
@@ -764,7 +777,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
         unread = null;
       } else {
         unread = null;
-        saving = true;
+        if (read.read.rdbSaving) saving = true;
       }
       if (elapsed >= watchMs) break;
       if (this.now() - notedAt >= BGSAVE_RETRY_NOTE_EVERY_MS) {
@@ -777,13 +790,15 @@ export class BgsaveRetryKind implements ActionKindHandler {
       }
     }
     if (saving && unread === null) {
-      // The command did what it does: a snapshot runs. How it ends is read by the next pass.
+      // A snapshot runs, and the run does not see how it ends: not verified. A slow snapshot
+      // that then succeeds leaves no further try, so it counts toward the breaker once; a second
+      // such try within a day means the first one failed.
       await record(
         'done',
         `${BGSAVE_STILL_SAVING} ${durationText(watchMs / 1000)}; BetterDB stops watching so other actions can run, and the next check reads how it ended.`,
         null,
       );
-      return ended(true, [
+      return ended(false, [
         `The snapshot on ${address} had not ended after ${durationText(watchMs / 1000)}${judged.read.lastSaveDurationSec > 0 ? `; the last one took ${durationText(judged.read.lastSaveDurationSec)}` : ''}.`,
       ]);
     }

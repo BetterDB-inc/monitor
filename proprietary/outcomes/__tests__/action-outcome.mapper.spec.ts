@@ -284,7 +284,8 @@ describe('actionOutcomeOf', () => {
     });
 
     it('does not measure a snapshot the run left running', () => {
-      const left = retry();
+      const left = retry({ state: 'failed', message: 'The change could not be verified.' });
+      left.result!.verified = false;
       left.result!.nodes[0].message =
         'BGSAVE started; still saving after 2 minutes; BetterDB stops watching so other actions can run, and the next check reads how it ended.';
       expect(actionOutcomeOf(left)).toMatchObject({

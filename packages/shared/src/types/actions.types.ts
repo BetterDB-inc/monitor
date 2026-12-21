@@ -260,8 +260,8 @@ export interface BgsaveRetryPayload {
   primaryAddress?: string;
 }
 
-// How a bgsave_retry run that left the snapshot running starts its message: the outcome is not
-// measured, as the run did not see how the snapshot ended.
+// How a bgsave_retry run that left the snapshot running starts its message: the run is not
+// verified, and its outcome is not measured, as the run did not see how the snapshot ended.
 export const BGSAVE_STILL_SAVING = 'BGSAVE started; still saving after';
 
 export type ActionPayload =
