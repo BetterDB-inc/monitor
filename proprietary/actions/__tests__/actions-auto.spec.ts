@@ -68,6 +68,26 @@ describe('nativeAutoDrop', () => {
     expect(drop?.reason ?? null).toBe(drops ? 'circuit_breaker' : null);
   });
 
+  it('lets a kind judge its own ended actions, and falls back to the shared rule on null', () => {
+    const recent = [autoAction({ id: 'act:0' }), autoAction({ id: 'act:1' })];
+    const spared = nativeAutoDrop({
+      optInAt: 1_000,
+      issues: [],
+      recent,
+      now,
+      countsAgainst: () => false,
+    });
+    expect(spared).toBeNull();
+    const shared = nativeAutoDrop({
+      optInAt: 1_000,
+      issues: [],
+      recent,
+      now,
+      countsAgainst: () => null,
+    });
+    expect(shared?.reason).toBe('circuit_breaker');
+  });
+
   it('drops on an issue that will not pass, and keeps Auto through one that may', () => {
     const recent: Action[] = [];
     expect(

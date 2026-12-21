@@ -58,6 +58,9 @@ export interface ActionKindHandler {
   rejectionCovers?(rejected: Action, draft: ActionDraft): boolean;
   // Why the options an admin chose can't approve this action; empty when they can.
   approvalBlockers?(action: Action, options: ActionApproveOptions): ActionBlocker[];
+  // Whether an action of this kind that ended counts against the Auto breaker, judged with the
+  // kind's other ended actions on the connection; null leaves it to the shared rule.
+  countsAgainstAuto?(action: Action, ended: readonly Action[]): boolean | null;
   // Folds the options an admin chose at approval into the payload.
   withApproval?(action: Action, options: ActionApproveOptions): Action['payload'];
   // What "stop proposing this" switches off for good on the cluster; null when not offered.

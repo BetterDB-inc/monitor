@@ -444,6 +444,25 @@ describe('BgsaveRetryKind', () => {
       return action;
     };
 
+    it('counts against Auto only once a later try for the same failed snapshot ran', () => {
+      const { kind } = setup();
+      const first = { ...left(30 * 60_000), id: 'act:first' };
+      // Alone, or followed by a try on another node (a replica, then its primary): the
+      // snapshot may have succeeded.
+      const other = {
+        ...tried(NOW - 5 * 60_000, 'failed', { address: REPLICA, runId: REPLICA_RUN_ID }),
+        id: 'act:other',
+        startedAt: NOW - 6 * 60_000,
+      };
+      expect(kind.countsAgainstAuto(first, [first])).toBe(false);
+      expect(kind.countsAgainstAuto(first, [first, other])).toBe(false);
+      // A later try for the same snapshot shows that it failed.
+      const again = { ...tried(NOW - 5 * 60_000), id: 'act:again', startedAt: NOW - 6 * 60_000 };
+      expect(kind.countsAgainstAuto(first, [first, again])).toBe(true);
+      // Any other run is left to the shared rule.
+      expect(kind.countsAgainstAuto(again, [first, again])).toBeNull();
+    });
+
     it('waits from when its snapshot ended, not from when the run stopped', async () => {
       const node = { lastSaveDurationSec: 15 * 60 };
       // The run ended 15 minutes ago, but the snapshot only 2 minutes ago: the 5 have not passed.

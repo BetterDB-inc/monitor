@@ -790,9 +790,8 @@ export class BgsaveRetryKind implements ActionKindHandler {
       }
     }
     if (saving && unread === null) {
-      // A snapshot runs, and the run does not see how it ends: not verified. A slow snapshot
-      // that then succeeds leaves no further try, so it counts toward the breaker once; a second
-      // such try within a day means the first one failed.
+      // A snapshot runs, and the run does not see how it ends: not verified. countsAgainstAuto
+      // decides whether it counts against the breaker.
       await record(
         'done',
         `${BGSAVE_STILL_SAVING} ${durationText(watchMs / 1000)}; BetterDB stops watching so other actions can run, and the next check reads how it ended.`,
@@ -812,6 +811,28 @@ export class BgsaveRetryKind implements ActionKindHandler {
 
   revert(): ActionDraft | null {
     return null;
+  }
+
+  // A run that left its snapshot running is not verified, but the snapshot may well have
+  // succeeded. It counts against Auto only once a later try ran for the same failed snapshot
+  // of the same node, which shows that it failed: slow snapshots that succeed, on any number
+  // of nodes, never drop Auto.
+  countsAgainstAuto(action: Action, ended: readonly Action[]): boolean | null {
+    const left = (action.result?.nodes ?? []).some((node) =>
+      node.message?.startsWith(BGSAVE_STILL_SAVING),
+    );
+    if (!left) return null;
+    const payload = action.payload as BgsaveRetryPayload;
+    return ended.some((other) => {
+      const later = other.payload as BgsaveRetryPayload;
+      return (
+        other.id !== action.id &&
+        (other.startedAt ?? other.createdAt) > (action.startedAt ?? action.createdAt) &&
+        later.address === payload.address &&
+        later.runId === payload.runId &&
+        later.lastSaveAt === payload.lastSaveAt
+      );
+    });
   }
 
   replaces(existing: Action, draft: ActionDraft): boolean {
