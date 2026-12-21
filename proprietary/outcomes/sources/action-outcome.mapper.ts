@@ -62,7 +62,7 @@ function succeededDetail(action: Action): string {
       return `A snapshot on ${address} succeeded, so it no longer stops on the writes of ${primaryAddress}.`;
     }
     const refused = Math.max(0, Math.round(((action.endedAt ?? since) - since) / 60_000));
-    return `A snapshot on ${address} succeeded and writes are accepted again, after about ${refused} minute${refused === 1 ? '' : 's'} of refused writes.`;
+    return `A snapshot on ${address} succeeded and writes are accepted again, about ${refused} minute${refused === 1 ? '' : 's'} after BetterDB first read the failed snapshot.`;
   }
   if (action.kind === 'operator_config' && action.result?.operatorPatch) {
     return 'The Valkey resource was patched; every node runs the value and the drift is gone.';

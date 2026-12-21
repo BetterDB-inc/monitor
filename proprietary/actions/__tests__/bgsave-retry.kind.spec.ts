@@ -56,6 +56,8 @@ interface Options {
   infoUnreadable?: boolean;
   // Addresses whose fork memory check is at CRITICAL.
   forkRisk?: string[];
+  // INFO fails from this clock time on.
+  infoFailsAt?: number;
 }
 
 function setup(options: Options = {}) {
@@ -151,7 +153,10 @@ function setup(options: Options = {}) {
         }
         sent.push(`${target.address} ${command}`);
         if (args[0] === 'INFO') {
-          if (options.infoUnreadable)
+          if (
+            options.infoUnreadable ||
+            (options.infoFailsAt !== undefined && clock >= options.infoFailsAt)
+          )
             return { status: 'not_sent', message: 'connect ECONNREFUSED' };
           return { status: 'replied', reply: info(each) };
         }
@@ -225,6 +230,7 @@ function setup(options: Options = {}) {
   };
   return {
     kind,
+    cluster,
     node,
     replica,
     sent,
@@ -593,6 +599,14 @@ describe('BgsaveRetryKind', () => {
       expect(blocker).toEqual({ kind: 'stale', detail: `${ADDRESS} is another cluster node now.` });
     });
 
+    it('reads CLUSTER MYID on a socket that shows the run_id just read', async () => {
+      const { kind, cluster } = setup({ node: { clusterId: ID } });
+      await kind.discover('conn-1');
+      const myIds = cluster.callNode.mock.calls.filter(([, , args]) => args[1] === 'MYID');
+      expect(myIds.length).toBeGreaterThan(0);
+      for (const call of myIds) expect(call[3]).toBe(RUN_ID);
+    });
+
     it('waits while CLUSTER MYID cannot be read', async () => {
       const { kind, node } = setup({ node: { clusterId: ID } });
       const action = await proposed(kind);
@@ -696,6 +710,17 @@ describe('BgsaveRetryKind', () => {
       const result = await kind.execute(action, context);
       expect(result.nodes[0].status).toBe('not_sent');
       expect(bgsaves(sent)).toEqual([]);
+    });
+
+    it('keeps a snapshot seen running as left running when the last read fails', async () => {
+      const { kind, context } = setup({
+        node: { bgsave: { ends: 'ok', saveMs: 15 * 60_000 } },
+        infoFailsAt: NOW + BGSAVE_RETRY_WATCH_MS - 10_000,
+      });
+      const result = await kind.execute(await proposed(kind), context);
+      expect(result.verified).toBe(false);
+      expect(result.nodes[0].message?.startsWith(BGSAVE_STILL_SAVING)).toBe(true);
+      expect(result.warnings[1]).toContain('could not read the node at the end of the watch');
     });
 
     it('stops watching after 2 minutes and leaves a running snapshot to the next check', async () => {

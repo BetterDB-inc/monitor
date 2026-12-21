@@ -265,7 +265,7 @@ describe('actionOutcomeOf', () => {
         kind: 'bgsave_retry',
         verdict: 'improved',
         detail:
-          'A snapshot on 10.0.0.3:6379 succeeded and writes are accepted again, after about 12 minutes of refused writes.',
+          'A snapshot on 10.0.0.3:6379 succeeded and writes are accepted again, about 12 minutes after BetterDB first read the failed snapshot.',
       });
     });
 

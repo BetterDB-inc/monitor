@@ -456,7 +456,9 @@ export class BgsaveRetryKind implements ActionKindHandler {
     }
     let nodeId = address;
     if (node.clusterEnabled) {
-      const myId = await this.call(connectionId, address, ['CLUSTER', 'MYID']);
+      // On a socket that shows the run_id just read: behind a VIP another socket may reach
+      // another node.
+      const myId = await this.call(connectionId, address, ['CLUSTER', 'MYID'], node.runId);
       if (myId.status !== 'replied' || typeof myId.reply !== 'string' || !myId.reply) {
         return blocked('unknown', `Could not read CLUSTER MYID on ${address}.`);
       }
@@ -798,9 +800,9 @@ export class BgsaveRetryKind implements ActionKindHandler {
         );
       }
     }
-    if (saving && unread === null) {
-      // A snapshot runs, and the run does not see how it ends: not verified. countsAgainstAuto
-      // decides whether it counts against the breaker.
+    if (saving) {
+      // A snapshot was seen running, and the run does not see how it ends: not verified, also
+      // when the last read failed. countsAgainstAuto decides whether it counts against Auto.
       await record(
         'done',
         `${BGSAVE_STILL_SAVING} ${durationText(watchMs / 1000)}; BetterDB stops watching so other actions can run, and the next check reads how it ended.`,
@@ -808,6 +810,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
       );
       return ended(false, [
         `The snapshot on ${address} had not ended after ${durationText(watchMs / 1000)}${judged.read.lastSaveDurationSec > 0 ? `; the last one took ${durationText(judged.read.lastSaveDurationSec)}` : ''}.`,
+        ...(unread ? [`${unread} BetterDB could not read the node at the end of the watch.`] : []),
       ]);
     }
     await record('done', `Still saving after ${durationText(watchMs / 1000)}.`, null);
