@@ -49,6 +49,7 @@ export const EVENT_SEVERITY: Readonly<Record<WebhookEventType, IncidentSeverity>
   [WebhookEventType.MONITOR_SESSION_TRUNCATED]: 'info',
   [WebhookEventType.MONITOR_SESSION_SKIPPED]: 'info',
   [WebhookEventType.MONITOR_TRIGGER_CREATED]: 'info',
+  [WebhookEventType.ACTION_AUTO_DROPPED]: 'warning',
   [WebhookEventType.RETRY_AMPLIFICATION_DETECTED]: 'warning',
   [WebhookEventType.PLACEMENT_ACTION_STARTED]: 'info',
   [WebhookEventType.PLACEMENT_ACTION_PROPOSED]: 'info',
