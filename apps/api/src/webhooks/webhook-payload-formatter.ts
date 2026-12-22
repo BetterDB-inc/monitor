@@ -15,6 +15,9 @@ const DISCORD_DESCRIPTION_LIMIT = 4096;
 const NODE_LIST_LIMIT = 5;
 const SLACK_NODE_FIELD_LIMIT = 1900;
 const DISCORD_FIELD_VALUE_LIMIT = 1024;
+// Teams rejects messages over about 28 KB and Google Chat over 32 KB.
+const CARD_TEXT_LIMIT = 4096;
+const CARD_NODE_LIMIT = 1900;
 const SHARD_ID_LENGTH = 8;
 const ANOMALY_PAGE_EVENTS: ReadonlySet<string> = new Set([
   'anomaly.detected',
@@ -413,8 +416,15 @@ export function toTeams(payload: WebhookPayload, appBaseUrl?: string): Record<st
   if (s.value !== undefined || s.baseline !== undefined) {
     facts.push({ title: 'Value / baseline', value: `${s.value ?? '?'} / ${s.baseline ?? '?'}` });
   }
+  const node = nodeField(payload.data ?? {});
+  if (node) {
+    // Card markdown folds a single newline into a space, so separate nodes visibly.
+    const value = node.value.replace(/\n/g, '; ');
+    facts.push({ title: node.name, value: escapeWithin(value, CARD_NODE_LIMIT, escapeTeams) });
+  }
   facts.push({ title: 'Time', value: new Date(payload.timestamp).toISOString() });
 
+  const message = truncatedMessage(payload);
   const link = dashboardLink(payload, appBaseUrl);
   const card: Record<string, unknown> = {
     $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
@@ -430,6 +440,9 @@ export function toTeams(payload: WebhookPayload, appBaseUrl?: string): Record<st
         wrap: true,
         color: resolved ? 'Good' : TEAMS_COLORS[incidentSeverity(payload)],
       },
+      ...(message
+        ? [{ type: 'TextBlock', text: escapeWithin(message, CARD_TEXT_LIMIT, escapeTeams), wrap: true }]
+        : []),
       { type: 'FactSet', facts },
     ],
   };
@@ -454,13 +467,27 @@ export function toGoogleChat(payload: WebhookPayload, appBaseUrl?: string): Reco
   const s = summarize(payload.data ?? {});
   const title = escapeGoogleChat(titleFor(payload));
   const resolved = incidentAction(payload.event) === 'resolve';
+  const message = truncatedMessage(payload);
   const widgets: unknown[] = [
+    ...(message
+      ? [{ textParagraph: { text: escapeWithin(message, CARD_TEXT_LIMIT, escapeGoogleChat) } }]
+      : []),
     { decoratedText: { topLabel: 'Event', text: escapeGoogleChat(payload.event) } },
     { decoratedText: { topLabel: 'Instance', text: escapeGoogleChat(instanceLabel(payload)) } },
   ];
   if (s.metric) widgets.push({ decoratedText: { topLabel: 'Metric', text: escapeGoogleChat(s.metric) } });
   if (s.value !== undefined || s.baseline !== undefined) {
     widgets.push({ decoratedText: { topLabel: 'Value / baseline', text: `${s.value ?? '?'} / ${s.baseline ?? '?'}` } });
+  }
+  const node = nodeField(payload.data ?? {});
+  if (node) {
+    widgets.push({
+      decoratedText: {
+        topLabel: node.name,
+        text: escapeWithin(node.value, CARD_NODE_LIMIT, escapeGoogleChat),
+        wrapText: true,
+      },
+    });
   }
   widgets.push({ decoratedText: { topLabel: 'Time', text: new Date(payload.timestamp).toISOString() } });
 

@@ -423,6 +423,49 @@ describe('WebhookDispatcherService incident formats', () => {
       expect(hits).toHaveLength(0);
     });
 
+    describe('retried resolve after the condition came back', () => {
+      const downAgain: WebhookPayload = { ...payload, id: 'p-down-2', timestamp: up.timestamp + 30_000 };
+
+      it('skips the resolve so the live incident stays open', async () => {
+        statuses = [500];
+        await deliver(0, up);
+        await deliver(0, downAgain);
+        hits = [];
+        storage.updateDelivery.mockClear();
+
+        await expect(deliver(1, up)).resolves.toBe(DeliveryStatus.SUCCESS);
+
+        expect(hits).toHaveLength(0);
+        expect(storage.updateDelivery.mock.calls[0][1]).toMatchObject({
+          status: DeliveryStatus.SUCCESS,
+          responseBody: 'Not sent: incident triggered again after this recovery event',
+        });
+      });
+
+      it('still sends the resolve when the delivered trigger is the one it closes', async () => {
+        await deliver(0, payload);
+        hits = [];
+        await deliver(1, up);
+        expect(hits.map((hit) => hit.body['event_action'])).toEqual(['resolve']);
+      });
+
+      it('still sends the resolve when the newer trigger was not delivered', async () => {
+        statuses = [500];
+        await deliver(0, downAgain);
+        hits = [];
+        await deliver(1, up);
+        expect(hits.map((hit) => hit.body['event_action'])).toEqual(['resolve']);
+      });
+
+      it('finds the newer trigger in stored deliveries after a restart', async () => {
+        storage.getDeliveriesByWebhook = jest
+          .fn()
+          .mockResolvedValue([{ status: DeliveryStatus.SUCCESS, payload: downAgain }]);
+        await deliver(1, up);
+        expect(hits).toHaveLength(0);
+      });
+    });
+
     it('a trigger retry and a resolve due together do not race', async () => {
       delays = [50];
       await Promise.all([deliver(0, up), deliver(1, payload)]);

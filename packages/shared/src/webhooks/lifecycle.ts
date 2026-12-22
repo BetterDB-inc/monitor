@@ -10,6 +10,7 @@ export const WEBHOOK_RESOLVING_EVENT: Readonly<Partial<Record<WebhookEventType, 
   [WebhookEventType.WRITES_REJECTED]: WebhookEventType.WRITES_RECOVERED,
   [WebhookEventType.FAILOVER_STARTED]: WebhookEventType.FAILOVER_COMPLETED,
   [WebhookEventType.REPLICATION_DIVERGENCE]: WebhookEventType.REPLICATION_RECOVERED,
+  [WebhookEventType.SCALE_RECOMMENDED]: WebhookEventType.SCALE_RECOMMENDATION_CLEARED,
 };
 
 const OPENING_EVENT_BY_RESOLVER: ReadonlyMap<WebhookEventType, WebhookEventType> = new Map(

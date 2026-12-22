@@ -95,6 +95,13 @@ describe('WebhookForm incident formats', () => {
     expect(screen.queryByTestId('missing-resolvers')).not.toBeInTheDocument();
   });
 
+  it('names every recovery event that resolves an incident', () => {
+    render(<WebhookForm onSubmit={vi.fn()} onCancel={vi.fn()} />);
+    const help = screen.getByText(/PagerDuty opens an incident/);
+    expect(help).toHaveTextContent('Replication Recovered');
+    expect(help).toHaveTextContent('Scaling Recommendation Cleared');
+  });
+
   it('does not ask for recovery events on other formats', async () => {
     render(<WebhookForm onSubmit={vi.fn()} onCancel={vi.fn()} />);
     await waitFor(() => expect(screen.getByText('Instance Down')).toBeInTheDocument());
@@ -107,7 +114,8 @@ describe('WebhookForm incident formats', () => {
     fireEvent.change(screen.getByPlaceholderText('https://api.example.com/webhooks'), {
       target: { value: 'https://prod-12.westus.logic.azure.com:443/workflows/abc/triggers/manual/paths/invoke' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Use teams format' }));
+    expect(screen.getByText(/This looks like a Microsoft Teams \(Workflows\) URL/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Use Microsoft Teams (Workflows) format' }));
     expect(screen.getByLabelText('Payload format')).toHaveValue('teams');
   });
 

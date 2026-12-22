@@ -114,7 +114,8 @@ Set `payloadFormat` per webhook (`generic` default, `slack`, `discord`,
 `generic` sends the raw BetterDB event JSON below; `slack` sends Block Kit
 blocks, `discord` an embed, `teams` an Adaptive Card and `google_chat` a
 `cardsV2` card with the same fields
-(instance, metric, value/baseline, link back to `/anomalies` or `/dashboard`).
+(instance, metric, value/baseline, node, link back to `/anomalies` or
+`/dashboard`).
 For `anomaly.detected` and `anomaly.sequence.detected` the link opens the
 incident that holds the event. A `message` too long for the title is shown in
 full below it.
@@ -1282,7 +1283,7 @@ Server errors (5xx), `429 Too Many Requests`, timeouts and network errors are re
 
 A `429` waits at least as long as the receiver's `Retry-After` header (capped at 10 minutes) and does not count toward `maxRetries`. A delivery still rate-limited after 1 hour fails.
 
-A retried PagerDuty trigger is skipped if the recovery event for its condition (for example `instance.up` for `instance.down`) was already delivered to the same webhook. Within one BetterDB process, PagerDuty sends for one webhook and incident go out one at a time, so a trigger retry queued behind its recovery sees the recovery and is skipped. This is best effort: sends are not serialized across replicas, and a stored delivery is only checked when its retry runs, so in rare cases PagerDuty can still receive a trigger after its recovery and the incident has to be resolved by hand.
+A retried PagerDuty trigger is skipped if the recovery event for its condition (for example `instance.up` for `instance.down`) was already delivered to the same webhook. Within one BetterDB process, PagerDuty sends for one webhook and incident go out one at a time, so a trigger retry queued behind its recovery sees the recovery and is skipped. The reverse also holds: a retried recovery is skipped if a newer trigger for the same incident was already delivered, so it cannot close an incident that is live again. This is best effort: sends are not serialized across replicas, and a stored delivery is only checked when its retry runs, so in rare cases PagerDuty can still receive the two out of order and the incident has to be resolved by hand.
 
 ## Per-Webhook Configuration
 
@@ -1887,16 +1888,19 @@ curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
 How events map to incidents:
 
 - Every event carries a `dedup_key` of the form `betterdb:<connectionId>:<event>` (anomalies add the metric: `betterdb:<connectionId>:anomaly.detected:<metricType>`). PagerDuty folds repeats of the same condition into the open incident instead of paging again.
-- Recovery events **resolve** the incident their opener raised, through the same key: `instance.up` resolves `instance.down`, `writes.recovered` resolves `writes.rejected`, `failover.completed` resolves `failover.started`, `replication.recovered` resolves `replication.divergence`. Divergence keys also include the replica address, so each diverging replica gets its own incident and is resolved only when that replica recovers. Subscribe to both events of a pair to get auto-resolve.
+- Recovery events **resolve** the incident their opener raised, through the same key: `instance.up` resolves `instance.down`, `writes.recovered` resolves `writes.rejected`, `failover.completed` resolves `failover.started`, `replication.recovered` resolves `replication.divergence`, `scale.recommendation_cleared` resolves `scale.recommended`. Divergence keys also include the replica address, so each diverging replica gets its own incident and is resolved only when that replica recovers. Subscribe to both events of a pair to get auto-resolve.
+- Some incidents have to be resolved by hand, because no recovery event is sent:
+  - `replication.recovered` is sent only when the replica catches up. If the replica disappears from the primary's `INFO` (restarted or replaced), the primary is demoted, or a topology change retires the pair, BetterDB closes the divergence without an event. Until you resolve the incident in PagerDuty, it also absorbs the next divergence on that replica.
+  - `failover.completed` resolves `failover.started` only when the same connection sees both. For a connection pinned to one node, the demoted node's incident stays open until that node is promoted again.
 - Severity is `critical`, `error`, `warning` or `info` per event (for example `instance.down` and `data.loss.detected` are `critical`, `replication.lag` is `error`, `latency.spike` is `warning`). Events that grade themselves (`anomaly.detected`, `writes.rejected`, `cluster.demoted.writes`) use their own `severity`.
 - `summary` is the event message, `source` is `host:port`, `custom_details` holds the full event data, and the incident links back to BetterDB when `FRONTEND_URL` is set.
 - `config.changed` and `acl.modified` (Enterprise) are sent to PagerDuty's [Change Events API](https://developer.pagerduty.com/docs/events-api-v2/send-change-events/) instead (`/v2/change/enqueue` on the same host). They appear on the service's timeline next to the incidents they may explain, and never page anyone. When the webhook URL is not PagerDuty's own `/v2/enqueue` (for example a relay), they are sent as `info` alerts.
 
 `POST /webhooks/:id/test` on a PagerDuty webhook sends an `info` event on a separate test key (`betterdb:test:<webhookId>`) and then attempts to resolve it, so a test never touches a real incident. `testIncidentResolved` reports whether that resolve was accepted. The resolve is attempted after a 2xx, a 5xx or a timeout. It is skipped when the request never reached PagerDuty or was rejected with a 4xx (including 429). If `testIncidentResolved` is `false`, the test incident may still be open on the test key; the next successful test closes it.
 
-When editing a webhook, redacted values (`whsec_abcd***`, `R012***`), `''` and `null` for `secret` and `routingKey` all mean "keep the stored value". Switching a webhook to the PagerDuty format replaces a Slack, Discord, Teams or Google Chat URL with the PagerDuty endpoint; a custom relay URL is kept, with a warning that the integration key is sent to it. Use an `https://` relay URL: the PagerDuty body, including the integration key, is sent in the request.
+When editing a webhook, `''`, `null` or the stored value's own redacted form (exactly what a GET returns, for example `whsec_abcd***` or `R012***`) for `secret` and `routingKey` mean "keep the stored value". Any other value is treated as new: a `secret` is saved as sent, and a `routingKey` must be a valid key. Switching a webhook to the PagerDuty format replaces a Slack, Discord, Teams or Google Chat URL with the PagerDuty endpoint; a custom relay URL is kept, with a warning that the integration key is sent to it. Use an `https://` relay URL: the PagerDuty body, including the integration key, is sent in the request.
 
-The routing key is redacted in API responses (`R012***`). Sending the redacted value back in an update keeps the stored key, as it does for `secret`.
+The routing key is redacted in API responses (`R012***`). Sending that same redacted value back in an update keeps the stored key, as it does for `secret`.
 
 ### Discord
 

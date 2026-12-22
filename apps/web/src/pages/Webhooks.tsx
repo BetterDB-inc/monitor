@@ -4,6 +4,7 @@ import { Webhook, WebhookFormData, TestWebhookResponse } from '../types/webhooks
 import { WebhookList } from '../components/webhooks/WebhookList';
 import { WebhookForm } from '../components/webhooks/WebhookForm';
 import { WebhookDeliveries } from '../components/webhooks/WebhookDeliveries';
+import { formatLabel } from '../components/webhooks/formatLabels';
 import { Card } from '../components/ui/card';
 import { useConnection } from '../hooks/useConnection';
 
@@ -157,7 +158,7 @@ export function Webhooks() {
                       <span className="text-green-600">resolved automatically</span>
                     ) : (
                       <span className="text-destructive">
-                        could not be resolved; resolve it in PagerDuty
+                        may still be open; check PagerDuty
                       </span>
                     )}
                   </div>
@@ -173,7 +174,7 @@ export function Webhooks() {
                 {testResult.renderedPayload && (
                   <div>
                     <span className="font-medium">
-                      Sent payload preview ({testResult.payloadFormat ?? 'generic'}):
+                      Sent payload preview ({formatLabel(testResult.payloadFormat)}):
                     </span>
                     <pre className="mt-1 p-2 bg-muted border rounded text-xs overflow-x-auto">
                       {JSON.stringify(testResult.renderedPayload, null, 2)}

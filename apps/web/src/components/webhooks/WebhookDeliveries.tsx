@@ -3,6 +3,7 @@ import { WebhookDelivery, Webhook } from '../../types/webhooks';
 import { webhooksApi } from '../../api/webhooks';
 import { Card } from '../ui/card';
 import { EmptyState } from '../ui/empty-state';
+import { formatLabel } from './formatLabels';
 import { Badge } from '../ui/badge';
 import { Table, TableHeader, TableRow, TableHead, TableBody, TableCell } from '../ui/table';
 
@@ -85,7 +86,7 @@ export function WebhookDeliveries({ webhook, onClose }: WebhookDeliveriesProps) 
         <div>
           <h2 className="text-xl font-semibold">Delivery History: {webhook.name}</h2>
           <p className="text-sm text-muted-foreground mt-1">
-            Showing last 100 deliveries · <span className="capitalize">{webhook.payloadFormat ?? 'generic'}</span> format
+            Showing last 100 deliveries · {formatLabel(webhook.payloadFormat)} format
           </p>
         </div>
         <div className="flex items-center gap-2">

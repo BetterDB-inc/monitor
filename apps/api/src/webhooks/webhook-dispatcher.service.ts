@@ -70,13 +70,13 @@ export class WebhookDispatcherService implements OnModuleDestroy {
   private readonly STORAGE_RETRY_INITIAL_DELAY_MS = 1_000;
   private readonly STORAGE_RETRY_MAX_DELAY_MS = 60_000;
   private readonly UNCONFIRMED_DELIVERY_LOOKBACK = 100;
-  private readonly PAGERDUTY_RESOLVED_MAX_ENTRIES = 10_000;
-  private readonly PAGERDUTY_RESOLVED_SCAN_PAGE = 100;
+  private readonly PAGERDUTY_DELIVERED_MAX_ENTRIES = 10_000;
+  private readonly PAGERDUTY_DELIVERED_SCAN_PAGE = 100;
   // 2000 rows covers a burst far larger than the retry window (retries are
   // dead-lettered within the policy's max delay).
-  private readonly PAGERDUTY_RESOLVED_SCAN_MAX = 2000;
-  // `${webhookId}|${dedupKey}` -> payload.timestamp of the latest delivered resolving event
-  private readonly pagerDutyResolvedAt = new Map<string, number>();
+  private readonly PAGERDUTY_DELIVERED_SCAN_MAX = 2000;
+  // `${webhookId}|${action}|${dedupKey}` -> payload.timestamp of the latest delivered event
+  private readonly pagerDutyDeliveredAt = new Map<string, number>();
   // `${webhookId}|${dedupKey}` -> tail of the serialized send chain for that incident
   private readonly pagerDutyChains = new Map<string, Promise<unknown>>();
   private storageRetryBuffer: PendingEvent[] = [];
@@ -976,9 +976,14 @@ export class WebhookDispatcherService implements OnModuleDestroy {
 
     if (await this.isSupersededPagerDutyRetry(webhook, deliveryId, payload, retry)) {
       const dedupKey = incidentDedupKey(payload);
-      this.logger.log(`PagerDuty retry for ${webhook.id} skipped: ${dedupKey} was resolved after this trigger`);
+      const wasTrigger = incidentAction(payload.event) === 'trigger';
+      this.logger.log(
+        `PagerDuty retry for ${webhook.id} skipped: ${dedupKey} was ${wasTrigger ? 'resolved after this trigger' : 'triggered again after this resolve'}`,
+      );
       await this.updateDelivery(deliveryId, webhook, DeliveryStatus.SUCCESS, {
-        responseBody: 'Not sent: incident already resolved by a later recovery event',
+        responseBody: wasTrigger
+          ? 'Not sent: incident already resolved by a later recovery event'
+          : 'Not sent: incident triggered again after this recovery event',
         durationMs: Date.now() - startTime,
       });
       return DeliveryStatus.SUCCESS;
@@ -1014,7 +1019,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
           status = DeliveryStatus.SUCCESS;
           this.blockedWebhookIds.delete(webhook.id);
           this.logger.log(`Webhook delivered successfully: ${webhook.id} -> ${webhook.url}`);
-          this.recordPagerDutyResolve(webhook, payload);
+          this.recordPagerDutyDelivery(webhook, payload);
         } else if (statusCode >= 300 && statusCode < 400) {
           status = DeliveryStatus.FAILED;
           this.logger.warn(
@@ -1087,25 +1092,33 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     return status;
   }
 
-  private recordPagerDutyResolve(webhook: Webhook, payload: WebhookPayload): void {
-    if (webhook.payloadFormat !== WebhookPayloadFormat.PAGERDUTY || incidentAction(payload.event) !== 'resolve') {
+  /** Remember the latest delivered trigger and resolve of each incident that can be resolved. */
+  private recordPagerDutyDelivery(webhook: Webhook, payload: WebhookPayload): void {
+    if (webhook.payloadFormat !== WebhookPayloadFormat.PAGERDUTY || !this.isPairedPagerDutyEvent(payload)) {
       return;
     }
-    const key = `${webhook.id}|${incidentDedupKey(payload)}`;
-    const previous = this.pagerDutyResolvedAt.get(key) ?? 0;
-    this.pagerDutyResolvedAt.delete(key);
-    this.pagerDutyResolvedAt.set(key, Math.max(previous, payload.timestamp));
-    if (this.pagerDutyResolvedAt.size > this.PAGERDUTY_RESOLVED_MAX_ENTRIES) {
-      const oldest = this.pagerDutyResolvedAt.keys().next();
-      if (!oldest.done) this.pagerDutyResolvedAt.delete(oldest.value);
+    const key = `${webhook.id}|${incidentAction(payload.event)}|${incidentDedupKey(payload)}`;
+    const previous = this.pagerDutyDeliveredAt.get(key) ?? 0;
+    this.pagerDutyDeliveredAt.delete(key);
+    this.pagerDutyDeliveredAt.set(key, Math.max(previous, payload.timestamp));
+    if (this.pagerDutyDeliveredAt.size > this.PAGERDUTY_DELIVERED_MAX_ENTRIES) {
+      const oldest = this.pagerDutyDeliveredAt.keys().next();
+      if (!oldest.done) this.pagerDutyDeliveredAt.delete(oldest.value);
     }
   }
 
+  /** Whether the event opens or closes an incident that has both an opener and a resolver. */
+  private isPairedPagerDutyEvent(payload: WebhookPayload): boolean {
+    return incidentAction(payload.event) === 'resolve' || PAGERDUTY_OPENERS_WITH_RESOLVER.has(payload.event);
+  }
+
   /**
-   * True when `payload` is a retried PagerDuty trigger whose incident a later
-   * recovery event already resolved; sending it would reopen a recovered
-   * condition. First sends are never checked; every retry is, including one
-   * that follows only 429s (those leave `attempts` at 0). Never throws.
+   * True when `payload` is a PagerDuty retry that a newer event for the same
+   * incident has overtaken: a trigger whose condition has since recovered
+   * (sending it would reopen the incident), or a resolve whose condition has
+   * since come back (sending it would close a live incident). First sends are
+   * never checked; every retry is, including one that follows only 429s (those
+   * leave `attempts` at 0). Never throws.
    */
   private async isSupersededPagerDutyRetry(
     webhook: Webhook,
@@ -1113,11 +1126,7 @@ export class WebhookDispatcherService implements OnModuleDestroy {
     payload: WebhookPayload,
     retry?: boolean,
   ): Promise<boolean> {
-    if (
-      webhook.payloadFormat !== WebhookPayloadFormat.PAGERDUTY ||
-      incidentAction(payload.event) !== 'trigger' ||
-      !PAGERDUTY_OPENERS_WITH_RESOLVER.has(payload.event)
-    ) {
+    if (webhook.payloadFormat !== WebhookPayloadFormat.PAGERDUTY || !this.isPairedPagerDutyEvent(payload)) {
       return false;
     }
     try {
@@ -1127,7 +1136,11 @@ export class WebhookDispatcherService implements OnModuleDestroy {
         retry = delivery.attempts > 0 || delivery.status === DeliveryStatus.RETRYING;
       }
       if (!retry) return false;
-      return await this.resolvedAfter(webhook, incidentDedupKey(payload), payload.timestamp);
+      const dedupKey = incidentDedupKey(payload);
+      // On equal timestamps the resolve wins, so an incident is never left open.
+      return incidentAction(payload.event) === 'trigger'
+        ? await this.deliveredSince(webhook, 'resolve', dedupKey, payload.timestamp)
+        : await this.deliveredSince(webhook, 'trigger', dedupKey, payload.timestamp + 1);
     } catch (error) {
       this.logger.warn(
         `PagerDuty supersede check failed for ${webhook.id}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1137,23 +1150,28 @@ export class WebhookDispatcherService implements OnModuleDestroy {
   }
 
   /**
-   * Whether a resolve for this webhook and dedup key was delivered at or after
-   * `since`. The in-memory map is empty after a restart, so it falls back to
-   * the stored deliveries, newest first, until one is older than `since`
-   * (nothing older can be newer than the trigger) or SCAN_MAX rows are read.
+   * Whether a trigger or resolve (`action`) for this webhook and dedup key,
+   * raised at or after `since`, was delivered. The in-memory map is empty after
+   * a restart, so it falls back to the stored deliveries, newest first, until
+   * one is older than `since` or SCAN_MAX rows are read.
    */
-  private async resolvedAfter(webhook: Webhook, dedupKey: string, since: number): Promise<boolean> {
-    const seen = this.pagerDutyResolvedAt.get(`${webhook.id}|${dedupKey}`);
+  private async deliveredSince(
+    webhook: Webhook,
+    action: 'trigger' | 'resolve',
+    dedupKey: string,
+    since: number,
+  ): Promise<boolean> {
+    const seen = this.pagerDutyDeliveredAt.get(`${webhook.id}|${action}|${dedupKey}`);
     if (seen !== undefined && seen >= since) return true;
     try {
-      const pageSize = this.PAGERDUTY_RESOLVED_SCAN_PAGE;
-      for (let offset = 0; offset < this.PAGERDUTY_RESOLVED_SCAN_MAX; offset += pageSize) {
+      const pageSize = this.PAGERDUTY_DELIVERED_SCAN_PAGE;
+      for (let offset = 0; offset < this.PAGERDUTY_DELIVERED_SCAN_MAX; offset += pageSize) {
         const page = await this.storageClient.getDeliveriesByWebhook(webhook.id, pageSize, offset);
         const found = page.some(
           (row) =>
             row.status === DeliveryStatus.SUCCESS &&
             row.payload !== undefined &&
-            incidentAction(row.payload.event) === 'resolve' &&
+            incidentAction(row.payload.event) === action &&
             incidentDedupKey(row.payload) === dedupKey &&
             row.payload.timestamp >= since,
         );

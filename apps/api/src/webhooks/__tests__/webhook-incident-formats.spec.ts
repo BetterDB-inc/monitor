@@ -32,6 +32,11 @@ import {
 
 const ROUTING_KEY = 'R0123456789ABCDEFGHIJKLMNOPQRSTU';
 const APP = 'https://betterdb.example.com';
+const LONG_MESSAGE =
+  'Commands per second rose from 1200 to 9800 while connected clients stay flat at ~120; load is rising from retries. ' +
+  'Trigger: latency spike. Outcome: still amplifying. Top clients: checkout-api, cart-worker.';
+const NODE = { nodeId: 'a', address: '10.0.1.12:6379', role: 'primary', shardId: '8f3c1d5e9b' };
+const REPLICA = { nodeId: 'b', address: '10.0.1.13:6379', role: 'replica' };
 
 function payload(overrides: Partial<WebhookPayload> = {}): WebhookPayload {
   return {
@@ -51,6 +56,9 @@ describe('webhook lifecycle pairs', () => {
     expect(resolvingEventFor(WebhookEventType.FAILOVER_STARTED)).toBe(WebhookEventType.FAILOVER_COMPLETED);
     expect(resolvingEventFor(WebhookEventType.REPLICATION_DIVERGENCE)).toBe(
       WebhookEventType.REPLICATION_RECOVERED,
+    );
+    expect(resolvingEventFor(WebhookEventType.SCALE_RECOMMENDED)).toBe(
+      WebhookEventType.SCALE_RECOMMENDATION_CLEARED,
     );
     for (const [opening, resolving] of Object.entries(WEBHOOK_RESOLVING_EVENT)) {
       expect(openingEventFor(resolving as WebhookEventType)).toBe(opening);
@@ -125,6 +133,20 @@ describe('incident helpers', () => {
     expect(recovered('10.0.0.3:6379')).not.toBe(diverged('10.0.0.2:6379'));
     expect(incidentAction(WebhookEventType.REPLICATION_DIVERGENCE)).toBe('trigger');
     expect(incidentAction(WebhookEventType.REPLICATION_RECOVERED)).toBe('resolve');
+  });
+
+  it('closes a scale recommendation incident when the recommendation clears', () => {
+    const recommended = payload({ event: WebhookEventType.SCALE_RECOMMENDED, data: { clusterId: 'conn-1' } });
+    const cleared = payload({ event: WebhookEventType.SCALE_RECOMMENDATION_CLEARED, data: { clusterId: 'conn-1' } });
+
+    expect(incidentAction(recommended.event)).toBe('trigger');
+    expect(incidentAction(cleared.event)).toBe('resolve');
+    expect(incidentDedupKey(recommended)).toBe('betterdb:conn-1:scale.recommended');
+    expect(toPagerDuty(cleared, ROUTING_KEY)).toEqual({
+      routing_key: ROUTING_KEY,
+      event_action: 'resolve',
+      dedup_key: 'betterdb:conn-1:scale.recommended',
+    });
   });
 
   it('caps the dedup key at 255 characters', () => {
@@ -315,7 +337,7 @@ describe('Microsoft Teams format', () => {
   type Card = {
     type: string;
     version: string;
-    body: Array<{ type: string; text?: string; color?: string; facts?: Array<{ title: string; value: string }> }>;
+    body: Array<{ type: string; text?: string; wrap?: boolean; color?: string; facts?: Array<{ title: string; value: string }> }>;
     actions?: Array<{ type: string; url: string }>;
   };
   const cardOf = (body: Record<string, unknown>): Card => {
@@ -371,6 +393,30 @@ describe('Microsoft Teams format', () => {
       ),
     );
     expect(card.body[0].text).not.toMatch(/(^|[^\\])\[Reset your password\]\(/);
+  });
+
+  it('shows a message too long for the title in full, escaped, below it', () => {
+    const message = `${LONG_MESSAGE} [Reset](https://evil.example)`;
+    const card = cardOf(toTeams(payload({ data: { message } })));
+    expect(card.body[0].text).toMatch(/\.\.\.$/);
+    expect(card.body[1]).toEqual({ type: 'TextBlock', text: escapeTeams(message), wrap: true });
+    expect(card.body[2].type).toBe('FactSet');
+  });
+
+  it('caps a huge message without splitting an escape', () => {
+    const text = cardOf(toTeams(payload({ data: { message: '['.repeat(50_000) } }))).body[1].text ?? '';
+    expect(text).toHaveLength(4096);
+    expect(text).toMatch(/^(\\\[)+$/);
+  });
+
+  it('names the failing node, and lists the nodes of a sequence', () => {
+    const one = cardOf(toTeams(payload({ data: { message: 'm', node: NODE } })));
+    expect(one.body[1].facts).toContainEqual({ title: 'Node', value: '10.0.1.12:6379 (primary, shard 8f3c1d5e)' });
+    const many = cardOf(toTeams(payload({ data: { message: 'm', nodes: [NODE, REPLICA] } })));
+    expect(many.body[1].facts).toContainEqual({
+      title: 'Nodes',
+      value: '10.0.1.12:6379 (primary, shard 8f3c1d5e); 10.0.1.13:6379 (replica)',
+    });
   });
 
   it('is selected by formatWebhookBody', () => {
@@ -429,6 +475,26 @@ describe('Google Chat format', () => {
     expect(body).not.toContain('<https://evil.example|');
   });
 
+  it('shows a message too long for the title in full, escaped, below it', () => {
+    const message = `${LONG_MESSAGE} <users/all>`;
+    const { widgets } = cardOf(toGoogleChat(payload({ data: { message } }))).card.sections[0];
+    expect(widgets[0]).toEqual({ textParagraph: { text: escapeGoogleChat(message) } });
+    const short = cardOf(toGoogleChat(payload())).card.sections[0].widgets;
+    expect(short.some((widget) => 'textParagraph' in widget)).toBe(false);
+  });
+
+  it('names the failing node, escaped', () => {
+    const nodes = [NODE, { ...REPLICA, address: '<users/all>:6379' }];
+    const { widgets } = cardOf(toGoogleChat(payload({ data: { message: 'm', nodes } }))).card.sections[0];
+    expect(widgets).toContainEqual({
+      decoratedText: {
+        topLabel: 'Nodes',
+        text: '10.0.1.12:6379 (primary, shard 8f3c1d5e)\n\u2039users/all\u203a:6379 (replica)',
+        wrapText: true,
+      },
+    });
+  });
+
   it('is selected by formatWebhookBody', () => {
     const body = JSON.parse(formatWebhookBody({ payloadFormat: WebhookPayloadFormat.GOOGLE_CHAT }, payload()));
     expect(body.cardsV2).toHaveLength(1);
@@ -473,6 +539,7 @@ describe('PAGERDUTY_OPENERS_WITH_RESOLVER', () => {
     expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.WRITES_REJECTED)).toBe(true);
     expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.FAILOVER_STARTED)).toBe(true);
     expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.REPLICATION_DIVERGENCE)).toBe(true);
+    expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.SCALE_RECOMMENDED)).toBe(true);
     expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.INSTANCE_UP)).toBe(false);
     expect(PAGERDUTY_OPENERS_WITH_RESOLVER.has(WebhookEventType.MEMORY_CRITICAL)).toBe(false);
   });

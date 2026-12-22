@@ -10,8 +10,10 @@ import {
   WebhookPayloadFormat,
   PAGERDUTY_EVENTS_URL,
   resolvingEventFor,
+  WEBHOOK_RESOLVING_EVENT,
 } from '@betterdb/shared';
 import { Card } from '../ui/card';
+import { FORMAT_LABELS } from './formatLabels';
 import { licenseApi } from '../../api/license';
 
 // Chat vendors whose URL must never receive a PagerDuty integration key.
@@ -44,15 +46,6 @@ const FORMAT_PLACEHOLDERS: Record<WebhookPayloadFormat, string> = {
   [WebhookPayloadFormat.PAGERDUTY]: PAGERDUTY_EVENTS_URL,
   [WebhookPayloadFormat.TEAMS]: 'https://prod-00.westus.logic.azure.com:443/workflows/...',
   [WebhookPayloadFormat.GOOGLE_CHAT]: 'https://chat.googleapis.com/v1/spaces/.../messages?key=...',
-};
-
-const FORMAT_LABELS: Record<WebhookPayloadFormat, string> = {
-  [WebhookPayloadFormat.GENERIC]: 'Generic JSON',
-  [WebhookPayloadFormat.SLACK]: 'Slack (Block Kit)',
-  [WebhookPayloadFormat.DISCORD]: 'Discord (embed)',
-  [WebhookPayloadFormat.PAGERDUTY]: 'PagerDuty (Events API v2)',
-  [WebhookPayloadFormat.TEAMS]: 'Microsoft Teams (Workflows)',
-  [WebhookPayloadFormat.GOOGLE_CHAT]: 'Google Chat (card)',
 };
 
 function cleanEmptyObjects(data: WebhookFormData): WebhookFormData {
@@ -343,13 +336,13 @@ export function WebhookForm({ webhook, onSubmit, onCancel }: WebhookFormProps) {
             )}
             {showFormatHint && (
               <p className="text-xs text-primary mt-1">
-                This looks like a {suggestedFormat} URL.{' '}
+                This looks like a {FORMAT_LABELS[suggestedFormat]} URL.{' '}
                 <button
                   type="button"
                   className="underline"
                   onClick={() => handleFormatChange(suggestedFormat)}
                 >
-                  Use {suggestedFormat} format
+                  Use {FORMAT_LABELS[suggestedFormat]} format
                 </button>
               </p>
             )}
@@ -371,8 +364,11 @@ export function WebhookForm({ webhook, onSubmit, onCancel }: WebhookFormProps) {
             </select>
             <p className="text-xs text-muted-foreground mt-1">
               Slack, Discord, Teams and Google Chat render rich messages. PagerDuty opens an incident and resolves it
-              when the matching recovery event arrives (instance up, writes recovered, failover
-              completed). Generic sends the raw BetterDB event JSON.
+              when the matching recovery event arrives (
+              {Object.values(WEBHOOK_RESOLVING_EVENT)
+                .map((event) => EVENT_LABELS[event])
+                .join(', ')}
+              ). Generic sends the raw BetterDB event JSON.
             </p>
           </div>
 
