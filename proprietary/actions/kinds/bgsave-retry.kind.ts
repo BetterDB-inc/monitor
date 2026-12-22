@@ -755,6 +755,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
     );
     let notedAt = startedAt;
     let unread: string | null = null;
+    let stopped = false;
     for (;;) {
       await this.sleep(BGSAVE_RETRY_WATCH_EVERY_MS);
       const elapsed = this.now() - startedAt;
@@ -792,7 +793,10 @@ export class BgsaveRetryKind implements ActionKindHandler {
         unread = null;
         if (read.read.rdbSaving) saving = true;
       }
-      if (elapsed >= watchMs) break;
+      // A stopping API ends the watch as its time running out does: the snapshot goes on, and
+      // the next check after the restart reads how it ended.
+      stopped = context.stopping?.() === true;
+      if (elapsed >= watchMs || stopped) break;
       if (this.now() - notedAt >= BGSAVE_RETRY_NOTE_EVERY_MS) {
         notedAt = this.now();
         await record(
@@ -801,6 +805,20 @@ export class BgsaveRetryKind implements ActionKindHandler {
           null,
         );
       }
+    }
+    const watched = this.now() - startedAt;
+    if (stopped) {
+      await record(
+        'done',
+        saving
+          ? `${BGSAVE_STILL_SAVING} ${durationText(watched / 1000)}; BetterDB stopped watching because it is shutting down, and the next check after it starts reads how the snapshot ended.`
+          : `Still saving after ${durationText(watched / 1000)}; BetterDB stopped watching because it is shutting down.`,
+        null,
+      );
+      return ended(false, [
+        `The snapshot on ${address} had not ended after ${durationText(watched / 1000)} when BetterDB stopped watching to shut down.`,
+        ...(unread ? [`${unread} ${BGSAVE_LAST_READ_FAILED}`] : []),
+      ]);
     }
     if (saving) {
       // A snapshot was seen running, and the run does not see how it ends: not verified, also

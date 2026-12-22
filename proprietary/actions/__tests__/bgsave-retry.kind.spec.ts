@@ -4,6 +4,7 @@ import type { SlotMoveNode } from '../../placement/placement-runner';
 import {
   BGSAVE_LAST_READ_FAILED,
   BGSAVE_RETRY_FIRST_MS,
+  BGSAVE_RETRY_WATCH_EVERY_MS,
   BGSAVE_RETRY_WATCH_MS,
   BgsaveRetryKind,
   bgsaveRetryWait,
@@ -768,6 +769,25 @@ describe('BgsaveRetryKind', () => {
       expect(
         notes.filter((note) => note.message?.startsWith('BGSAVE sent; still saving')).length,
       ).toBeGreaterThanOrEqual(3);
+    });
+
+    it('stops watching when the API is stopping, still saving, and does not count against Auto', async () => {
+      const { kind, context } = setup({
+        node: { bgsave: { ends: 'ok', saveMs: 15 * 60_000 } },
+      });
+      const action = await proposed(kind);
+      const started = context.now();
+      const result = await kind.execute(action, { ...context, stopping: () => true });
+      expect(result.verified).toBe(false);
+      const message = result.nodes[0].message ?? '';
+      expect(message.startsWith(BGSAVE_STILL_SAVING)).toBe(true);
+      expect(message).toContain('shutting down');
+      // One read, not a full watch.
+      expect((context.now() - started) / BGSAVE_RETRY_WATCH_EVERY_MS).toBeLessThan(
+        BGSAVE_RETRY_WATCH_MS / BGSAVE_RETRY_WATCH_EVERY_MS / 4,
+      );
+      const ran = { ...action, state: 'failed' as const, startedAt: started, result };
+      expect(kind.countsAgainstAuto(ran, [ran])).toBe(false);
     });
 
     it('sends BGSAVE only on a socket that reaches the node judged', async () => {

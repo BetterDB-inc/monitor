@@ -27,6 +27,9 @@ export interface ActionRunContext {
   now(): number;
   // Stores the latest result of a node; a later note for the same node replaces it.
   note(result: ActionNodeResult): Promise<void>;
+  // True once the API is shutting down: a kind that waits on the server stops waiting, as it
+  // does when its own watch runs out, so the run can end before the process does.
+  stopping?(): boolean;
 }
 
 export interface ActionGateChecks {
