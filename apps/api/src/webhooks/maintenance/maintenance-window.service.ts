@@ -274,8 +274,12 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
         pending.uncoveredAt = undefined;
         continue;
       }
-      const source = this.windows.find((window) => window.id === pending.window.id) ?? pending.window;
-      pending.uncoveredAt ??= Math.min(maintenanceWindowEffectiveEnd(source), now);
+      const stored = this.windows.find((window) => window.id === pending.window.id);
+      const source = stored === undefined ? pending.window : this.lastToCover(pending, stored, now);
+      // Without the row (deleted, perhaps before this process started) the real
+      // end is unknown, so the settle period starts when that is noticed.
+      pending.uncoveredAt ??=
+        stored === undefined ? now : Math.min(maintenanceWindowEffectiveEnd(source), now);
       if (now < pending.uncoveredAt + MAINTENANCE_REPLAY_SETTLE_MS) continue;
       const current = { ...source, endedAt: pending.uncoveredAt };
       this.pendingOpens.delete(key);
@@ -301,6 +305,22 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
       }
     }
     return replayed;
+  }
+
+  /**
+   * The window that covered a held opener last: `named`, or one that took over
+   * from it and ended later. After a restart only the window named in the
+   * delivery is known, and its end can be long before coverage really stopped.
+   */
+  private lastToCover(pending: PendingOpen, named: MaintenanceWindow, now: number): MaintenanceWindow {
+    let last = named;
+    for (const window of this.windows) {
+      const end = maintenanceWindowEffectiveEnd(window);
+      if (end > now || end <= maintenanceWindowEffectiveEnd(last)) continue;
+      // Active until just before its end, unless it was cancelled before it started.
+      if (maintenanceWindowCovers(window, pending.event, pending.connectionId, end - 1)) last = window;
+    }
+    return last;
   }
 
   async list(state?: MaintenanceWindowState, now: number = Date.now()): Promise<MaintenanceWindowView[]> {
@@ -562,8 +582,8 @@ export class MaintenanceWindowService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * The window named in a SUPPRESSED delivery's responseBody, from the loaded
-   * copy. A window that no longer exists once the list has loaded is treated
-   * as ended at the delivery's time so the opener is replayed.
+   * copy. For a window that no longer exists this is a placeholder that covers
+   * nothing; replayEnded then starts the settle period when it notices.
    */
   private windowFromDelivery(delivery: WebhookDelivery): MaintenanceWindow {
     const id = /\(([^()]+)\)$/.exec(delivery.responseBody ?? '')?.[1] ?? '';

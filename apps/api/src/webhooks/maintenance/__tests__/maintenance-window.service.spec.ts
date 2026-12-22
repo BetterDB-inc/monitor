@@ -517,6 +517,13 @@ describe('MaintenanceWindowService', () => {
       expect(replay).not.toHaveBeenCalled();
     });
 
+    it('silences the recovery of a held opener even when the window lists only the opener', async () => {
+      await create({ events: [down] });
+      expect(service.evaluate(down, {}, 'conn-1', NOW)).not.toBeNull();
+      expect(service.evaluate(up, {}, 'conn-1', NOW + 1)).not.toBeNull();
+      expect(service.pendingReplayCount()).toBe(0);
+    });
+
     it('sends a recovery after the window when its opener was never held', async () => {
       const created = await create();
       await service.end(created.id, NOW + 1);
@@ -789,6 +796,47 @@ describe('MaintenanceWindowService', () => {
       await record(down, DeliveryStatus.SUPPRESSED, NOW, suppressedBody(created.id));
       await restart(NOW + 2 * HOUR);
       expect(await restarted.replayEnded(NOW + 2 * HOUR)).toBe(1);
+    });
+
+    it('waits the settle period from startup when the window was deleted before the restart', async () => {
+      const created = await create();
+      await record(down, DeliveryStatus.SUPPRESSED, NOW, suppressedBody(created.id));
+      await storage.getMaintenanceWindowRepository().delete(created.id);
+
+      const boot = NOW + 30 * 60_000; // silenced long before the restart
+      await restart(boot);
+      expect(await restarted.replayEnded(boot)).toBe(0);
+      expect(await restarted.replayEnded(boot + SETTLE - 1)).toBe(0);
+      expect(replay).not.toHaveBeenCalled();
+      expect(await restarted.replayEnded(boot + SETTLE)).toBe(1);
+    });
+
+    it('cancels that opener when its recovery arrives while it settles', async () => {
+      const created = await create();
+      await record(down, DeliveryStatus.SUPPRESSED, NOW, suppressedBody(created.id));
+      await storage.getMaintenanceWindowRepository().delete(created.id);
+
+      const boot = NOW + 30 * 60_000;
+      await restart(boot);
+      expect(await restarted.replayEnded(boot)).toBe(0);
+      expect(restarted.evaluate(up, {}, 'conn-1', boot + 60_000)).not.toBeNull();
+      expect(await restarted.replayEnded(boot + SETTLE)).toBe(0);
+      expect(replay).not.toHaveBeenCalled();
+    });
+
+    it('settles from the end of the last window that covered the opener, not the one it names', async () => {
+      const named = await create();
+      const followUp = await create({ name: 'Follow-up', startsAt: NOW + 1, endsAt: NOW + 2 * HOUR });
+      await create({ name: 'Other events', events: [up], endsAt: NOW + 2 * HOUR + 5_000 });
+      await record(down, DeliveryStatus.SUPPRESSED, NOW, suppressedBody(named.id));
+
+      const boot = NOW + 2 * HOUR + 10_000; // 10s after the follow-up ended
+      await restart(boot);
+      expect(await restarted.replayEnded(boot)).toBe(0);
+      expect(await restarted.replayEnded(NOW + 2 * HOUR + SETTLE)).toBe(1);
+      expect(replay.mock.calls[0][1]).toMatchObject({
+        maintenanceWindow: { id: followUp.id, endedAt: NOW + 2 * HOUR },
+      });
     });
 
     it('does not suppress resolvers, and warns, when the rebuild query fails', async () => {
