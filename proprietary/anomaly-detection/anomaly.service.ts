@@ -14564,21 +14564,32 @@ export class AnomalyService
     action: PlacementAction,
     rollback?: PlacementAction,
     stoppedSteps?: readonly PlacementStep[],
-    onlyStopped = false,
   ): Promise<void> {
-    // onlyStopped: this end was announced already, by a monitor that saw no start;
-    // its warning event and any other webhook went out then.
-    if (!onlyStopped) {
-      const warning = await this.placementOutcomeEvent(action);
-      if (warning !== null) await this.resolveAnomalyOutcome(warning);
-    }
+    const warning = await this.placementOutcomeEvent(action);
+    if (warning !== null) await this.resolveAnomalyOutcome(warning);
     this.placementOutcomeWebhook(
       this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
       action,
       rollback,
       stoppedSteps,
-      onlyStopped,
     );
+  }
+
+  // The placement_action event is saved before placement.action.started goes out, so
+  // a saved one, resolved or not, is the start's durable evidence for any monitor.
+  async placementStartSaved(action: PlacementAction): Promise<boolean> {
+    const dedupeKey = `placement:${action.id}`;
+    if (this.recentAnomalies.some((event) => event.dedupeKey === dedupeKey && event.persisted)) {
+      return true;
+    }
+    const stored = await this.storage.getAnomalyEvents({
+      connectionId:
+        this.clusterIdentity?.eventConnectionOf(action.connectionId) ?? action.connectionId,
+      dedupeKeys: [dedupeKey],
+      startTime: action.createdAt,
+      limit: 1,
+    });
+    return stored.length > 0;
   }
 
   async placementActionEnded(action: PlacementAction): Promise<void> {
@@ -14613,7 +14624,6 @@ export class AnomalyService
     action: PlacementAction,
     rollback?: PlacementAction,
     stoppedSteps?: readonly PlacementStep[],
-    onlyStopped = false,
   ): void {
     const completed = placementCompletedOf(action);
     const rolledBack = completed ? null : placementRolledBackOf(action);
@@ -14622,7 +14632,6 @@ export class AnomalyService
       if (stopped) this.placementStoppedWebhook(connectionId, action, stopped);
       return;
     }
-    if (onlyStopped) return;
     const base = this.buildConnectionContext(connectionId);
     if (!base) return;
     const ctx = this.clusterEventContext(base);

@@ -63,19 +63,16 @@ interface Stopped {
   state: PlacementAction['state'];
   message: string | null;
   steps: Array<[string, PlacementStep['state']]>;
-  onlyStopped?: true;
 }
 const stoppedOf = (
   action: PlacementAction,
   steps: readonly PlacementStep[],
-  onlyStopped?: boolean,
 ): Stopped => ({
   state: action.state,
   message: action.message,
   steps: [...steps]
     .sort((a, b) => a.index - b.index)
     .map((step): [string, PlacementStep['state']] => [step.targetNodeId, step.state]),
-  ...(onlyStopped ? { onlyStopped: true as const } : {}),
 });
 
 class Port implements SlotMovePort {
@@ -92,6 +89,9 @@ class Port implements SlotMovePort {
   ended: string[] = [];
   outcomes: string[] = [];
   started: string | null = 'event';
+  // The saved placement_action events, as the storage every monitor reads holds them.
+  constructor(readonly saved = new Set<string>()) {}
+  savedRead: () => Promise<void> = async () => {};
 
   seedOf(connectionId: string) {
     return connectionId.startsWith('seed') ? 'seed' : connectionId;
@@ -135,7 +135,13 @@ class Port implements SlotMovePort {
     return null;
   }
   async placementActionStarted(_connectionId: string, action: PlacementAction) {
-    return this.started === null ? null : `${this.started}-${action.id}`;
+    if (this.started === null) return null;
+    this.saved.add(action.id);
+    return `${this.started}-${action.id}`;
+  }
+  async placementStartSaved(action: PlacementAction) {
+    await this.savedRead();
+    return this.saved.has(action.id);
   }
   async placementActionEnded(action: PlacementAction) {
     this.ended.push(action.state);
@@ -151,10 +157,9 @@ class Port implements SlotMovePort {
     action: PlacementAction,
     _rollback?: PlacementAction,
     stoppedSteps?: readonly PlacementStep[],
-    onlyStopped?: boolean,
   ) {
     this.outcomes.push(action.state);
-    if (stoppedSteps) this.stopped.push(stoppedOf(action, stoppedSteps, onlyStopped));
+    if (stoppedSteps) this.stopped.push(stoppedOf(action, stoppedSteps));
   }
 }
 describe('placement.action.stopped from the runner', () => {
@@ -422,7 +427,7 @@ describe('placement.action.stopped from the runner', () => {
       },
     ]);
   });
-  it('reports from the monitor that raised the start when another monitor ends the action before its id is stored', async () => {
+  it('reports from a monitor that never saw the start id, after the monitor that raised it restarted', async () => {
     const transition = store.transitionPlacementAction.bind(store);
     let failOnce = true;
     jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
@@ -433,37 +438,37 @@ describe('placement.action.stopped from the runner', () => {
       }
       return transition(...args);
     });
-    const one = runner();
-    await one.run('seed-a', 'src', moves(), ACTOR, POLICY);
+    await runner().run('seed-a', 'src', moves(), ACTOR, POLICY);
     expect((await store.getPlacementAction('action-1'))?.action.anomalyEventIds).toEqual([]);
 
-    const other = new Port();
+    // The monitor that raised the start restarts: its held id is gone. Another
+    // monitor on the same storage follows step 1 to done and sends step 2, which
+    // the server refuses.
+    const other = new Port(port.saved);
     other.nodes = port.nodes;
-    await runner(other).connectionRemoved('seed');
+    const two = runner(other);
+    land('t1', [[0, 9]]);
+    other.nodes = port.nodes;
+    now += 10_000;
+    await two.followRuns('seed-a');
+    other.reply = async () => ({ status: 'reply_error', message: 'ERR Target node is busy' });
+    now += PLACEMENT_STEP_PAUSE_MS;
+    await two.tick();
+
     expect((await store.getPlacementAction('action-1'))?.action.state).toBe('failed');
-    expect(other.outcomes).toEqual(['failed']);
-    expect(other.stopped).toEqual([]);
-
-    await one.tick();
-    await one.tick();
-
-    expect((await store.getPlacementAction('action-1'))?.action.anomalyEventIds).toEqual([
-      'event-action-1',
-    ]);
-    expect(port.stopped).toEqual([
+    expect(port.stopped).toEqual([]);
+    expect(other.stopped).toEqual([
       {
         state: 'failed',
-        message: 'The connection was removed while this action was open.',
+        message: 'ERR Target node is busy',
         steps: [
-          ['t1', 'running'],
-          ['t2', 'cancelled'],
+          ['t1', 'done'],
+          ['t2', 'failed'],
         ],
-        onlyStopped: true,
       },
     ]);
-    expect(port.ended).toEqual(['failed']);
   });
-  it('sends no late stopped when the monitor that raised the start also ended the action', async () => {
+  it('counts a sent step as the start when the start event cannot be read', async () => {
     const transition = store.transitionPlacementAction.bind(store);
     let failOnce = true;
     jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
@@ -474,12 +479,16 @@ describe('placement.action.stopped from the runner', () => {
       }
       return transition(...args);
     });
-    const one = runner();
-    await one.run('seed-a', 'src', moves(), ACTOR, POLICY);
-    await one.connectionRemoved('seed');
-    await one.tick();
-    expect(port.stopped).toHaveLength(1);
-    expect(port.stopped[0].onlyStopped).toBeUndefined();
+    await runner().run('seed-a', 'src', moves(), ACTOR, POLICY);
+    const other = new Port(port.saved);
+    other.savedRead = async () => {
+      throw new Error('storage down');
+    };
+    await runner(other).connectionRemoved('seed');
+    expect(other.stopped).toHaveLength(1);
+    expect(warnings).toContain(
+      'Could not read the start event of placement action action-1: storage down',
+    );
   });
   it('reports the steps as stored with the end, when another monitor finished a step just before it', async () => {
     const one = runner();
@@ -511,5 +520,73 @@ describe('placement.action.stopped from the runner', () => {
         ],
       },
     ]);
+  });
+  it('reports the steps the end committed with, though reads fail after the end', async () => {
+    const one = runner();
+    await secondStepSent(one);
+    const transition = store.transitionPlacementAction.bind(store);
+    const read = store.getPlacementAction.bind(store);
+    let ended = false;
+    jest.spyOn(store, 'getPlacementAction').mockImplementation(async (id) => {
+      if (ended) throw new Error('store down');
+      return read(id);
+    });
+    jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+      const written = await transition(...args);
+      if (written?.state === 'failed') ended = true;
+      return written;
+    });
+
+    await one.connectionRemoved('seed');
+
+    expect(port.stopped).toEqual([
+      {
+        state: 'failed',
+        message: 'The connection was removed while this action was open.',
+        steps: [
+          ['t1', 'done'],
+          ['t2', 'running'],
+        ],
+      },
+    ]);
+  });
+  it('reports a step as the end left it when a follow in flight writes it after the end', async () => {
+    const one = runner();
+    await secondStepSent(one);
+    const transition = store.transitionPlacementAction.bind(store);
+    jest.spyOn(store, 'transitionPlacementAction').mockImplementation(async (...args) => {
+      const written = await transition(...args);
+      if (written?.state === 'failed') {
+        await store.updatePlacementStep(written.id, 1, ['running'], {
+          state: 'done',
+          job: { state: 'succeeded' },
+          endedAt: now,
+        });
+      }
+      return written;
+    });
+
+    await one.connectionRemoved('seed');
+
+    expect(port.stopped).toEqual([
+      {
+        state: 'failed',
+        message: 'The connection was removed while this action was open.',
+        steps: [
+          ['t1', 'done'],
+          ['t2', 'running'],
+        ],
+      },
+    ]);
+  });
+  it('sends a stopped once when one monitor ends the action while another raises its start', async () => {
+    const one = runner();
+    await secondStepSent(one);
+    const other = new Port(port.saved);
+    other.nodes = port.nodes;
+    await runner(other).connectionRemoved('seed');
+    await one.tick();
+    await one.connectionRemoved('seed');
+    expect(port.stopped.length + other.stopped.length).toBe(1);
   });
 });

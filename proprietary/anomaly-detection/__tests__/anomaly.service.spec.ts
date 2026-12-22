@@ -40994,36 +40994,14 @@ describe('AnomalyService', () => {
         );
       });
 
-      it('sends only stopped when the end was announced already, by a monitor that saw no start', async () => {
-        const guardAbort = action({
-          state: 'aborted',
-          message: 'The PING of 10.0.0.2:6379 is over 50 ms.',
-          gateDecisions: [
-            {
-              at: 1,
-              stepIndex: 1,
-              result: { allowed: false, blockers: [], warnings: [] },
-              tripped: true,
-            },
-          ],
-        });
-        await service.placementActionOutcome(
-          guardAbort,
-          undefined,
-          [stepOf({}), secondStep({ state: 'cancelled' })],
-          true,
+      it('finds a saved start event for a monitor that did not raise it, and none for a move that never started', async () => {
+        storage.getAnomalyEvents.mockResolvedValueOnce([{ id: 'event-1' }]);
+        expect(await service.placementStartSaved(action())).toBe(true);
+        expect(storage.getAnomalyEvents).toHaveBeenLastCalledWith(
+          expect.objectContaining({ dedupeKeys: ['placement:action-1'], connectionId: 'conn-1' }),
         );
-        await service.placementActionOutcome(
-          action({ id: 'action-2', state: 'failed', message: 'ERR Target node is busy' }),
-          undefined,
-          [stepOf({}), secondStep({ state: 'failed', job: { state: 'failed' } })],
-          true,
-        );
-        expect(webhookEventsProService.dispatchPlacementActionRolledBack).not.toHaveBeenCalled();
-        expect(stopped().map((data) => [data.actionId, data.slotsMoved])).toEqual([
-          ['action-2', 10],
-        ]);
-        expect(anomalyWebhookSink.dispatchAnomalyWebhook).not.toHaveBeenCalled();
+        expect(storage.getAnomalyEvents.mock.calls.at(-1)[0]).not.toHaveProperty('resolved');
+        expect(await service.placementStartSaved(action({ id: 'action-9' }))).toBe(false);
       });
       it('names the hot shard when the connection was removed before the action ended', async () => {
         connectionGone();
