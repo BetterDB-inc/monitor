@@ -1,0 +1,64 @@
+# promtool unit tests for BetterDBMemoryNearLimit, run by chart-tests.yml with
+# `promtool test rules`. Not a helm-unittest suite (no _test.yaml suffix).
+#
+# Through valkey-proxy used/max memory are summed over the shards, an average,
+# so the rule also checks the fullest shard that has a limit.
+rule_files:
+  - ../../files/alert-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # A proxy at a 50% average with its fullest shard at 97% fires.
+  - interval: 1m
+    input_series:
+      - series: 'betterdb_memory_used_bytes{connection="proxy:6379",job="betterdb"}'
+        values: '4096x20'
+      - series: 'betterdb_memory_max_bytes{connection="proxy:6379",job="betterdb"}'
+        values: '8192x20'
+      - series: 'betterdb_memory_fullest_shard_used_ratio{connection="proxy:6379",job="betterdb"}'
+        values: '0.97x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BetterDBMemoryNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              connection: proxy:6379
+              job: betterdb
+            exp_annotations:
+              summary: "Memory above 90% of maxmemory on proxy:6379"
+              description: "Used memory is 97% of maxmemory, on the instance or, through valkey-proxy, on its fullest shard. Expect evictions, or write errors under maxmemory-policy noeviction."
+
+  # A proxy at a 50% average with its fullest shard at 50% stays quiet.
+  - interval: 1m
+    input_series:
+      - series: 'betterdb_memory_used_bytes{connection="proxy:6379",job="betterdb"}'
+        values: '4096x20'
+      - series: 'betterdb_memory_max_bytes{connection="proxy:6379",job="betterdb"}'
+        values: '8192x20'
+      - series: 'betterdb_memory_fullest_shard_used_ratio{connection="proxy:6379",job="betterdb"}'
+        values: '0.5x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BetterDBMemoryNearLimit
+        exp_alerts: []
+
+  # A direct connection at 95% with no fullest-shard series fires as before.
+  - interval: 1m
+    input_series:
+      - series: 'betterdb_memory_used_bytes{connection="valkey:6379",job="betterdb"}'
+        values: '950x20'
+      - series: 'betterdb_memory_max_bytes{connection="valkey:6379",job="betterdb"}'
+        values: '1000x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BetterDBMemoryNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              connection: valkey:6379
+              job: betterdb
+            exp_annotations:
+              summary: "Memory above 90% of maxmemory on valkey:6379"
+              description: "Used memory is 95% of maxmemory, on the instance or, through valkey-proxy, on its fullest shard. Expect evictions, or write errors under maxmemory-policy noeviction."

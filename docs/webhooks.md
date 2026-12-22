@@ -330,6 +330,8 @@ their client and are reported down after two missed checks.
 }
 ```
 
+Through valkey-proxy the threshold is judged on the fullest shard that has a `maxmemory`, not on the totals, which average the shards; the payload then carries `shard` (its address, for example `"shard": "10.0.0.2:6379"`), and `usedBytes`/`maxBytes` are that shard's.
+
 #### connection.critical
 
 ```json

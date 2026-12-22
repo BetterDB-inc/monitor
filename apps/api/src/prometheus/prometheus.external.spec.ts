@@ -496,6 +496,81 @@ describe('PrometheusService external connections', () => {
     });
   });
 
+  describe('valkey-proxy memory', () => {
+    const PROXY_MEMORY = {
+      used_memory: '4400',
+      maxmemory: '8192',
+      proxy_fullest_shard_addr: '127.0.0.1:7002',
+      proxy_fullest_shard_used_memory: '4000',
+      proxy_fullest_shard_maxmemory: '4096',
+    };
+
+    function memoryCriticalCalls(): unknown[][] {
+      return dispatchThresholdAlertPerWebhook.mock.calls.filter(
+        ([event, , , , , , id]) => event === WebhookEventType.MEMORY_CRITICAL && id === 'direct-1',
+      );
+    }
+
+    async function pollDirect(memory: Record<string, string>): Promise<void> {
+      includeDirect = true;
+      directInfo.mockResolvedValue({ memory, clients: { connected_clients: '2' } });
+      await pollTick();
+    }
+
+    it('alerts on the fullest proxy shard when the average is below the threshold', async () => {
+      await pollDirect(PROXY_MEMORY);
+
+      expect(memoryCriticalCalls()).toHaveLength(1);
+      const [, , value, , , payload] = memoryCriticalCalls()[0] as [
+        unknown,
+        unknown,
+        number,
+        unknown,
+        unknown,
+        Record<string, unknown>,
+      ];
+      expect(value).toBeCloseTo(97.66, 2);
+      expect(payload).toMatchObject({
+        shard: '127.0.0.1:7002',
+        usedBytes: 4000,
+        maxBytes: 4096,
+        usedPercent: 97.66,
+      });
+      expect(payload.message).toContain('on shard 127.0.0.1:7002');
+    });
+
+    it('alerts on a limited shard when another shard has no limit', async () => {
+      await pollDirect({ ...PROXY_MEMORY, maxmemory: '0' });
+
+      expect(memoryCriticalCalls()).toHaveLength(1);
+      expect(memoryCriticalCalls()[0][2]).toBeCloseTo(97.66, 2);
+    });
+
+    it('keeps a direct connection as before', async () => {
+      await pollDirect({ used_memory: '900', maxmemory: '1000' });
+
+      expect(memoryCriticalCalls()).toHaveLength(1);
+      const payload = memoryCriticalCalls()[0][5] as Record<string, unknown>;
+      expect(memoryCriticalCalls()[0][2]).toBe(90);
+      expect(payload).toMatchObject({ usedBytes: 900, maxBytes: 1000, usedPercent: 90 });
+      expect(payload).not.toHaveProperty('shard');
+      expect(payload.message).toBe('Memory usage critical: 90.0% (900 B / 1.00 KB)');
+    });
+
+    it('exports and removes the fullest-shard ratio', async () => {
+      await pollDirect(PROXY_MEMORY);
+      const ratio = (await registryText()).match(
+        series('memory_fullest_shard_used_ratio', DIRECT_LABEL),
+      );
+      expect(Number(ratio?.[1])).toBeCloseTo(4000 / 4096, 6);
+
+      await pollDirect({ used_memory: '900', maxmemory: '1000' });
+      expect(await registryText()).not.toMatch(
+        series('memory_fullest_shard_used_ratio', DIRECT_LABEL),
+      );
+    });
+  });
+
   describe('scrape path', () => {
     it('exports external connections from getMetrics', async () => {
       push({ 'memory.used_memory': '1024', 'clients.connected_clients': '3' });

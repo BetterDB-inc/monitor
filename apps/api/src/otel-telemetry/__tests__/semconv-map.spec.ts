@@ -40,6 +40,12 @@ describe('planSemconvInstruments', () => {
     ['betterdb_memory_used_rss_bytes', 'valkey.memory.rss', 'gauge', 'By'],
     ['betterdb_memory_used_peak_bytes', 'valkey.memory.peak', 'gauge', 'By'],
     ['betterdb_memory_max_bytes', 'valkey.maxmemory', 'gauge', 'By'],
+    [
+      'betterdb_memory_fullest_shard_used_ratio',
+      'valkey.memory.fullest_shard.utilization',
+      'gauge',
+      '1',
+    ],
     ['betterdb_memory_fragmentation_ratio', 'valkey.memory.fragmentation_ratio', 'gauge', '1'],
     ['betterdb_connected_clients', 'valkey.clients.connected', 'updown', '{client}'],
     ['betterdb_blocked_clients', 'valkey.clients.blocked', 'updown', '{client}'],
