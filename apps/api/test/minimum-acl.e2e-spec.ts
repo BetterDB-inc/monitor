@@ -73,6 +73,7 @@ const ADD_ONS: Record<string, { allowed: Command[]; denied: Command[]; with?: st
       ['SCARD', 'k'],
       ['ZCARD', 'k'],
       ['XLEN', 'k'],
+      ['READONLY'],
     ],
     denied: [
       ['GET', 'k'],

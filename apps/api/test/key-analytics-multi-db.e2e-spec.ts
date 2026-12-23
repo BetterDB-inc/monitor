@@ -1,4 +1,4 @@
-import Valkey from 'iovalkey';
+import Valkey, { Cluster } from 'iovalkey';
 import { UnifiedDatabaseAdapter } from '../src/database/adapters/unified.adapter';
 
 /**
@@ -100,6 +100,76 @@ describe('Key analytics across logical databases (E2E)', () => {
       // The shared client must still sit on its configured database afterwards
       // (sibling scans go through short-lived clients, never SELECT).
       expect(await adapter.getDbSize()).not.toBe(25);
+    } finally {
+      await adapter.disconnect();
+    }
+  });
+
+  it('leaves key idle times alone, so a later scan still sees how long a key went unread', async () => {
+    const adapter = new UnifiedDatabaseAdapter({
+      host: HOST,
+      port: PORT,
+      username: 'default',
+      password: PASSWORD,
+      dbIndex: DB_A,
+    });
+    try {
+      await adapter.connect();
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      const options = { sampleSize: 1000, scanBatchSize: 100 };
+      await adapter.collectKeyAnalytics(options);
+
+      const second = await adapter.collectKeyAnalytics(options);
+
+      const details = second.find((r) => r.db === DB_A)?.keyDetails ?? [];
+      expect(details).toHaveLength(25);
+      // A scan that touched the keys would leave them idle for 0 seconds here.
+      expect(Math.min(...details.map((d) => d.idleSeconds ?? 0))).toBeGreaterThanOrEqual(2);
+    } finally {
+      await adapter.disconnect();
+    }
+  });
+});
+
+describe('Key analytics across cluster primaries (E2E)', () => {
+  const CLUSTER_PORTS = [6401, 6402, 6403];
+  const KEYS = 300;
+  let cluster: Cluster;
+
+  beforeAll(async () => {
+    cluster = new Cluster(CLUSTER_PORTS.map((port) => ({ host: HOST, port })));
+    await Promise.all(
+      Array.from({ length: KEYS }, (_, i) => cluster.set(`e2ecluster:user:${i}`, `value-${i}`)),
+    );
+  });
+
+  afterAll(async () => {
+    try {
+      await Promise.all(Array.from({ length: KEYS }, (_, i) => cluster.del(`e2ecluster:user:${i}`)));
+    } finally {
+      await cluster.quit();
+    }
+  });
+
+  const seededKeys = (results: Awaited<ReturnType<UnifiedDatabaseAdapter['collectKeyAnalytics']>>) =>
+    results
+      .flatMap((r) => r.patterns)
+      .filter((p) => p.pattern.startsWith('e2ecluster:'))
+      .reduce((total, p) => total + p.count, 0);
+
+  it('scans every primary from one node with wholeCluster, and only that node without it', async () => {
+    const adapter = new UnifiedDatabaseAdapter({ host: HOST, port: CLUSTER_PORTS[0] });
+    try {
+      await adapter.connect();
+      const options = { sampleSize: 10000, scanBatchSize: 1000 };
+
+      const node = await adapter.collectKeyAnalytics(options);
+      const whole = await adapter.collectKeyAnalytics({ ...options, wholeCluster: true });
+
+      expect(node).toHaveLength(1);
+      expect(seededKeys(node)).toBeLessThan(KEYS);
+      expect(whole).toHaveLength(CLUSTER_PORTS.length);
+      expect(seededKeys(whole)).toBe(KEYS);
     } finally {
       await adapter.disconnect();
     }

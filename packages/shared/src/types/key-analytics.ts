@@ -72,6 +72,12 @@ export interface KeyAnalyticsOptions {
   scanBatchSize: number;
   /** When true, ignore sampleSize and SCAN the entire keyspace (deep scan). */
   fullScan?: boolean;
+  /**
+   * On a cluster connection, scan every primary that serves slots rather than
+   * the connected node alone; sampleSize then applies per primary. Ignored
+   * outside cluster mode and by connections that cannot dial other nodes.
+   */
+  wholeCluster?: boolean;
 }
 
 export interface KeySizeBucket {

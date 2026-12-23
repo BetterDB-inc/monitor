@@ -71,7 +71,12 @@ export function ownerOf(primaries: PrimaryClients, key: string): PrimaryRoute {
 const isServingPrimary = (node: ClusterNode) =>
   node.flags.includes('master') && node.slots.length > 0;
 
-function nodeClient(parent: Valkey, node: ClusterNode, dbIndex: number): Valkey | null {
+function nodeClient(
+  parent: Valkey,
+  node: ClusterNode,
+  dbIndex: number,
+  connectionName: string,
+): Valkey | null {
   const address = parseNodeAddress(node.address);
   if (!address) return null;
   const { username, password, tls } = parent.options;
@@ -88,6 +93,7 @@ function nodeClient(parent: Valkey, node: ClusterNode, dbIndex: number): Valkey 
     db: dbIndex,
     tls: tls ? { ...nodeTls, ...tlsIdentityOptions(address.host, node.hostname) } : undefined,
     ...READER_OPTIONS,
+    connectionName,
     commandTimeout: readerTimeout(parent),
   });
   client.on('error', () => undefined);
@@ -116,18 +122,23 @@ async function openReader(label: string, create: () => Valkey | null): Promise<R
     if (!noTouch) await client.ping();
     return { client, noTouch };
   } catch (err) {
-    warnOnce(label, `Session reader for ${label} could not be opened: ${(err as Error).message}`);
+    warnOnce(label, `Read connection to ${label} could not be opened: ${(err as Error).message}`);
     client?.disconnect();
     return null;
   }
 }
 
-const connectNode = (parent: Valkey, node: ClusterNode, dbIndex: number) =>
-  openReader(node.address, () => nodeClient(parent, node, dbIndex));
+const connectNode = (parent: Valkey, node: ClusterNode, dbIndex: number, connectionName: string) =>
+  openReader(node.address, () => nodeClient(parent, node, dbIndex, connectionName));
 
-const ownReader = (parent: Valkey, dbIndex: number) =>
+const ownReader = (parent: Valkey, dbIndex: number, connectionName: string) =>
   openReader(`${parent.options.host}:${parent.options.port}`, () =>
-    parent.duplicate({ ...READER_OPTIONS, db: dbIndex, commandTimeout: readerTimeout(parent) }),
+    parent.duplicate({
+      ...READER_OPTIONS,
+      connectionName,
+      db: dbIndex,
+      commandTimeout: readerTimeout(parent),
+    }),
   );
 
 const routesOf = (routes: PrimaryRoute[], touchesKeys: boolean): PrimaryClients => ({
@@ -144,7 +155,7 @@ async function clusterNodes(seed: Reader): Promise<ClusterNode[] | null> {
   try {
     return MetricsParser.parseClusterNodes((await seed.client.call('CLUSTER', 'NODES')) as string);
   } catch (err) {
-    logger.warn(`CLUSTER NODES failed on the session reader: ${(err as Error).message}`);
+    logger.warn(`CLUSTER NODES failed on the read connection: ${(err as Error).message}`);
     return null;
   }
 }
@@ -164,11 +175,14 @@ async function sharedTopology(db: DatabasePort, timeoutMs: number): Promise<Clus
   }
 }
 
-export async function primaryClients(db: DatabasePort): Promise<PrimaryClients> {
+export async function primaryClients(
+  db: DatabasePort,
+  connectionName: string = READER_OPTIONS.connectionName,
+): Promise<PrimaryClients> {
   const parent = db.getClient();
   const { clusterEnabled } = db.getCapabilities();
   const dbIndex = db.getActiveDbIndex?.() ?? parent.options.db ?? 0;
-  const seed = await ownReader(parent, dbIndex);
+  const seed = await ownReader(parent, dbIndex, connectionName);
   if (!clusterEnabled) {
     return seed
       ? routesOf([{ slots: ALL_SLOTS, client: seed.client }], !seed.noTouch)
@@ -184,7 +198,7 @@ export async function primaryClients(db: DatabasePort): Promise<PrimaryClients> 
   const primaries = nodes.filter(isServingPrimary);
   const connected = await Promise.all(
     primaries.map((node) =>
-      node.flags.includes('myself') ? seed : connectNode(parent, node, dbIndex),
+      node.flags.includes('myself') ? seed : connectNode(parent, node, dbIndex, connectionName),
     ),
   );
   if (seed && !connected.includes(seed)) seed.client.disconnect();

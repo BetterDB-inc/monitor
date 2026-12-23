@@ -49,8 +49,10 @@ Append these rules to the line above for the features you use. Each one only add
 Key analytics, KV cache monitoring and the cache simulator. `%R~*` grants read-only key access, and these commands return sizes and TTLs, not values.
 
 ```
-%R~* +scan +type +ttl +pttl +exists +memory|usage +object|freq +object|idletime +strlen +llen +hlen +scard +zcard +xlen
+%R~* +scan +type +ttl +pttl +exists +memory|usage +object|freq +object|idletime +strlen +llen +hlen +scard +zcard +xlen +readonly
 ```
+
+`READONLY` matters on a cluster: without it, a key analytics scan that can only reach a replica gets `MOVED` for every key it probes.
 
 ### Hot shard keys
 
@@ -196,7 +198,7 @@ The migration analysis report on the source. Add the key sampling rules too.
 | `CLIENT SETNAME` | Labels BetterDB's own connections in `CLIENT LIST` | Connections still open, unnamed |
 | `CLIENT LIST` | Clients page, client analytics, COB pressure, KV cache client detection | Client pages show as unavailable |
 | `CLIENT GETNAME` | **Retry** on the client pages, which checks whether `CLIENT LIST` is now allowed | Client pages work, but **Retry** can't re-enable them after you grant `CLIENT LIST`; reconnect instead |
-| `CLIENT NO-TOUCH` | Session explorer reads don't reset key idle times | Reads still work, and reset idle times |
+| `CLIENT NO-TOUCH` | Session explorer reads and key analytics scans don't reset key idle times | Reads still work, and reset idle times: key analytics then shows every sampled key as idle since the previous scan and counts no stale keys |
 | `CONFIG GET` | Config drift, config hazard checks, scaling readiness, client eviction and COB pressure detectors, Prometheus persistence metrics | Those checks and detectors skip the connection |
 | `SLOWLOG GET`, `SLOWLOG LEN` | Slow log page and slow log analytics | Slow log shows as unavailable |
 | `COMMANDLOG GET`, `COMMANDLOG LEN` | COMMANDLOG tabs (Valkey 8.1+) | COMMANDLOG tabs show as unavailable |

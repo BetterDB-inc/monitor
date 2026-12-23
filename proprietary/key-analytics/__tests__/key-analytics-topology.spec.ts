@@ -360,11 +360,11 @@ describe('KeyAnalyticsService with topology members', () => {
     expect(storage.saveKeyPatternSnapshots).not.toHaveBeenCalled();
   });
 
-  it('scans a standalone connection exactly as before', async () => {
+  it('leaves a connection with no registered nodes to reach the other primaries itself', async () => {
     const { poll, clients, storage } = cluster();
     await poll('standalone');
     expect(clients.standalone.getRole).not.toHaveBeenCalled();
-    expect(clients.standalone.collectKeyAnalytics).toHaveBeenCalledWith({ sampleSize: 10000, scanBatchSize: 1000, fullScan: false });
+    expect(clients.standalone.collectKeyAnalytics).toHaveBeenCalledWith({ sampleSize: 10000, scanBatchSize: 1000, fullScan: false, wholeCluster: true });
     const [snapshots, connectionId] = storage.saveKeyPatternSnapshots.mock.calls[0] as [KeyPatternSnapshot[], string];
     expect(connectionId).toBe('standalone');
     expect(snapshots).toHaveLength(1);

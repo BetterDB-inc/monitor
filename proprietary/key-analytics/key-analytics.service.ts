@@ -138,7 +138,9 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
   private async scan(ctx: ConnectionContext, plan: CollectionPlan, fullScan: boolean): Promise<KeyAnalyticsResult[]> {
     const options = { sampleSize: this.sampleSize, scanBatchSize: this.scanBatchSize, fullScan };
     if (plan.kind !== 'cluster') {
-      return await ctx.client.collectKeyAnalytics(options);
+      // No node of the cluster is registered on its own, so the connection
+      // reaches the other primaries itself.
+      return await ctx.client.collectKeyAnalytics({ ...options, wholeCluster: true });
     }
     const nodes = await primaryScanNodes(clusterScanNodes(this.connectionRegistry, { name: ctx.connectionName, client: ctx.client }, plan.members, this.logger, 'Key analytics'), this.logger, 'Key analytics');
     if (nodes.length === 0) {

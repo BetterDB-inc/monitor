@@ -338,7 +338,7 @@ Stats merged across connections (`GET /client-analytics/stats` without a connect
 
 | Variable                      | Required | Default | Description                                                                                                                     |
 | ------------------------------ | -------- | ------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `CLUSTER_AUTO_REGISTER_NODES` | No       | `false` | Default for whether a cluster connection auto-registers its nodes as child connections; overridable per connection. Set to `true` for cluster mode enabled AWS ElastiCache caches: without it Key Analytics covers only the node behind the Configuration endpoint. See [Cluster Auto-Registration](cluster-auto-registration.md) |
+| `CLUSTER_AUTO_REGISTER_NODES` | No       | `false` | Default for whether a cluster connection auto-registers its nodes as child connections; overridable per connection. Set to `true` for cluster mode enabled AWS ElastiCache caches: without it the Dashboard and per-node views describe only the node behind the Configuration endpoint. See [Cluster Auto-Registration](cluster-auto-registration.md) |
 | `CLUSTER_NODE_COMMAND_TIMEOUT_MS` | No | `5000` | How long BetterDB waits for one command sent directly to a cluster node, in milliseconds (100 to 2147483647). It applies to the client BetterDB keeps open to each node, which is shared by per-node checks, replica reads, slowlog and commandlog reads, CVE probes and cluster-wide bulk delete. When a command or a connect runs out of time, BetterDB closes its client to that node, so other reads on that client fail too, skips the node for 30 seconds and then tries it again in the background. A node that accepts connections but stops answering therefore does not hold up the poll. A command that timed out may still have run on the node |
 | `SENTINEL_AUTO_REGISTER_NODES` | No       | `false` | Default for whether a Sentinel connection auto-registers the primaries and replicas it monitors; overridable per connection. See [Sentinel Auto-Registration](sentinel-auto-registration.md) |
 
@@ -462,7 +462,9 @@ Per-pattern counts come from the sampled keys:
 
 Key analytics history follows the standard retention policy (see [Data Retention](#data-retention)): self-hosted installs keep it until a retention window is configured; BetterDB Cloud prunes it at the tier window (Community 7 days, Pro 90, Enterprise 365).
 
-On a cluster, key analytics scans every primary only when the connection auto-registers its nodes (`CLUSTER_AUTO_REGISTER_NODES=true` or the per-connection toggle, see [Cluster Auto-Registration](cluster-auto-registration.md)). Otherwise it scans only the node the connection reached, and the totals cover that node's shard.
+On a cluster, key analytics scans every primary that serves slots, and `KEY_ANALYTICS_SAMPLE_SIZE` applies per primary: through the registered node connections when the connection auto-registers its nodes (see [Cluster Auto-Registration](cluster-auto-registration.md)), and otherwise through short-lived connections it opens to each primary, up to four at a time.
+
+The scan runs on its own connection with `CLIENT NO-TOUCH` (Valkey and Redis 7.2+), so it does not reset the idle time it reports. On an older server, or when the ACL denies `CLIENT NO-TOUCH`, the size probes count as an access: sampled keys then read as idle since the previous scan and **Stale Keys** stays at 0.
 
 **Note**: Key analytics features require a Pro tier license.
 
