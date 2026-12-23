@@ -3,13 +3,21 @@ import * as os from 'os';
 import * as path from 'path';
 import { Logger } from '@nestjs/common';
 import {
+  CLUSTER_KEY_SCAN_CONCURRENCY,
   GRAPH_MEMORY_PROBES_PER_SCAN,
   GRAPH_MEMORY_TTL_MS,
+  KEY_PROBE_PIPELINE_KEYS,
   QUIT_TIMEOUT_MS,
   TLS_MATERIAL_RECHECK_MS,
   WHOAMI_TIMEOUT_MS,
   UnifiedDatabaseAdapter,
 } from './unified.adapter';
+import * as primaryNodes from '../../session-explorer/primary-nodes';
+import {
+  KEY_SCAN_SETTLE_MS,
+  keyScanAffects,
+  resetKeyScanActivity,
+} from '../../common/utils/key-scan-activity';
 import * as tlsMaterial from './tls-material';
 import { generateTlsPair, type TlsPair } from '../../../test/helpers/tls-fixtures';
 
@@ -213,6 +221,7 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — stale keys', () => {
     };
     (adapter as unknown as { config: unknown }).config = {};
     (adapter as unknown as { graphMemoryCache: Map<string, unknown> }).graphMemoryCache = new Map();
+    (adapter as unknown as { keyScanNoTouch: boolean }).keyScanNoTouch = false;
     return adapter;
   }
 
@@ -249,6 +258,7 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — no error replies', () =
     };
     (adapter as unknown as { config: unknown }).config = {};
     (adapter as unknown as { graphMemoryCache: Map<string, unknown> }).graphMemoryCache = new Map();
+    (adapter as unknown as { keyScanNoTouch: boolean }).keyScanNoTouch = false;
     (adapter as unknown as { logger: unknown }).logger = { debug: jest.fn(), warn: jest.fn() };
     return adapter;
   }
@@ -296,6 +306,124 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — no error replies', () =
     const byName = new Map(result.keyDetails?.map((k) => [k.keyName, k]));
     expect(byName.get('gone')).toEqual(expect.objectContaining({ keyType: 'none', cardinality: null }));
     expect(byName.get('kept')).toEqual(expect.objectContaining({ keyType: 'string', cardinality: 3 }));
+  });
+
+  describe('in batches', () => {
+    const manyKeys = (count: number) =>
+      Object.fromEntries(Array.from({ length: count }, (_, i) => [`k:${i}`, 'string']));
+    const countPipelines = (adapter: UnifiedDatabaseAdapter) => {
+      const client = (adapter as unknown as { _client: { pipeline: () => unknown } })._client;
+      const pipeline = jest.fn(client.pipeline);
+      client.pipeline = pipeline;
+      return pipeline;
+    };
+
+    it('probes the keys of a scan a batch per round trip, the first key alone', async () => {
+      const sent: string[] = [];
+      const adapter = makeAdapter(manyKeys(250), () => [null, 3], sent);
+      const pipelines = countPipelines(adapter);
+
+      const [result] = await adapter.collectKeyAnalytics({ sampleSize: 1000, scanBatchSize: 1000 });
+
+      expect(result.scanned).toBe(250);
+      expect(result.patterns[0]).toMatchObject({ pattern: 'k:*', count: 250, totalCardinality: 750 });
+      // One TYPE pipeline, the first key, then 249 keys in batches of KEY_PROBE_PIPELINE_KEYS.
+      expect(pipelines).toHaveBeenCalledTimes(2 + Math.ceil(249 / KEY_PROBE_PIPELINE_KEYS));
+      expect(sent.filter((c) => c === 'STRLEN')).toHaveLength(250);
+    });
+
+    it('gives each key its own replies when a batch mixes keys with and without a size probe', async () => {
+      const types: Record<string, string> = {};
+      for (let i = 0; i < 40; i++) types[`k:${i}`] = i % 3 === 0 ? 'ReJSON-RL' : i % 3 === 1 ? 'string' : 'list';
+      const index = (key: string) => Number(key.split(':')[1]);
+      const adapter = makeAdapter(
+        types,
+        (command, key) => {
+          if (command === 'MEMORY USAGE') return [null, 1000 + index(key)];
+          if (command === 'OBJECT IDLETIME') return [null, 2000 + index(key)];
+          if (command === 'TTL') return [null, 3000 + index(key)];
+          return [null, 4000 + index(key)];
+        },
+        [],
+      );
+
+      const [result] = await adapter.collectKeyAnalytics({ sampleSize: 1000, scanBatchSize: 1000 });
+
+      expect(result.keyDetails).toHaveLength(40);
+      for (const detail of result.keyDetails ?? []) {
+        const i = index(detail.keyName);
+        expect(detail).toMatchObject({
+          memoryBytes: 1000 + i,
+          idleSeconds: 2000 + i,
+          ttl: 3000 + i,
+          cardinality: i % 3 === 0 ? null : 4000 + i,
+        });
+      }
+    });
+
+    it('keeps memory, TTL and size when the OBJECT re-read fails', async () => {
+      const lfuError = new Error('ERR An LFU maxmemory policy is selected, idle time not tracked.');
+      const adapter = makeAdapter(
+        manyKeys(3),
+        (command) => (command === 'OBJECT IDLETIME' ? [lfuError, null] : [null, 5]),
+        [],
+      );
+      const client = (adapter as unknown as { _client: { pipeline: () => { exec: () => Promise<unknown> } } })
+        ._client;
+      const original = client.pipeline;
+      let created = 0;
+      client.pipeline = () => {
+        const chain = original();
+        // Pipelines: TYPE, first key, its OBJECT re-read.
+        if (++created === 3) chain.exec = () => Promise.reject(new Error('Connection is closed.'));
+        return chain;
+      };
+
+      const [result] = await adapter.collectKeyAnalytics({ sampleSize: 1000, scanBatchSize: 1000 });
+
+      expect(result.patterns[0]).toMatchObject({ count: 3, totalMemory: 15, totalCardinality: 15 });
+    });
+
+    it('re-reads a whole batch with OBJECT FREQ when the policy turns LFU mid-scan', async () => {
+      const sent: string[] = [];
+      const lfuError = new Error('ERR An LFU maxmemory policy is selected, idle time not tracked.');
+      let idleProbes = 0;
+      const adapter = makeAdapter(
+        manyKeys(150),
+        (command) => {
+          if (command === 'OBJECT IDLETIME') return ++idleProbes > 50 ? [lfuError, null] : [null, 9];
+          return [null, command === 'OBJECT FREQ' ? 7 : 3];
+        },
+        sent,
+      );
+
+      const [result] = await adapter.collectKeyAnalytics({ sampleSize: 1000, scanBatchSize: 1000 });
+
+      const [pattern] = result.patterns;
+      // The first key and the second batch are probed before the switch is known.
+      expect(pattern.accessFrequencies).toHaveLength(150 - 1);
+      expect(pattern.count).toBe(150);
+      expect(sent.filter((c) => c === 'OBJECT FREQ')).toHaveLength(100 + 49);
+    });
+
+    it('skips a batch whose round trip fails and keeps scanning', async () => {
+      const adapter = makeAdapter(manyKeys(250), () => [null, 3], []);
+      const client = (adapter as unknown as { _client: { pipeline: () => { exec: () => Promise<unknown> } } })
+        ._client;
+      const original = client.pipeline;
+      let created = 0;
+      client.pipeline = () => {
+        const chain = original();
+        // Pipelines: TYPE, first key, then the batches; fail the first batch.
+        if (++created === 3) chain.exec = () => Promise.reject(new Error('Connection is closed.'));
+        return chain;
+      };
+
+      const [result] = await adapter.collectKeyAnalytics({ sampleSize: 1000, scanBatchSize: 1000 });
+
+      expect(result.scanned).toBe(250);
+      expect(result.patterns[0].count).toBe(250 - KEY_PROBE_PIPELINE_KEYS);
+    });
   });
 
   it('switches to OBJECT FREQ once IDLETIME errors under an LFU policy', async () => {
@@ -363,6 +491,10 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — multiple logical databa
       pipeline: scanChain,
       connect: jest.fn().mockResolvedValue(undefined),
       select: jest.fn().mockResolvedValue('OK'),
+      // These servers refuse CLIENT NO-TOUCH, so the own database stays on the shared client.
+      call: jest
+        .fn()
+        .mockRejectedValue(Object.assign(new Error('ERR unknown subcommand'), { name: 'ReplyError' })),
       on: jest.fn(),
       quit: jest.fn().mockResolvedValue('OK'),
       disconnect: jest.fn(),
@@ -383,6 +515,7 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — multiple logical databa
     (adapter as unknown as { _client: unknown })._client = ownClient;
     (adapter as unknown as { config: unknown }).config = { dbIndex: options.dbIndex };
     (adapter as unknown as { graphMemoryCache: Map<string, unknown> }).graphMemoryCache = new Map();
+    (adapter as unknown as { keyScanNoTouch: boolean }).keyScanNoTouch = false;
     // Object.create bypasses the constructor, so the logger field is unset.
     (adapter as unknown as { logger: unknown }).logger = {
       debug: jest.fn(),
@@ -566,6 +699,355 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — multiple logical databa
   });
 });
 
+describe('UnifiedDatabaseAdapter.collectKeyAnalytics — scan connection', () => {
+  const scanChain = fakeKeyPipeline((command) => [null, command === 'TTL' ? -1 : 10]);
+  const replyError = (message: string) => Object.assign(new Error(message), { name: 'ReplyError' });
+
+  function fakeClient(keys: string[], call: jest.Mock = jest.fn().mockResolvedValue('OK')) {
+    return {
+      dbsize: jest.fn().mockResolvedValue(keys.length),
+      scan: jest.fn().mockResolvedValue(['0', keys]),
+      info: jest
+        .fn()
+        .mockResolvedValue(`# Keyspace\r\ndb0:keys=${keys.length},expires=0,avg_ttl=0`),
+      pipeline: scanChain,
+      connect: jest.fn().mockResolvedValue(undefined),
+      select: jest.fn().mockResolvedValue('OK'),
+      call,
+      on: jest.fn(),
+      quit: jest.fn().mockResolvedValue('OK'),
+      disconnect: jest.fn(),
+      status: 'ready',
+    };
+  }
+
+  function makeAdapter(options: { clusterEnabled?: boolean; scratchCall?: jest.Mock } = {}) {
+    const adapter = Object.create(UnifiedDatabaseAdapter.prototype) as UnifiedDatabaseAdapter;
+    const shared = fakeClient(['user:1', 'user:2']);
+    const scratch = fakeClient(['user:1', 'user:2'], options.scratchCall);
+    (adapter as unknown as { _client: unknown })._client = shared;
+    (adapter as unknown as { config: unknown }).config = {};
+    (adapter as unknown as { graphMemoryCache: Map<string, unknown> }).graphMemoryCache = new Map();
+    (adapter as unknown as { capabilities: unknown }).capabilities = {
+      clusterEnabled: options.clusterEnabled ?? false,
+    };
+    (adapter as unknown as { logger: unknown }).logger = {
+      debug: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      log: jest.fn(),
+    };
+    const createValkeyClient = jest.fn(() => scratch);
+    (adapter as unknown as { createValkeyClient: unknown }).createValkeyClient = createValkeyClient;
+    return { adapter, shared, scratch, createValkeyClient };
+  }
+
+  const scanOptions = { sampleSize: 100, scanBatchSize: 100 };
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('reads the own database on a connection that leaves access times alone', async () => {
+    const { adapter, shared, scratch } = makeAdapter();
+
+    const [result] = await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(result.scanned).toBe(2);
+    expect(scratch.call).toHaveBeenCalledWith('CLIENT', 'NO-TOUCH', 'ON');
+    expect(scratch.call).not.toHaveBeenCalledWith('READONLY');
+    expect(scratch.scan).toHaveBeenCalled();
+    expect(shared.scan).not.toHaveBeenCalled();
+    expect(scratch.quit).toHaveBeenCalled();
+  });
+
+  it('stays on the shared connection when the server refuses NO-TOUCH, and does not ask again', async () => {
+    const { adapter, shared, scratch, createValkeyClient } = makeAdapter({
+      scratchCall: jest.fn().mockRejectedValue(replyError("ERR unknown subcommand 'NO-TOUCH'")),
+    });
+
+    await adapter.collectKeyAnalytics(scanOptions);
+    await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(shared.scan).toHaveBeenCalledTimes(2);
+    expect(scratch.scan).not.toHaveBeenCalled();
+    expect(createValkeyClient).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays on the shared connection when the scan connection cannot be opened', async () => {
+    const { adapter, shared, scratch } = makeAdapter();
+    scratch.connect.mockRejectedValue(new Error('ECONNREFUSED'));
+    scratch.status = 'end';
+
+    const [result] = await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(result.scanned).toBe(2);
+    expect(shared.scan).toHaveBeenCalled();
+    expect(scratch.quit).toHaveBeenCalled();
+  });
+
+  it('reads a cluster node with READONLY, even when NO-TOUCH is refused', async () => {
+    const scratchCall = jest.fn((command: string) =>
+      command === 'CLIENT' ? Promise.reject(replyError('ERR unknown subcommand')) : Promise.resolve('OK'),
+    );
+    const { adapter, shared, scratch } = makeAdapter({ clusterEnabled: true, scratchCall });
+
+    await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(scratch.call).toHaveBeenCalledWith('READONLY');
+    expect(scratch.scan).toHaveBeenCalled();
+    expect(shared.scan).not.toHaveBeenCalled();
+  });
+
+  it('dials the node the shared connection is on, without reconnecting', async () => {
+    const { adapter, shared, createValkeyClient } = makeAdapter();
+    Object.assign(shared, { stream: { remoteAddress: '::ffff:10.0.0.7', remotePort: 6379 } });
+    (adapter as unknown as { usesTunnel: boolean }).usesTunnel = false;
+
+    await adapter.collectKeyAnalytics(scanOptions);
+
+    const [, , overrides] = createValkeyClient.mock.calls[0] as unknown as [
+      string,
+      number,
+      { host: string; port: number; retryStrategy: () => null; commandTimeout: number },
+    ];
+    expect(overrides).toMatchObject({ host: '10.0.0.7', port: 6379 });
+    expect(overrides.retryStrategy()).toBeNull();
+    expect(overrides.commandTimeout).toBeGreaterThan(0);
+  });
+
+  it('stops the scan at the first command that times out instead of waiting on every key', async () => {
+    const { adapter, shared, scratch } = makeAdapter();
+    const exec = jest.fn().mockResolvedValue([[new Error('Command timed out'), null]]);
+    const chain: Record<string, unknown> = { exec };
+    for (const method of ['type', 'memory', 'object', 'ttl', 'call']) chain[method] = () => chain;
+    scratch.pipeline = (() => chain) as unknown as typeof scratch.pipeline;
+    shared.pipeline = scratch.pipeline;
+
+    await expect(adapter.collectKeyAnalytics(scanOptions)).rejects.toThrow('did not answer in time');
+
+    expect(exec).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks the server as being scanned for the length of the scan', async () => {
+    const { adapter, shared, scratch } = makeAdapter();
+    shared.info.mockImplementation(async (section?: string) =>
+      section === 'server' ? '# Server\r\nrun_id:run-shared\r\n' : '# Keyspace\r\ndb0:keys=2,expires=0,avg_ttl=0',
+    );
+    let duringScan = false;
+    scratch.scan.mockImplementation(async () => {
+      duringScan = keyScanAffects('run-shared');
+      return ['0', ['user:1', 'user:2']];
+    });
+    resetKeyScanActivity();
+
+    await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(duringScan).toBe(true);
+    expect(keyScanAffects('run-shared', Date.now() + KEY_SCAN_SETTLE_MS + 1)).toBe(false);
+    resetKeyScanActivity();
+  });
+
+  it('keeps the own database on the scan connection when the main client reconnects mid-scan', async () => {
+    const { adapter, shared, scratch } = makeAdapter();
+    (adapter as unknown as { config: unknown }).config = { dbIndex: 1 };
+    shared.info.mockResolvedValue(
+      '# Keyspace\r\ndb0:keys=2,expires=0,avg_ttl=0\r\ndb1:keys=2,expires=0,avg_ttl=0',
+    );
+    scratch.scan.mockImplementationOnce(async () => {
+      // What the main client's `ready` handler does on a reconnect.
+      (adapter as unknown as { keyScanNoTouch?: boolean }).keyScanNoTouch = undefined;
+      return ['0', ['user:1', 'user:2']];
+    });
+
+    const results = await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(results.map((r) => r.db)).toEqual([0, 1]);
+    expect(scratch.scan).toHaveBeenCalledTimes(2);
+    expect(shared.scan).not.toHaveBeenCalled();
+  });
+
+  it('marks a proxy connection under the run id its INFO is folded to', async () => {
+    const { adapter } = makeAdapter();
+    const getInfo = jest
+      .spyOn(adapter, 'getInfo')
+      .mockImplementation(async (sections?: string[]) =>
+        sections?.[0] === 'server' ? { server: { run_id: 'folded-run' } } : { keyspace: {} },
+      );
+    let duringScan = false;
+    (adapter as unknown as { scanDatabases: unknown }).scanDatabases = jest.fn(async () => {
+      duringScan = keyScanAffects('folded-run');
+      return [];
+    });
+    resetKeyScanActivity();
+
+    await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(getInfo).toHaveBeenCalledWith(['server']);
+    expect(duringScan).toBe(true);
+    resetKeyScanActivity();
+  });
+
+  it('reads db0 without SELECT, so an ACL that denies it still gets the scan connection', async () => {
+    const { adapter, shared, scratch } = makeAdapter();
+    scratch.select.mockRejectedValue(replyError('NOPERM'));
+
+    await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(scratch.select).not.toHaveBeenCalled();
+    expect(scratch.scan).toHaveBeenCalled();
+    expect(shared.scan).not.toHaveBeenCalled();
+  });
+
+  it('closes a scan connection it could not prepare instead of reusing it', async () => {
+    const { adapter, shared, scratch } = makeAdapter({
+      scratchCall: jest.fn().mockRejectedValue(new Error('Command timed out')),
+    });
+
+    await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(scratch.quit).toHaveBeenCalled();
+    expect(scratch.scan).not.toHaveBeenCalled();
+    expect(shared.scan).toHaveBeenCalled();
+  });
+
+  describe('with wholeCluster', () => {
+    const primaryNode = (port: number) => ({
+      id: `node-${port}`,
+      address: `10.0.0.1:${port}`,
+      flags: ['master'],
+      slots: [[0, 100]],
+    });
+
+    function cluster(
+      adapter: UnifiedDatabaseAdapter,
+      readers: Array<ReturnType<typeof fakeClient> | null>,
+    ) {
+      (adapter as unknown as { getClusterNodes: unknown }).getClusterNodes = jest.fn().mockResolvedValue([
+        ...readers.map((_, i) => primaryNode(7000 + i)),
+        { id: 'replica', address: '10.0.0.2:7000', flags: ['slave'], slots: [] },
+        { id: 'empty', address: '10.0.0.3:7000', flags: ['master'], slots: [] },
+      ]);
+      const queue = [...readers];
+      return jest
+        .spyOn(primaryNodes, 'openNodeReader')
+        .mockImplementation(async () => (queue.shift() ?? null) as never);
+    }
+
+    it('scans every primary that serves slots and closes each connection', async () => {
+      const { adapter, shared, createValkeyClient } = makeAdapter({ clusterEnabled: true });
+      const first = fakeClient(['user:1', 'user:2']);
+      const second = fakeClient(['trip:1', 'trip:2', 'trip:3']);
+      const open = cluster(adapter, [first, second]);
+
+      const results = await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(results.map((r) => [r.db, r.dbSize, r.scanned])).toEqual([
+        [0, 2, 2],
+        [0, 3, 3],
+      ]);
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(open.mock.calls[0][3]).toBe('BetterDB-Monitor-keyscan');
+      expect(shared.scan).not.toHaveBeenCalled();
+      expect(createValkeyClient).not.toHaveBeenCalled();
+      expect(first.disconnect).toHaveBeenCalled();
+      expect(second.disconnect).toHaveBeenCalled();
+    });
+
+    it('opens the connections of a batch only when the batch before it is done', async () => {
+      const { adapter } = makeAdapter({ clusterEnabled: true });
+      const readers = Array.from({ length: CLUSTER_KEY_SCAN_CONCURRENCY + 1 }, () => fakeClient(['user:1']));
+      const open = cluster(adapter, readers);
+      let openedWhenFirstScanned = 0;
+      readers[0].scan.mockImplementation(async () => {
+        openedWhenFirstScanned = open.mock.calls.length;
+        return ['0', ['user:1']];
+      });
+
+      const results = await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(openedWhenFirstScanned).toBe(CLUSTER_KEY_SCAN_CONCURRENCY);
+      expect(results).toHaveLength(CLUSTER_KEY_SCAN_CONCURRENCY + 1);
+      expect(readers[0].disconnect.mock.invocationCallOrder[0]).toBeLessThan(
+        open.mock.invocationCallOrder[CLUSTER_KEY_SCAN_CONCURRENCY],
+      );
+    });
+
+    it('keeps the primaries it could read when one is unreachable or fails', async () => {
+      const { adapter } = makeAdapter({ clusterEnabled: true });
+      const failing = fakeClient(['user:1']);
+      failing.scan.mockRejectedValue(new Error('Connection is closed.'));
+      cluster(adapter, [fakeClient(['user:1', 'user:2']), null, failing]);
+
+      const results = await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(results.map((r) => r.scanned)).toEqual([2]);
+      expect(failing.disconnect).toHaveBeenCalled();
+    });
+
+    it('reads db0 on each primary without SELECT', async () => {
+      const { adapter } = makeAdapter({ clusterEnabled: true });
+      const reader = fakeClient(['user:1', 'user:2']);
+      reader.select.mockRejectedValue(replyError('NOPERM'));
+      cluster(adapter, [reader]);
+
+      const results = await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(reader.select).not.toHaveBeenCalled();
+      expect(results.map((r) => r.scanned)).toEqual([2]);
+    });
+
+    it('falls back to this node when every primary scan fails', async () => {
+      const { adapter, scratch } = makeAdapter({ clusterEnabled: true });
+      const failing = fakeClient(['user:1']);
+      failing.scan.mockRejectedValue(new Error('Command timed out'));
+      cluster(adapter, [failing]);
+
+      const results = await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(results.map((r) => r.scanned)).toEqual([2]);
+      expect(scratch.scan).toHaveBeenCalled();
+    });
+
+    it('scans this node without a warning when no primary serves slots yet', async () => {
+      const { adapter, scratch } = makeAdapter({ clusterEnabled: true });
+      const open = cluster(adapter, []);
+
+      await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(open).not.toHaveBeenCalled();
+      expect(scratch.scan).toHaveBeenCalled();
+      expect((adapter as unknown as { logger: { warn: jest.Mock } }).logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('falls back to this node when no primary of the first batch can be read', async () => {
+      const { adapter, scratch } = makeAdapter({ clusterEnabled: true });
+      const open = cluster(adapter, Array(CLUSTER_KEY_SCAN_CONCURRENCY + 2).fill(null));
+
+      const results = await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(open).toHaveBeenCalledTimes(CLUSTER_KEY_SCAN_CONCURRENCY);
+      expect(results.map((r) => r.scanned)).toEqual([2]);
+      expect(scratch.call).toHaveBeenCalledWith('READONLY');
+    });
+
+    it.each([
+      ['outside cluster mode', {}, {}],
+      ['through an SSH tunnel', { clusterEnabled: true }, { usesTunnel: true, tunnelActive: true }],
+      ['through a proxy', { clusterEnabled: true }, { isProxy: true }],
+    ])('scans only this node %s', async (_label, adapterOptions, fields) => {
+      const { adapter, scratch } = makeAdapter(adapterOptions);
+      Object.assign(adapter, fields);
+      const open = cluster(adapter, [fakeClient(['user:1'])]);
+
+      await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(open).not.toHaveBeenCalled();
+      expect(scratch.scan).toHaveBeenCalled();
+    });
+  });
+});
+
 describe('UnifiedDatabaseAdapter — configured dbIndex', () => {
   it('passes dbIndex through to the Valkey client options (BetterDB feedback)', () => {
     const adapter = new UnifiedDatabaseAdapter({
@@ -707,6 +1189,7 @@ describe('UnifiedDatabaseAdapter — FalkorDB graph keys', () => {
     };
     (adapter as unknown as { config: unknown }).config = {};
     (adapter as unknown as { graphMemoryCache: Map<string, unknown> }).graphMemoryCache = new Map();
+    (adapter as unknown as { keyScanNoTouch: boolean }).keyScanNoTouch = false;
     return { adapter, graphCalls };
   }
 

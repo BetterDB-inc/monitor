@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import { KEY_SCAN_SETTLE_MS, keyScanAffects, resetKeyScanActivity } from '@app/common/utils/key-scan-activity';
 import type { WebSocket } from 'ws';
 import { AgentDatabaseAdapter } from './agent-database-adapter';
 import { AgentReadOnlyError } from '../../apps/api/src/common/errors/agent-read-only.error';
@@ -155,5 +156,26 @@ describe('AgentDatabaseAdapter read-only', () => {
     await adapter.resetSlowLog();
 
     expect(socket.commands.map((c) => [c.cmd, ...c.args])).toEqual([['SLOWLOG', 'RESET']]);
+  });
+});
+
+describe('AgentDatabaseAdapter collectKeyAnalytics', () => {
+  it('marks the server as being scanned while the agent runs the scan', async () => {
+    const hello = { valkey: { type: 'valkey', version: '8.0.0' }, capabilities: [] };
+    const adapter = new AgentDatabaseAdapter(new FakeSocket() as unknown as WebSocket, hello as never);
+    let duringScan = false;
+    (adapter as unknown as { sendCommand: unknown }).sendCommand = jest.fn(async (command: string) => {
+      if (command === 'INFO') return '# Server\r\nrun_id:run-agent\r\n';
+      duringScan = keyScanAffects('run-agent');
+      return JSON.stringify({ dbSize: 1, scanned: 1, patterns: [], db: 0 });
+    });
+    resetKeyScanActivity();
+
+    const results = await adapter.collectKeyAnalytics({ sampleSize: 10, scanBatchSize: 10 });
+
+    expect(results).toEqual([{ dbSize: 1, scanned: 1, patterns: [], db: 0 }]);
+    expect(duringScan).toBe(true);
+    expect(keyScanAffects('run-agent', Date.now() + KEY_SCAN_SETTLE_MS + 1)).toBe(false);
+    resetKeyScanActivity();
   });
 });

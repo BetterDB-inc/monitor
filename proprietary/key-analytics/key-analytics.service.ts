@@ -71,6 +71,7 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
   private readonly sampleSize: number;
   private readonly scanBatchSize: number;
   private readonly intervalMs: number;
+  private readonly wholeCluster: boolean;
 
   constructor(
     connectionRegistry: ConnectionRegistry,
@@ -81,6 +82,9 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
     this.sampleSize = parseInt(process.env.KEY_ANALYTICS_SAMPLE_SIZE || '10000', 10);
     this.scanBatchSize = parseInt(process.env.KEY_ANALYTICS_SCAN_BATCH_SIZE || '1000', 10);
     this.intervalMs = parseInt(process.env.KEY_ANALYTICS_INTERVAL_MS || '300000', 10);
+    this.wholeCluster = !['false', '0', 'no', 'off'].includes(
+      (process.env.KEY_ANALYTICS_WHOLE_CLUSTER ?? '').trim().toLowerCase(),
+    );
   }
 
   protected getIntervalMs(): number {
@@ -138,7 +142,9 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
   private async scan(ctx: ConnectionContext, plan: CollectionPlan, fullScan: boolean): Promise<KeyAnalyticsResult[]> {
     const options = { sampleSize: this.sampleSize, scanBatchSize: this.scanBatchSize, fullScan };
     if (plan.kind !== 'cluster') {
-      return await ctx.client.collectKeyAnalytics(options);
+      // No node of the cluster is registered on its own, so the connection
+      // reaches the other primaries itself.
+      return await ctx.client.collectKeyAnalytics({ ...options, wholeCluster: this.wholeCluster });
     }
     const nodes = await primaryScanNodes(clusterScanNodes(this.connectionRegistry, { name: ctx.connectionName, client: ctx.client }, plan.members, this.logger, 'Key analytics'), this.logger, 'Key analytics');
     if (nodes.length === 0) {

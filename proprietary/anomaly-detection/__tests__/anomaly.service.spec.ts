@@ -63,6 +63,12 @@ import {
 } from '../types';
 import { AppSettings, WEBHOOK_EVENTS_PRO_SERVICE, WebhookEventType } from '@betterdb/shared';
 import { AnomalySavedBus } from '@app/common/services/anomaly-saved-bus';
+import {
+  KEY_SCAN_SETTLE_MS,
+  noteKeyScanEnd,
+  noteKeyScanStart,
+  resetKeyScanActivity,
+} from '@app/common/utils/key-scan-activity';
 import { ClientListCache } from '@app/common/services/client-list-cache';
 import { DETECTOR_DEFAULTS } from '@app/anomaly/anomaly.types';
 import { OtelEventDispatcherService } from '@app/otel-telemetry/otel-event-dispatcher.service';
@@ -1038,6 +1044,83 @@ describe('AnomalyService', () => {
 
   // ─── Lifetime counters fed as per-second rates ──────────────────────────
 
+  describe("the monitor's own key scan", () => {
+    let now: number;
+    let spikes: any[];
+
+    async function pollAt(ms: number, opsPerSec: number) {
+      now = ms;
+      dbClient.getInfoParsed = jest.fn().mockResolvedValue({
+        server: { role: 'master', run_id: 'run-scan' },
+        clients: { connected_clients: '10', blocked_clients: '0' },
+        memory: { used_memory: '1000000', allocator_frag_ratio: '1.0' },
+        stats: {
+          instantaneous_ops_per_sec: String(opsPerSec),
+          instantaneous_input_kbps: String(opsPerSec / 10),
+          instantaneous_output_kbps: '30',
+          evicted_keys: '0',
+          keyspace_misses: '0',
+          rejected_connections: '0',
+        },
+      });
+      await poll();
+    }
+
+    const opsBuffer = () => (service as any).buffers.get('conn-1').get(MetricType.OPS_PER_SEC);
+    const trafficSpikes = () =>
+      spikes.filter((a) => [MetricType.OPS_PER_SEC, MetricType.INPUT_KBPS].includes(a.metricType));
+
+    async function quietThenBurst(scanning: boolean) {
+      for (let i = 0; i <= 40; i++) await pollAt(1_000_000 + i * 1000, 100 + (i % 3));
+      if (scanning) noteKeyScanStart('run-scan');
+      for (let i = 41; i <= 46; i++) await pollAt(1_000_000 + i * 1000, 12_000);
+    }
+
+    beforeEach(() => {
+      now = 1_000_000;
+      spikes = [];
+      resetKeyScanActivity();
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      jest.spyOn(service as any, 'addAnomaly').mockImplementation(async (a: any) => {
+        spikes.push(a);
+      });
+    });
+
+    afterEach(() => {
+      resetKeyScanActivity();
+    });
+
+    it('reports a burst of traffic that is not its own', async () => {
+      await quietThenBurst(false);
+
+      expect(trafficSpikes().length).toBeGreaterThan(0);
+    });
+
+    it('neither reports the burst of its own scan nor takes it into the baseline', async () => {
+      await quietThenBurst(true);
+
+      expect(trafficSpikes()).toEqual([]);
+      expect(opsBuffer().getMax()).toBeLessThan(200);
+    });
+
+    it('still leaves the samples out just after the scan ends, then reads traffic again', async () => {
+      await quietThenBurst(true);
+      noteKeyScanEnd('run-scan', now);
+      await pollAt(now + 1000, 9_000);
+      expect(trafficSpikes()).toEqual([]);
+
+      for (let i = 1; i <= 6; i++) await pollAt(now + KEY_SCAN_SETTLE_MS + i * 1000, 12_000);
+      expect(trafficSpikes().length).toBeGreaterThan(0);
+    });
+
+    it('does not excuse a burst on another server', async () => {
+      noteKeyScanStart('another-run');
+      await quietThenBurst(false);
+
+      expect(trafficSpikes().length).toBeGreaterThan(0);
+    });
+  });
+
   describe('lifetime counter rates (keyspace_misses, evicted_keys, acl_denied)', () => {
     let now: number;
     let spikes: any[];
@@ -1341,6 +1424,20 @@ describe('AnomalyService', () => {
       await poll();
       expect(dbClient.getConfigValue).not.toHaveBeenCalled();
       expect(eventsOf(MetricType.LARGE_REPLY_PRESSURE)).toHaveLength(0);
+    });
+
+    it('does not ask a server that refuses CONFIG for the threshold again on every poll', async () => {
+      dbClient.getConfigValue = jest
+        .fn()
+        .mockRejectedValue(new Error("ERR unknown command 'CONFIG'"));
+      commandLogAnalytics.getCachedEntries.mockReturnValue([largeReplyEntry(['GET', 'k'], 20000)]);
+
+      for (let i = 0; i < 10; i++) await poll();
+
+      const thresholdReads = (dbClient.getConfigValue as jest.Mock).mock.calls.filter(
+        ([setting]) => setting === 'commandlog-reply-larger-than',
+      );
+      expect(thresholdReads).toHaveLength(1);
     });
 
     it('emits a WARNING once a command crosses the threshold enough times', async () => {
@@ -19963,6 +20060,53 @@ describe('AnomalyService', () => {
         .filter((e) => e.metricType === MetricType.REPL_BUFFER_PRESSURE);
     };
 
+    it('does not ask a server that refuses CONFIG again on every poll', async () => {
+      dbClient.getConfigValue = jest
+        .fn()
+        .mockRejectedValue(new Error("ERR unknown command 'CONFIG'"));
+
+      for (let i = 0; i < 10; i++) {
+        now += 1000;
+        await poll();
+      }
+
+      const limitReads = (dbClient.getConfigValue as jest.Mock).mock.calls.filter(
+        ([setting]) => setting === 'client-output-buffer-limit',
+      );
+      expect(limitReads).toHaveLength(1);
+    });
+
+    it('retries a read that failed another way on the next poll while no limit is known', async () => {
+      dbClient.getConfigValue = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('CONFIG GET timed out'))
+        .mockResolvedValue(LIMIT_RAW);
+
+      for (let i = 0; i < 5; i++) {
+        now += 1000;
+        await poll();
+      }
+
+      const limitReads = (dbClient.getConfigValue as jest.Mock).mock.calls.filter(
+        ([setting]) => setting === 'client-output-buffer-limit',
+      );
+      expect(limitReads).toHaveLength(2);
+    });
+
+    it('does not ask again on every poll for a limit the server answers without', async () => {
+      dbClient.getConfigValue = jest.fn().mockResolvedValue(null);
+
+      for (let i = 0; i < 10; i++) {
+        now += 1000;
+        await poll();
+      }
+
+      const limitReads = (dbClient.getConfigValue as jest.Mock).mock.calls.filter(
+        ([setting]) => setting === 'client-output-buffer-limit',
+      );
+      expect(limitReads).toHaveLength(1);
+    });
+
     it('emits WARNING when a replica buffer crosses 60% of the hard limit', async () => {
       (dbClient.getClients as jest.Mock).mockResolvedValue(replicaClient(HARD * 0.7));
       await poll();
@@ -28438,6 +28582,55 @@ describe('AnomalyService', () => {
       });
       expect(history[0].latest).toMatchObject({ gapBytes: 10 * MiB, replicaGapBytes: null, replicaView: null });
       expect(history[1].windows[0]).toMatchObject({ replicaGapBytes: null, replicaView: null });
+    });
+
+    it('shows a seed the replicas its registered nodes track', async () => {
+      const registry = (service as any).connectionRegistry;
+      registry.listMembers.mockImplementation((seedId: string) =>
+        seedId === 'conn-1'
+          ? [
+              { id: 'node-1', membership: { seedId: 'conn-1' } },
+              { id: 'node-gone', membership: { seedId: 'conn-1', retiredAt: T0 } },
+            ]
+          : [],
+      );
+      let now = T0;
+      for (let i = 0; i < 7; i++) {
+        await (service as any).detectReplicationDivergence(sample(now, 0), { ...mockCtx, connectionId: 'node-1' });
+        now += 10_000;
+      }
+      jest.spyOn(Date, 'now').mockReturnValue(now);
+      storage.getReplicationDivergenceWindows.mockImplementation(
+        async ({ connectionId }: { connectionId: string }) =>
+          connectionId === 'conn-1'
+            ? [
+                {
+                  id: 'w1',
+                  connectionId: 'conn-1',
+                  replicaAddr: '10.0.0.2:6379',
+                  windowStart: T0 - 60_000,
+                  windowEnd: T0 - 30_000,
+                  gapBytes: MiB,
+                  bytesPerSec: MiB,
+                  secondsBehind: 1,
+                },
+              ]
+            : [],
+      );
+
+      const own = await (service as any).connectionDivergenceHistory('conn-1', T0 - 120_000, now + 1);
+      const history = await service.getReplicationDivergenceHistory('conn-1', T0 - 120_000, now + 1);
+
+      expect(own.map((h: { replica: string; level: string }) => [h.replica, h.level])).toEqual([
+        ['10.0.0.2:6379', 'unobserved'],
+      ]);
+      expect(history.map((h) => [h.replica, h.level])).toEqual([['10.0.0.2:6379', 'none']]);
+      expect(history[0].latest).toMatchObject({ gapBytes: 0 });
+      expect(history[0].windows[0]).toMatchObject({ end: T0 - 30_000, gapBytes: MiB });
+      expect(history[0].windows.length).toBeGreaterThan(1);
+      expect(storage.getReplicationDivergenceWindows).not.toHaveBeenCalledWith(
+        expect.objectContaining({ connectionId: 'node-gone' }),
+      );
     });
 
     it('reads a stored gap as behind until a live window closes', async () => {

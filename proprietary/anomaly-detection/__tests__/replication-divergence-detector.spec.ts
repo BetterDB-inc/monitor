@@ -27,6 +27,8 @@ import {
   describeViewDisagreement,
   replicaEventIds,
   replicasToSample,
+  mergeReplicaHistories,
+  ReplicaDivergenceHistory,
 } from '../replication-divergence-detector';
 import { ReplicaOffset, ReplicationStreamSample, ReplicationStreamTracker } from '../replication-stream';
 
@@ -1515,5 +1517,122 @@ describe("the replica's own view", () => {
 
     expect(replicasToSample(h.state, [])).toEqual([ADDR]);
     expect(replicaEventIds(h.state.replicas.get(ADDR)!)).toEqual([]);
+  });
+});
+
+describe('mergeReplicaHistories', () => {
+  const window = (end: number, gapBytes: number) => ({
+    start: end - WINDOW_MS,
+    end,
+    gapBytes,
+    bytesPerSec: null,
+    secondsBehind: null,
+    replicaGapBytes: null,
+    replicaView: null,
+  });
+  const history = (
+    replica: string,
+    level: ReplicaDivergenceHistory['level'],
+    ends: number[],
+  ): ReplicaDivergenceHistory => {
+    const windows = ends.map((end) => window(end, end));
+    return { replica, level, latest: level === 'unobserved' ? null : windows[windows.length - 1], windows };
+  };
+
+  it('takes the level and latest window from the connection that observes the replica', () => {
+    const [merged] = mergeReplicaHistories([
+      [history(ADDR, 'unobserved', [WINDOW_MS, 2 * WINDOW_MS])],
+      [history(ADDR, 'none', [2 * WINDOW_MS, 3 * WINDOW_MS])],
+    ]);
+
+    expect(merged.level).toBe('none');
+    expect(merged.latest).toMatchObject({ end: 3 * WINDOW_MS });
+    expect(merged.windows.map((w) => w.end)).toEqual([WINDOW_MS, 2 * WINDOW_MS, 3 * WINDOW_MS]);
+  });
+
+  it('keeps the most severe level when two connections observe the replica', () => {
+    const [merged] = mergeReplicaHistories([
+      [history(ADDR, 'critical', [WINDOW_MS])],
+      [history(ADDR, 'behind', [2 * WINDOW_MS])],
+    ]);
+
+    expect(merged.level).toBe('critical');
+    expect(merged.latest).toMatchObject({ end: WINDOW_MS });
+  });
+
+  it('takes the newer reading when two connections see the same level', () => {
+    const [merged] = mergeReplicaHistories([
+      [history(ADDR, 'none', [WINDOW_MS])],
+      [history(ADDR, 'none', [2 * WINDOW_MS])],
+    ]);
+
+    expect(merged.latest).toMatchObject({ end: 2 * WINDOW_MS });
+  });
+
+  it('does not double the series when two connections track the replica over the same period', () => {
+    const seed = [WINDOW_MS, 2 * WINDOW_MS, 3 * WINDOW_MS];
+    const node = seed.map((end) => end + 5_000);
+
+    const [merged] = mergeReplicaHistories([
+      [history(ADDR, 'none', [...seed, 10 * WINDOW_MS])],
+      [history(ADDR, 'none', [...node, 12 * WINDOW_MS])],
+    ]);
+
+    expect(merged.windows.map((w) => w.end)).toEqual([...seed, 10 * WINDOW_MS, 12 * WINDOW_MS]);
+  });
+
+  it('keeps the longer history where a more severe tracker saw only part of the period', () => {
+    const steady = [1, 2, 3, 4, 5, 6].map((n) => n * WINDOW_MS);
+    const [merged] = mergeReplicaHistories([
+      [history(ADDR, 'warning', [4 * WINDOW_MS + 10_000])],
+      [history(ADDR, 'none', steady)],
+    ]);
+
+    expect(merged.level).toBe('warning');
+    expect(merged.windows.map((w) => w.end)).toEqual(steady);
+  });
+
+  it('gives the same series whatever order the trackers come in', () => {
+    const tracker = (start: number, end: number): ReplicaDivergenceHistory => ({
+      replica: ADDR,
+      level: 'none',
+      latest: null,
+      windows: [{ ...window(end, 0), start }],
+    });
+    const a = tracker(20_000, 50_000);
+    const b = tracker(40_000, 70_000);
+    const c = tracker(0, 30_000);
+    const ends = (order: ReplicaDivergenceHistory[]) =>
+      mergeReplicaHistories(order.map((h) => [h]))[0].windows.map((w) => w.end);
+
+    expect(ends([a, b, c])).toEqual([30_000, 70_000]);
+    expect(ends([c, a, b])).toEqual([30_000, 70_000]);
+    expect(ends([b, c, a])).toEqual([30_000, 70_000]);
+  });
+
+  it('keeps the longer series when one tracker has a single long window', () => {
+    const long: ReplicaDivergenceHistory = {
+      replica: ADDR,
+      level: 'none',
+      latest: null,
+      windows: [{ ...window(90_000, 0), start: 0 }],
+    };
+    const short = history(ADDR, 'none', [35_000, 65_000, 95_000]);
+
+    const [merged] = mergeReplicaHistories([[long], [short]]);
+
+    expect(merged.windows.map((w) => w.end)).toEqual([35_000, 65_000, 95_000]);
+  });
+
+  it('lists the replicas of every connection in address order', () => {
+    const merged = mergeReplicaHistories([
+      [history('10.0.0.9:6379', 'none', [1000])],
+      [history(ADDR, 'unobserved', [1000])],
+    ]);
+
+    expect(merged.map((h) => [h.replica, h.level])).toEqual([
+      [ADDR, 'unobserved'],
+      ['10.0.0.9:6379', 'none'],
+    ]);
   });
 });

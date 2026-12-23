@@ -413,6 +413,7 @@ import {
 import { ShardLoadService } from '@app/cluster/shard-load.service';
 import type { ShardLoadSample, SlotLoadRate } from '@app/cluster/shard-load';
 import { parseNodeAddress } from '@app/topology/membership-diff';
+import { keyScanAffects } from '@app/common/utils/key-scan-activity';
 import { isWriteCommand } from '@app/cluster/write-commands';
 import { parseLatencyStatsSection } from '@app/metrics/latencystats-parser';
 import {
@@ -517,6 +518,7 @@ import {
   drainClosedWindows,
   DIVERGENCE_PERSIST_BACKLOG,
   type ClosedDivergenceWindow,
+  mergeReplicaHistories,
   replicaObservedLevel,
   staleAckWindow,
   requeueClosedWindows,
@@ -625,6 +627,7 @@ import {
   MetricType,
   METRICS_HANDLED_OUTSIDE_EXTRACTOR,
   COUNTER_RATE_METRICS,
+  KEY_SCAN_TRAFFIC_METRICS,
   COUNTER_RATE_MIN_PER_SEC,
   AnomalyEvent,
   FleetEventFilter,
@@ -1070,6 +1073,12 @@ export type NodeCommandCall =
   | { status: 'not_sent'; message: string }
   | { status: 'reply_error'; message: string }
   | { status: 'maybe_sent'; message: string };
+
+// CONFIG is renamed away on managed services and can be denied by ACL: the
+// reply says so, unlike a timeout or a dropped connection.
+function isConfigRefusal(error: unknown): boolean {
+  return /unknown command|NOPERM|not allowed/i.test(error instanceof Error ? error.message : String(error));
+}
 
 @Injectable()
 export class AnomalyService
@@ -2299,6 +2308,10 @@ export class AnomalyService
       const info = this.convertInfoToRecord(infoResponse);
       const sentinelMode = isSentinelMode(info);
       const timestamp = Date.now();
+      // Read with the sample, before the awaits below: the monitor's own key
+      // scan is many times a quiet server's traffic, and those samples are
+      // neither a spike to report nor part of the baseline.
+      const ownKeyScan = keyScanAffects(info.run_id || undefined, timestamp);
       this.lastPolledAt.set(ctx.connectionId, timestamp);
       this.pollingStartedAt ??= timestamp;
       const clusterKeyUnknown = !this.connectionClusterKeys.has(ctx.connectionId);
@@ -2342,6 +2355,11 @@ export class AnomalyService
         const detector = detectors.get(metricType);
 
         if (!buffer || !detector) continue;
+
+        if (ownKeyScan && KEY_SCAN_TRAFFIC_METRICS.has(metricType)) {
+          detector.skipSample();
+          continue;
+        }
 
         const value = COUNTER_RATE_METRICS.has(metricType)
           ? this.counterRate(ctx.connectionId, metricType, reading, timestamp, info.run_id || undefined)
@@ -6007,6 +6025,14 @@ export class AnomalyService
             AnomalyService.LARGE_REPLY_THRESHOLD_RECHECK_POLLS,
           );
         } catch (cfgErr) {
+          // A refused CONFIG is asked again on the same slow cadence; a
+          // transient failure with no threshold known yet, on the next poll.
+          if (isConfigRefusal(cfgErr) || thresholdBytes !== null) {
+            this.largeReplyThresholdRecheck.set(
+              ctx.connectionId,
+              AnomalyService.LARGE_REPLY_THRESHOLD_RECHECK_POLLS,
+            );
+          }
           this.logger.debug(
             `CONFIG GET commandlog-reply-larger-than failed for ${ctx.connectionName}: ${cfgErr instanceof Error ? cfgErr.message : cfgErr}`,
           );
@@ -6275,8 +6301,9 @@ export class AnomalyService
    * ratio); CONFIG GET being unavailable degrades further, to the
    * growth-gated sync_full delta alone. Neither crashes the poll. The limit
    * triplet is cached and re-read on a slow cadence so a runtime CONFIG SET
-   * is eventually picked up; a failed read retries next poll instead of
-   * pinning one value forever.
+   * is eventually picked up. A read the server refuses is repeated on that
+   * same slow cadence; a read that fails another way with no limit known yet
+   * retries next poll.
    */
   private async detectCobPressure(
     info: Record<string, string>,
@@ -6335,9 +6362,18 @@ export class AnomalyService
         if (parsed !== null) {
           limit = parsed;
           this.cobLimitCache.set(key, parsed);
+        }
+        // An answer without a replica class is an answer: asked again slowly.
+        this.cobLimitRecheck.set(key, this.cobLimitRecheckReads(key));
+      } catch (cobErr) {
+        // A server that refuses CONFIG (every managed one) was asked on every
+        // poll, and each refusal is an error reply on the server being
+        // watched: it is asked again no sooner than after a success. A timeout
+        // or a dropped read with no limit known yet is retried on the next
+        // poll, since that is when the limit is needed.
+        if (isConfigRefusal(cobErr) || limit !== null) {
           this.cobLimitRecheck.set(key, this.cobLimitRecheckReads(key));
         }
-      } catch (cobErr) {
         this.logger.debug(
           `CONFIG GET client-output-buffer-limit failed for ${ctx.connectionName}: ${cobErr instanceof Error ? cobErr.message : cobErr}`,
         );
@@ -15380,6 +15416,24 @@ export class AnomalyService
   }
 
   async getReplicationDivergenceHistory(
+    connectionId: string,
+    startTime: number,
+    endTime: number,
+  ): Promise<ReplicaDivergenceHistory[]> {
+    // A node registered as its own connection is tracked there and retired
+    // from the seed's fan-out, so the seed's own rows stop at that point.
+    const members = this.connectionRegistry
+      .listMembers(connectionId)
+      .filter((member) => member.membership?.retiredAt === undefined);
+    const histories = await Promise.all(
+      [connectionId, ...members.map((member) => member.id)].map((id) =>
+        this.connectionDivergenceHistory(id, startTime, endTime),
+      ),
+    );
+    return histories.length === 1 ? histories[0] : mergeReplicaHistories(histories);
+  }
+
+  private async connectionDivergenceHistory(
     connectionId: string,
     startTime: number,
     endTime: number,

@@ -64,6 +64,8 @@ import { SshTunnelService } from '../ssh/ssh-tunnel.service';
 import { tlsIdentityOptions } from './tls-servername';
 import { assertAuthConfig, assertUsableTlsMaterial, clientCredentials, resolveTlsMaterial, tlsMaterialFingerprint, type TlsMaterialOptions } from './tls-material';
 import { withTimeout } from '../../common/utils/with-timeout';
+import { noteKeyScanEnd, noteKeyScanStart } from '../../common/utils/key-scan-activity';
+import { isServingPrimary, openNodeReader } from '../../session-explorer/primary-nodes';
 import type { ConnectionOptions } from 'tls';
 import type { DatabaseAuthMode, TlsConfig } from '@betterdb/shared';
 
@@ -124,6 +126,15 @@ export const TLS_MATERIAL_RECHECK_MS = 5_000;
 // gets a representative sample. See collectKeyAnalytics.
 export const MIN_DB_SAMPLE_SIZE = 100;
 
+// How many cluster primaries a whole-cluster key-analytics scan connects to and
+// reads at once. A cluster of hundreds of shards is walked in batches, each
+// batch's connections opened for it and closed after it.
+export const CLUSTER_KEY_SCAN_CONCURRENCY = 4;
+
+// Deadline for one command on a key-analytics scan connection. Without one, a
+// connection that stops answering would hold the collection open for good.
+export const KEY_SCAN_COMMAND_TIMEOUT_MS = 60_000;
+
 // GRAPH.MEMORY USAGE costs ~1 ms of FalkorDB worker time per MB of graph
 // (~95 ms for a 90 MB graph), so each key-analytics collection runs at most
 // GRAPH_MEMORY_PROBES_PER_SCAN of them and reuses a result for
@@ -132,6 +143,40 @@ export const MIN_DB_SAMPLE_SIZE = 100;
 export const GRAPH_MEMORY_PROBES_PER_SCAN = 20;
 export const GRAPH_MEMORY_TTL_MS = 60 * 60 * 1000;
 export const GRAPH_MEMORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+// Keys probed per round trip by a key-analytics scan (four commands each).
+export const KEY_PROBE_PIPELINE_KEYS = 100;
+
+type PipelineResult = [Error | null, unknown] | undefined;
+
+interface KeyProbe {
+  mem: PipelineResult;
+  object: PipelineResult;
+  ttl: PipelineResult;
+  size: PipelineResult;
+}
+
+class KeyScanTimeoutError extends Error {}
+
+async function rawRunId(client: Valkey): Promise<unknown> {
+  const server = InfoParser.parse(await client.info('server')).server as
+    | Record<string, unknown>
+    | undefined;
+  return server?.run_id;
+}
+
+// Deadline for reading the cluster topology before a whole-cluster key scan.
+const KEY_SCAN_TOPOLOGY_TIMEOUT_MS = 10_000;
+
+// A command that times out inside a pipeline does not reject exec(): it comes
+// back as that command's error and the client stays ready. Against a node that
+// stopped answering, every further key would wait out the deadline again, so
+// the first timeout ends the scan of that database.
+function abortOnCommandTimeout(results: ReadonlyArray<[Error | null, unknown]>): void {
+  if (results.some(([error]) => error?.message === 'Command timed out')) {
+    throw new KeyScanTimeoutError('Key scan stopped: the server did not answer in time');
+  }
+}
 
 async function closeClient(client: Valkey): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
@@ -196,6 +241,8 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   // Which OBJECT probe the key scan sends; flips when the server's eviction
   // policy rejects the current one (see isLfuPolicyMismatch).
   private keyScanUsesLfu = false;
+  // Whether the server accepted CLIENT NO-TOUCH for a key scan; undefined until one asked.
+  private keyScanNoTouch: boolean | undefined;
   // Custom CA / client certificate, read at construction and re-read from disk
   // when the files change (see refreshTlsMaterial). A resolution failure is
   // deferred to connect() so it surfaces as a connection error instead of a
@@ -403,6 +450,8 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     client.on('ready', () => {
       if (this._client !== client) return;
       this.connectionGeneration++;
+      // A new socket may reach an upgraded server or a changed ACL.
+      this.keyScanNoTouch = undefined;
       if (initialReady) {
         initialReady = false;
         return;
@@ -748,6 +797,8 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   }
 
   private async detectCapabilities(): Promise<void> {
+    // A reconnect may reach an upgraded server, so NO-TOUCH is asked again.
+    this.keyScanNoTouch = undefined;
     const info = await this.getInfo(['server']);
     const version = InfoParser.getVersion(info);
     this.isProxy = isProxyServer(info.server as Record<string, unknown> | undefined);
@@ -1324,6 +1375,10 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
    * is still analyzed. Databases other than the connection's own are visited
    * through a short-lived client SELECTed onto that database — the shared
    * client never switches databases, so concurrent monitoring is unaffected.
+   *
+   * With `wholeCluster` on a cluster connection, every primary that serves
+   * slots is scanned instead of this node alone, one result per primary and
+   * database.
    */
   async collectKeyAnalytics(options: KeyAnalyticsOptions): Promise<KeyAnalyticsResult[]> {
     this.graphMemoryProbesLeft = GRAPH_MEMORY_PROBES_PER_SCAN;
@@ -1334,11 +1389,278 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     // The shared client's ACTUAL database, which differs from config.dbIndex
     // when the connect-time SELECT fell back to db0.
     const ownDb = this.activeDbIndex ?? this.config.dbIndex ?? 0;
-    const databases = await this.listKeyspaceDatabases();
+    const clusterEnabled = this.capabilities?.clusterEnabled === true;
+    // The other primaries are dialled at the addresses the cluster announces,
+    // which an SSH tunnel does not carry, and a proxy has no nodes to dial.
+    if (options.wholeCluster && clusterEnabled && !this.usesTunnel && !this.isProxy) {
+      const results = await this.collectClusterKeyAnalytics(ownDb, options);
+      if (results) return results;
+    }
+
+    // Sibling databases share ONE scratch client that SELECTs between them, so
+    // an N-database instance opens one extra connection per scan rather than
+    // one per database.
+    let scratch: Valkey | null = null;
+    // The database the scratch client is known to be on; null when unknown.
+    let scratchDb: number | null = null;
+    // What this scan's scratch client answered, kept apart from the adapter
+    // field: a reconnect of the main client clears that one mid-scan.
+    let scratchNoTouch = false;
+    const openScratch = async (db: number): Promise<Valkey> => {
+      // After a tunnel drop, connectHost/connectPort point at the real (possibly
+      // bastion-only) endpoint; a scratch client built now would dial it directly
+      // and bypass the tunnel. Treat the database as failed instead, mirroring
+      // getCliClient's guard.
+      if (this.usesTunnel && !this.tunnelActive) {
+        throw new Error('SSH tunnel is not established');
+      }
+      if (!scratch) {
+        scratch = this.createValkeyClient(
+          `${this.config.connectionName ?? 'BetterDB-Monitor'}-keyscan`,
+          db,
+          {
+            // The configured host can stand for several nodes (an ElastiCache
+            // configuration endpoint, round-robin DNS): dial the node the
+            // shared client is on, or the scan and the role, node id and key
+            // counts read there would describe different nodes.
+            ...(this.getServingEndpoint() ?? {}),
+            // A reconnected socket would come back without NO-TOUCH, READONLY
+            // and the selected database.
+            retryStrategy: () => null,
+            commandTimeout: KEY_SCAN_COMMAND_TIMEOUT_MS,
+          },
+        );
+        scratch.on('error', (err) => {
+          this.logger.debug(`Scratch client error: ${err.message}`);
+        });
+        try {
+          await scratch.connect();
+          scratchNoTouch = await this.prepareKeyScanClient(scratch, clusterEnabled);
+        } catch (error) {
+          // A half-prepared client must not be reused without NO-TOUCH.
+          await closeClient(scratch);
+          scratch = null;
+          throw error;
+        }
+        // A new connection is on db0 until a SELECT succeeds.
+        scratchDb = db === 0 ? 0 : null;
+      }
+      // iovalkey silently swallows a failed handshake SELECT (silentEmit), so
+      // a client that cannot SELECT this db (e.g. a restricted ACL) would
+      // otherwise keep scanning the previous db while results are tagged with
+      // `db`. Select explicitly so that failure surfaces as a per-db failure.
+      // db0 on a fresh connection needs none, so an ACL without SELECT still
+      // gets its own database read here.
+      if (scratchDb !== db) {
+        scratchDb = null;
+        await scratch.select(db);
+        scratchDb = db;
+      }
+      return scratch;
+    };
+    // Drop a broken connection so the next database rebuilds rather than
+    // reusing a dead client; a client that is still ready (e.g. a per-db
+    // SELECT/scan error) is kept and reused for the remaining databases.
+    const dropBrokenScratch = async (): Promise<void> => {
+      if (scratch && scratch.status !== 'ready') {
+        await closeClient(scratch);
+        scratch = null;
+        scratchDb = null;
+      }
+    };
+    // The size probes (STRLEN, HLEN, ...) count as an access on the shared
+    // client: every sampled key would read as idle since the previous scan and
+    // never as stale. The connection's own database is therefore read on the
+    // scratch client whenever that one can leave access times alone. A cluster
+    // node is read there too, for READONLY: without it a replica answers every
+    // key command with MOVED.
+    const ownDbClient = async (db: number): Promise<Valkey> => {
+      const tunnelDown = this.usesTunnel && !this.tunnelActive;
+      if (tunnelDown || (this.keyScanNoTouch === false && !clusterEnabled)) return this.client;
+      try {
+        const client = await openScratch(db);
+        return scratchNoTouch || clusterEnabled ? client : this.client;
+      } catch (error) {
+        this.logger.debug(
+          `Key analytics reads db${db} on the shared connection: ${error instanceof Error ? error.message : error}`,
+        );
+        await dropBrokenScratch();
+        return this.client;
+      }
+    };
+
+    try {
+      // Through getInfo, so a proxy connection is marked under the same run id
+      // anomaly detection reads for it.
+      const ownRunId = async () =>
+        ((await this.getInfo(['server'])).server as Record<string, unknown> | undefined)?.run_id;
+      return await this.markingKeyScan(ownRunId, async () =>
+        this.scanDatabases(
+          await this.listKeyspaceDatabases(),
+          ownDb,
+          options,
+          (db) => (db === ownDb ? ownDbClient(db) : openScratch(db)),
+          dropBrokenScratch,
+        ),
+      );
+    } finally {
+      if (scratch) {
+        await closeClient(scratch);
+      }
+    }
+  }
+
+  /**
+   * `CLIENT NO-TOUCH` (Valkey and Redis 7.2+) keeps the scan from resetting the
+   * idle time it reports. A server that refuses it is remembered, so later
+   * scans do not open a connection for nothing.
+   */
+  private async prepareKeyScanClient(client: Valkey, clusterEnabled: boolean): Promise<boolean> {
+    const noTouch = await client.call('CLIENT', 'NO-TOUCH', 'ON').then(
+      () => true,
+      (err: Error) => {
+        if (err.name !== 'ReplyError') throw err;
+        return false;
+      },
+    );
+    this.keyScanNoTouch = noTouch;
+    if (clusterEnabled) {
+      await client.call('READONLY').catch((err: Error) => {
+        this.logger.debug(`READONLY refused on the key scan connection: ${err.message}`);
+      });
+    }
+    return noTouch;
+  }
+
+  /**
+   * One connection per primary that serves slots, opened with this
+   * connection's credentials at the address the cluster announces, so the
+   * totals cover the cluster whichever node the configured endpoint reached.
+   * Returns null when the first batch reaches no primary or every scan fails,
+   * and the caller falls back to this node alone.
+   */
+  private async collectClusterKeyAnalytics(
+    ownDb: number,
+    options: KeyAnalyticsOptions,
+  ): Promise<KeyAnalyticsResult[] | null> {
+    let primaries: ClusterNode[];
+    try {
+      primaries = (
+        await withTimeout(this.getClusterNodes(), KEY_SCAN_TOPOLOGY_TIMEOUT_MS, 'CLUSTER NODES timed out')
+      ).filter(isServingPrimary);
+    } catch (error) {
+      this.logger.warn(
+        `Key analytics could not read the cluster topology; scanning this node only: ${error instanceof Error ? error.message : error}`,
+      );
+      return null;
+    }
+    if (primaries.length === 0) return null;
+    const connectionName = `${this.config.connectionName ?? 'BetterDB-Monitor'}-keyscan`;
+    const results: KeyAnalyticsResult[] = [];
+    const failures: unknown[] = [];
+    let reached = 0;
+    for (let start = 0; start < primaries.length; start += CLUSTER_KEY_SCAN_CONCURRENCY) {
+      const batch = primaries.slice(start, start + CLUSTER_KEY_SCAN_CONCURRENCY);
+      // getClient() re-reads rotated TLS files, which the readers copy.
+      const parent = this.getClient();
+      const readers = await Promise.all(
+        batch.map((node) =>
+          openNodeReader(parent, node, ownDb, connectionName, KEY_SCAN_COMMAND_TIMEOUT_MS),
+        ),
+      );
+      try {
+        const open = readers.filter((reader): reader is Valkey => reader !== null);
+        reached += open.length;
+        if (reached === 0) break;
+        const scans = await Promise.allSettled(
+          open.map((client) =>
+            this.markingKeyScan(() => rawRunId(client), async () => {
+              const databases = await this.keyspaceDatabasesOf(client);
+              // As on the scratch client: db0 on a fresh connection needs no
+              // SELECT, so an ACL without it still gets every primary read.
+              let selected: number | null = ownDb === 0 ? 0 : null;
+              return this.scanDatabases(databases, ownDb, options, async (db) => {
+                if (selected !== db) {
+                  selected = null;
+                  await client.select(db);
+                  selected = db;
+                }
+                return client;
+              });
+            }),
+          ),
+        );
+        for (const scan of scans) {
+          if (scan.status === 'fulfilled') results.push(...scan.value);
+          else failures.push(scan.reason);
+        }
+      } finally {
+        for (const reader of readers) reader?.disconnect();
+      }
+    }
+    if (reached === 0) {
+      this.logger.warn('Key analytics could not reach any cluster primary; scanning this node only');
+      return null;
+    }
+    if (reached < primaries.length) {
+      this.logger.warn(
+        `Key analytics reached ${reached} of ${primaries.length} cluster primaries; the totals leave out the others`,
+      );
+    }
+    if (failures.length > 0) {
+      this.logger.warn(
+        `Key analytics scan failed on ${failures.length} of ${reached} cluster primaries: ${failures[0] instanceof Error ? failures[0].message : failures[0]}`,
+      );
+    }
+    if (results.every((r) => r.dbSize === 0) && failures.length > 0) {
+      this.logger.warn('Key analytics read no cluster primary; scanning this node only');
+      return null;
+    }
+    return results;
+  }
+
+  /**
+   * Marks the server `readRunId` names as being scanned for as long as `scan`
+   * runs, so anomaly detection does not report the scan's own traffic. A
+   * server whose run id cannot be read is scanned unmarked.
+   */
+  private async markingKeyScan<T>(
+    readRunId: () => Promise<unknown>,
+    scan: () => Promise<T>,
+  ): Promise<T> {
+    const runId = await readRunId().catch(() => undefined);
+    if (typeof runId !== 'string' || !runId) return scan();
+    noteKeyScanStart(runId);
+    try {
+      return await scan();
+    } finally {
+      noteKeyScanEnd(runId);
+    }
+  }
+
+  private async keyspaceDatabasesOf(client: Valkey): Promise<KeyspaceDatabase[]> {
+    try {
+      const info = InfoParser.parse(await client.info('keyspace'));
+      return parseKeyspaceDatabases(MetricsParser.parseInfoToTyped(info).keyspace);
+    } catch (error) {
+      this.logger.debug(
+        `Could not list keyspace databases: ${error instanceof Error ? error.message : error}`,
+      );
+      return [];
+    }
+  }
+
+  private async scanDatabases(
+    databases: KeyspaceDatabase[],
+    ownDb: number,
+    options: KeyAnalyticsOptions,
+    clientFor: (db: number) => Promise<Valkey>,
+    onFailure: () => Promise<void> = async () => undefined,
+  ): Promise<KeyAnalyticsResult[]> {
     if (databases.length === 0) {
       // Empty instance or no keyspace section: preserve the single-db
       // behaviour (the dbSize === 0 early-return keeps this cheap).
-      return [await this.scanDatabase(this.client, ownDb, options)];
+      return [await this.scanDatabase(await clientFor(ownDb), ownDb, options)];
     }
 
     // Sampled scans share ONE sampleSize budget across the databases instead
@@ -1358,67 +1680,17 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     const failures: unknown[] = [];
     // Sequential on purpose: SCAN + per-key pipelines are heavy, and running
     // the databases one after another keeps the load on the server no higher
-    // than today's single-db scan. Sibling databases share ONE scratch client
-    // that SELECTs between them, so an N-database instance opens one extra
-    // connection per scan rather than one per database.
-    let scratch: Valkey | null = null;
-    try {
-      for (const { db, keys } of databases) {
-        const dbOptions = { ...options, sampleSize: sampleBudget(keys) };
-        if (db === ownDb) {
-          try {
-            results.push(await this.scanDatabase(this.client, db, dbOptions, keys));
-          } catch (error) {
-            failures.push(error);
-            this.logger.warn(
-              `Key analytics scan failed on db${db}: ${error instanceof Error ? error.message : error}`,
-            );
-          }
-          continue;
-        }
-        // After a tunnel drop, connectHost/connectPort point at the real (possibly
-        // bastion-only) endpoint; a scratch client built now would dial it directly
-        // and bypass the tunnel. Treat the database as failed instead, mirroring
-        // getCliClient's guard.
-        if (this.usesTunnel && !this.tunnelActive) {
-          failures.push(new Error('SSH tunnel is not established'));
-          this.logger.warn(`Key analytics scan skipped on db${db}: SSH tunnel is not established`);
-          continue;
-        }
-        try {
-          if (!scratch) {
-            scratch = this.createValkeyClient(
-              `${this.config.connectionName ?? 'BetterDB-Monitor'}-keyscan`,
-              db,
-            );
-            scratch.on('error', (err) => {
-              this.logger.debug(`Scratch client error: ${err.message}`);
-            });
-            await scratch.connect();
-          }
-          // iovalkey silently swallows a failed handshake SELECT (silentEmit), so
-          // a client that cannot SELECT this db (e.g. a restricted ACL) would
-          // otherwise keep scanning the previous db while results are tagged with
-          // `db`. Select explicitly so that failure surfaces as a per-db failure.
-          await scratch.select(db);
-          results.push(await this.scanDatabase(scratch, db, dbOptions, keys));
-        } catch (error) {
-          failures.push(error);
-          this.logger.warn(
-            `Key analytics scan failed on db${db}: ${error instanceof Error ? error.message : error}`,
-          );
-          // Drop a broken connection so the next database rebuilds rather than
-          // reusing a dead client; a client that is still ready (e.g. a per-db
-          // SELECT/scan error) is kept and reused for the remaining databases.
-          if (scratch && scratch.status !== 'ready') {
-            await closeClient(scratch);
-            scratch = null;
-          }
-        }
-      }
-    } finally {
-      if (scratch) {
-        await closeClient(scratch);
+    // than a single-db scan.
+    for (const { db, keys } of databases) {
+      const dbOptions = { ...options, sampleSize: sampleBudget(keys) };
+      try {
+        results.push(await this.scanDatabase(await clientFor(db), db, dbOptions, keys));
+      } catch (error) {
+        failures.push(error);
+        this.logger.warn(
+          `Key analytics scan failed on db${db}: ${error instanceof Error ? error.message : error}`,
+        );
+        await onFailure();
       }
     }
     // An empty-database result (dbSize 0) is not a real scan of any data, so it
@@ -1448,6 +1720,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     let keyDetails: KeyDetail[] = [];
     let cursor = '0';
     let scanned = 0;
+    let probedAny = false;
 
     do {
       const [newCursor, scannedKeys] = await client.scan(cursor, 'COUNT', options.scanBatchSize);
@@ -1460,123 +1733,127 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       // error_replies and tripped BetterDB's own error-reply detection.
       const types = await this.readKeyTypes(client, keys);
 
-      for (const [index, key] of keys.entries()) {
-        scanned++;
+      for (let offset = 0; offset < keys.length; ) {
+        // The first key of a scan goes alone: under an LFU policy its OBJECT
+        // probe is refused, and one refusal is enough to learn that. Probing a
+        // whole batch would put a batch of error replies on the server.
+        const size = probedAny ? KEY_PROBE_PIPELINE_KEYS : 1;
+        probedAny = true;
+        const batch = keys.slice(offset, offset + size);
+        const batchTypes = types.slice(offset, offset + size);
+        offset += batch.length;
 
-        const pattern = extractPattern(key);
-        const stats = patternsMap.get(pattern) || {
-          pattern,
-          count: 0,
-          totalMemory: 0,
-          maxMemory: 0,
-          totalCardinality: 0,
-          maxCardinality: 0,
-          totalIdleTime: 0,
-          staleCount: 0,
-          withTtl: 0,
-          withoutTtl: 0,
-          ttlValues: [],
-          accessFrequencies: [],
-        };
-
+        let probes: KeyProbe[];
+        let sentFreq: boolean;
         try {
-          let keyType = types[index];
-          const sizeCommand = keyType ? SIZE_COMMAND_BY_TYPE.get(keyType) : undefined;
-          let sentFreq = this.keyScanUsesLfu;
-          const pipeline = client.pipeline();
-          pipeline.memory('USAGE', key);
-          this.queueObjectProbe(pipeline, key, sentFreq);
-          pipeline.ttl(key);
-          if (sizeCommand) pipeline.call(sizeCommand, key);
-
-          const results = (await pipeline.exec()) || [];
-          const [memResult, , ttlResult, sizeResult] = results;
-          let objectResult = results[1];
-          // Set from the probe this key sent, not by toggling, so concurrent
-          // scans on one adapter can't flip it back.
-          if (isLfuPolicyMismatch(objectResult?.[0])) {
-            sentFreq = !sentFreq;
-            this.keyScanUsesLfu = sentFreq;
-            const retry = this.queueObjectProbe(client.pipeline(), key, sentFreq);
-            objectResult = ((await retry.exec()) || [])[0];
-          }
-          const idleResult = sentFreq ? undefined : objectResult;
-          const freqResult = sentFreq ? objectResult : undefined;
-
-          stats.count++;
-
-          let mem =
-            memResult && !memResult[0] && memResult[1] != null ? (memResult[1] as number) : null;
-
-          let cardinality: number | null =
-            sizeResult && !sizeResult[0] && sizeResult[1] != null ? (sizeResult[1] as number) : null;
-          // The key changed type since the batch TYPE, so that type is stale.
-          if (sizeResult?.[0]?.message.startsWith('WRONGTYPE')) keyType = null;
-          // The key was deleted since the batch TYPE (TTL -2): report it as gone,
-          // as a single pipeline did, not as its old type with size 0.
-          if (ttlResult && !ttlResult[0] && ttlResult[1] === -2) {
-            keyType = 'none';
-            cardinality = null;
-          }
-          // Only FalkorDB's graph module registers the graphdata type, so TYPE
-          // alone proves the GRAPH.* commands exist.
-          if (keyType === 'graphdata') {
-            const graph = await this.probeGraphKey(client, db, key);
-            // A graph under 1 MB reads as 0 MB; keep MEMORY USAGE when larger.
-            if (graph.memoryBytes !== null && (mem === null || graph.memoryBytes > mem)) {
-              mem = graph.memoryBytes;
-            }
-            cardinality = graph.cardinality;
-          }
-          if (mem !== null) {
-            stats.totalMemory += mem;
-            if (mem > stats.maxMemory) stats.maxMemory = mem;
-          }
-          if (cardinality !== null) {
-            stats.totalCardinality += cardinality;
-            if (cardinality > stats.maxCardinality) stats.maxCardinality = cardinality;
-          }
-
-          const idle =
-            idleResult && !idleResult[0] && idleResult[1] != null
-              ? (idleResult[1] as number)
-              : null;
-          if (idle !== null) {
-            stats.totalIdleTime += idle;
-            if (idle > STALE_KEY_IDLE_SECONDS) {
-              stats.staleCount = (stats.staleCount ?? 0) + 1;
-            }
-          }
-
-          const freq =
-            freqResult && !freqResult[0] && freqResult[1] != null
-              ? (freqResult[1] as number)
-              : null;
-          if (freq !== null) {
-            stats.accessFrequencies.push(freq);
-          }
-
-          const ttl = ttlResult?.[1] as number;
-          if (ttl > 0) {
-            stats.withTtl++;
-            stats.ttlValues.push(ttl);
-          } else {
-            stats.withoutTtl++;
-          }
-
-          patternsMap.set(pattern, stats);
-
-          keyDetails.push({
-            keyName: key,
-            keyType,
-            cardinality,
-            freqScore: freq,
-            idleSeconds: idle,
-            memoryBytes: mem,
-            ttl: ttl ?? null,
-          });
+          ({ probes, sentFreq } = await this.probeKeys(client, batch, batchTypes));
         } catch (err) {
-          this.logger.debug(`Failed to inspect key ${key}: ${err}`);
+          if (err instanceof KeyScanTimeoutError) throw err;
+          scanned += batch.length;
+          this.logger.debug(`Failed to inspect ${batch.length} keys from ${batch[0]}: ${err}`);
+          continue;
+        }
+
+        for (const [index, key] of batch.entries()) {
+          scanned++;
+
+          const pattern = extractPattern(key);
+          const stats = patternsMap.get(pattern) || {
+            pattern,
+            count: 0,
+            totalMemory: 0,
+            maxMemory: 0,
+            totalCardinality: 0,
+            maxCardinality: 0,
+            totalIdleTime: 0,
+            staleCount: 0,
+            withTtl: 0,
+            withoutTtl: 0,
+            ttlValues: [],
+            accessFrequencies: [],
+          };
+
+          try {
+            let keyType = batchTypes[index];
+            const { mem: memResult, object: objectResult, ttl: ttlResult, size: sizeResult } = probes[index];
+            const idleResult = sentFreq ? undefined : objectResult;
+            const freqResult = sentFreq ? objectResult : undefined;
+            stats.count++;
+
+            let mem =
+              memResult && !memResult[0] && memResult[1] != null ? (memResult[1] as number) : null;
+
+            let cardinality: number | null =
+              sizeResult && !sizeResult[0] && sizeResult[1] != null ? (sizeResult[1] as number) : null;
+            // The key changed type since the batch TYPE, so that type is stale.
+            if (sizeResult?.[0]?.message.startsWith('WRONGTYPE')) keyType = null;
+            // The key was deleted since the batch TYPE (TTL -2): report it as gone,
+            // as a single pipeline did, not as its old type with size 0.
+            if (ttlResult && !ttlResult[0] && ttlResult[1] === -2) {
+              keyType = 'none';
+              cardinality = null;
+            }
+            // Only FalkorDB's graph module registers the graphdata type, so TYPE
+            // alone proves the GRAPH.* commands exist.
+            if (keyType === 'graphdata') {
+              const graph = await this.probeGraphKey(client, db, key);
+              // A graph under 1 MB reads as 0 MB; keep MEMORY USAGE when larger.
+              if (graph.memoryBytes !== null && (mem === null || graph.memoryBytes > mem)) {
+                mem = graph.memoryBytes;
+              }
+              cardinality = graph.cardinality;
+            }
+            if (mem !== null) {
+              stats.totalMemory += mem;
+              if (mem > stats.maxMemory) stats.maxMemory = mem;
+            }
+            if (cardinality !== null) {
+              stats.totalCardinality += cardinality;
+              if (cardinality > stats.maxCardinality) stats.maxCardinality = cardinality;
+            }
+
+            const idle =
+              idleResult && !idleResult[0] && idleResult[1] != null
+                ? (idleResult[1] as number)
+                : null;
+            if (idle !== null) {
+              stats.totalIdleTime += idle;
+              if (idle > STALE_KEY_IDLE_SECONDS) {
+                stats.staleCount = (stats.staleCount ?? 0) + 1;
+              }
+            }
+
+            const freq =
+              freqResult && !freqResult[0] && freqResult[1] != null
+                ? (freqResult[1] as number)
+                : null;
+            if (freq !== null) {
+              stats.accessFrequencies.push(freq);
+            }
+
+            const ttl = ttlResult?.[1] as number;
+            if (ttl > 0) {
+              stats.withTtl++;
+              stats.ttlValues.push(ttl);
+            } else {
+              stats.withoutTtl++;
+            }
+
+            patternsMap.set(pattern, stats);
+
+            keyDetails.push({
+              keyName: key,
+              keyType,
+              cardinality,
+              freqScore: freq,
+              idleSeconds: idle,
+              memoryBytes: mem,
+              ttl: ttl ?? null,
+            });
+          } catch (err) {
+            if (err instanceof KeyScanTimeoutError) throw err;
+            this.logger.debug(`Failed to inspect key ${key}: ${err}`);
+          }
         }
       }
 
@@ -1596,6 +1873,60 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       keyDetails: pruneKeyDetails(keyDetails),
       db,
     };
+  }
+
+  /**
+   * Memory, idle time or access frequency, TTL and size of each key, in one
+   * round trip for the batch. One round trip per key made a scan of a server
+   * 65 ms away take eleven minutes for ten thousand keys.
+   */
+  private async probeKeys(
+    client: Valkey,
+    keys: string[],
+    types: (string | null)[],
+  ): Promise<{ probes: KeyProbe[]; sentFreq: boolean }> {
+    let sentFreq = this.keyScanUsesLfu;
+    const sizeCommands = types.map((type) => (type ? SIZE_COMMAND_BY_TYPE.get(type) : undefined));
+    const pipeline = client.pipeline();
+    keys.forEach((key, i) => {
+      pipeline.memory('USAGE', key);
+      this.queueObjectProbe(pipeline, key, sentFreq);
+      pipeline.ttl(key);
+      const sizeCommand = sizeCommands[i];
+      if (sizeCommand) pipeline.call(sizeCommand, key);
+    });
+    const results = (await pipeline.exec()) || [];
+    abortOnCommandTimeout(results);
+
+    let next = 0;
+    const probes: KeyProbe[] = keys.map((_, i) => ({
+      mem: results[next++],
+      object: results[next++],
+      ttl: results[next++],
+      size: sizeCommands[i] ? results[next++] : undefined,
+    }));
+    // Set from the probe these keys sent, not by toggling, so concurrent
+    // scans on one adapter can't flip it back.
+    if (probes.some((probe) => isLfuPolicyMismatch(probe.object?.[0]))) {
+      sentFreq = !sentFreq;
+      this.keyScanUsesLfu = sentFreq;
+      const retry = client.pipeline();
+      for (const key of keys) this.queueObjectProbe(retry, key, sentFreq);
+      // A retry that fails costs these keys their frequency, not the memory,
+      // TTL and size already read.
+      const retried = await retry.exec().then(
+        (replies) => replies || [],
+        (err: Error) => {
+          this.logger.debug(`Failed to re-read OBJECT for ${keys.length} keys: ${err.message}`);
+          return [];
+        },
+      );
+      abortOnCommandTimeout(retried);
+      probes.forEach((probe, i) => {
+        probe.object = retried[i];
+      });
+    }
+    return { probes, sentFreq };
   }
 
   private queueObjectProbe<P extends ReturnType<Valkey['pipeline']>>(
@@ -1621,6 +1952,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       return keys.map(() => null);
     }
     results = results || [];
+    abortOnCommandTimeout(results);
     return keys.map((_, i) => {
       const result = results[i];
       return result && !result[0] && result[1] != null ? String(result[1]) : null;
