@@ -729,6 +729,46 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — scan connection', () =>
     resetKeyScanActivity();
   });
 
+  it('keeps the own database on the scan connection when the main client reconnects mid-scan', async () => {
+    const { adapter, shared, scratch } = makeAdapter();
+    (adapter as unknown as { config: unknown }).config = { dbIndex: 1 };
+    shared.info.mockResolvedValue(
+      '# Keyspace\r\ndb0:keys=2,expires=0,avg_ttl=0\r\ndb1:keys=2,expires=0,avg_ttl=0',
+    );
+    scratch.scan.mockImplementationOnce(async () => {
+      // What the main client's `ready` handler does on a reconnect.
+      (adapter as unknown as { keyScanNoTouch?: boolean }).keyScanNoTouch = undefined;
+      return ['0', ['user:1', 'user:2']];
+    });
+
+    const results = await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(results.map((r) => r.db)).toEqual([0, 1]);
+    expect(scratch.scan).toHaveBeenCalledTimes(2);
+    expect(shared.scan).not.toHaveBeenCalled();
+  });
+
+  it('marks a proxy connection under the run id its INFO is folded to', async () => {
+    const { adapter } = makeAdapter();
+    const getInfo = jest
+      .spyOn(adapter, 'getInfo')
+      .mockImplementation(async (sections?: string[]) =>
+        sections?.[0] === 'server' ? { server: { run_id: 'folded-run' } } : { keyspace: {} },
+      );
+    let duringScan = false;
+    (adapter as unknown as { scanDatabases: unknown }).scanDatabases = jest.fn(async () => {
+      duringScan = keyScanAffects('folded-run');
+      return [];
+    });
+    resetKeyScanActivity();
+
+    await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(getInfo).toHaveBeenCalledWith(['server']);
+    expect(duringScan).toBe(true);
+    resetKeyScanActivity();
+  });
+
   it('reads db0 without SELECT, so an ACL that denies it still gets the scan connection', async () => {
     const { adapter, shared, scratch } = makeAdapter();
     scratch.select.mockRejectedValue(replyError('NOPERM'));

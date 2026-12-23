@@ -1391,6 +1391,9 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     let scratch: Valkey | null = null;
     // The database the scratch client is known to be on; null when unknown.
     let scratchDb: number | null = null;
+    // What this scan's scratch client answered, kept apart from the adapter
+    // field: a reconnect of the main client clears that one mid-scan.
+    let scratchNoTouch = false;
     const openScratch = async (db: number): Promise<Valkey> => {
       // After a tunnel drop, connectHost/connectPort point at the real (possibly
       // bastion-only) endpoint; a scratch client built now would dial it directly
@@ -1420,7 +1423,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
         });
         try {
           await scratch.connect();
-          await this.prepareKeyScanClient(scratch, clusterEnabled);
+          scratchNoTouch = await this.prepareKeyScanClient(scratch, clusterEnabled);
         } catch (error) {
           // A half-prepared client must not be reused without NO-TOUCH.
           await closeClient(scratch);
@@ -1464,7 +1467,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       if (tunnelDown || (this.keyScanNoTouch === false && !clusterEnabled)) return this.client;
       try {
         const client = await openScratch(db);
-        return this.keyScanNoTouch || clusterEnabled ? client : this.client;
+        return scratchNoTouch || clusterEnabled ? client : this.client;
       } catch (error) {
         this.logger.debug(
           `Key analytics reads db${db} on the shared connection: ${error instanceof Error ? error.message : error}`,
@@ -1500,19 +1503,21 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
    * idle time it reports. A server that refuses it is remembered, so later
    * scans do not open a connection for nothing.
    */
-  private async prepareKeyScanClient(client: Valkey, clusterEnabled: boolean): Promise<void> {
-    this.keyScanNoTouch = await client.call('CLIENT', 'NO-TOUCH', 'ON').then(
+  private async prepareKeyScanClient(client: Valkey, clusterEnabled: boolean): Promise<boolean> {
+    const noTouch = await client.call('CLIENT', 'NO-TOUCH', 'ON').then(
       () => true,
       (err: Error) => {
         if (err.name !== 'ReplyError') throw err;
         return false;
       },
     );
+    this.keyScanNoTouch = noTouch;
     if (clusterEnabled) {
       await client.call('READONLY').catch((err: Error) => {
         this.logger.debug(`READONLY refused on the key scan connection: ${err.message}`);
       });
     }
+    return noTouch;
   }
 
   /**
