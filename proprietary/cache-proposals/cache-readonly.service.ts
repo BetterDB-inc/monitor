@@ -987,6 +987,18 @@ export class CacheReadonlyService {
         categoryThresholds = {};
       }
     }
+    // An approved per-category proposal is written as `threshold:<category>`
+    // (CacheApplyDispatcher). Like `threshold`, it is the live value.
+    for (const [field, value] of Object.entries(raw)) {
+      if (!field.startsWith('threshold:') || value.length === 0) {
+        continue;
+      }
+      const category = field.slice('threshold:'.length);
+      const parsed = Number(value);
+      if (category.length > 0 && Number.isFinite(parsed)) {
+        categoryThresholds[category] = parsed;
+      }
+    }
     return {
       default_threshold: Number.isFinite(defaultThreshold)
         ? defaultThreshold
