@@ -463,7 +463,7 @@ Per-pattern counts come from the sampled keys:
 
 Key analytics history follows the standard retention policy (see [Data Retention](#data-retention)): self-hosted installs keep it until a retention window is configured; BetterDB Cloud prunes it at the tier window (Community 7 days, Pro 90, Enterprise 365).
 
-On a cluster, key analytics scans every primary that serves slots, and `KEY_ANALYTICS_SAMPLE_SIZE` applies per primary: through the registered node connections when the connection auto-registers its nodes (see [Cluster Auto-Registration](cluster-auto-registration.md)), and otherwise through short-lived connections it opens to each primary, up to four at a time.
+On a cluster, key analytics scans every primary that serves slots, and `KEY_ANALYTICS_SAMPLE_SIZE` applies per primary: through the registered node connections when the connection auto-registers its nodes (see [Cluster Auto-Registration](cluster-auto-registration.md)), and otherwise through short-lived connections it opens to each primary, up to four at a time. Keys are probed a hundred per round trip, so a scan of a server in another region takes seconds rather than minutes.
 
 A connection pointed at a single cluster node therefore reports the whole cluster too. Set `KEY_ANALYTICS_WHOLE_CLUSTER=false` to scan only the connected node, for example when each node is registered by hand as its own connection. Connections through an SSH tunnel or a proxy always scan only the node they reach.
 

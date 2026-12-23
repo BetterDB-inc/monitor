@@ -144,6 +144,18 @@ export const GRAPH_MEMORY_PROBES_PER_SCAN = 20;
 export const GRAPH_MEMORY_TTL_MS = 60 * 60 * 1000;
 export const GRAPH_MEMORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
+// Keys probed per round trip by a key-analytics scan (four commands each).
+export const KEY_PROBE_PIPELINE_KEYS = 100;
+
+type PipelineResult = [Error | null, unknown] | undefined;
+
+interface KeyProbe {
+  mem: PipelineResult;
+  object: PipelineResult;
+  ttl: PipelineResult;
+  size: PipelineResult;
+}
+
 class KeyScanTimeoutError extends Error {}
 
 async function rawRunId(client: Valkey): Promise<unknown> {
@@ -1708,6 +1720,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     let keyDetails: KeyDetail[] = [];
     let cursor = '0';
     let scanned = 0;
+    let probedAny = false;
 
     do {
       const [newCursor, scannedKeys] = await client.scan(cursor, 'COUNT', options.scanBatchSize);
@@ -1720,125 +1733,127 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       // error_replies and tripped BetterDB's own error-reply detection.
       const types = await this.readKeyTypes(client, keys);
 
-      for (const [index, key] of keys.entries()) {
-        scanned++;
+      for (let offset = 0; offset < keys.length; ) {
+        // The first key of a scan goes alone: under an LFU policy its OBJECT
+        // probe is refused, and one refusal is enough to learn that. Probing a
+        // whole batch would put a batch of error replies on the server.
+        const size = probedAny ? KEY_PROBE_PIPELINE_KEYS : 1;
+        probedAny = true;
+        const batch = keys.slice(offset, offset + size);
+        const batchTypes = types.slice(offset, offset + size);
+        offset += batch.length;
 
-        const pattern = extractPattern(key);
-        const stats = patternsMap.get(pattern) || {
-          pattern,
-          count: 0,
-          totalMemory: 0,
-          maxMemory: 0,
-          totalCardinality: 0,
-          maxCardinality: 0,
-          totalIdleTime: 0,
-          staleCount: 0,
-          withTtl: 0,
-          withoutTtl: 0,
-          ttlValues: [],
-          accessFrequencies: [],
-        };
-
+        let probes: KeyProbe[];
+        let sentFreq: boolean;
         try {
-          let keyType = types[index];
-          const sizeCommand = keyType ? SIZE_COMMAND_BY_TYPE.get(keyType) : undefined;
-          let sentFreq = this.keyScanUsesLfu;
-          const pipeline = client.pipeline();
-          pipeline.memory('USAGE', key);
-          this.queueObjectProbe(pipeline, key, sentFreq);
-          pipeline.ttl(key);
-          if (sizeCommand) pipeline.call(sizeCommand, key);
-
-          const results = (await pipeline.exec()) || [];
-          abortOnCommandTimeout(results);
-          const [memResult, , ttlResult, sizeResult] = results;
-          let objectResult = results[1];
-          // Set from the probe this key sent, not by toggling, so concurrent
-          // scans on one adapter can't flip it back.
-          if (isLfuPolicyMismatch(objectResult?.[0])) {
-            sentFreq = !sentFreq;
-            this.keyScanUsesLfu = sentFreq;
-            const retry = this.queueObjectProbe(client.pipeline(), key, sentFreq);
-            objectResult = ((await retry.exec()) || [])[0];
-          }
-          const idleResult = sentFreq ? undefined : objectResult;
-          const freqResult = sentFreq ? objectResult : undefined;
-
-          stats.count++;
-
-          let mem =
-            memResult && !memResult[0] && memResult[1] != null ? (memResult[1] as number) : null;
-
-          let cardinality: number | null =
-            sizeResult && !sizeResult[0] && sizeResult[1] != null ? (sizeResult[1] as number) : null;
-          // The key changed type since the batch TYPE, so that type is stale.
-          if (sizeResult?.[0]?.message.startsWith('WRONGTYPE')) keyType = null;
-          // The key was deleted since the batch TYPE (TTL -2): report it as gone,
-          // as a single pipeline did, not as its old type with size 0.
-          if (ttlResult && !ttlResult[0] && ttlResult[1] === -2) {
-            keyType = 'none';
-            cardinality = null;
-          }
-          // Only FalkorDB's graph module registers the graphdata type, so TYPE
-          // alone proves the GRAPH.* commands exist.
-          if (keyType === 'graphdata') {
-            const graph = await this.probeGraphKey(client, db, key);
-            // A graph under 1 MB reads as 0 MB; keep MEMORY USAGE when larger.
-            if (graph.memoryBytes !== null && (mem === null || graph.memoryBytes > mem)) {
-              mem = graph.memoryBytes;
-            }
-            cardinality = graph.cardinality;
-          }
-          if (mem !== null) {
-            stats.totalMemory += mem;
-            if (mem > stats.maxMemory) stats.maxMemory = mem;
-          }
-          if (cardinality !== null) {
-            stats.totalCardinality += cardinality;
-            if (cardinality > stats.maxCardinality) stats.maxCardinality = cardinality;
-          }
-
-          const idle =
-            idleResult && !idleResult[0] && idleResult[1] != null
-              ? (idleResult[1] as number)
-              : null;
-          if (idle !== null) {
-            stats.totalIdleTime += idle;
-            if (idle > STALE_KEY_IDLE_SECONDS) {
-              stats.staleCount = (stats.staleCount ?? 0) + 1;
-            }
-          }
-
-          const freq =
-            freqResult && !freqResult[0] && freqResult[1] != null
-              ? (freqResult[1] as number)
-              : null;
-          if (freq !== null) {
-            stats.accessFrequencies.push(freq);
-          }
-
-          const ttl = ttlResult?.[1] as number;
-          if (ttl > 0) {
-            stats.withTtl++;
-            stats.ttlValues.push(ttl);
-          } else {
-            stats.withoutTtl++;
-          }
-
-          patternsMap.set(pattern, stats);
-
-          keyDetails.push({
-            keyName: key,
-            keyType,
-            cardinality,
-            freqScore: freq,
-            idleSeconds: idle,
-            memoryBytes: mem,
-            ttl: ttl ?? null,
-          });
+          ({ probes, sentFreq } = await this.probeKeys(client, batch, batchTypes));
         } catch (err) {
           if (err instanceof KeyScanTimeoutError) throw err;
-          this.logger.debug(`Failed to inspect key ${key}: ${err}`);
+          scanned += batch.length;
+          this.logger.debug(`Failed to inspect ${batch.length} keys from ${batch[0]}: ${err}`);
+          continue;
+        }
+
+        for (const [index, key] of batch.entries()) {
+          scanned++;
+
+          const pattern = extractPattern(key);
+          const stats = patternsMap.get(pattern) || {
+            pattern,
+            count: 0,
+            totalMemory: 0,
+            maxMemory: 0,
+            totalCardinality: 0,
+            maxCardinality: 0,
+            totalIdleTime: 0,
+            staleCount: 0,
+            withTtl: 0,
+            withoutTtl: 0,
+            ttlValues: [],
+            accessFrequencies: [],
+          };
+
+          try {
+            let keyType = batchTypes[index];
+            const { mem: memResult, object: objectResult, ttl: ttlResult, size: sizeResult } = probes[index];
+            const idleResult = sentFreq ? undefined : objectResult;
+            const freqResult = sentFreq ? objectResult : undefined;
+            stats.count++;
+
+            let mem =
+              memResult && !memResult[0] && memResult[1] != null ? (memResult[1] as number) : null;
+
+            let cardinality: number | null =
+              sizeResult && !sizeResult[0] && sizeResult[1] != null ? (sizeResult[1] as number) : null;
+            // The key changed type since the batch TYPE, so that type is stale.
+            if (sizeResult?.[0]?.message.startsWith('WRONGTYPE')) keyType = null;
+            // The key was deleted since the batch TYPE (TTL -2): report it as gone,
+            // as a single pipeline did, not as its old type with size 0.
+            if (ttlResult && !ttlResult[0] && ttlResult[1] === -2) {
+              keyType = 'none';
+              cardinality = null;
+            }
+            // Only FalkorDB's graph module registers the graphdata type, so TYPE
+            // alone proves the GRAPH.* commands exist.
+            if (keyType === 'graphdata') {
+              const graph = await this.probeGraphKey(client, db, key);
+              // A graph under 1 MB reads as 0 MB; keep MEMORY USAGE when larger.
+              if (graph.memoryBytes !== null && (mem === null || graph.memoryBytes > mem)) {
+                mem = graph.memoryBytes;
+              }
+              cardinality = graph.cardinality;
+            }
+            if (mem !== null) {
+              stats.totalMemory += mem;
+              if (mem > stats.maxMemory) stats.maxMemory = mem;
+            }
+            if (cardinality !== null) {
+              stats.totalCardinality += cardinality;
+              if (cardinality > stats.maxCardinality) stats.maxCardinality = cardinality;
+            }
+
+            const idle =
+              idleResult && !idleResult[0] && idleResult[1] != null
+                ? (idleResult[1] as number)
+                : null;
+            if (idle !== null) {
+              stats.totalIdleTime += idle;
+              if (idle > STALE_KEY_IDLE_SECONDS) {
+                stats.staleCount = (stats.staleCount ?? 0) + 1;
+              }
+            }
+
+            const freq =
+              freqResult && !freqResult[0] && freqResult[1] != null
+                ? (freqResult[1] as number)
+                : null;
+            if (freq !== null) {
+              stats.accessFrequencies.push(freq);
+            }
+
+            const ttl = ttlResult?.[1] as number;
+            if (ttl > 0) {
+              stats.withTtl++;
+              stats.ttlValues.push(ttl);
+            } else {
+              stats.withoutTtl++;
+            }
+
+            patternsMap.set(pattern, stats);
+
+            keyDetails.push({
+              keyName: key,
+              keyType,
+              cardinality,
+              freqScore: freq,
+              idleSeconds: idle,
+              memoryBytes: mem,
+              ttl: ttl ?? null,
+            });
+          } catch (err) {
+            if (err instanceof KeyScanTimeoutError) throw err;
+            this.logger.debug(`Failed to inspect key ${key}: ${err}`);
+          }
         }
       }
 
@@ -1858,6 +1873,52 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       keyDetails: pruneKeyDetails(keyDetails),
       db,
     };
+  }
+
+  /**
+   * Memory, idle time or access frequency, TTL and size of each key, in one
+   * round trip for the batch. One round trip per key made a scan of a server
+   * 65 ms away take eleven minutes for ten thousand keys.
+   */
+  private async probeKeys(
+    client: Valkey,
+    keys: string[],
+    types: (string | null)[],
+  ): Promise<{ probes: KeyProbe[]; sentFreq: boolean }> {
+    let sentFreq = this.keyScanUsesLfu;
+    const sizeCommands = types.map((type) => (type ? SIZE_COMMAND_BY_TYPE.get(type) : undefined));
+    const pipeline = client.pipeline();
+    keys.forEach((key, i) => {
+      pipeline.memory('USAGE', key);
+      this.queueObjectProbe(pipeline, key, sentFreq);
+      pipeline.ttl(key);
+      const sizeCommand = sizeCommands[i];
+      if (sizeCommand) pipeline.call(sizeCommand, key);
+    });
+    const results = (await pipeline.exec()) || [];
+    abortOnCommandTimeout(results);
+
+    let next = 0;
+    const probes: KeyProbe[] = keys.map((_, i) => ({
+      mem: results[next++],
+      object: results[next++],
+      ttl: results[next++],
+      size: sizeCommands[i] ? results[next++] : undefined,
+    }));
+    // Set from the probe these keys sent, not by toggling, so concurrent
+    // scans on one adapter can't flip it back.
+    if (probes.some((probe) => isLfuPolicyMismatch(probe.object?.[0]))) {
+      sentFreq = !sentFreq;
+      this.keyScanUsesLfu = sentFreq;
+      const retry = client.pipeline();
+      for (const key of keys) this.queueObjectProbe(retry, key, sentFreq);
+      const retried = (await retry.exec()) || [];
+      abortOnCommandTimeout(retried);
+      probes.forEach((probe, i) => {
+        probe.object = retried[i];
+      });
+    }
+    return { probes, sentFreq };
   }
 
   private queueObjectProbe<P extends ReturnType<Valkey['pipeline']>>(

@@ -1426,6 +1426,20 @@ describe('AnomalyService', () => {
       expect(eventsOf(MetricType.LARGE_REPLY_PRESSURE)).toHaveLength(0);
     });
 
+    it('does not ask a server that refuses CONFIG for the threshold again on every poll', async () => {
+      dbClient.getConfigValue = jest
+        .fn()
+        .mockRejectedValue(new Error("ERR unknown command 'CONFIG'"));
+      commandLogAnalytics.getCachedEntries.mockReturnValue([largeReplyEntry(['GET', 'k'], 20000)]);
+
+      for (let i = 0; i < 10; i++) await poll();
+
+      const thresholdReads = (dbClient.getConfigValue as jest.Mock).mock.calls.filter(
+        ([setting]) => setting === 'commandlog-reply-larger-than',
+      );
+      expect(thresholdReads).toHaveLength(1);
+    });
+
     it('emits a WARNING once a command crosses the threshold enough times', async () => {
       dbClient.getConfigValue = jest.fn().mockResolvedValue('8192');
       const entries = Array.from({ length: 5 }, (_, i) =>
@@ -20045,6 +20059,22 @@ describe('AnomalyService', () => {
         .getRecentEvents()
         .filter((e) => e.metricType === MetricType.REPL_BUFFER_PRESSURE);
     };
+
+    it('does not ask a server that refuses CONFIG again on every poll', async () => {
+      dbClient.getConfigValue = jest
+        .fn()
+        .mockRejectedValue(new Error("ERR unknown command 'CONFIG'"));
+
+      for (let i = 0; i < 10; i++) {
+        now += 1000;
+        await poll();
+      }
+
+      const limitReads = (dbClient.getConfigValue as jest.Mock).mock.calls.filter(
+        ([setting]) => setting === 'client-output-buffer-limit',
+      );
+      expect(limitReads).toHaveLength(1);
+    });
 
     it('emits WARNING when a replica buffer crosses 60% of the hard limit', async () => {
       (dbClient.getClients as jest.Mock).mockResolvedValue(replicaClient(HARD * 0.7));

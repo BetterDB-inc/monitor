@@ -6019,6 +6019,11 @@ export class AnomalyService
             AnomalyService.LARGE_REPLY_THRESHOLD_RECHECK_POLLS,
           );
         } catch (cfgErr) {
+          // A refused CONFIG is asked again on the same slow cadence.
+          this.largeReplyThresholdRecheck.set(
+            ctx.connectionId,
+            AnomalyService.LARGE_REPLY_THRESHOLD_RECHECK_POLLS,
+          );
           this.logger.debug(
             `CONFIG GET commandlog-reply-larger-than failed for ${ctx.connectionName}: ${cfgErr instanceof Error ? cfgErr.message : cfgErr}`,
           );
@@ -6350,6 +6355,10 @@ export class AnomalyService
           this.cobLimitRecheck.set(key, this.cobLimitRecheckReads(key));
         }
       } catch (cobErr) {
+        // Asked again no sooner than after a success: a server that refuses
+        // CONFIG (every managed one) was asked on every poll, and each refusal
+        // is an error reply on the server being watched.
+        this.cobLimitRecheck.set(key, this.cobLimitRecheckReads(key));
         this.logger.debug(
           `CONFIG GET client-output-buffer-limit failed for ${ctx.connectionName}: ${cobErr instanceof Error ? cobErr.message : cobErr}`,
         );

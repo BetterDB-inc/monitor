@@ -7,6 +7,7 @@ import { useStoredMemorySnapshots } from '../hooks/useStoredMemorySnapshots';
 import { ConnectionCard } from '../components/dashboard/ConnectionCard';
 import { ConfigHazardBanner } from '../components/dashboard/ConfigHazardBanner';
 import { OverviewCards } from '../components/dashboard/OverviewCards';
+import { ClusterTotalsCard } from '../components/dashboard/ClusterTotalsCard';
 import { MemoryChart } from '../components/dashboard/MemoryChart';
 import { OpsChart } from '../components/dashboard/OpsChart';
 import { CpuChart } from '../components/dashboard/CpuChart';
@@ -36,6 +37,24 @@ export function Dashboard() {
   const { data: detailedHealth, error: detailedHealthError } = usePolling({
     fetcher: metricsApi.getDetailedHealth,
     interval: 30000,
+    refetchKey: currentConnection?.id,
+  });
+
+  // A cluster connection's INFO is one node's. The proxy already answers for
+  // the whole cluster, so it needs no totals of its own.
+  const showClusterTotals =
+    currentConnection?.capabilities?.clusterEnabled === true &&
+    !currentConnection.capabilities.isProxy;
+  const { data: clusterNodes } = usePolling({
+    fetcher: metricsApi.getClusterNodes,
+    interval: 30000,
+    enabled: showClusterTotals,
+    refetchKey: currentConnection?.id,
+  });
+  const { data: clusterNodeStats } = usePolling({
+    fetcher: metricsApi.getClusterNodeStats,
+    interval: 5000,
+    enabled: showClusterTotals,
     refetchKey: currentConnection?.id,
   });
 
@@ -210,6 +229,8 @@ export function Dashboard() {
           <CapabilitiesBadges />
         </div>
       </div>
+
+      {showClusterTotals && <ClusterTotalsCard nodes={clusterNodes} nodeStats={clusterNodeStats} />}
 
       <div className="flex flex-wrap gap-4">
         <ConnectionCard health={health} loading={healthLoading} connection={currentConnection} />

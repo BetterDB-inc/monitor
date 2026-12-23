@@ -6,6 +6,7 @@ import {
   CLUSTER_KEY_SCAN_CONCURRENCY,
   GRAPH_MEMORY_PROBES_PER_SCAN,
   GRAPH_MEMORY_TTL_MS,
+  KEY_PROBE_PIPELINE_KEYS,
   QUIT_TIMEOUT_MS,
   TLS_MATERIAL_RECHECK_MS,
   WHOAMI_TIMEOUT_MS,
@@ -305,6 +306,72 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — no error replies', () =
     const byName = new Map(result.keyDetails?.map((k) => [k.keyName, k]));
     expect(byName.get('gone')).toEqual(expect.objectContaining({ keyType: 'none', cardinality: null }));
     expect(byName.get('kept')).toEqual(expect.objectContaining({ keyType: 'string', cardinality: 3 }));
+  });
+
+  describe('in batches', () => {
+    const manyKeys = (count: number) =>
+      Object.fromEntries(Array.from({ length: count }, (_, i) => [`k:${i}`, 'string']));
+    const countPipelines = (adapter: UnifiedDatabaseAdapter) => {
+      const client = (adapter as unknown as { _client: { pipeline: () => unknown } })._client;
+      const pipeline = jest.fn(client.pipeline);
+      client.pipeline = pipeline;
+      return pipeline;
+    };
+
+    it('probes the keys of a scan a batch per round trip, the first key alone', async () => {
+      const sent: string[] = [];
+      const adapter = makeAdapter(manyKeys(250), () => [null, 3], sent);
+      const pipelines = countPipelines(adapter);
+
+      const [result] = await adapter.collectKeyAnalytics({ sampleSize: 1000, scanBatchSize: 1000 });
+
+      expect(result.scanned).toBe(250);
+      expect(result.patterns[0]).toMatchObject({ pattern: 'k:*', count: 250, totalCardinality: 750 });
+      // One TYPE pipeline, the first key, then 249 keys in batches of KEY_PROBE_PIPELINE_KEYS.
+      expect(pipelines).toHaveBeenCalledTimes(2 + Math.ceil(249 / KEY_PROBE_PIPELINE_KEYS));
+      expect(sent.filter((c) => c === 'STRLEN')).toHaveLength(250);
+    });
+
+    it('re-reads a whole batch with OBJECT FREQ when the policy turns LFU mid-scan', async () => {
+      const sent: string[] = [];
+      const lfuError = new Error('ERR An LFU maxmemory policy is selected, idle time not tracked.');
+      let idleProbes = 0;
+      const adapter = makeAdapter(
+        manyKeys(150),
+        (command) => {
+          if (command === 'OBJECT IDLETIME') return ++idleProbes > 50 ? [lfuError, null] : [null, 9];
+          return [null, command === 'OBJECT FREQ' ? 7 : 3];
+        },
+        sent,
+      );
+
+      const [result] = await adapter.collectKeyAnalytics({ sampleSize: 1000, scanBatchSize: 1000 });
+
+      const [pattern] = result.patterns;
+      // The first key and the second batch are probed before the switch is known.
+      expect(pattern.accessFrequencies).toHaveLength(150 - 1);
+      expect(pattern.count).toBe(150);
+      expect(sent.filter((c) => c === 'OBJECT FREQ')).toHaveLength(100 + 49);
+    });
+
+    it('skips a batch whose round trip fails and keeps scanning', async () => {
+      const adapter = makeAdapter(manyKeys(250), () => [null, 3], []);
+      const client = (adapter as unknown as { _client: { pipeline: () => { exec: () => Promise<unknown> } } })
+        ._client;
+      const original = client.pipeline;
+      let created = 0;
+      client.pipeline = () => {
+        const chain = original();
+        // Pipelines: TYPE, first key, then the batches; fail the first batch.
+        if (++created === 3) chain.exec = () => Promise.reject(new Error('Connection is closed.'));
+        return chain;
+      };
+
+      const [result] = await adapter.collectKeyAnalytics({ sampleSize: 1000, scanBatchSize: 1000 });
+
+      expect(result.scanned).toBe(250);
+      expect(result.patterns[0].count).toBe(250 - KEY_PROBE_PIPELINE_KEYS);
+    });
   });
 
   it('switches to OBJECT FREQ once IDLETIME errors under an LFU policy', async () => {
