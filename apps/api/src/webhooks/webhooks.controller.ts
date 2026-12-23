@@ -143,7 +143,7 @@ export class WebhooksController {
 
     const limit = query.limit || 100;
     const offset = query.offset || 0;
-    return this.webhooksService.getDeliveries(id, limit, offset) as Promise<WebhookDeliveryDto[]>;
+    return this.webhooksService.getDeliveries(id, limit, offset, query.status) as Promise<WebhookDeliveryDto[]>;
   }
 
   @Get('deliveries/:deliveryId')

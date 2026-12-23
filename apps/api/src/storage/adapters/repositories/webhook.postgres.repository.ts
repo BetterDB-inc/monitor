@@ -4,6 +4,7 @@ import {
   Webhook,
   WebhookDelivery,
   WebhookEventType,
+  DeliveryStatus,
 } from '../../../common/interfaces/storage-port.interface';
 import { WebhookPayloadFormat } from '@betterdb/shared';
 import { RowMappers } from '../base-sql.adapter';
@@ -206,10 +207,23 @@ export class WebhookPostgresRepository {
     webhookId: string,
     limit: number = 50,
     offset: number = 0,
+    status?: DeliveryStatus,
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
+    const params: unknown[] = [webhookId];
+    let where = 'webhook_id = $1';
+    if (status !== undefined) {
+      params.push(status);
+      where += ` AND status = $${params.length}`;
+    }
+    if (excludeStatus !== undefined) {
+      params.push(excludeStatus);
+      where += ` AND status <> $${params.length}`;
+    }
+    params.push(limit, offset);
     const result = await this.pool.query(
-      'SELECT * FROM webhook_deliveries WHERE webhook_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
-      [webhookId, limit, offset],
+      `SELECT * FROM webhook_deliveries WHERE ${where} ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params,
     );
 
     return result.rows.map((row) => this.mappers.mapDeliveryRow(row));
@@ -292,6 +306,28 @@ export class WebhookPostgresRepository {
       [limit],
     );
 
+    return result.rows.map((row) => this.mappers.mapDeliveryRow(row));
+  }
+
+  async getLatestLifecycleDeliveries(events: WebhookEventType[]): Promise<WebhookDelivery[]> {
+    if (events.length === 0) return [];
+    const statusClass = `CASE
+        WHEN status = 'suppressed' THEN 1
+        WHEN status IN ('success', 'retrying', 'pending') THEN 2
+        ELSE 3
+      END`;
+    // Divergence is per replica: each replica's opener/resolver is its own lifecycle.
+    const subject = `CASE WHEN event_type IN ('replication.divergence', 'replication.recovered')
+          THEN COALESCE(payload->'data'->>'replica', '') ELSE '' END`;
+    const result = await this.pool.query(
+      `SELECT DISTINCT ON (connection_id, event_type, ${subject}, ${statusClass}) *
+         FROM webhook_deliveries
+        WHERE event_type = ANY($1)
+        ORDER BY connection_id, event_type, ${subject}, ${statusClass},
+                 COALESCE((payload->>'timestamp')::numeric, EXTRACT(EPOCH FROM created_at) * 1000) DESC,
+                 created_at DESC, id DESC`,
+      [events],
+    );
     return result.rows.map((row) => this.mappers.mapDeliveryRow(row));
   }
 

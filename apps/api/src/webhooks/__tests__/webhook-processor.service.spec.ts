@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { WebhookProcessorService } from '../webhook-processor.service';
 import { WebhooksService } from '../webhooks.service';
@@ -231,5 +232,42 @@ describe('WebhookProcessorService', () => {
       );
       expect(delay).toBe(60000);
     });
+  });
+});
+
+describe('WebhookProcessorService manual retry of a held suppressed opener', () => {
+  const delivery = {
+    id: 'd-1',
+    webhookId: 'webhook-1',
+    eventType: 'instance.down' as any,
+    payload: { event: 'instance.down', timestamp: 1, data: { message: 'down' } } as any,
+    status: DeliveryStatus.SUPPRESSED,
+    attempts: 0,
+    connectionId: 'conn-1',
+    createdAt: 1,
+  };
+
+  function build(held: boolean) {
+    const storage = { getDelivery: jest.fn().mockResolvedValue(delivery), updateDelivery: jest.fn() } as any;
+    const webhooks = {
+      getWebhook: jest.fn().mockResolvedValue({ id: 'webhook-1', retryPolicy: { maxRetries: 3 } }),
+    } as any;
+    const dispatcher = { sendWebhook: jest.fn().mockResolvedValue(DeliveryStatus.SUCCESS) } as any;
+    const maintenance = { isHeld: jest.fn().mockReturnValue(held) } as any;
+    const service = new WebhookProcessorService(storage, webhooks, dispatcher, maintenance);
+    return { service, storage, maintenance };
+  }
+
+  it('refuses while the opener is held, and leaves the row alone', async () => {
+    const { service, storage, maintenance } = build(true);
+    await expect(service.manualRetry('d-1')).rejects.toBeInstanceOf(ConflictException);
+    expect(maintenance.isHeld).toHaveBeenCalledWith('instance.down', { message: 'down' }, 'conn-1');
+    expect(storage.updateDelivery).not.toHaveBeenCalled();
+  });
+
+  it('allows it once the opener is no longer held', async () => {
+    const { service, storage } = build(false);
+    await service.manualRetry('d-1');
+    expect(storage.updateDelivery).toHaveBeenCalledWith('d-1', expect.objectContaining({ status: DeliveryStatus.RETRYING }));
   });
 });

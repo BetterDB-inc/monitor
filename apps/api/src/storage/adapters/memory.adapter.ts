@@ -40,6 +40,7 @@ import {
   Webhook,
   WebhookDelivery,
   WebhookEventType,
+  DeliveryStatus,
   StoredSlowLogEntry,
   SlowLogQueryOptions,
   StoredCommandLogEntry,
@@ -140,6 +141,8 @@ import {
   type ClientStatsGroup,
 } from './client-analytics-stats';
 import { WebhookMemoryRepository } from './repositories/webhook.memory.repository';
+import { MaintenanceWindowMemoryRepository } from './repositories/maintenance-window.memory.repository';
+import type { MaintenanceWindowRepository } from '../../common/interfaces/maintenance-window-repository.interface';
 import {
   SlowLogMemoryRepository,
   isSameLogEntry,
@@ -267,6 +270,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   private settings: AppSettings | null = null;
   private readonly MAX_DELIVERIES_PER_WEBHOOK = 1000;
   private readonly webhookRepo = new WebhookMemoryRepository(this.MAX_DELIVERIES_PER_WEBHOOK);
+  private readonly maintenanceWindowRepo = new MaintenanceWindowMemoryRepository();
   private readonly slowlogRepo = new SlowLogMemoryRepository();
   private readonly invitationRepo = new InvitationMemoryRepository();
   private readonly activityRepo = new ActivityMemoryRepository();
@@ -1311,8 +1315,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     webhookId: string,
     limit: number = 50,
     offset: number = 0,
+    status?: DeliveryStatus,
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]> {
-    return this.webhookRepo.getDeliveriesByWebhook(webhookId, limit, offset);
+    return this.webhookRepo.getDeliveriesByWebhook(webhookId, limit, offset, status, excludeStatus);
   }
 
   async updateDelivery(
@@ -1327,6 +1333,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     connectionId?: string,
   ): Promise<WebhookDelivery[]> {
     return this.webhookRepo.getRetriableDeliveries(limit, connectionId);
+  }
+
+  async getLatestLifecycleDeliveries(events: WebhookEventType[]): Promise<WebhookDelivery[]> {
+    return this.webhookRepo.getLatestLifecycleDeliveries(events);
   }
 
   async pruneOldDeliveries(cutoffTimestamp: number, connectionId?: string): Promise<number> {
@@ -3857,6 +3867,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       }
     }
     return pruned;
+  }
+
+  getMaintenanceWindowRepository(): MaintenanceWindowRepository {
+    return this.maintenanceWindowRepo;
   }
 
   getInvitationRepository(): InvitationRepository {

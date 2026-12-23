@@ -38,6 +38,7 @@ export type {
   OtelTraceQueryOptions,
 } from '@betterdb/shared';
 import type {
+  DeliveryStatus,
   ClusterLoadTotal,
   ClusterNodeLoadSample,
   ScaleEvaluation,
@@ -122,6 +123,7 @@ export type {
   ScheduledCaptureQueryOptions,
   ScheduledCapturePatch,
 } from '@betterdb/shared';
+import type { MaintenanceWindowRepository } from './maintenance-window-repository.interface';
 import type { InvitationRepository } from './invitation-repository.interface';
 import type { ActivityRepository } from './activity-repository.interface';
 import type {
@@ -905,6 +907,9 @@ export interface StoragePort {
     webhookId: string,
     limit?: number,
     offset?: number,
+    status?: DeliveryStatus,
+    /** Leave out rows with this status before paging (health ignores SUPPRESSED). */
+    excludeStatus?: DeliveryStatus,
   ): Promise<WebhookDelivery[]>;
   updateDelivery(
     id: string,
@@ -912,6 +917,15 @@ export interface StoragePort {
   ): Promise<boolean>;
   getRetriableDeliveries(limit?: number, connectionId?: string): Promise<WebhookDelivery[]>;
   pruneOldDeliveries(cutoffTimestamp: number, connectionId?: string): Promise<number>;
+  /**
+   * For maintenance-window lifecycle rebuild: the newest delivery per
+   * (connection_id, event_type, subject, status class) for the given events, where
+   * the subject is the replica for divergence events ('' otherwise), the class is
+   * 'suppressed', 'accepted' (success | retrying | pending) or 'other', and
+   * "newest" is by payload timestamp, then insert time.
+   * No time bound and no row cap: the result is at most connections × events × 3.
+   */
+  getLatestLifecycleDeliveries(events: WebhookEventType[]): Promise<WebhookDelivery[]>;
 
   // Bulk-Delete Audit Methods - one row per execute run
   saveBulkDeleteAudit(record: StoredBulkDeleteAudit): Promise<string>;
@@ -1253,6 +1267,8 @@ export interface StoragePort {
     store_name: string;
     target_discriminator: string;
   }): Promise<number>;
+
+  getMaintenanceWindowRepository(): MaintenanceWindowRepository;
 
   getInvitationRepository(): InvitationRepository;
 

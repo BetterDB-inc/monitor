@@ -1,6 +1,6 @@
 import { Injectable, Inject, Logger, BadRequestException, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
 import { randomBytes, createHmac } from 'crypto';
-import type { Webhook, WebhookDelivery, WebhookEventType, DEFAULT_RETRY_POLICY } from '@betterdb/shared';
+import type { DeliveryStatus, Webhook, WebhookDelivery, WebhookEventType, DEFAULT_RETRY_POLICY } from '@betterdb/shared';
 import { Tier, validateEventsForTier, getRequiredTierForEvent, getEventsForTier, getLockedEventsForTier } from '@betterdb/shared';
 import { WebhookPayloadFormat } from '@betterdb/shared';
 import { assertSafeOutboundUrl } from '../common/utils/outbound-url-guard';
@@ -219,8 +219,13 @@ export class WebhooksService {
   /**
    * Get webhook deliveries
    */
-  async getDeliveries(webhookId: string, limit: number = 100, offset: number = 0): Promise<WebhookDelivery[]> {
-    return this.storageClient.getDeliveriesByWebhook(webhookId, limit, offset);
+  async getDeliveries(
+    webhookId: string,
+    limit: number = 100,
+    offset: number = 0,
+    status?: DeliveryStatus,
+  ): Promise<WebhookDelivery[]> {
+    return this.storageClient.getDeliveriesByWebhook(webhookId, limit, offset, status);
   }
 
   /**
