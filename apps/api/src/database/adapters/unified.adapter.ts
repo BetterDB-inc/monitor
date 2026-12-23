@@ -143,6 +143,18 @@ export const GRAPH_MEMORY_PROBES_PER_SCAN = 20;
 export const GRAPH_MEMORY_TTL_MS = 60 * 60 * 1000;
 export const GRAPH_MEMORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
+class KeyScanTimeoutError extends Error {}
+
+// A command that times out inside a pipeline does not reject exec(): it comes
+// back as that command's error and the client stays ready. Against a node that
+// stopped answering, every further key would wait out the deadline again, so
+// the first timeout ends the scan of that database.
+function abortOnCommandTimeout(results: ReadonlyArray<[Error | null, unknown]>): void {
+  if (results.some(([error]) => error?.message === 'Command timed out')) {
+    throw new KeyScanTimeoutError('Key scan stopped: the server did not answer in time');
+  }
+}
+
 async function closeClient(client: Valkey): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const quit = client.quit().then(
@@ -1689,6 +1701,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
           if (sizeCommand) pipeline.call(sizeCommand, key);
 
           const results = (await pipeline.exec()) || [];
+          abortOnCommandTimeout(results);
           const [memResult, , ttlResult, sizeResult] = results;
           let objectResult = results[1];
           // Set from the probe this key sent, not by toggling, so concurrent
@@ -1775,6 +1788,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
             ttl: ttl ?? null,
           });
         } catch (err) {
+          if (err instanceof KeyScanTimeoutError) throw err;
           this.logger.debug(`Failed to inspect key ${key}: ${err}`);
         }
       }
@@ -1820,6 +1834,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       return keys.map(() => null);
     }
     results = results || [];
+    abortOnCommandTimeout(results);
     return keys.map((_, i) => {
       const result = results[i];
       return result && !result[0] && result[1] != null ? String(result[1]) : null;

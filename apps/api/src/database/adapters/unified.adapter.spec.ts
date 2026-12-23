@@ -692,6 +692,19 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — scan connection', () =>
     expect(overrides.commandTimeout).toBeGreaterThan(0);
   });
 
+  it('stops the scan at the first command that times out instead of waiting on every key', async () => {
+    const { adapter, shared, scratch } = makeAdapter();
+    const exec = jest.fn().mockResolvedValue([[new Error('Command timed out'), null]]);
+    const chain: Record<string, unknown> = { exec };
+    for (const method of ['type', 'memory', 'object', 'ttl', 'call']) chain[method] = () => chain;
+    scratch.pipeline = (() => chain) as unknown as typeof scratch.pipeline;
+    shared.pipeline = scratch.pipeline;
+
+    await expect(adapter.collectKeyAnalytics(scanOptions)).rejects.toThrow('did not answer in time');
+
+    expect(exec).toHaveBeenCalledTimes(1);
+  });
+
   it('reads db0 without SELECT, so an ACL that denies it still gets the scan connection', async () => {
     const { adapter, shared, scratch } = makeAdapter();
     scratch.select.mockRejectedValue(replyError('NOPERM'));
