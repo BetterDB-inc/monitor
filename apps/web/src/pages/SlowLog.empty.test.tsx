@@ -20,9 +20,11 @@ vi.mock('../hooks/useStoredCommandLogPatterns', () => ({ useStoredCommandLogPatt
 
 function renderPage(liveData: unknown) {
   // Only the enabled live query answers; the others stay without data.
-  mockUsePolling.mockImplementation(({ enabled }: { enabled?: boolean }) => ({
-    data: enabled === false ? undefined : liveData,
-  }));
+  mockUsePolling.mockImplementation(
+    ({ enabled, queryKey }: { enabled?: boolean; queryKey?: readonly unknown[] }) => ({
+      data: enabled === false || queryKey?.[0] === 'log-capture-summary' ? undefined : liveData,
+    }),
+  );
   render(
     <MemoryRouter>
       <SlowLog />
