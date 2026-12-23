@@ -312,6 +312,8 @@ migration error.
 
 With auto-registration on, every node is registered as its own connection within about a minute, Key Analytics scans every primary and stores one merged result, and those anomalies stop. Each node is dialled at the hostname the cluster announces, with the seed's password and TLS settings, so the ElastiCache security group must allow the monitor to reach every node on the cache port, not only the Configuration endpoint.
 
+**Global Datastore secondaries are read-only copies.** In the secondary cluster of a Global Datastore, the nodes `CLUSTER NODES` lists as primaries are themselves replicas of the primary region's nodes. The Cluster page's Replication tab marks such a cluster as a read-only copy and names the node each primary replicates from, with its link status. To see how many bytes a secondary is behind, register the primary cluster as a connection too, with node auto-registration on: the gap is the upstream node's `master_repl_offset` minus the secondary node's own offset, read a moment apart. Replication divergence detection runs on the primary cluster, where the secondary's nodes appear as replicas of each shard, listed by the address ElastiCache reports for them.
+
 **Serverless scales to zero.** ElastiCache Serverless suspends clusters after a period of inactivity. The first connection after suspension may take a few seconds - the agent handles this automatically with reconnect backoff.
 
 ## Troubleshooting

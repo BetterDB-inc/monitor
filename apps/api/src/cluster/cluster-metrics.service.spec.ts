@@ -199,6 +199,91 @@ used_cpu_user:20.3\r
       expect(replicaNode?.selfReportedRole).toBe('master');
     });
 
+    describe('a primary that follows a node outside the cluster', () => {
+      const followerInfo = (masterHost: string) =>
+        mockInfoString.replace(
+          'master_repl_offset:1000\r\nrole:master\r\n',
+          'role:slave\r\n' +
+            `master_host:${masterHost}\r\n` +
+            'master_port:6379\r\n' +
+            'master_link_status:up\r\n' +
+            'master_last_io_seconds_ago:2\r\n' +
+            'slave_repl_offset:900\r\n' +
+            'master_replid:abc\r\n' +
+            'master_repl_offset:900\r\n',
+        );
+      const primaryStats = async () =>
+        (await service.getClusterNodeStats()).find((stat) => stat.nodeId === 'node1');
+
+      it('reports the upstream and how far behind it the node is', async () => {
+        mockClient.info.mockResolvedValue(followerInfo('primary-region.example.com'));
+        mockConnectionRegistry.findConfigByHostPort.mockReturnValue({ id: 'upstream-conn' });
+        const getInfo = jest
+          .fn()
+          .mockResolvedValue({ replication: { master_replid: 'abc', master_repl_offset: '1500' } });
+        mockConnectionRegistry.get.mockReturnValue({ getInfo });
+
+        const stats = await primaryStats();
+
+        expect(mockConnectionRegistry.findConfigByHostPort).toHaveBeenCalledWith(
+          'primary-region.example.com',
+          6379,
+        );
+        expect(getInfo).toHaveBeenCalledWith(['replication']);
+        expect(stats?.externalUpstream).toEqual({
+          address: 'primary-region.example.com:6379',
+          linkStatus: 'up',
+          lastIoSecondsAgo: 2,
+          connectionId: 'upstream-conn',
+          offsetBehind: 600,
+        });
+      });
+
+      it('leaves the gap unset when the upstream is not a registered connection', async () => {
+        mockClient.info.mockResolvedValue(followerInfo('primary-region.example.com'));
+
+        const stats = await primaryStats();
+
+        expect(stats?.externalUpstream).toEqual({
+          address: 'primary-region.example.com:6379',
+          linkStatus: 'up',
+          lastIoSecondsAgo: 2,
+        });
+      });
+
+      it('leaves the gap unset when the upstream is on another replication history', async () => {
+        mockClient.info.mockResolvedValue(followerInfo('primary-region.example.com'));
+        mockConnectionRegistry.findConfigByHostPort.mockReturnValue({ id: 'upstream-conn' });
+        mockConnectionRegistry.get.mockReturnValue({
+          getInfo: jest
+            .fn()
+            .mockResolvedValue({ replication: { master_replid: 'other', master_repl_offset: '1500' } }),
+        });
+
+        const stats = await primaryStats();
+
+        expect(stats?.externalUpstream?.connectionId).toBe('upstream-conn');
+        expect(stats?.externalUpstream?.offsetBehind).toBeUndefined();
+      });
+
+      it('does not report a primary that follows another node of the cluster', async () => {
+        mockClient.info.mockResolvedValue(followerInfo('192.168.1.11'));
+
+        const stats = await primaryStats();
+
+        expect(stats?.selfReportedRole).toBe('replica');
+        expect(stats?.externalUpstream).toBeUndefined();
+      });
+
+      it('does not report a node the cluster lists as a replica', async () => {
+        mockClient.info.mockResolvedValue(followerInfo('primary-region.example.com'));
+
+        const stats = (await service.getClusterNodeStats()).find((stat) => stat.nodeId === 'node2');
+
+        expect(stats?.externalUpstream).toBeUndefined();
+      });
+    });
+
     it('leaves write calls unread unless the caller asks for commandstats', async () => {
       const stats = await service.getClusterNodeStats();
 
