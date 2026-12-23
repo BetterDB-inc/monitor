@@ -517,6 +517,7 @@ import {
   drainClosedWindows,
   DIVERGENCE_PERSIST_BACKLOG,
   type ClosedDivergenceWindow,
+  mergeReplicaHistories,
   replicaObservedLevel,
   staleAckWindow,
   requeueClosedWindows,
@@ -15380,6 +15381,24 @@ export class AnomalyService
   }
 
   async getReplicationDivergenceHistory(
+    connectionId: string,
+    startTime: number,
+    endTime: number,
+  ): Promise<ReplicaDivergenceHistory[]> {
+    // A node registered as its own connection is tracked there and retired
+    // from the seed's fan-out, so the seed's own rows stop at that point.
+    const members = this.connectionRegistry
+      .listMembers(connectionId)
+      .filter((member) => member.membership?.retiredAt === undefined);
+    const histories = await Promise.all(
+      [connectionId, ...members.map((member) => member.id)].map((id) =>
+        this.connectionDivergenceHistory(id, startTime, endTime),
+      ),
+    );
+    return histories.length === 1 ? histories[0] : mergeReplicaHistories(histories);
+  }
+
+  private async connectionDivergenceHistory(
     connectionId: string,
     startTime: number,
     endTime: number,

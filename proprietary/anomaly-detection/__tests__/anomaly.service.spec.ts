@@ -28440,6 +28440,55 @@ describe('AnomalyService', () => {
       expect(history[1].windows[0]).toMatchObject({ replicaGapBytes: null, replicaView: null });
     });
 
+    it('shows a seed the replicas its registered nodes track', async () => {
+      const registry = (service as any).connectionRegistry;
+      registry.listMembers.mockImplementation((seedId: string) =>
+        seedId === 'conn-1'
+          ? [
+              { id: 'node-1', membership: { seedId: 'conn-1' } },
+              { id: 'node-gone', membership: { seedId: 'conn-1', retiredAt: T0 } },
+            ]
+          : [],
+      );
+      let now = T0;
+      for (let i = 0; i < 7; i++) {
+        await (service as any).detectReplicationDivergence(sample(now, 0), { ...mockCtx, connectionId: 'node-1' });
+        now += 10_000;
+      }
+      jest.spyOn(Date, 'now').mockReturnValue(now);
+      storage.getReplicationDivergenceWindows.mockImplementation(
+        async ({ connectionId }: { connectionId: string }) =>
+          connectionId === 'conn-1'
+            ? [
+                {
+                  id: 'w1',
+                  connectionId: 'conn-1',
+                  replicaAddr: '10.0.0.2:6379',
+                  windowStart: T0 - 60_000,
+                  windowEnd: T0 - 30_000,
+                  gapBytes: MiB,
+                  bytesPerSec: MiB,
+                  secondsBehind: 1,
+                },
+              ]
+            : [],
+      );
+
+      const own = await (service as any).connectionDivergenceHistory('conn-1', T0 - 120_000, now + 1);
+      const history = await service.getReplicationDivergenceHistory('conn-1', T0 - 120_000, now + 1);
+
+      expect(own.map((h: { replica: string; level: string }) => [h.replica, h.level])).toEqual([
+        ['10.0.0.2:6379', 'unobserved'],
+      ]);
+      expect(history.map((h) => [h.replica, h.level])).toEqual([['10.0.0.2:6379', 'none']]);
+      expect(history[0].latest).toMatchObject({ gapBytes: 0 });
+      expect(history[0].windows[0]).toMatchObject({ end: T0 - 30_000, gapBytes: MiB });
+      expect(history[0].windows.length).toBeGreaterThan(1);
+      expect(storage.getReplicationDivergenceWindows).not.toHaveBeenCalledWith(
+        expect.objectContaining({ connectionId: 'node-gone' }),
+      );
+    });
+
     it('reads a stored gap as behind until a live window closes', async () => {
       jest.spyOn(Date, 'now').mockReturnValue(await feed([0], T0));
       storage.getReplicationDivergenceWindows.mockResolvedValueOnce([

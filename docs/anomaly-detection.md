@@ -850,7 +850,7 @@ Default noise floors (see [Spike/Drop Detection](#3-spikedrop-detection)):
 **Why anomalies matter**: A replica can fall behind while `lag` stays low, which risks data loss on failover and full resyncs
 **Typical baseline**: Near zero
 **Source**: `INFO replication` (`master_repl_offset`, `slaveN` or `replicaN` offset, state and lag)
-**Detection method**: Window-based detector (not z-score based). See the [REPLICATION_DIVERGENCE pattern](#replication_divergence) for thresholds. The anomaly page shows each replica's status. Divergence sends `replication.divergence` instead of `anomaly.detected`.
+**Detection method**: Window-based detector (not z-score based). See the [REPLICATION_DIVERGENCE pattern](#replication_divergence) for thresholds. The anomaly page shows each replica's status; on a cluster or Sentinel connection whose nodes are registered as their own connections, it lists the replicas those connections track as well. Divergence sends `replication.divergence` instead of `anomaly.detected`.
 
 ### connection_churn
 **What it measures**: New connections per second, and new connections per command

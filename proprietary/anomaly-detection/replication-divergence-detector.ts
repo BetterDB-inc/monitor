@@ -644,6 +644,32 @@ export function withReplicaView(window: DivergenceWindow): Required<DivergenceWi
   return { ...window, replicaGapBytes: window.replicaGapBytes ?? null, replicaView: window.replicaView ?? null };
 }
 
+const OBSERVED_RANK: Record<ReplicaObservedLevel, number> = {
+  unobserved: 0,
+  none: 1,
+  behind: 2,
+  warning: 3,
+  critical: 4,
+};
+
+export function mergeReplicaHistories(histories: ReplicaDivergenceHistory[][]): ReplicaDivergenceHistory[] {
+  const merged = new Map<string, ReplicaDivergenceHistory>();
+  for (const entry of histories.flat()) {
+    const known = merged.get(entry.replica);
+    if (!known) {
+      merged.set(entry.replica, { ...entry, windows: [...entry.windows] });
+      continue;
+    }
+    const ends = new Set(known.windows.map((w) => w.end));
+    const windows = [...known.windows, ...entry.windows.filter((w) => !ends.has(w.end))].sort(
+      (a, b) => a.end - b.end,
+    );
+    const current = OBSERVED_RANK[entry.level] > OBSERVED_RANK[known.level] ? entry : known;
+    merged.set(entry.replica, { replica: entry.replica, level: current.level, latest: current.latest, windows });
+  }
+  return [...merged.values()].sort((a, b) => a.replica.localeCompare(b.replica));
+}
+
 export function divergenceWindowsHeld(
   state: DivergenceConnectionState | undefined,
   startTime: number,

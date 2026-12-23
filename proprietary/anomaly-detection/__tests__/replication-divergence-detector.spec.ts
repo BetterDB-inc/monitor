@@ -27,6 +27,8 @@ import {
   describeViewDisagreement,
   replicaEventIds,
   replicasToSample,
+  mergeReplicaHistories,
+  ReplicaDivergenceHistory,
 } from '../replication-divergence-detector';
 import { ReplicaOffset, ReplicationStreamSample, ReplicationStreamTracker } from '../replication-stream';
 
@@ -1515,5 +1517,58 @@ describe("the replica's own view", () => {
 
     expect(replicasToSample(h.state, [])).toEqual([ADDR]);
     expect(replicaEventIds(h.state.replicas.get(ADDR)!)).toEqual([]);
+  });
+});
+
+describe('mergeReplicaHistories', () => {
+  const window = (end: number, gapBytes: number) => ({
+    start: end - WINDOW_MS,
+    end,
+    gapBytes,
+    bytesPerSec: null,
+    secondsBehind: null,
+    replicaGapBytes: null,
+    replicaView: null,
+  });
+  const history = (
+    replica: string,
+    level: ReplicaDivergenceHistory['level'],
+    ends: number[],
+  ): ReplicaDivergenceHistory => {
+    const windows = ends.map((end) => window(end, end));
+    return { replica, level, latest: level === 'unobserved' ? null : windows[windows.length - 1], windows };
+  };
+
+  it('takes the level and latest window from the connection that observes the replica', () => {
+    const [merged] = mergeReplicaHistories([
+      [history(ADDR, 'unobserved', [1000, 2000])],
+      [history(ADDR, 'none', [2000, 3000])],
+    ]);
+
+    expect(merged.level).toBe('none');
+    expect(merged.latest).toMatchObject({ end: 3000 });
+    expect(merged.windows.map((w) => w.end)).toEqual([1000, 2000, 3000]);
+  });
+
+  it('keeps the most severe level when two connections observe the replica', () => {
+    const [merged] = mergeReplicaHistories([
+      [history(ADDR, 'critical', [1000])],
+      [history(ADDR, 'behind', [2000])],
+    ]);
+
+    expect(merged.level).toBe('critical');
+    expect(merged.latest).toMatchObject({ end: 1000 });
+  });
+
+  it('lists the replicas of every connection in address order', () => {
+    const merged = mergeReplicaHistories([
+      [history('10.0.0.9:6379', 'none', [1000])],
+      [history(ADDR, 'unobserved', [1000])],
+    ]);
+
+    expect(merged.map((h) => [h.replica, h.level])).toEqual([
+      [ADDR, 'unobserved'],
+      ['10.0.0.9:6379', 'none'],
+    ]);
   });
 });
