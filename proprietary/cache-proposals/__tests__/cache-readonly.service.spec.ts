@@ -628,6 +628,94 @@ describe('CacheReadonlyService', () => {
       expect(result.reasoning).toMatch(/\$50\.00/);
       expect(result.reasoning).toMatch(/saved cost/);
     });
+
+    describe('approved per-category threshold (threshold:{category} in __config)', () => {
+      // 30 hits at 0.02, 40 hits at 0.06, 30 misses at 0.2, all in category faq.
+      const seedFaqWindow = (client: StubValkey): void => {
+        const now = Date.now();
+        seedSimilarityWindow(client, SEMANTIC_NAME, [
+          ...Array.from({ length: 30 }, (_, i) => ({
+            score: 0.02,
+            result: 'hit' as const,
+            category: 'faq',
+            ts: now + i,
+          })),
+          ...Array.from({ length: 40 }, (_, i) => ({
+            score: 0.06,
+            result: 'hit' as const,
+            category: 'faq',
+            ts: now + 100 + i,
+          })),
+          ...Array.from({ length: 30 }, (_, i) => ({
+            score: 0.2,
+            result: 'miss' as const,
+            category: 'faq',
+            ts: now + 200 + i,
+          })),
+        ]);
+      };
+
+      it('uses the override as the current threshold for that category', async () => {
+        const { service, client } = await buildService();
+        client.hashes[`${SEMANTIC_NAME}:__config`] = {
+          threshold: '0.1',
+          'threshold:faq': '0.07',
+        };
+        seedFaqWindow(client);
+        const result = await service.thresholdRecommendation(CONNECTION_ID, SEMANTIC_NAME, {
+          category: 'faq',
+          minSamples: 50,
+        });
+        expect(result.current_threshold).toBe(0.07);
+        // Tightening further, to 0.04, would drop the 40 hits at 0.06.
+        expect(result.recommendation).toBe('optimal');
+      });
+
+      it('prefers the override over the category_thresholds baseline', async () => {
+        const { service, client } = await buildService();
+        client.hashes[`${SEMANTIC_NAME}:__config`] = {
+          threshold: '0.1',
+          category_thresholds: '{"faq":0.12}',
+          'threshold:faq': '0.07',
+        };
+        seedFaqWindow(client);
+        const result = await service.thresholdRecommendation(CONNECTION_ID, SEMANTIC_NAME, {
+          category: 'faq',
+          minSamples: 50,
+        });
+        expect(result.current_threshold).toBe(0.07);
+      });
+
+      it('ignores an empty or non-numeric override', async () => {
+        for (const override of ['', 'abc']) {
+          const { service, client } = await buildService();
+          client.hashes[`${SEMANTIC_NAME}:__config`] = {
+            threshold: '0.1',
+            category_thresholds: '{"faq":0.12}',
+            'threshold:faq': override,
+          };
+          seedFaqWindow(client);
+          const result = await service.thresholdRecommendation(CONNECTION_ID, SEMANTIC_NAME, {
+            category: 'faq',
+            minSamples: 50,
+          });
+          expect(result.current_threshold).toBe(0.12);
+        }
+      });
+
+      it('keeps the default threshold when no category is requested', async () => {
+        const { service, client } = await buildService();
+        client.hashes[`${SEMANTIC_NAME}:__config`] = {
+          threshold: '0.1',
+          'threshold:faq': '0.07',
+        };
+        seedFaqWindow(client);
+        const result = await service.thresholdRecommendation(CONNECTION_ID, SEMANTIC_NAME, {
+          minSamples: 50,
+        });
+        expect(result.current_threshold).toBe(0.1);
+      });
+    });
   });
 
   describe('toolEffectiveness', () => {
