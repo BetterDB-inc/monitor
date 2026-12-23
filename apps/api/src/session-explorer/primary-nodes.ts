@@ -76,6 +76,7 @@ function nodeClient(
   node: ClusterNode,
   dbIndex: number,
   connectionName: string = READER_OPTIONS.connectionName,
+  commandTimeout: number = readerTimeout(parent),
 ): Valkey | null {
   const address = parseNodeAddress(node.address);
   if (!address) return null;
@@ -94,7 +95,7 @@ function nodeClient(
     tls: tls ? { ...nodeTls, ...tlsIdentityOptions(address.host, node.hostname) } : undefined,
     ...READER_OPTIONS,
     connectionName,
-    commandTimeout: readerTimeout(parent),
+    commandTimeout,
   });
   client.on('error', () => undefined);
   return client;
@@ -128,8 +129,13 @@ async function openReader(label: string, create: () => Valkey | null): Promise<R
   }
 }
 
-const connectNode = (parent: Valkey, node: ClusterNode, dbIndex: number, connectionName?: string) =>
-  openReader(node.address, () => nodeClient(parent, node, dbIndex, connectionName));
+const connectNode = (
+  parent: Valkey,
+  node: ClusterNode,
+  dbIndex: number,
+  connectionName?: string,
+  commandTimeout?: number,
+) => openReader(node.address, () => nodeClient(parent, node, dbIndex, connectionName, commandTimeout));
 
 /**
  * A read connection to one cluster node at the address the cluster announces
@@ -141,8 +147,11 @@ export async function openNodeReader(
   node: ClusterNode,
   dbIndex: number,
   connectionName: string,
+  commandTimeout?: number,
 ): Promise<Valkey | null> {
-  return (await connectNode(parent, node, dbIndex, connectionName))?.client ?? null;
+  return (
+    (await connectNode(parent, node, dbIndex, connectionName, commandTimeout))?.client ?? null
+  );
 }
 
 const ownReader = (parent: Valkey, dbIndex: number) =>

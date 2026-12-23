@@ -127,6 +127,8 @@ export interface ClusterCommandlogEntry extends CommandLogEntry {
   nodeAddress: string;
 }
 
+const UPSTREAM_INFO_TIMEOUT_MS = 2000;
+
 /**
  * The node a cluster primary itself replicates from, when that node is outside
  * the cluster: the primaries of an ElastiCache Global Datastore secondary
@@ -1411,7 +1413,13 @@ export class ClusterMetricsService {
     info: Record<string, unknown>,
   ): Promise<number | undefined> {
     try {
-      const upstreamInfo = await this.connectionRegistry.get(upstreamConnectionId).getInfo(['replication']);
+      // Bounded: an upstream that stops answering must not hold back the
+      // stats of the nodes that did answer.
+      const upstreamInfo = await withTimeout(
+        this.connectionRegistry.get(upstreamConnectionId).getInfo(['replication']),
+        UPSTREAM_INFO_TIMEOUT_MS,
+        'upstream INFO replication',
+      );
       const replid = this.getInfoString(info, 'replication.master_replid');
       if (!replid || this.getInfoString(upstreamInfo, 'replication.master_replid') !== replid) {
         return undefined;

@@ -467,7 +467,7 @@ On a cluster, key analytics scans every primary that serves slots, and `KEY_ANAL
 
 A connection pointed at a single cluster node therefore reports the whole cluster too. Set `KEY_ANALYTICS_WHOLE_CLUSTER=false` to scan only the connected node, for example when each node is registered by hand as its own connection. Connections through an SSH tunnel or a proxy always scan only the node they reach.
 
-The scan runs on its own connection with `CLIENT NO-TOUCH` (Valkey and Redis 7.2+), so it does not reset the idle time it reports. On an older server, or when the ACL denies `CLIENT NO-TOUCH`, the size probes count as an access: sampled keys then read as idle since the previous scan and **Stale Keys** stays at 0. A refusal is remembered until the connection reconnects, so reconnect after granting `CLIENT NO-TOUCH`.
+The scan runs on its own connection with `CLIENT NO-TOUCH` (Valkey and Redis 7.2+), so it does not reset the idle time it reports. On an older server, or when the ACL denies `CLIENT NO-TOUCH`, the size probes count as an access: sampled keys then read as idle since the previous scan and **Stale Keys** stays at 0. A refusal is remembered until the connection reconnects, so reconnect after granting `CLIENT NO-TOUCH`. When that extra connection cannot be opened at all (for example at `maxclients`), the scan runs on the monitor's main connection for that round and resets idle times the same way.
 
 **Note**: Key analytics features require a Pro tier license.
 

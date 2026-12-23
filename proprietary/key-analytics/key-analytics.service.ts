@@ -82,7 +82,9 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
     this.sampleSize = parseInt(process.env.KEY_ANALYTICS_SAMPLE_SIZE || '10000', 10);
     this.scanBatchSize = parseInt(process.env.KEY_ANALYTICS_SCAN_BATCH_SIZE || '1000', 10);
     this.intervalMs = parseInt(process.env.KEY_ANALYTICS_INTERVAL_MS || '300000', 10);
-    this.wholeCluster = process.env.KEY_ANALYTICS_WHOLE_CLUSTER !== 'false';
+    this.wholeCluster = !['false', '0', 'no', 'off'].includes(
+      (process.env.KEY_ANALYTICS_WHOLE_CLUSTER ?? '').trim().toLowerCase(),
+    );
   }
 
   protected getIntervalMs(): number {

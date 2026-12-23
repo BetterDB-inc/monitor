@@ -371,8 +371,8 @@ describe('KeyAnalyticsService with topology members', () => {
     expect(snapshots[0]).toMatchObject({ pattern: 'user:*', keyCount: 50 });
   });
 
-  it('scans only the connected node when KEY_ANALYTICS_WHOLE_CLUSTER is off', async () => {
-    process.env.KEY_ANALYTICS_WHOLE_CLUSTER = 'false';
+  it.each(['false', 'FALSE', '0', 'off'])('scans only the connected node when KEY_ANALYTICS_WHOLE_CLUSTER is %s', async (value) => {
+    process.env.KEY_ANALYTICS_WHOLE_CLUSTER = value;
     try {
       const { poll, clients } = cluster();
       await poll('standalone');

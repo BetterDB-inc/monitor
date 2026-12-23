@@ -1578,7 +1578,18 @@ describe('mergeReplicaHistories', () => {
       [history(ADDR, 'none', [...node, 12 * WINDOW_MS])],
     ]);
 
-    expect(merged.windows.map((w) => w.end)).toEqual([...node, 10 * WINDOW_MS, 12 * WINDOW_MS]);
+    expect(merged.windows.map((w) => w.end)).toEqual([...seed, 10 * WINDOW_MS, 12 * WINDOW_MS]);
+  });
+
+  it('keeps the longer history where a more severe tracker saw only part of the period', () => {
+    const steady = [1, 2, 3, 4, 5, 6].map((n) => n * WINDOW_MS);
+    const [merged] = mergeReplicaHistories([
+      [history(ADDR, 'warning', [4 * WINDOW_MS + 10_000])],
+      [history(ADDR, 'none', steady)],
+    ]);
+
+    expect(merged.level).toBe('warning');
+    expect(merged.windows.map((w) => w.end)).toEqual(steady);
   });
 
   it('lists the replicas of every connection in address order', () => {

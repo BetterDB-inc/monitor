@@ -130,6 +130,10 @@ export const MIN_DB_SAMPLE_SIZE = 100;
 // batch's connections opened for it and closed after it.
 export const CLUSTER_KEY_SCAN_CONCURRENCY = 4;
 
+// Deadline for one command on a key-analytics scan connection. Without one, a
+// connection that stops answering would hold the collection open for good.
+export const KEY_SCAN_COMMAND_TIMEOUT_MS = 60_000;
+
 // GRAPH.MEMORY USAGE costs ~1 ms of FalkorDB worker time per MB of graph
 // (~95 ms for a 90 MB graph), so each key-analytics collection runs at most
 // GRAPH_MEMORY_PROBES_PER_SCAN of them and reuses a result for
@@ -1374,6 +1378,17 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
         scratch = this.createValkeyClient(
           `${this.config.connectionName ?? 'BetterDB-Monitor'}-keyscan`,
           db,
+          {
+            // The configured host can stand for several nodes (an ElastiCache
+            // configuration endpoint, round-robin DNS): dial the node the
+            // shared client is on, or the scan and the role, node id and key
+            // counts read there would describe different nodes.
+            ...(this.getServingEndpoint() ?? {}),
+            // A reconnected socket would come back without NO-TOUCH, READONLY
+            // and the selected database.
+            retryStrategy: () => null,
+            commandTimeout: KEY_SCAN_COMMAND_TIMEOUT_MS,
+          },
         );
         scratch.on('error', (err) => {
           this.logger.debug(`Scratch client error: ${err.message}`);
@@ -1473,8 +1488,8 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
    * One connection per primary that serves slots, opened with this
    * connection's credentials at the address the cluster announces, so the
    * totals cover the cluster whichever node the configured endpoint reached.
-   * Returns null when the first batch reaches no primary, and the caller falls
-   * back to this node alone.
+   * Returns null when the first batch reaches no primary or every scan fails,
+   * and the caller falls back to this node alone.
    */
   private async collectClusterKeyAnalytics(
     ownDb: number,
@@ -1489,6 +1504,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       );
       return null;
     }
+    if (primaries.length === 0) return null;
     const connectionName = `${this.config.connectionName ?? 'BetterDB-Monitor'}-keyscan`;
     const results: KeyAnalyticsResult[] = [];
     const failures: unknown[] = [];
@@ -1496,7 +1512,9 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     for (let start = 0; start < primaries.length; start += CLUSTER_KEY_SCAN_CONCURRENCY) {
       const batch = primaries.slice(start, start + CLUSTER_KEY_SCAN_CONCURRENCY);
       const readers = await Promise.all(
-        batch.map((node) => openNodeReader(this.client, node, ownDb, connectionName)),
+        batch.map((node) =>
+          openNodeReader(this.client, node, ownDb, connectionName, KEY_SCAN_COMMAND_TIMEOUT_MS),
+        ),
       );
       try {
         const open = readers.filter((reader): reader is Valkey => reader !== null);
@@ -1505,8 +1523,15 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
         const scans = await Promise.allSettled(
           open.map(async (client) => {
             const databases = await this.keyspaceDatabasesOf(client);
+            // As on the scratch client: db0 on a fresh connection needs no
+            // SELECT, so an ACL without it still gets every primary read.
+            let selected: number | null = ownDb === 0 ? 0 : null;
             return this.scanDatabases(databases, ownDb, options, async (db) => {
-              await client.select(db);
+              if (selected !== db) {
+                selected = null;
+                await client.select(db);
+                selected = db;
+              }
               return client;
             });
           }),
@@ -1534,7 +1559,8 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       );
     }
     if (results.every((r) => r.dbSize === 0) && failures.length > 0) {
-      throw failures[0];
+      this.logger.warn('Key analytics read no cluster primary; scanning this node only');
+      return null;
     }
     return results;
   }

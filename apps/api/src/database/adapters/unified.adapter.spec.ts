@@ -675,6 +675,23 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — scan connection', () =>
     expect(shared.scan).not.toHaveBeenCalled();
   });
 
+  it('dials the node the shared connection is on, without reconnecting', async () => {
+    const { adapter, shared, createValkeyClient } = makeAdapter();
+    Object.assign(shared, { stream: { remoteAddress: '::ffff:10.0.0.7', remotePort: 6379 } });
+    (adapter as unknown as { usesTunnel: boolean }).usesTunnel = false;
+
+    await adapter.collectKeyAnalytics(scanOptions);
+
+    const [, , overrides] = createValkeyClient.mock.calls[0] as unknown as [
+      string,
+      number,
+      { host: string; port: number; retryStrategy: () => null; commandTimeout: number },
+    ];
+    expect(overrides).toMatchObject({ host: '10.0.0.7', port: 6379 });
+    expect(overrides.retryStrategy()).toBeNull();
+    expect(overrides.commandTimeout).toBeGreaterThan(0);
+  });
+
   it('reads db0 without SELECT, so an ACL that denies it still gets the scan connection', async () => {
     const { adapter, shared, scratch } = makeAdapter();
     scratch.select.mockRejectedValue(replyError('NOPERM'));
@@ -770,6 +787,41 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — scan connection', () =>
 
       expect(results.map((r) => r.scanned)).toEqual([2]);
       expect(failing.disconnect).toHaveBeenCalled();
+    });
+
+    it('reads db0 on each primary without SELECT', async () => {
+      const { adapter } = makeAdapter({ clusterEnabled: true });
+      const reader = fakeClient(['user:1', 'user:2']);
+      reader.select.mockRejectedValue(replyError('NOPERM'));
+      cluster(adapter, [reader]);
+
+      const results = await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(reader.select).not.toHaveBeenCalled();
+      expect(results.map((r) => r.scanned)).toEqual([2]);
+    });
+
+    it('falls back to this node when every primary scan fails', async () => {
+      const { adapter, scratch } = makeAdapter({ clusterEnabled: true });
+      const failing = fakeClient(['user:1']);
+      failing.scan.mockRejectedValue(new Error('Command timed out'));
+      cluster(adapter, [failing]);
+
+      const results = await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(results.map((r) => r.scanned)).toEqual([2]);
+      expect(scratch.scan).toHaveBeenCalled();
+    });
+
+    it('scans this node without a warning when no primary serves slots yet', async () => {
+      const { adapter, scratch } = makeAdapter({ clusterEnabled: true });
+      const open = cluster(adapter, []);
+
+      await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(open).not.toHaveBeenCalled();
+      expect(scratch.scan).toHaveBeenCalled();
+      expect((adapter as unknown as { logger: { warn: jest.Mock } }).logger.warn).not.toHaveBeenCalled();
     });
 
     it('falls back to this node when no primary of the first batch can be read', async () => {

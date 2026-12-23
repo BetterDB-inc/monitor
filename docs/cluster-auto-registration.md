@@ -230,8 +230,9 @@ child is scanned on its own. The sample size applies per primary. Without
 auto-registration the cluster connection opens a short-lived connection of
 its own to every primary that serves slots, with its own credentials and TLS
 settings, and scans those; a primary it cannot reach is left out of the
-totals and counted in the monitor log. If it reaches none, or it is connected
-through an SSH tunnel or a proxy, it scans the node it is connected to.
+totals and counted in the monitor log. If it reaches none of the first four
+primaries or every scan fails, or it is connected through an SSH tunnel or a
+proxy, it scans the node it is connected to.
 `KEY_ANALYTICS_WHOLE_CLUSTER=false` turns this off.
 
 ## See also

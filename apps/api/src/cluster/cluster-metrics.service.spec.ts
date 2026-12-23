@@ -275,6 +275,24 @@ used_cpu_user:20.3\r
         expect(stats?.externalUpstream).toBeUndefined();
       });
 
+      it('returns the node stats without the gap when the upstream does not answer', async () => {
+        jest.useFakeTimers();
+        try {
+          mockClient.info.mockResolvedValue(followerInfo('primary-region.example.com'));
+          mockConnectionRegistry.findConfigByHostPort.mockReturnValue({ id: 'upstream-conn' });
+          mockConnectionRegistry.get.mockReturnValue({ getInfo: () => new Promise(() => undefined) });
+
+          const pending = primaryStats();
+          await jest.advanceTimersByTimeAsync(5000);
+          const stats = await pending;
+
+          expect(stats?.externalUpstream).toMatchObject({ connectionId: 'upstream-conn', linkStatus: 'up' });
+          expect(stats?.externalUpstream?.offsetBehind).toBeUndefined();
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
       it('reads a cluster node on another port as the same cluster', async () => {
         mockClient.info.mockResolvedValue(
           followerInfo('192.168.1.11').replace('master_port:6379', 'master_port:6380'),
