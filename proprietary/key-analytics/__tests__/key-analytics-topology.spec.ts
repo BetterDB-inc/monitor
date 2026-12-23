@@ -325,6 +325,29 @@ describe('KeyAnalyticsService with topology members', () => {
     expect(snapshots.map((s) => [s.pattern, s.keyCount]).sort()).toEqual([['job:*', 600], ['user:*', 300]]);
   });
 
+  it('scans a node that answers ROLE as a replica but owns slots, as in a cluster that follows another', async () => {
+    const { poll, clients, storage } = cluster();
+    const ownsSlots = (id: string) =>
+      jest.fn().mockResolvedValue([{ id, flags: ['myself', 'master'], slots: [[0, 100]] }]);
+    for (const [name, id] of [['seed', 'a'.repeat(40)], ['primary-2', 'b'.repeat(40)], ['adopted-3', 'c'.repeat(40)]]) {
+      const client = clients[name as 'seed'] as FakeClient & { getClusterNodes: jest.Mock };
+      client.getRole.mockResolvedValue({ role: 'slave' });
+      client.getClusterNodes = ownsSlots(id);
+    }
+    (clients['replica-1'] as FakeClient & { getClusterNodes: jest.Mock }).getClusterNodes = jest
+      .fn()
+      .mockResolvedValue([{ id: 'd'.repeat(40), flags: ['myself', 'slave'], slots: [] }]);
+
+    await poll('seed');
+
+    expect(clients.seed.collectKeyAnalytics).toHaveBeenCalled();
+    expect(clients['primary-2'].collectKeyAnalytics).toHaveBeenCalled();
+    expect(clients['adopted-3'].collectKeyAnalytics).toHaveBeenCalled();
+    expect(clients['replica-1'].collectKeyAnalytics).not.toHaveBeenCalled();
+    const [snapshots] = storage.saveKeyPatternSnapshots.mock.calls[0] as [KeyPatternSnapshot[]];
+    expect(snapshots.map((s) => [s.pattern, s.keyCount]).sort()).toEqual([['job:*', 600], ['user:*', 400]]);
+  });
+
   it('stores what the reachable primaries returned when one scan fails', async () => {
     const { poll, clients, storage } = cluster();
     clients['primary-2'].collectKeyAnalytics.mockRejectedValue(new Error('LOADING'));

@@ -12,6 +12,11 @@ import {
   UnifiedDatabaseAdapter,
 } from './unified.adapter';
 import * as primaryNodes from '../../session-explorer/primary-nodes';
+import {
+  KEY_SCAN_SETTLE_MS,
+  keyScanAffects,
+  resetKeyScanActivity,
+} from '../../common/utils/key-scan-activity';
 import * as tlsMaterial from './tls-material';
 import { generateTlsPair, type TlsPair } from '../../../test/helpers/tls-fixtures';
 
@@ -703,6 +708,25 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — scan connection', () =>
     await expect(adapter.collectKeyAnalytics(scanOptions)).rejects.toThrow('did not answer in time');
 
     expect(exec).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks the server as being scanned for the length of the scan', async () => {
+    const { adapter, shared, scratch } = makeAdapter();
+    shared.info.mockImplementation(async (section?: string) =>
+      section === 'server' ? '# Server\r\nrun_id:run-shared\r\n' : '# Keyspace\r\ndb0:keys=2,expires=0,avg_ttl=0',
+    );
+    let duringScan = false;
+    scratch.scan.mockImplementation(async () => {
+      duringScan = keyScanAffects('run-shared');
+      return ['0', ['user:1', 'user:2']];
+    });
+    resetKeyScanActivity();
+
+    await adapter.collectKeyAnalytics(scanOptions);
+
+    expect(duringScan).toBe(true);
+    expect(keyScanAffects('run-shared', Date.now() + KEY_SCAN_SETTLE_MS + 1)).toBe(false);
+    resetKeyScanActivity();
   });
 
   it('reads db0 without SELECT, so an ACL that denies it still gets the scan connection', async () => {

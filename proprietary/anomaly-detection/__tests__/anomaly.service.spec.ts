@@ -63,6 +63,12 @@ import {
 } from '../types';
 import { AppSettings, WEBHOOK_EVENTS_PRO_SERVICE, WebhookEventType } from '@betterdb/shared';
 import { AnomalySavedBus } from '@app/common/services/anomaly-saved-bus';
+import {
+  KEY_SCAN_SETTLE_MS,
+  noteKeyScanEnd,
+  noteKeyScanStart,
+  resetKeyScanActivity,
+} from '@app/common/utils/key-scan-activity';
 import { ClientListCache } from '@app/common/services/client-list-cache';
 import { DETECTOR_DEFAULTS } from '@app/anomaly/anomaly.types';
 import { OtelEventDispatcherService } from '@app/otel-telemetry/otel-event-dispatcher.service';
@@ -1037,6 +1043,83 @@ describe('AnomalyService', () => {
   });
 
   // ─── Lifetime counters fed as per-second rates ──────────────────────────
+
+  describe("the monitor's own key scan", () => {
+    let now: number;
+    let spikes: any[];
+
+    async function pollAt(ms: number, opsPerSec: number) {
+      now = ms;
+      dbClient.getInfoParsed = jest.fn().mockResolvedValue({
+        server: { role: 'master', run_id: 'run-scan' },
+        clients: { connected_clients: '10', blocked_clients: '0' },
+        memory: { used_memory: '1000000', allocator_frag_ratio: '1.0' },
+        stats: {
+          instantaneous_ops_per_sec: String(opsPerSec),
+          instantaneous_input_kbps: String(opsPerSec / 10),
+          instantaneous_output_kbps: '30',
+          evicted_keys: '0',
+          keyspace_misses: '0',
+          rejected_connections: '0',
+        },
+      });
+      await poll();
+    }
+
+    const opsBuffer = () => (service as any).buffers.get('conn-1').get(MetricType.OPS_PER_SEC);
+    const trafficSpikes = () =>
+      spikes.filter((a) => [MetricType.OPS_PER_SEC, MetricType.INPUT_KBPS].includes(a.metricType));
+
+    async function quietThenBurst(scanning: boolean) {
+      for (let i = 0; i <= 40; i++) await pollAt(1_000_000 + i * 1000, 100 + (i % 3));
+      if (scanning) noteKeyScanStart('run-scan');
+      for (let i = 41; i <= 46; i++) await pollAt(1_000_000 + i * 1000, 12_000);
+    }
+
+    beforeEach(() => {
+      now = 1_000_000;
+      spikes = [];
+      resetKeyScanActivity();
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      jest.spyOn(service as any, 'addAnomaly').mockImplementation(async (a: any) => {
+        spikes.push(a);
+      });
+    });
+
+    afterEach(() => {
+      resetKeyScanActivity();
+    });
+
+    it('reports a burst of traffic that is not its own', async () => {
+      await quietThenBurst(false);
+
+      expect(trafficSpikes().length).toBeGreaterThan(0);
+    });
+
+    it('neither reports the burst of its own scan nor takes it into the baseline', async () => {
+      await quietThenBurst(true);
+
+      expect(trafficSpikes()).toEqual([]);
+      expect(opsBuffer().getMax()).toBeLessThan(200);
+    });
+
+    it('still leaves the samples out just after the scan ends, then reads traffic again', async () => {
+      await quietThenBurst(true);
+      noteKeyScanEnd('run-scan', now);
+      await pollAt(now + 1000, 9_000);
+      expect(trafficSpikes()).toEqual([]);
+
+      for (let i = 1; i <= 6; i++) await pollAt(now + KEY_SCAN_SETTLE_MS + i * 1000, 12_000);
+      expect(trafficSpikes().length).toBeGreaterThan(0);
+    });
+
+    it('does not excuse a burst on another server', async () => {
+      noteKeyScanStart('another-run');
+      await quietThenBurst(false);
+
+      expect(trafficSpikes().length).toBeGreaterThan(0);
+    });
+  });
 
   describe('lifetime counter rates (keyspace_misses, evicted_keys, acl_denied)', () => {
     let now: number;

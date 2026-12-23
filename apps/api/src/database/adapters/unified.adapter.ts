@@ -64,6 +64,7 @@ import { SshTunnelService } from '../ssh/ssh-tunnel.service';
 import { tlsIdentityOptions } from './tls-servername';
 import { assertAuthConfig, assertUsableTlsMaterial, clientCredentials, resolveTlsMaterial, tlsMaterialFingerprint, type TlsMaterialOptions } from './tls-material';
 import { withTimeout } from '../../common/utils/with-timeout';
+import { noteKeyScanEnd, noteKeyScanStart } from '../../common/utils/key-scan-activity';
 import { isServingPrimary, openNodeReader } from '../../session-explorer/primary-nodes';
 import type { ConnectionOptions } from 'tls';
 import type { DatabaseAuthMode, TlsConfig } from '@betterdb/shared';
@@ -1462,12 +1463,14 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     };
 
     try {
-      return await this.scanDatabases(
-        await this.listKeyspaceDatabases(),
-        ownDb,
-        options,
-        (db) => (db === ownDb ? ownDbClient(db) : openScratch(db)),
-        dropBrokenScratch,
+      return await this.markingKeyScan(this.client, async () =>
+        this.scanDatabases(
+          await this.listKeyspaceDatabases(),
+          ownDb,
+          options,
+          (db) => (db === ownDb ? ownDbClient(db) : openScratch(db)),
+          dropBrokenScratch,
+        ),
       );
     } finally {
       if (scratch) {
@@ -1533,20 +1536,22 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
         reached += open.length;
         if (reached === 0) break;
         const scans = await Promise.allSettled(
-          open.map(async (client) => {
-            const databases = await this.keyspaceDatabasesOf(client);
-            // As on the scratch client: db0 on a fresh connection needs no
-            // SELECT, so an ACL without it still gets every primary read.
-            let selected: number | null = ownDb === 0 ? 0 : null;
-            return this.scanDatabases(databases, ownDb, options, async (db) => {
-              if (selected !== db) {
-                selected = null;
-                await client.select(db);
-                selected = db;
-              }
-              return client;
-            });
-          }),
+          open.map((client) =>
+            this.markingKeyScan(client, async () => {
+              const databases = await this.keyspaceDatabasesOf(client);
+              // As on the scratch client: db0 on a fresh connection needs no
+              // SELECT, so an ACL without it still gets every primary read.
+              let selected: number | null = ownDb === 0 ? 0 : null;
+              return this.scanDatabases(databases, ownDb, options, async (db) => {
+                if (selected !== db) {
+                  selected = null;
+                  await client.select(db);
+                  selected = db;
+                }
+                return client;
+              });
+            }),
+          ),
         );
         for (const scan of scans) {
           if (scan.status === 'fulfilled') results.push(...scan.value);
@@ -1575,6 +1580,30 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       return null;
     }
     return results;
+  }
+
+  /**
+   * Marks the server behind `client` as being scanned for as long as `scan`
+   * runs, so anomaly detection does not report the scan's own traffic. A
+   * server whose run id cannot be read is scanned unmarked.
+   */
+  private async markingKeyScan<T>(client: Valkey, scan: () => Promise<T>): Promise<T> {
+    let runId: string | undefined;
+    try {
+      const server = InfoParser.parse(await client.info('server')).server as
+        | Record<string, unknown>
+        | undefined;
+      runId = typeof server?.run_id === 'string' ? server.run_id : undefined;
+    } catch {
+      runId = undefined;
+    }
+    if (!runId) return scan();
+    noteKeyScanStart(runId);
+    try {
+      return await scan();
+    } finally {
+      noteKeyScanEnd(runId);
+    }
   }
 
   private async keyspaceDatabasesOf(client: Valkey): Promise<KeyspaceDatabase[]> {

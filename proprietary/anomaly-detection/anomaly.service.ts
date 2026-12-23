@@ -413,6 +413,7 @@ import {
 import { ShardLoadService } from '@app/cluster/shard-load.service';
 import type { ShardLoadSample, SlotLoadRate } from '@app/cluster/shard-load';
 import { parseNodeAddress } from '@app/topology/membership-diff';
+import { keyScanAffects } from '@app/common/utils/key-scan-activity';
 import { isWriteCommand } from '@app/cluster/write-commands';
 import { parseLatencyStatsSection } from '@app/metrics/latencystats-parser';
 import {
@@ -626,6 +627,7 @@ import {
   MetricType,
   METRICS_HANDLED_OUTSIDE_EXTRACTOR,
   COUNTER_RATE_METRICS,
+  KEY_SCAN_TRAFFIC_METRICS,
   COUNTER_RATE_MIN_PER_SEC,
   AnomalyEvent,
   FleetEventFilter,
@@ -2334,6 +2336,10 @@ export class AnomalyService
 
       const { buffers, detectors } = this.getOrCreateBuffersAndDetectors(ctx.connectionId);
 
+      // The monitor's own key scan is many times a quiet server's traffic:
+      // those samples are neither a spike to report nor part of the baseline.
+      const ownKeyScan = keyScanAffects(info.run_id || undefined, timestamp);
+
       // Process each metric from INFO
       for (const [metricType, extractor] of this.metricExtractors.entries()) {
         const reading = extractor(info);
@@ -2343,6 +2349,11 @@ export class AnomalyService
         const detector = detectors.get(metricType);
 
         if (!buffer || !detector) continue;
+
+        if (ownKeyScan && KEY_SCAN_TRAFFIC_METRICS.has(metricType)) {
+          detector.resetRun();
+          continue;
+        }
 
         const value = COUNTER_RATE_METRICS.has(metricType)
           ? this.counterRate(ctx.connectionId, metricType, reading, timestamp, info.run_id || undefined)
