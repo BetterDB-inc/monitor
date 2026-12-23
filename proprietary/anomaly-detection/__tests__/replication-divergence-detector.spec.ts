@@ -1541,23 +1541,44 @@ describe('mergeReplicaHistories', () => {
 
   it('takes the level and latest window from the connection that observes the replica', () => {
     const [merged] = mergeReplicaHistories([
-      [history(ADDR, 'unobserved', [1000, 2000])],
-      [history(ADDR, 'none', [2000, 3000])],
+      [history(ADDR, 'unobserved', [WINDOW_MS, 2 * WINDOW_MS])],
+      [history(ADDR, 'none', [2 * WINDOW_MS, 3 * WINDOW_MS])],
     ]);
 
     expect(merged.level).toBe('none');
-    expect(merged.latest).toMatchObject({ end: 3000 });
-    expect(merged.windows.map((w) => w.end)).toEqual([1000, 2000, 3000]);
+    expect(merged.latest).toMatchObject({ end: 3 * WINDOW_MS });
+    expect(merged.windows.map((w) => w.end)).toEqual([WINDOW_MS, 2 * WINDOW_MS, 3 * WINDOW_MS]);
   });
 
   it('keeps the most severe level when two connections observe the replica', () => {
     const [merged] = mergeReplicaHistories([
-      [history(ADDR, 'critical', [1000])],
-      [history(ADDR, 'behind', [2000])],
+      [history(ADDR, 'critical', [WINDOW_MS])],
+      [history(ADDR, 'behind', [2 * WINDOW_MS])],
     ]);
 
     expect(merged.level).toBe('critical');
-    expect(merged.latest).toMatchObject({ end: 1000 });
+    expect(merged.latest).toMatchObject({ end: WINDOW_MS });
+  });
+
+  it('takes the newer reading when two connections see the same level', () => {
+    const [merged] = mergeReplicaHistories([
+      [history(ADDR, 'none', [WINDOW_MS])],
+      [history(ADDR, 'none', [2 * WINDOW_MS])],
+    ]);
+
+    expect(merged.latest).toMatchObject({ end: 2 * WINDOW_MS });
+  });
+
+  it('does not double the series when two connections track the replica over the same period', () => {
+    const seed = [WINDOW_MS, 2 * WINDOW_MS, 3 * WINDOW_MS];
+    const node = seed.map((end) => end + 5_000);
+
+    const [merged] = mergeReplicaHistories([
+      [history(ADDR, 'none', [...seed, 10 * WINDOW_MS])],
+      [history(ADDR, 'none', [...node, 12 * WINDOW_MS])],
+    ]);
+
+    expect(merged.windows.map((w) => w.end)).toEqual([...node, 10 * WINDOW_MS, 12 * WINDOW_MS]);
   });
 
   it('lists the replicas of every connection in address order', () => {

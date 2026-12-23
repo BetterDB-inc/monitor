@@ -1382,10 +1382,12 @@ export class ClusterMetricsService {
     if (!host || port === undefined) {
       return undefined;
     }
+    // Matched on the host alone: replication may use another port than the one
+    // the cluster announces to clients, and reading a failover as a foreign
+    // upstream is the worse mistake.
     const inCluster = clusterNodes.some((node) => {
-      const address = parseNodeAddress(node.address);
-      const names = [address?.host, node.hostname].map((name) => name?.toLowerCase());
-      return address?.port === port && names.includes(host.toLowerCase());
+      const names = [parseNodeAddress(node.address)?.host, node.hostname];
+      return names.some((name) => name?.toLowerCase() === host.toLowerCase());
     });
     if (inCluster) {
       return undefined;

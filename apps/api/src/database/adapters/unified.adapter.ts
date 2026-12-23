@@ -64,7 +64,7 @@ import { SshTunnelService } from '../ssh/ssh-tunnel.service';
 import { tlsIdentityOptions } from './tls-servername';
 import { assertAuthConfig, assertUsableTlsMaterial, clientCredentials, resolveTlsMaterial, tlsMaterialFingerprint, type TlsMaterialOptions } from './tls-material';
 import { withTimeout } from '../../common/utils/with-timeout';
-import { primaryClients, readable } from '../../session-explorer/primary-nodes';
+import { isServingPrimary, openNodeReader } from '../../session-explorer/primary-nodes';
 import type { ConnectionOptions } from 'tls';
 import type { DatabaseAuthMode, TlsConfig } from '@betterdb/shared';
 
@@ -125,8 +125,9 @@ export const TLS_MATERIAL_RECHECK_MS = 5_000;
 // gets a representative sample. See collectKeyAnalytics.
 export const MIN_DB_SAMPLE_SIZE = 100;
 
-// How many cluster primaries a whole-cluster key-analytics scan reads at once.
-// A cluster of hundreds of shards is walked in batches rather than all at once.
+// How many cluster primaries a whole-cluster key-analytics scan connects to and
+// reads at once. A cluster of hundreds of shards is walked in batches, each
+// batch's connections opened for it and closed after it.
 export const CLUSTER_KEY_SCAN_CONCURRENCY = 4;
 
 // GRAPH.MEMORY USAGE costs ~1 ms of FalkorDB worker time per MB of graph
@@ -1348,7 +1349,9 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     // when the connect-time SELECT fell back to db0.
     const ownDb = this.activeDbIndex ?? this.config.dbIndex ?? 0;
     const clusterEnabled = this.capabilities?.clusterEnabled === true;
-    if (options.wholeCluster && clusterEnabled) {
+    // The other primaries are dialled at the addresses the cluster announces,
+    // which an SSH tunnel does not carry, and a proxy has no nodes to dial.
+    if (options.wholeCluster && clusterEnabled && !this.usesTunnel && !this.isProxy) {
       const results = await this.collectClusterKeyAnalytics(ownDb, options);
       if (results) return results;
     }
@@ -1357,6 +1360,8 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     // an N-database instance opens one extra connection per scan rather than
     // one per database.
     let scratch: Valkey | null = null;
+    // The database the scratch client is known to be on; null when unknown.
+    let scratchDb: number | null = null;
     const openScratch = async (db: number): Promise<Valkey> => {
       // After a tunnel drop, connectHost/connectPort point at the real (possibly
       // bastion-only) endpoint; a scratch client built now would dial it directly
@@ -1373,14 +1378,29 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
         scratch.on('error', (err) => {
           this.logger.debug(`Scratch client error: ${err.message}`);
         });
-        await scratch.connect();
-        await this.prepareKeyScanClient(scratch, clusterEnabled);
+        try {
+          await scratch.connect();
+          await this.prepareKeyScanClient(scratch, clusterEnabled);
+        } catch (error) {
+          // A half-prepared client must not be reused without NO-TOUCH.
+          await closeClient(scratch);
+          scratch = null;
+          throw error;
+        }
+        // A new connection is on db0 until a SELECT succeeds.
+        scratchDb = db === 0 ? 0 : null;
       }
       // iovalkey silently swallows a failed handshake SELECT (silentEmit), so
       // a client that cannot SELECT this db (e.g. a restricted ACL) would
       // otherwise keep scanning the previous db while results are tagged with
       // `db`. Select explicitly so that failure surfaces as a per-db failure.
-      await scratch.select(db);
+      // db0 on a fresh connection needs none, so an ACL without SELECT still
+      // gets its own database read here.
+      if (scratchDb !== db) {
+        scratchDb = null;
+        await scratch.select(db);
+        scratchDb = db;
+      }
       return scratch;
     };
     // Drop a broken connection so the next database rebuilds rather than
@@ -1390,6 +1410,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       if (scratch && scratch.status !== 'ready') {
         await closeClient(scratch);
         scratch = null;
+        scratchDb = null;
       }
     };
     // The size probes (STRLEN, HLEN, ...) count as an access on the shared
@@ -1450,35 +1471,39 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
 
   /**
    * One connection per primary that serves slots, opened with this
-   * connection's credentials, so the totals cover the cluster whichever node
-   * the configured endpoint reached. Returns null when no primary could be
-   * read, and the caller falls back to this node alone.
+   * connection's credentials at the address the cluster announces, so the
+   * totals cover the cluster whichever node the configured endpoint reached.
+   * Returns null when the first batch reaches no primary, and the caller falls
+   * back to this node alone.
    */
   private async collectClusterKeyAnalytics(
     ownDb: number,
     options: KeyAnalyticsOptions,
   ): Promise<KeyAnalyticsResult[] | null> {
-    const primaries = await primaryClients(
-      this,
-      `${this.config.connectionName ?? 'BetterDB-Monitor'}-keyscan`,
-    );
+    let primaries: ClusterNode[];
     try {
-      const routes = readable(primaries);
-      if (routes.length === 0) {
-        this.logger.warn('Key analytics could not reach any cluster primary; scanning this node only');
-        return null;
-      }
-      if (routes.length < primaries.routes.length) {
-        this.logger.warn(
-          `Key analytics reached ${routes.length} of ${primaries.routes.length} cluster primaries; the totals leave out the others`,
-        );
-      }
-      const results: KeyAnalyticsResult[] = [];
-      const failures: unknown[] = [];
-      for (let start = 0; start < routes.length; start += CLUSTER_KEY_SCAN_CONCURRENCY) {
-        const batch = routes.slice(start, start + CLUSTER_KEY_SCAN_CONCURRENCY);
+      primaries = (await this.getClusterNodes()).filter(isServingPrimary);
+    } catch (error) {
+      this.logger.warn(
+        `Key analytics could not read the cluster topology; scanning this node only: ${error instanceof Error ? error.message : error}`,
+      );
+      return null;
+    }
+    const connectionName = `${this.config.connectionName ?? 'BetterDB-Monitor'}-keyscan`;
+    const results: KeyAnalyticsResult[] = [];
+    const failures: unknown[] = [];
+    let reached = 0;
+    for (let start = 0; start < primaries.length; start += CLUSTER_KEY_SCAN_CONCURRENCY) {
+      const batch = primaries.slice(start, start + CLUSTER_KEY_SCAN_CONCURRENCY);
+      const readers = await Promise.all(
+        batch.map((node) => openNodeReader(this.client, node, ownDb, connectionName)),
+      );
+      try {
+        const open = readers.filter((reader): reader is Valkey => reader !== null);
+        reached += open.length;
+        if (reached === 0) break;
         const scans = await Promise.allSettled(
-          batch.map(async ({ client }) => {
+          open.map(async (client) => {
             const databases = await this.keyspaceDatabasesOf(client);
             return this.scanDatabases(databases, ownDb, options, async (db) => {
               await client.select(db);
@@ -1490,19 +1515,28 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
           if (scan.status === 'fulfilled') results.push(...scan.value);
           else failures.push(scan.reason);
         }
+      } finally {
+        for (const reader of readers) reader?.disconnect();
       }
-      if (failures.length > 0) {
-        this.logger.warn(
-          `Key analytics scan failed on ${failures.length} of ${routes.length} cluster primaries: ${failures[0] instanceof Error ? failures[0].message : failures[0]}`,
-        );
-      }
-      if (results.every((r) => r.dbSize === 0) && failures.length > 0) {
-        throw failures[0];
-      }
-      return results;
-    } finally {
-      await primaries.release();
     }
+    if (reached === 0) {
+      this.logger.warn('Key analytics could not reach any cluster primary; scanning this node only');
+      return null;
+    }
+    if (reached < primaries.length) {
+      this.logger.warn(
+        `Key analytics reached ${reached} of ${primaries.length} cluster primaries; the totals leave out the others`,
+      );
+    }
+    if (failures.length > 0) {
+      this.logger.warn(
+        `Key analytics scan failed on ${failures.length} of ${reached} cluster primaries: ${failures[0] instanceof Error ? failures[0].message : failures[0]}`,
+      );
+    }
+    if (results.every((r) => r.dbSize === 0) && failures.length > 0) {
+      throw failures[0];
+    }
+    return results;
   }
 
   private async keyspaceDatabasesOf(client: Valkey): Promise<KeyspaceDatabase[]> {

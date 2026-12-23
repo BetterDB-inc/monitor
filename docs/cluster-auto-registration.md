@@ -36,8 +36,8 @@ recognized as a cluster:
 Turn auto-registration on for a cluster mode enabled ElastiCache cache. Its
 Configuration endpoint resolves to any one node, which can be a replica, and
 without auto-registration the Dashboard, the client pages and the per-node
-anomaly baselines describe that one node. Key Analytics covers every primary
-either way. See [AWS ElastiCache](providers/aws-elasticache#known-limitations).
+anomaly baselines describe that one node. Key Analytics scans every primary it
+can reach either way. See [AWS ElastiCache](providers/aws-elasticache#known-limitations).
 
 ## Credentials and addressing
 
@@ -230,8 +230,9 @@ child is scanned on its own. The sample size applies per primary. Without
 auto-registration the cluster connection opens a short-lived connection of
 its own to every primary that serves slots, with its own credentials and TLS
 settings, and scans those; a primary it cannot reach is left out of the
-totals and named in the monitor log. If it reaches none, it scans the node it
-is connected to.
+totals and counted in the monitor log. If it reaches none, or it is connected
+through an SSH tunnel or a proxy, it scans the node it is connected to.
+`KEY_ANALYTICS_WHOLE_CLUSTER=false` turns this off.
 
 ## See also
 

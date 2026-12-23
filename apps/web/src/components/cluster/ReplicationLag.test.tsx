@@ -72,6 +72,7 @@ describe('ReplicationLag', () => {
       screen.getByText('replicates from primary-1.use1.cache.amazonaws.com:6379'),
     ).toBeTruthy();
     expect(screen.getByText('2.00 KB')).toBeTruthy();
+    expect(screen.queryByText('Issues Detected')).toBeNull();
     expect(screen.getByText('primary here, replica of an external primary')).toBeTruthy();
   });
 
@@ -103,6 +104,7 @@ describe('ReplicationLag', () => {
     );
 
     expect(screen.getByText('Link Down')).toBeTruthy();
+    expect(screen.getByText('Issues Detected')).toBeTruthy();
     expect(screen.queryByText('No replication relationships found')).toBeNull();
   });
 });

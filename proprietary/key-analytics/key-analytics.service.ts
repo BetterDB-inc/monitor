@@ -71,6 +71,7 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
   private readonly sampleSize: number;
   private readonly scanBatchSize: number;
   private readonly intervalMs: number;
+  private readonly wholeCluster: boolean;
 
   constructor(
     connectionRegistry: ConnectionRegistry,
@@ -81,6 +82,7 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
     this.sampleSize = parseInt(process.env.KEY_ANALYTICS_SAMPLE_SIZE || '10000', 10);
     this.scanBatchSize = parseInt(process.env.KEY_ANALYTICS_SCAN_BATCH_SIZE || '1000', 10);
     this.intervalMs = parseInt(process.env.KEY_ANALYTICS_INTERVAL_MS || '300000', 10);
+    this.wholeCluster = process.env.KEY_ANALYTICS_WHOLE_CLUSTER !== 'false';
   }
 
   protected getIntervalMs(): number {
@@ -140,7 +142,7 @@ export class KeyAnalyticsService extends MultiConnectionPoller implements OnModu
     if (plan.kind !== 'cluster') {
       // No node of the cluster is registered on its own, so the connection
       // reaches the other primaries itself.
-      return await ctx.client.collectKeyAnalytics({ ...options, wholeCluster: true });
+      return await ctx.client.collectKeyAnalytics({ ...options, wholeCluster: this.wholeCluster });
     }
     const nodes = await primaryScanNodes(clusterScanNodes(this.connectionRegistry, { name: ctx.connectionName, client: ctx.client }, plan.members, this.logger, 'Key analytics'), this.logger, 'Key analytics');
     if (nodes.length === 0) {

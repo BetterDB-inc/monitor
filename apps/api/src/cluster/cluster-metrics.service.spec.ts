@@ -275,6 +275,14 @@ used_cpu_user:20.3\r
         expect(stats?.externalUpstream).toBeUndefined();
       });
 
+      it('reads a cluster node on another port as the same cluster', async () => {
+        mockClient.info.mockResolvedValue(
+          followerInfo('192.168.1.11').replace('master_port:6379', 'master_port:6380'),
+        );
+
+        expect((await primaryStats())?.externalUpstream).toBeUndefined();
+      });
+
       it('does not report a node the cluster lists as a replica', async () => {
         mockClient.info.mockResolvedValue(followerInfo('primary-region.example.com'));
 

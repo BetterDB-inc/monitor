@@ -371,6 +371,19 @@ describe('KeyAnalyticsService with topology members', () => {
     expect(snapshots[0]).toMatchObject({ pattern: 'user:*', keyCount: 50 });
   });
 
+  it('scans only the connected node when KEY_ANALYTICS_WHOLE_CLUSTER is off', async () => {
+    process.env.KEY_ANALYTICS_WHOLE_CLUSTER = 'false';
+    try {
+      const { poll, clients } = cluster();
+      await poll('standalone');
+      expect(clients.standalone.collectKeyAnalytics).toHaveBeenCalledWith(
+        expect.objectContaining({ wholeCluster: false }),
+      );
+    } finally {
+      delete process.env.KEY_ANALYTICS_WHOLE_CLUSTER;
+    }
+  });
+
   it('keeps the per-database results of one instance separate and db-tags the hot keys', async () => {
     const { poll, clients, storage } = cluster();
     // The standalone instance holds keys in db0 and db1 — one result each.

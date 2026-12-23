@@ -454,6 +454,7 @@ BetterDB Monitor automatically checks for new versions and displays an update ba
 | `KEY_ANALYTICS_SAMPLE_SIZE`     | No       | `10000`  | Number of keys to sample for analytics           |
 | `KEY_ANALYTICS_SCAN_BATCH_SIZE` | No       | `1000`   | Batch size for key scanning operations           |
 | `KEY_ANALYTICS_INTERVAL_MS`     | No       | `300000` | Key analytics collection interval (milliseconds) |
+| `KEY_ANALYTICS_WHOLE_CLUSTER`   | No       | `true`   | On a cluster connection with no registered nodes, scan every primary instead of the connected node alone |
 
 Per-pattern counts come from the sampled keys:
 
@@ -464,7 +465,9 @@ Key analytics history follows the standard retention policy (see [Data Retention
 
 On a cluster, key analytics scans every primary that serves slots, and `KEY_ANALYTICS_SAMPLE_SIZE` applies per primary: through the registered node connections when the connection auto-registers its nodes (see [Cluster Auto-Registration](cluster-auto-registration.md)), and otherwise through short-lived connections it opens to each primary, up to four at a time.
 
-The scan runs on its own connection with `CLIENT NO-TOUCH` (Valkey and Redis 7.2+), so it does not reset the idle time it reports. On an older server, or when the ACL denies `CLIENT NO-TOUCH`, the size probes count as an access: sampled keys then read as idle since the previous scan and **Stale Keys** stays at 0.
+A connection pointed at a single cluster node therefore reports the whole cluster too. Set `KEY_ANALYTICS_WHOLE_CLUSTER=false` to scan only the connected node, for example when each node is registered by hand as its own connection. Connections through an SSH tunnel or a proxy always scan only the node they reach.
+
+The scan runs on its own connection with `CLIENT NO-TOUCH` (Valkey and Redis 7.2+), so it does not reset the idle time it reports. On an older server, or when the ACL denies `CLIENT NO-TOUCH`, the size probes count as an access: sampled keys then read as idle since the previous scan and **Stale Keys** stays at 0. A refusal is remembered until the connection reconnects, so reconnect after granting `CLIENT NO-TOUCH`.
 
 **Note**: Key analytics features require a Pro tier license.
 

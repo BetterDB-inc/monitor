@@ -302,11 +302,11 @@ migration error.
 
 **No CONFIG access.** AWS blocks `CONFIG GET` and `CONFIG SET` on all ElastiCache clusters. The configuration panel in BetterDB will be unavailable.
 
-**Cluster mode endpoint matters.** For cluster mode enabled clusters, always use the **Configuration endpoint** - not an individual node endpoint. Using a node endpoint will only give BetterDB visibility into a single shard.
+**Cluster mode endpoint matters.** For cluster mode enabled clusters, always use the **Configuration endpoint** - not an individual node endpoint. Through the agent, or on the Dashboard of a direct connection, a node endpoint only gives BetterDB visibility into a single shard.
 
 **Turn on node auto-registration for cluster mode enabled caches (self-hosted, direct connection).** When BetterDB Monitor connects to a cluster mode enabled cache directly, set `CLUSTER_AUTO_REGISTER_NODES=true` on the monitor, or turn on the auto-register toggle for the connection (see [Cluster Auto-Registration](../cluster-auto-registration)). The Configuration endpoint resolves to any one node of the cluster, and that node can be a replica. Without auto-registration the Dashboard shows that one node's throughput, clients and hit rate, not the cache's, and the per-node pages have only that node.
 
-Key Analytics covers every primary either way: with auto-registration through the registered nodes, and without it through connections of its own to each primary. Each node is dialled at the hostname the cluster announces, with the connection's password and TLS settings, so the ElastiCache security group must allow the monitor to reach every node on the cache port, not only the Configuration endpoint.
+Key Analytics scans every primary it can reach either way: with auto-registration through the registered nodes that are connected, and without it through connections of its own to each primary. Each node is dialled at the hostname the cluster announces, with the connection's password and TLS settings, so the ElastiCache security group must allow the monitor to reach every node on the cache port, not only the Configuration endpoint.
 
 On BetterDB Monitor 0.62 and earlier, Key Analytics without auto-registration scans only the node behind the Configuration endpoint: the totals cover one shard, and on a replica every run draws `MOVED` replies that raise `error_replies` anomalies.
 

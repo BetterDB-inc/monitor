@@ -74,7 +74,8 @@ export function ReplicationLag({ nodes, nodeStats }: ReplicationLagProps) {
             <GitBranch className="w-5 h-5" />
             Replication Status
           </CardTitle>
-          {hasLaggingReplicas && (
+          {(hasLaggingReplicas ||
+            followers.some((stats) => stats.externalUpstream!.linkStatus !== 'up')) && (
             <Badge variant="outline" className="bg-yellow-500/10 text-yellow-500 border-yellow-500/20">
               Issues Detected
             </Badge>

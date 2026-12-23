@@ -660,11 +660,16 @@ export function mergeReplicaHistories(histories: ReplicaDivergenceHistory[][]): 
       merged.set(entry.replica, { ...entry, windows: [...entry.windows] });
       continue;
     }
-    const ends = new Set(known.windows.map((w) => w.end));
-    const windows = [...known.windows, ...entry.windows.filter((w) => !ends.has(w.end))].sort(
-      (a, b) => a.end - b.end,
-    );
-    const current = OBSERVED_RANK[entry.level] > OBSERVED_RANK[known.level] ? entry : known;
+    const rank = OBSERVED_RANK[entry.level] - OBSERVED_RANK[known.level];
+    const newer = (entry.latest?.end ?? -Infinity) > (known.latest?.end ?? -Infinity);
+    const [current, other] = rank > 0 || (rank === 0 && newer) ? [entry, known] : [known, entry];
+    // Two connections can track one replica over the same period (a seed and
+    // its own node registered beside it): the other's overlapping windows
+    // would double the series.
+    const windows = [
+      ...current.windows,
+      ...other.windows.filter((w) => !current.windows.some((kept) => kept.start < w.end && w.start < kept.end)),
+    ].sort((a, b) => a.end - b.end);
     merged.set(entry.replica, { replica: entry.replica, level: current.level, latest: current.latest, windows });
   }
   return [...merged.values()].sort((a, b) => a.replica.localeCompare(b.replica));
