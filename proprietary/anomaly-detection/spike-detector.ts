@@ -72,6 +72,15 @@ export class SpikeDetector {
     };
   }
 
+  /**
+   * A sample was left out on purpose. The run of consecutive readings is
+   * broken, but a level shift being confirmed is kept: dropping it would
+   * report one sustained change twice.
+   */
+  skipSample(): void {
+    this.consecutiveCounts.delete(this.metricType);
+  }
+
   resetRun(): void {
     this.consecutiveCounts.delete(this.metricType);
     this.levelShift = null;

@@ -1592,6 +1592,38 @@ describe('mergeReplicaHistories', () => {
     expect(merged.windows.map((w) => w.end)).toEqual(steady);
   });
 
+  it('gives the same series whatever order the trackers come in', () => {
+    const tracker = (start: number, end: number): ReplicaDivergenceHistory => ({
+      replica: ADDR,
+      level: 'none',
+      latest: null,
+      windows: [{ ...window(end, 0), start }],
+    });
+    const a = tracker(20_000, 50_000);
+    const b = tracker(40_000, 70_000);
+    const c = tracker(0, 30_000);
+    const ends = (order: ReplicaDivergenceHistory[]) =>
+      mergeReplicaHistories(order.map((h) => [h]))[0].windows.map((w) => w.end);
+
+    expect(ends([a, b, c])).toEqual([30_000, 70_000]);
+    expect(ends([c, a, b])).toEqual([30_000, 70_000]);
+    expect(ends([b, c, a])).toEqual([30_000, 70_000]);
+  });
+
+  it('keeps the longer series when one tracker has a single long window', () => {
+    const long: ReplicaDivergenceHistory = {
+      replica: ADDR,
+      level: 'none',
+      latest: null,
+      windows: [{ ...window(90_000, 0), start: 0 }],
+    };
+    const short = history(ADDR, 'none', [35_000, 65_000, 95_000]);
+
+    const [merged] = mergeReplicaHistories([[long], [short]]);
+
+    expect(merged.windows.map((w) => w.end)).toEqual([35_000, 65_000, 95_000]);
+  });
+
   it('lists the replicas of every connection in address order', () => {
     const merged = mergeReplicaHistories([
       [history('10.0.0.9:6379', 'none', [1000])],

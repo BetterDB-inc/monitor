@@ -2351,7 +2351,7 @@ export class AnomalyService
         if (!buffer || !detector) continue;
 
         if (ownKeyScan && KEY_SCAN_TRAFFIC_METRICS.has(metricType)) {
-          detector.resetRun();
+          detector.skipSample();
           continue;
         }
 

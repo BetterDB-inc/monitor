@@ -146,6 +146,16 @@ export const GRAPH_MEMORY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 class KeyScanTimeoutError extends Error {}
 
+async function rawRunId(client: Valkey): Promise<unknown> {
+  const server = InfoParser.parse(await client.info('server')).server as
+    | Record<string, unknown>
+    | undefined;
+  return server?.run_id;
+}
+
+// Deadline for reading the cluster topology before a whole-cluster key scan.
+const KEY_SCAN_TOPOLOGY_TIMEOUT_MS = 10_000;
+
 // A command that times out inside a pipeline does not reject exec(): it comes
 // back as that command's error and the client stays ready. Against a node that
 // stopped answering, every further key would wait out the deadline again, so
@@ -428,6 +438,8 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     client.on('ready', () => {
       if (this._client !== client) return;
       this.connectionGeneration++;
+      // A new socket may reach an upgraded server or a changed ACL.
+      this.keyScanNoTouch = undefined;
       if (initialReady) {
         initialReady = false;
         return;
@@ -1463,7 +1475,11 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     };
 
     try {
-      return await this.markingKeyScan(this.client, async () =>
+      // Through getInfo, so a proxy connection is marked under the same run id
+      // anomaly detection reads for it.
+      const ownRunId = async () =>
+        ((await this.getInfo(['server'])).server as Record<string, unknown> | undefined)?.run_id;
+      return await this.markingKeyScan(ownRunId, async () =>
         this.scanDatabases(
           await this.listKeyspaceDatabases(),
           ownDb,
@@ -1512,7 +1528,9 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   ): Promise<KeyAnalyticsResult[] | null> {
     let primaries: ClusterNode[];
     try {
-      primaries = (await this.getClusterNodes()).filter(isServingPrimary);
+      primaries = (
+        await withTimeout(this.getClusterNodes(), KEY_SCAN_TOPOLOGY_TIMEOUT_MS, 'CLUSTER NODES timed out')
+      ).filter(isServingPrimary);
     } catch (error) {
       this.logger.warn(
         `Key analytics could not read the cluster topology; scanning this node only: ${error instanceof Error ? error.message : error}`,
@@ -1526,9 +1544,11 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     let reached = 0;
     for (let start = 0; start < primaries.length; start += CLUSTER_KEY_SCAN_CONCURRENCY) {
       const batch = primaries.slice(start, start + CLUSTER_KEY_SCAN_CONCURRENCY);
+      // getClient() re-reads rotated TLS files, which the readers copy.
+      const parent = this.getClient();
       const readers = await Promise.all(
         batch.map((node) =>
-          openNodeReader(this.client, node, ownDb, connectionName, KEY_SCAN_COMMAND_TIMEOUT_MS),
+          openNodeReader(parent, node, ownDb, connectionName, KEY_SCAN_COMMAND_TIMEOUT_MS),
         ),
       );
       try {
@@ -1537,7 +1557,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
         if (reached === 0) break;
         const scans = await Promise.allSettled(
           open.map((client) =>
-            this.markingKeyScan(client, async () => {
+            this.markingKeyScan(() => rawRunId(client), async () => {
               const databases = await this.keyspaceDatabasesOf(client);
               // As on the scratch client: db0 on a fresh connection needs no
               // SELECT, so an ACL without it still gets every primary read.
@@ -1583,21 +1603,16 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   }
 
   /**
-   * Marks the server behind `client` as being scanned for as long as `scan`
+   * Marks the server `readRunId` names as being scanned for as long as `scan`
    * runs, so anomaly detection does not report the scan's own traffic. A
    * server whose run id cannot be read is scanned unmarked.
    */
-  private async markingKeyScan<T>(client: Valkey, scan: () => Promise<T>): Promise<T> {
-    let runId: string | undefined;
-    try {
-      const server = InfoParser.parse(await client.info('server')).server as
-        | Record<string, unknown>
-        | undefined;
-      runId = typeof server?.run_id === 'string' ? server.run_id : undefined;
-    } catch {
-      runId = undefined;
-    }
-    if (!runId) return scan();
+  private async markingKeyScan<T>(
+    readRunId: () => Promise<unknown>,
+    scan: () => Promise<T>,
+  ): Promise<T> {
+    const runId = await readRunId().catch(() => undefined);
+    if (typeof runId !== 'string' || !runId) return scan();
     noteKeyScanStart(runId);
     try {
       return await scan();
