@@ -1912,7 +1912,15 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       this.keyScanUsesLfu = sentFreq;
       const retry = client.pipeline();
       for (const key of keys) this.queueObjectProbe(retry, key, sentFreq);
-      const retried = (await retry.exec()) || [];
+      // A retry that fails costs these keys their frequency, not the memory,
+      // TTL and size already read.
+      const retried = await retry.exec().then(
+        (replies) => replies || [],
+        (err: Error) => {
+          this.logger.debug(`Failed to re-read OBJECT for ${keys.length} keys: ${err.message}`);
+          return [];
+        },
+      );
       abortOnCommandTimeout(retried);
       probes.forEach((probe, i) => {
         probe.object = retried[i];

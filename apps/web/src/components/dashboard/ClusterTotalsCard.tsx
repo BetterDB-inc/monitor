@@ -7,6 +7,8 @@ import type { ClusterNode } from '../../types/metrics';
 interface Props {
   nodes: ClusterNode[] | null | undefined;
   nodeStats: NodeStats[] | null | undefined;
+  /** The node stats have not answered yet, as opposed to having answered with nothing. */
+  loading?: boolean;
 }
 
 const isReplica = (node: ClusterNode) =>
@@ -18,7 +20,7 @@ const isReplica = (node: ClusterNode) =>
  * load balancer can be any node, a replica included. This card puts the
  * cluster's own totals above it and names that node.
  */
-export function ClusterTotalsCard({ nodes, nodeStats }: Props) {
+export function ClusterTotalsCard({ nodes, nodeStats, loading = false }: Props) {
   if (!nodes || nodes.length === 0) return null;
 
   const primaries = nodes.filter((node) => node.flags.includes('master'));
@@ -61,7 +63,14 @@ export function ClusterTotalsCard({ nodes, nodeStats }: Props) {
       </CardHeader>
       <CardContent className="space-y-3">
         {stats.length === 0 ? (
-          <p className="text-sm text-muted-foreground">Reading the nodes…</p>
+          loading ? (
+            <p className="text-sm text-muted-foreground">Reading the nodes…</p>
+          ) : (
+            <p className="text-sm text-yellow-600">
+              None of the {nodes.length} nodes could be read, so there are no totals. The monitor
+              must be able to reach every node at the address the cluster lists for it.
+            </p>
+          )
         ) : (
           <div className="grid gap-4 sm:grid-cols-3">
             {totals.map((total) => (

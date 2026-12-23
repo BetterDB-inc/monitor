@@ -332,6 +332,58 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — no error replies', () =
       expect(sent.filter((c) => c === 'STRLEN')).toHaveLength(250);
     });
 
+    it('gives each key its own replies when a batch mixes keys with and without a size probe', async () => {
+      const types: Record<string, string> = {};
+      for (let i = 0; i < 40; i++) types[`k:${i}`] = i % 3 === 0 ? 'ReJSON-RL' : i % 3 === 1 ? 'string' : 'list';
+      const index = (key: string) => Number(key.split(':')[1]);
+      const adapter = makeAdapter(
+        types,
+        (command, key) => {
+          if (command === 'MEMORY USAGE') return [null, 1000 + index(key)];
+          if (command === 'OBJECT IDLETIME') return [null, 2000 + index(key)];
+          if (command === 'TTL') return [null, 3000 + index(key)];
+          return [null, 4000 + index(key)];
+        },
+        [],
+      );
+
+      const [result] = await adapter.collectKeyAnalytics({ sampleSize: 1000, scanBatchSize: 1000 });
+
+      expect(result.keyDetails).toHaveLength(40);
+      for (const detail of result.keyDetails ?? []) {
+        const i = index(detail.keyName);
+        expect(detail).toMatchObject({
+          memoryBytes: 1000 + i,
+          idleSeconds: 2000 + i,
+          ttl: 3000 + i,
+          cardinality: i % 3 === 0 ? null : 4000 + i,
+        });
+      }
+    });
+
+    it('keeps memory, TTL and size when the OBJECT re-read fails', async () => {
+      const lfuError = new Error('ERR An LFU maxmemory policy is selected, idle time not tracked.');
+      const adapter = makeAdapter(
+        manyKeys(3),
+        (command) => (command === 'OBJECT IDLETIME' ? [lfuError, null] : [null, 5]),
+        [],
+      );
+      const client = (adapter as unknown as { _client: { pipeline: () => { exec: () => Promise<unknown> } } })
+        ._client;
+      const original = client.pipeline;
+      let created = 0;
+      client.pipeline = () => {
+        const chain = original();
+        // Pipelines: TYPE, first key, its OBJECT re-read.
+        if (++created === 3) chain.exec = () => Promise.reject(new Error('Connection is closed.'));
+        return chain;
+      };
+
+      const [result] = await adapter.collectKeyAnalytics({ sampleSize: 1000, scanBatchSize: 1000 });
+
+      expect(result.patterns[0]).toMatchObject({ count: 3, totalMemory: 15, totalCardinality: 15 });
+    });
+
     it('re-reads a whole batch with OBJECT FREQ when the policy turns LFU mid-scan', async () => {
       const sent: string[] = [];
       const lfuError = new Error('ERR An LFU maxmemory policy is selected, idle time not tracked.');

@@ -29,10 +29,10 @@ const nodes = [
   node('r2', ['slave']),
 ];
 
-const show = (nodeStats: NodeStats[] | null) =>
+const show = (nodeStats: NodeStats[] | null, loading = false) =>
   render(
     <MemoryRouter>
-      <ClusterTotalsCard nodes={nodes} nodeStats={nodeStats} />
+      <ClusterTotalsCard nodes={nodes} nodeStats={nodeStats} loading={loading} />
     </MemoryRouter>,
   );
 
@@ -65,6 +65,23 @@ describe('ClusterTotalsCard', () => {
     show([stat('p1', 'master', 140), stat('p2', 'master', 150)]);
 
     expect(screen.getByText('From 2 of 4 nodes: the others could not be read.')).toBeTruthy();
+  });
+
+  it('says the nodes are being read only until the first answer', () => {
+    show(null, true);
+
+    expect(screen.getByText('Reading the nodes…')).toBeTruthy();
+    expect(screen.queryByText(/could be read/)).toBeNull();
+  });
+
+  it.each([
+    ['an empty answer', [] as NodeStats[]],
+    ['a failed request', null],
+  ])('says no node could be read after %s', (_label, nodeStats) => {
+    show(nodeStats);
+
+    expect(screen.getByText(/None of the 4 nodes could be read/)).toBeTruthy();
+    expect(screen.queryByText('Reading the nodes…')).toBeNull();
   });
 
   it('shows nothing outside a cluster', () => {

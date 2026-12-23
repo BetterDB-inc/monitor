@@ -51,7 +51,7 @@ export function Dashboard() {
     enabled: showClusterTotals,
     refetchKey: currentConnection?.id,
   });
-  const { data: clusterNodeStats } = usePolling({
+  const { data: clusterNodeStats, loading: clusterNodeStatsLoading } = usePolling({
     fetcher: metricsApi.getClusterNodeStats,
     interval: 5000,
     enabled: showClusterTotals,
@@ -230,7 +230,13 @@ export function Dashboard() {
         </div>
       </div>
 
-      {showClusterTotals && <ClusterTotalsCard nodes={clusterNodes} nodeStats={clusterNodeStats} />}
+      {showClusterTotals && (
+        <ClusterTotalsCard
+          nodes={clusterNodes}
+          nodeStats={clusterNodeStats}
+          loading={clusterNodeStatsLoading}
+        />
+      )}
 
       <div className="flex flex-wrap gap-4">
         <ConnectionCard health={health} loading={healthLoading} connection={currentConnection} />

@@ -20076,6 +20076,37 @@ describe('AnomalyService', () => {
       expect(limitReads).toHaveLength(1);
     });
 
+    it('retries a read that failed another way on the next poll while no limit is known', async () => {
+      dbClient.getConfigValue = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('CONFIG GET timed out'))
+        .mockResolvedValue(LIMIT_RAW);
+
+      for (let i = 0; i < 5; i++) {
+        now += 1000;
+        await poll();
+      }
+
+      const limitReads = (dbClient.getConfigValue as jest.Mock).mock.calls.filter(
+        ([setting]) => setting === 'client-output-buffer-limit',
+      );
+      expect(limitReads).toHaveLength(2);
+    });
+
+    it('does not ask again on every poll for a limit the server answers without', async () => {
+      dbClient.getConfigValue = jest.fn().mockResolvedValue(null);
+
+      for (let i = 0; i < 10; i++) {
+        now += 1000;
+        await poll();
+      }
+
+      const limitReads = (dbClient.getConfigValue as jest.Mock).mock.calls.filter(
+        ([setting]) => setting === 'client-output-buffer-limit',
+      );
+      expect(limitReads).toHaveLength(1);
+    });
+
     it('emits WARNING when a replica buffer crosses 60% of the hard limit', async () => {
       (dbClient.getClients as jest.Mock).mockResolvedValue(replicaClient(HARD * 0.7));
       await poll();
