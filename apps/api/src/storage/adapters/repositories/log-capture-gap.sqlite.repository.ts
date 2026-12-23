@@ -102,16 +102,16 @@ export class LogCaptureGapSqliteRepository implements LogCaptureGapRepository {
     return rows.map(mapRow);
   }
 
-  async summarize(connectionId: string, since: number): Promise<LogCaptureGapAggregate[]> {
+  async summarize(connectionId: string, since: number, until = Number.MAX_SAFE_INTEGER): Promise<LogCaptureGapAggregate[]> {
     const rows = this.db
       .prepare(
         `SELECT log_type, cause, COUNT(*) AS gap_count, SUM(missing_count) AS missing_count,
                 MAX(missing_count + captured_count) AS peak_arrivals, MAX(detected_at) AS last_gap_at
          FROM log_capture_gaps
-         WHERE connection_id = ? AND detected_at >= ?
+         WHERE connection_id = ? AND detected_at >= ? AND detected_at <= ?
          GROUP BY log_type, cause`,
       )
-      .all(connectionId, since) as AggregateRow[];
+      .all(connectionId, since, until) as AggregateRow[];
     return rows.map(mapAggregate);
   }
 

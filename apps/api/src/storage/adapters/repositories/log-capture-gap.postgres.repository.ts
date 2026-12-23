@@ -101,14 +101,14 @@ export class LogCaptureGapPostgresRepository implements LogCaptureGapRepository 
     return result.rows.map(mapRow);
   }
 
-  async summarize(connectionId: string, since: number): Promise<LogCaptureGapAggregate[]> {
+  async summarize(connectionId: string, since: number, until = Number.MAX_SAFE_INTEGER): Promise<LogCaptureGapAggregate[]> {
     const result = await this.pool.query<AggregateRow>(
       `SELECT log_type, cause, COUNT(*) AS gap_count, SUM(missing_count) AS missing_count,
               MAX(missing_count + captured_count) AS peak_arrivals, MAX(detected_at) AS last_gap_at
        FROM log_capture_gaps
-       WHERE connection_id = $1 AND detected_at >= $2
+       WHERE connection_id = $1 AND detected_at >= $2 AND detected_at <= $3
        GROUP BY log_type, cause`,
-      [connectionId, since],
+      [connectionId, since, until],
     );
     return result.rows.map(mapAggregate);
   }

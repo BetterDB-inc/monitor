@@ -33,10 +33,10 @@ export class LogCaptureGapMemoryRepository implements LogCaptureGapRepository {
       .map((gap) => ({ ...gap }));
   }
 
-  async summarize(connectionId: string, since: number): Promise<LogCaptureGapAggregate[]> {
+  async summarize(connectionId: string, since: number, until = Number.MAX_SAFE_INTEGER): Promise<LogCaptureGapAggregate[]> {
     const groups = new Map<string, LogCaptureGapAggregate>();
     for (const gap of this.gaps) {
-      if (gap.connectionId !== connectionId || gap.detectedAt < since) continue;
+      if (gap.connectionId !== connectionId || gap.detectedAt < since || gap.detectedAt > until) continue;
       const key = `${gap.logType}|${gap.cause}`;
       const arrivals = gap.missingCount + gap.capturedCount;
       const group = groups.get(key);

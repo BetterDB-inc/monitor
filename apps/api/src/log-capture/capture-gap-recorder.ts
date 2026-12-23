@@ -6,10 +6,10 @@ import { withTimeout } from '../common/utils/with-timeout';
 import {
   detectCaptureGap,
   LOG_CAPTURE_AUX_TIMEOUT_MS,
-  LOG_CATCH_UP_MAX_FETCH,
   logWasCleared,
   type DetectedCaptureGap,
 } from './capture-gap';
+import type { PreviousLogState } from './log-state-tracker';
 
 export interface RecordCaptureGapInput {
   connectionId: string;
@@ -27,10 +27,13 @@ export interface RecordCaptureGapInput {
   intervalMs: number;
   now: number;
   /**
-   * Current `*-max-len` of the server, or null when unknown. Only called when
-   * a gap looks like a `fetch_limit`, so normal polls make no extra round-trip.
+   * Current `*-max-len` of the server, or null when unknown. Must not be
+   * cached: it decides whether a gap is dropped. Only called when there is a
+   * hole to explain.
    */
   readServerMaxLen: () => Promise<number | null>;
+  /** What an earlier poll of the same source saw. */
+  previous: PreviousLogState;
 }
 
 /**
@@ -49,7 +52,6 @@ export async function recordCaptureGap(
       entries: input.entries,
       requested: input.requested,
       received: input.received,
-      maxFetch: LOG_CATCH_UP_MAX_FETCH,
       now: input.now,
       previousPollAt: input.previousPollAt,
       intervalMs: input.intervalMs,
@@ -65,20 +67,34 @@ export async function recordCaptureGap(
   };
 
   let detected = detect(null);
-  if (detected.length === 1 && detected[0].cause === 'fetch_limit') {
+  if (detected.length === 0) return [];
+
+  if (detected[0].cause === 'fetch_limit') {
     const serverMaxLen = await maxLen();
     if (serverMaxLen !== null) detected = detect(serverMaxLen);
-  } else if (
-    detected.length === 1 &&
-    detected[0].cause === 'server_evicted' &&
-    input.received < input.requested &&
-    logWasCleared({ requested: input.requested, received: input.received, serverMaxLen: await maxLen() })
-  ) {
-    // Cleared by an operator, not lost to capture: nothing to raise or fix.
-    logger.log(
-      `${input.logType} for ${input.connectionName}: ids ${detected[0].firstMissingId}-${detected[0].lastMissingId} were cleared by a log reset, not recorded as a capture gap`,
-    );
-    return [];
+  } else if (input.received < input.requested) {
+    // max-len may have changed since the hole appeared. The smaller value is
+    // the one the log could have been full at, so a raise right after an
+    // eviction does not make the evicted entries look like a reset.
+    const current = await maxLen();
+    const smallest =
+      current !== null && input.previous.maxLen !== null
+        ? Math.min(current, input.previous.maxLen)
+        : current;
+    if (
+      logWasCleared({
+        requested: input.requested,
+        received: input.received,
+        maxLen: smallest,
+        previousHeld: input.previous.held,
+      })
+    ) {
+      // Cleared by an operator, not lost to capture: nothing to raise or fix.
+      logger.log(
+        `${input.logType} for ${input.connectionName}: ids ${detected[0].firstMissingId}-${detected[0].lastMissingId} were cleared by a log reset, not recorded as a capture gap`,
+      );
+      return [];
+    }
   }
 
   const gaps: LogCaptureGap[] = [];
@@ -98,7 +114,7 @@ export async function recordCaptureGap(
     gaps.push(gap);
 
     logger.warn(
-      `${input.logType} for ${input.connectionName}: ${gap.missingCount} entries (ids ${gap.firstMissingId}-${gap.lastMissingId}) were gone before they could be read (${gap.cause})`,
+      `${input.logType} for ${input.connectionName}: ${gap.missingCount} entries (ids ${gap.firstMissingId}-${gap.lastMissingId}) were never read (${gap.cause})`,
     );
 
     try {

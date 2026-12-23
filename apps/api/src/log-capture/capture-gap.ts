@@ -13,6 +13,13 @@ export const LOG_POLL_BATCH = 128;
  */
 export const LOG_CATCH_UP_MAX_FETCH = 1024;
 
+/**
+ * Extra entries the catch-up read asks for. It returns the newest N at the
+ * moment it runs, so entries logged since the regular batch would otherwise
+ * push the oldest wanted ones out of the reply.
+ */
+export const LOG_CATCH_UP_HEADROOM = 128;
+
 /** Upper bound on any server round-trip made only to label or explain a gap. */
 export const LOG_CAPTURE_AUX_TIMEOUT_MS = 2_000;
 
@@ -36,20 +43,25 @@ export function mergeById<T extends { id: number }>(a: readonly T[], b: readonly
 }
 
 /**
- * Whether a hole that looks like an eviction is really the log being cleared
- * (SLOWLOG RESET / COMMANDLOG RESET). A reset empties the log but keeps the id
- * counter, so the ids jump just as they do after an eviction. The difference
- * is that an evicting server is full: the bounding read returned fewer entries
- * than it asked for, so it got everything the server holds, and that is still
- * below `*-max-len`. Unknown max-len never counts as a reset.
+ * Whether the skipped ids were cleared (SLOWLOG RESET / COMMANDLOG RESET)
+ * rather than evicted. A reset empties the log but keeps the id counter, so the
+ * ids jump just as they do after an eviction. The difference is that only a
+ * full log evicts. A read that came back short returned everything the server
+ * holds, so the log is not full when that is below `*-max-len`. Without a
+ * known max-len, a log that shrank since the previous poll was cleared too: a
+ * capped log never gets shorter by itself.
  */
 export function logWasCleared(input: {
   requested: number;
   received: number;
-  serverMaxLen: number | null;
+  maxLen: number | null;
+  /** Entries the previous poll of this source saw in the log, or null. */
+  previousHeld: number | null;
 }): boolean {
-  const { requested, received, serverMaxLen } = input;
-  return serverMaxLen !== null && received < requested && received < serverMaxLen;
+  const { requested, received, maxLen, previousHeld } = input;
+  if (received >= requested) return false;
+  if (maxLen !== null) return received < maxLen;
+  return previousHeld !== null && received < previousHeld;
 }
 
 function maxId(entries: readonly IdEntry[]): number {
@@ -84,7 +96,7 @@ export function planCatchUpFetch(input: {
     if (entry.id < oldest) oldest = entry.id;
   }
   if (oldest <= lastSeenId + 1) return null;
-  const wanted = Math.min(newest - lastSeenId, maxFetch);
+  const wanted = Math.min(newest - lastSeenId + LOG_CATCH_UP_HEADROOM, maxFetch);
   return wanted > batch.length ? wanted : null;
 }
 
@@ -103,8 +115,11 @@ export interface DetectedCaptureGap {
 
 /**
  * Classify why entries went missing. Order matters: a late poll explains any
- * loss on its own, so it wins; otherwise the loss is ours only when we asked
- * for the cap, received the cap, and still needed more.
+ * loss on its own, so it wins. A read that came back short returned everything
+ * the server holds, so the rest is gone from the server. A full read proves
+ * nothing about what lies behind it (the per-poll cap, a failed catch-up read,
+ * or more arrivals during the poll than the headroom covers), so that loss is
+ * ours until `*-max-len` shows otherwise.
  */
 export function classifyGapCause(input: {
   previousPollAt: number | null;
@@ -112,17 +127,12 @@ export function classifyGapCause(input: {
   intervalMs: number;
   requested: number;
   received: number;
-  needed: number;
-  maxFetch: number;
 }): CaptureGapCause {
-  const { previousPollAt, now, intervalMs, requested, received, needed, maxFetch } = input;
+  const { previousPollAt, now, intervalMs, requested, received } = input;
   if (previousPollAt === null || now - previousPollAt > intervalMs * MONITOR_OFFLINE_INTERVAL_FACTOR) {
     return 'monitor_offline';
   }
-  if (requested >= maxFetch && received >= maxFetch && needed > maxFetch) {
-    return 'fetch_limit';
-  }
-  return 'server_evicted';
+  return received < requested ? 'server_evicted' : 'fetch_limit';
 }
 
 /**
@@ -141,7 +151,6 @@ export function detectCaptureGap(input: {
   entries: readonly IdEntry[];
   requested: number;
   received: number;
-  maxFetch: number;
   now: number;
   previousPollAt: number | null;
   intervalMs: number;
@@ -172,8 +181,6 @@ export function detectCaptureGap(input: {
     intervalMs: input.intervalMs,
     requested: input.requested,
     received: input.received,
-    needed,
-    maxFetch: input.maxFetch,
   });
   const piece = (
     firstMissingId: number,
@@ -245,6 +252,7 @@ export function summarizeLogGaps(
   let gapCount = 0;
   let lastGapAt: number | null = null;
   let peakEvictedArrivals = 0;
+  let peakUnreadArrivals = 0;
   for (const aggregate of aggregates) {
     if (aggregate.logType !== logType) continue;
     missingByCause[aggregate.cause] += aggregate.missingCount;
@@ -253,6 +261,8 @@ export function summarizeLogGaps(
     if (lastGapAt === null || aggregate.lastGapAt > lastGapAt) lastGapAt = aggregate.lastGapAt;
     if (aggregate.cause === 'server_evicted') {
       peakEvictedArrivals = Math.max(peakEvictedArrivals, aggregate.peakArrivals);
+    } else if (aggregate.cause === 'fetch_limit') {
+      peakUnreadArrivals = Math.max(peakUnreadArrivals, aggregate.peakArrivals);
     }
   }
 
@@ -274,6 +284,7 @@ export function summarizeLogGaps(
     currentMaxLen,
     recommendedMaxLen: recommendMaxLen(peakEvictedArrivals, currentMaxLen),
     peakEvictedArrivals,
+    peakUnreadArrivals,
     burstExceedsRecommendation: peakEvictedArrivals > MAX_RECOMMENDED_MAX_LEN,
   };
 }

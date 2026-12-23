@@ -18,7 +18,7 @@ const LOG_LABELS: Record<CapturedLogType, string> = {
 
 const CAUSE_LABELS: Record<CaptureGapCause, string> = {
   server_evicted: 'overwritten by the server',
-  fetch_limit: 'over the per-poll read limit',
+  fetch_limit: 'not read by BetterDB in time',
   monitor_offline: 'while BetterDB was not polling',
 };
 
@@ -40,13 +40,12 @@ function ThresholdCode({ log }: { log: LogCaptureLogSummary }) {
 }
 
 function EvictedRemedy({ log }: { log: LogCaptureLogSummary }) {
-  const retained = log.currentMaxLen === null ? 'only the newest' : `only the newest ${formatCount(log.currentMaxLen)}`;
   return (
     <>
       <p>
-        The server keeps {retained} entries (<code className="font-mono">{log.configParameter}</code>)
-        and more than that were logged between two polls, so the oldest were overwritten before
-        BetterDB could read them.
+        Up to {formatCount(log.peakEvictedArrivals)} entries were logged between two polls, more than
+        the server kept at the time (<code className="font-mono">{log.configParameter}</code>), so
+        the oldest were overwritten before BetterDB could read them.
       </p>
       {log.burstExceedsRecommendation && (
         <p className="mt-1">
@@ -58,7 +57,8 @@ function EvictedRemedy({ log }: { log: LogCaptureLogSummary }) {
       {log.recommendedMaxLen !== null ? (
         <>
           <p className="mt-1">
-            Raise it to at least {formatCount(log.recommendedMaxLen)}:{' '}
+            Raise it {log.currentMaxLen !== null && `from ${formatCount(log.currentMaxLen)} `}to at
+            least {formatCount(log.recommendedMaxLen)}:{' '}
             <code className="font-mono">
               CONFIG SET {log.configParameter} {log.recommendedMaxLen}
             </code>
@@ -72,7 +72,9 @@ function EvictedRemedy({ log }: { log: LogCaptureLogSummary }) {
       ) : (
         !log.burstExceedsRecommendation && (
           <p className="mt-1">
-            The current setting already covers the largest burst seen, so new gaps should stop.
+            The current setting
+            {log.currentMaxLen !== null && ` (${formatCount(log.currentMaxLen)})`} already covers the
+            largest burst seen, so new gaps should stop.
           </p>
         )
       )}
@@ -95,7 +97,13 @@ function CauseBlock({
   if (cause === 'server_evicted') {
     body = <EvictedRemedy log={log} />;
   } else if (cause === 'fetch_limit') {
-    body = (
+    body = log.peakUnreadArrivals <= maxFetchPerPoll ? (
+      <p>
+        BetterDB could not read these entries before newer ones took their place in its read: the
+        read that goes back past the newest entries failed or fell behind. No change to{' '}
+        <code className="font-mono">{log.configParameter}</code> is needed for them.
+      </p>
+    ) : (
       <p>
         More than {formatCount(maxFetchPerPoll)} entries were logged between two polls, which is
         more than BetterDB reads in one poll. Raise <ThresholdCode log={log} /> so only the commands
@@ -147,7 +155,9 @@ export function LogCaptureGapAdvisory({
   const Icon = offlineOnly ? Info : AlertTriangle;
   const title = `${formatCount(log.missingEntries)} ${LOG_LABELS[logType]} ${
     log.missingEntries === 1 ? 'entry was' : 'entries were'
-  } never captured in the last ${formatWindow(summary.windowMs)}`;
+  } never captured in the ${
+    summary.until === null ? `last ${formatWindow(summary.windowMs)}` : 'selected time range'
+  }`;
 
   return (
     <Alert className={offlineOnly ? undefined : 'border-yellow-500'} data-testid="log-capture-gap-advisory">

@@ -25,7 +25,8 @@ export const CAPTURED_LOG_TYPES: readonly CapturedLogType[] = [
 /**
  * Why entries were lost.
  * - `server_evicted`: more entries arrived in one poll interval than the server keeps (`*-max-len`).
- * - `fetch_limit`: the server still had them, but more arrived than BetterDB reads in one poll.
+ * - `fetch_limit`: BetterDB did not read them in time: more arrived than it reads in one poll,
+ *   or the read that goes back past the regular batch failed.
  * - `monitor_offline`: BetterDB was not polling (restart, outage, stalled poll), so the
  *   interval was longer than usual. Not actionable on the server.
  */
@@ -99,6 +100,11 @@ export interface LogCaptureLogSummary {
   recommendedMaxLen: number | null;
   /** Largest server_evicted burst (entries arrived between two polls) in the window; 0 if none. */
   peakEvictedArrivals: number;
+  /**
+   * Largest fetch_limit burst in the window; 0 if none. At or below `maxFetchPerPoll`
+   * the per-poll limit was not the reason: a catch-up read failed or fell behind.
+   */
+  peakUnreadArrivals: number;
   /** True when the largest evicting burst exceeds even the highest value BetterDB recommends. */
   burstExceedsRecommendation: boolean;
 }
@@ -107,6 +113,8 @@ export interface LogCaptureSummary {
   connectionId: string;
   windowMs: number;
   since: number;
+  /** End of the requested range (epoch ms), or null when the window runs up to now. */
+  until: number | null;
   computedAt: number;
   totalMissingEntries: number;
   /** Most entries BetterDB reads from one log in one poll. */

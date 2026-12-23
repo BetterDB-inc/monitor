@@ -44,14 +44,29 @@ export class LogCaptureController {
   @ApiQuery({
     name: 'windowHours',
     required: false,
-    description: `Look-back window in hours (1-${MAX_WINDOW_HOURS}, default ${DEFAULT_WINDOW_HOURS})`,
+    description: `Look-back window in hours (1-${MAX_WINDOW_HOURS}, default ${DEFAULT_WINDOW_HOURS}). Ignored when startTime and endTime are set.`,
   })
+  @ApiQuery({ name: 'startTime', required: false, description: 'Start of a fixed range (epoch ms); needs endTime' })
+  @ApiQuery({ name: 'endTime', required: false, description: 'End of a fixed range (epoch ms); needs startTime' })
   async getSummary(
     @ConnectionId() connectionId?: string,
     @Query('windowHours') windowHours?: string,
+    @Query('startTime') startTime?: string,
+    @Query('endTime') endTime?: string,
   ): Promise<LogCaptureSummary> {
+    const since = parseOptionalInt('startTime', startTime, 0, Number.MAX_SAFE_INTEGER);
+    const until = parseOptionalInt('endTime', endTime, 0, Number.MAX_SAFE_INTEGER);
+    if ((since === undefined) !== (until === undefined)) {
+      throw new BadRequestException('startTime and endTime must be set together');
+    }
+    if (since !== undefined && until !== undefined) {
+      if (since > until) {
+        throw new BadRequestException('startTime must not be after endTime');
+      }
+      return this.service.getSummary(connectionId, { since, until });
+    }
     const hours = parseOptionalInt('windowHours', windowHours, 1, MAX_WINDOW_HOURS) ?? DEFAULT_WINDOW_HOURS;
-    return this.service.getSummary(connectionId, hours * HOUR_MS);
+    return this.service.getSummary(connectionId, { windowMs: hours * HOUR_MS });
   }
 
   @Get('gaps')

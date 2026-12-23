@@ -26,7 +26,8 @@ import {
   mergeById,
   planCatchUpFetch,
 } from '../log-capture/capture-gap';
-import { MaxLenCacheEntry, readServerMaxLen } from '../log-capture/max-len-reader';
+import { fetchServerMaxLen } from '../log-capture/max-len-reader';
+import { LogStateTracker } from '../log-capture/log-state-tracker';
 import { LOG_CAPTURE_MAX_LEN_PARAMETER } from '@betterdb/shared';
 import { recordCaptureGap } from '../log-capture/capture-gap-recorder';
 import { SourcePollClock } from '../log-capture/source-poll-clock';
@@ -66,8 +67,8 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
   // process has not polled that source yet (used to classify capture gaps).
   private readonly pollClock = new SourcePollClock();
 
-  // Cached `slowlog-max-len` reads per log source (only used to label capture gaps)
-  private maxLenCache = new Map<string, MaxLenCacheEntry>();
+  // What earlier polls saw of each source's log (tells a reset from an eviction)
+  private readonly logStates = new LogStateTracker();
 
   // Poll every 30 seconds by default
   private readonly DEFAULT_POLL_INTERVAL_MS = 30000;
@@ -194,6 +195,17 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
           ? entries.filter(e => e.id > currentLastSeenId)
           : entries;
 
+      // Ids through a proxy repeat across shards and say nothing about holes.
+      // With COMMANDLOG, SLOWLOG GET reads the command log's slow type (same
+      // ids, same max-len), so the command log poller records the hole. This
+      // one takes over only while COMMANDLOG is blocked.
+      const recordsGaps =
+        !isProxy &&
+        !(
+          ctx.client.getCapabilities?.().hasCommandLog === true &&
+          this.runtimeCapabilityTracker.isAvailable(ctx.connectionId, 'canCommandLog')
+        );
+
       if (newEntries.length === 0) {
         if (!isProxy) this.gaps.completePoll(ctx.connectionId, SLOWLOG_CAPTURE, entries, currentLastSeenId);
         if (!this.externalEntryCounts.has(ctx.connectionId)) {
@@ -202,6 +214,9 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
         this.baselineDue.delete(ctx.connectionId);
         this.logger.debug(`No new slow log entries to save for ${ctx.connectionName}`);
         this.pollClock.set(ctx.connectionId, read.key, SLOWLOG_CAPTURE, Date.now());
+        if (recordsGaps) {
+          await this.logStates.completePoll(ctx.connectionId, read.key, 'slowlog', received, ctx.client);
+        }
         return;
       }
 
@@ -240,12 +255,11 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
       const missed = isProxy ? 0 : this.gaps.completePoll(ctx.connectionId, SLOWLOG_CAPTURE, entries, currentLastSeenId);
       if (missed > 0) {
         this.logger.warn(
-          `Slow log of ${ctx.connectionName}: ${missed} entries after id ${currentLastSeenId} were never read (dropped by the server, or more than 128 logged between two polls)`
+          `Slow log of ${ctx.connectionName}: ${missed} entries after id ${currentLastSeenId} were never read (evicted or reset on the server, or not read back by this poll)`
         );
       }
 
-      // Ids through a proxy repeat across shards and say nothing about holes.
-      if (!isProxy) {
+      if (recordsGaps) {
         await recordCaptureGap(this.storage, this.logger, {
           connectionId: ctx.connectionId,
           connectionName: ctx.connectionName,
@@ -254,18 +268,13 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
           entries,
           requested,
           received,
-          readServerMaxLen: () =>
-            readServerMaxLen(
-              ctx.client,
-              LOG_CAPTURE_MAX_LEN_PARAMETER.slowlog,
-              this.maxLenCache,
-              `${ctx.connectionId}\u0000${read.key}\u0000${LOG_CAPTURE_MAX_LEN_PARAMETER.slowlog}`,
-              Date.now(),
-            ),
+          readServerMaxLen: () => fetchServerMaxLen(ctx.client, LOG_CAPTURE_MAX_LEN_PARAMETER.slowlog),
+          previous: this.logStates.previous(ctx.connectionId, read.key, 'slowlog'),
           previousPollAt: this.pollClock.get(ctx.connectionId, read.key, SLOWLOG_CAPTURE),
           intervalMs: this.getIntervalMs(),
           now,
         });
+        await this.logStates.completePoll(ctx.connectionId, read.key, 'slowlog', received, ctx.client);
       }
 
       // Update lastSeenId to the highest ID we've seen
@@ -306,9 +315,7 @@ export class SlowLogAnalyticsService extends MultiConnectionPoller implements On
   protected onConnectionRemoved(connectionId: string): void {
     this.lastSeenIds.delete(connectionId);
     this.pollClock.forget(connectionId);
-    for (const key of [...this.maxLenCache.keys()]) {
-      if (key.startsWith(`${connectionId}\u0000`)) this.maxLenCache.delete(key);
-    }
+    this.logStates.forget(connectionId);
     this.externalEntryCounts.delete(connectionId);
     this.baselineDue.delete(connectionId);
     this.logSources.forget(connectionId);

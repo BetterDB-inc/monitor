@@ -51,9 +51,9 @@ describe('planCatchUpFetch', () => {
     expect(planCatchUpFetch({ ...base, lastSeenId: 100, batch: ids(90, 217) })).toBeNull();
   });
 
-  it('asks for exactly the new entries when the batch falls short of them', () => {
+  it('asks for the new entries plus headroom when the batch falls short of them', () => {
     // 300 new entries (101..400), batch only reached back to 273
-    expect(planCatchUpFetch({ ...base, lastSeenId: 100, batch: ids(273, 400) })).toBe(300);
+    expect(planCatchUpFetch({ ...base, lastSeenId: 100, batch: ids(273, 400) })).toBe(428);
   });
 
   it('caps the catch-up read at maxFetch', () => {
@@ -70,8 +70,6 @@ describe('classifyGapCause', () => {
     intervalMs: INTERVAL,
     requested: 300,
     received: 200,
-    needed: 300,
-    maxFetch: LOG_CATCH_UP_MAX_FETCH,
   };
 
   it('is monitor_offline when there is no previous poll in this process', () => {
@@ -87,26 +85,30 @@ describe('classifyGapCause', () => {
     );
   });
 
-  it('is fetch_limit only when we asked for and received the cap and still needed more', () => {
-    expect(
-      classifyGapCause({ ...steady, requested: 1024, received: 1024, needed: 5_000 }),
-    ).toBe('fetch_limit');
-    expect(
-      classifyGapCause({ ...steady, requested: 1024, received: 700, needed: 5_000 }),
-    ).toBe('server_evicted');
+  it('is fetch_limit when the bounding read came back full, at the cap or below it', () => {
+    expect(classifyGapCause({ ...steady, requested: 1024, received: 1024 })).toBe('fetch_limit');
+    expect(classifyGapCause({ ...steady, requested: 428, received: 428 })).toBe('fetch_limit');
   });
 
-  it('is server_evicted otherwise', () => {
+  it('is server_evicted only when the bounding read came back short', () => {
+    expect(classifyGapCause({ ...steady, requested: 1024, received: 700 })).toBe('server_evicted');
     expect(classifyGapCause(steady)).toBe('server_evicted');
   });
 });
 
 describe('logWasCleared', () => {
+  const short = { requested: 128, received: 5, maxLen: 128, previousHeld: null };
+
   it('is true only for a short read below a known max-len', () => {
-    expect(logWasCleared({ requested: 128, received: 5, serverMaxLen: 128 })).toBe(true);
-    expect(logWasCleared({ requested: 300, received: 128, serverMaxLen: 128 })).toBe(false);
-    expect(logWasCleared({ requested: 128, received: 128, serverMaxLen: 1024 })).toBe(false);
-    expect(logWasCleared({ requested: 128, received: 5, serverMaxLen: null })).toBe(false);
+    expect(logWasCleared(short)).toBe(true);
+    expect(logWasCleared({ ...short, requested: 428, received: 128 })).toBe(false);
+    expect(logWasCleared({ ...short, received: 128, maxLen: 1024 })).toBe(false);
+  });
+
+  it('falls back to a shrunken log when max-len is unknown', () => {
+    expect(logWasCleared({ ...short, maxLen: null })).toBe(false);
+    expect(logWasCleared({ ...short, maxLen: null, previousHeld: 110 })).toBe(true);
+    expect(logWasCleared({ ...short, maxLen: null, previousHeld: 5 })).toBe(false);
   });
 });
 
@@ -126,9 +128,8 @@ describe('mergeById', () => {
 
 describe('detectCaptureGap', () => {
   const base = {
-    requested: LOG_POLL_BATCH,
+    requested: 428,
     received: LOG_POLL_BATCH,
-    maxFetch: LOG_CATCH_UP_MAX_FETCH,
     now: NOW,
     previousPollAt: NOW - INTERVAL,
     intervalMs: INTERVAL,
@@ -222,6 +223,20 @@ describe('detectCaptureGap', () => {
     const result = detectCaptureGap({ ...burst, previousPollAt: null, serverMaxLen: 4_096 });
     expect(result.map((gap) => gap.cause)).toEqual(['monitor_offline']);
   });
+
+  it('blames the read, not the server, when a failed catch-up leaves a hole', () => {
+    // Only the full regular batch arrived; a max-len of 1024 still held the rest.
+    const failed = { ...base, requested: LOG_POLL_BATCH, received: LOG_POLL_BATCH, lastSeenId: 100, entries: ids(273, 400) };
+    expect(detectCaptureGap(failed).map((gap) => gap.cause)).toEqual(['fetch_limit']);
+    expect(detectCaptureGap({ ...failed, serverMaxLen: 1_024 }).map((gap) => gap.cause)).toEqual(['fetch_limit']);
+    expect(detectCaptureGap({ ...failed, serverMaxLen: 128 }).map((gap) => gap.cause)).toEqual(['server_evicted']);
+    expect(
+      detectCaptureGap({ ...failed, serverMaxLen: 200 }).map((gap) => [gap.cause, gap.firstMissingId, gap.lastMissingId]),
+    ).toEqual([
+      ['server_evicted', 101, 200],
+      ['fetch_limit', 201, 272],
+    ]);
+  });
 });
 
 describe('recordCaptureGap', () => {
@@ -235,6 +250,7 @@ describe('recordCaptureGap', () => {
     previousPollAt: NOW - INTERVAL,
     intervalMs: INTERVAL,
     now: NOW,
+    previous: { maxLen: null, held: null },
   };
   let insert: jest.Mock;
   let storage: StoragePort;
@@ -268,15 +284,9 @@ describe('recordCaptureGap', () => {
     }
   });
 
-  it('never reads max-len for a full read or a monitor_offline gap', async () => {
+  it('never reads max-len when there is no hole or an offline gap came from a full read', async () => {
     const readServerMaxLen = jest.fn().mockResolvedValue(4_096);
-    await recordCaptureGap(storage, logger, {
-      ...baseInput,
-      requested: 128,
-      received: 128,
-      entries: ids(273, 400),
-      readServerMaxLen,
-    });
+    await recordCaptureGap(storage, logger, { ...baseInput, entries: ids(1, 128), readServerMaxLen });
     await recordCaptureGap(storage, logger, {
       ...baseInput,
       previousPollAt: null,
@@ -284,6 +294,41 @@ describe('recordCaptureGap', () => {
       readServerMaxLen,
     });
     expect(readServerMaxLen).not.toHaveBeenCalled();
+  });
+
+  describe('reset or eviction', () => {
+    const causes = async (
+      overrides: Partial<Parameters<typeof recordCaptureGap>[2]>,
+      currentMaxLen: number | null,
+    ): Promise<string[]> => {
+      const gaps = await recordCaptureGap(storage, logger, {
+        ...baseInput,
+        requested: 428,
+        received: 128,
+        entries: ids(273, 400),
+        readServerMaxLen: jest.fn().mockResolvedValue(currentMaxLen),
+        ...overrides,
+      });
+      return gaps.map((gap) => gap.cause);
+    };
+    const short = { requested: 128, received: 5, entries: ids(150, 154) };
+
+    it('records nothing for a reset found by the first poll or a late one', async () => {
+      expect(await causes({ ...short, previousPollAt: null }, 128)).toEqual([]);
+      expect(await causes({ ...short, previousPollAt: NOW - 10 * INTERVAL }, 128)).toEqual([]);
+    });
+
+    it('records nothing for a reset when CONFIG is blocked but the log shrank', async () => {
+      expect(await causes({ ...short, previous: { maxLen: null, held: 110 } }, null)).toEqual([]);
+    });
+
+    it('keeps an eviction when max-len was raised right after it', async () => {
+      expect(await causes({ previous: { maxLen: 128, held: 128 } }, 1_024)).toEqual(['server_evicted']);
+    });
+
+    it('keeps an eviction when max-len was lowered since an earlier poll', async () => {
+      expect(await causes({ previous: { maxLen: 1_024, held: 128 } }, 128)).toEqual(['server_evicted']);
+    });
   });
 
   it('records nothing when a short read shows the log was cleared, not evicted', async () => {
@@ -385,6 +430,7 @@ describe('summarizeLogGaps', () => {
       currentMaxLen: 128,
       recommendedMaxLen: null,
       peakEvictedArrivals: 0,
+      peakUnreadArrivals: 0,
       burstExceedsRecommendation: false,
     });
   });

@@ -43,6 +43,7 @@ describe('CommandLogAnalyticsService capture gaps', () => {
   let gapRepo: { insert: jest.Mock };
   let getCommandLog: jest.Mock;
   let getInfo: jest.Mock;
+  let getConfigValue: jest.Mock;
   let service: CommandLogAnalyticsService;
   let now: number;
 
@@ -56,7 +57,7 @@ describe('CommandLogAnalyticsService capture gaps', () => {
         getCapabilities: () => ({ hasCommandLog: true, hasConfig: true }),
         getCommandLog,
         getInfo,
-        getConfigValue: jest.fn().mockResolvedValue(null),
+        getConfigValue,
       } as unknown as ConnectionContext['client'],
     }) as ConnectionContext;
 
@@ -75,6 +76,7 @@ describe('CommandLogAnalyticsService capture gaps', () => {
       getLogCaptureGapRepository: jest.fn().mockReturnValue(gapRepo),
     };
     getCommandLog = jest.fn();
+    getConfigValue = jest.fn().mockResolvedValue(null);
     getInfo = jest.fn().mockResolvedValue({ server: { run_id: 'run-A' } });
     service = new CommandLogAnalyticsService(
       { getDefaultId: jest.fn().mockReturnValue('conn-1') } as unknown as ConnectionRegistry,
@@ -98,7 +100,7 @@ describe('CommandLogAnalyticsService capture gaps', () => {
     expect(getCommandLog.mock.calls).toEqual([
       [128, 'slow'],
       [128, 'large-request'],
-      [300, 'large-request'],
+      [428, 'large-request'],
       [128, 'large-reply'],
     ]);
     expect(gapRepo.insert).not.toHaveBeenCalled();
@@ -176,7 +178,7 @@ describe('CommandLogAnalyticsService capture gaps', () => {
       .mockResolvedValue([]);
     await poll();
 
-    expect(getCommandLog.mock.calls.slice(0, 2)).toEqual([[128, 'slow'], [130, 'slow']]);
+    expect(getCommandLog.mock.calls.slice(0, 2)).toEqual([[128, 'slow'], [258, 'slow']]);
     const saved = storage.saveCommandLogEntries.mock.calls[0][0].map((row: { id: number }) => row.id);
     expect(saved).toHaveLength(178);
     expect(insertedGaps()).toEqual([
@@ -243,6 +245,56 @@ describe('CommandLogAnalyticsService capture gaps', () => {
       await expect(poll()).resolves.toBeUndefined();
 
       expect(insertedGaps()).toHaveLength(1);
+    });
+  });
+
+  it('compares a hole with the last poll of the same source, not of the connection', async () => {
+    const lastIds: Record<string, number> = { 'run-A': 100, 'run-B': 500 };
+    storage.getLatestCommandLogId.mockImplementation(
+      (_type: CommandLogType, _connectionId: string, source: { runId: string }) =>
+        Promise.resolve(lastIds[source.runId]),
+    );
+    getCommandLog.mockImplementation(serverLogs({ 'large-reply': [1, 100] }));
+    await poll();
+
+    // The connection moves to another node and comes back.
+    now = T0 + INTERVAL;
+    getInfo.mockResolvedValue({ server: { run_id: 'run-B' } });
+    getCommandLog.mockImplementation(serverLogs({ 'large-reply': [450, 500] }));
+    await poll();
+    now = T0 + 2 * INTERVAL;
+    getInfo.mockResolvedValue({ server: { run_id: 'run-A' } });
+    getCommandLog.mockImplementation(serverLogs({ 'large-reply': [273, 400] }));
+    await poll();
+
+    expect(insertedGaps()).toEqual([
+      expect.objectContaining({ firstMissingId: 101, previousPollAt: T0, cause: 'server_evicted' }),
+    ]);
+  });
+
+  describe('COMMANDLOG RESET', () => {
+    beforeEach(async () => {
+      getCommandLog.mockImplementation(serverLogs({ slow: [1, 100], 'large-reply': [1, 100] }));
+      await poll();
+      now = T0 + INTERVAL;
+    });
+
+    it('records no gap for the type that was reset and keeps the eviction of another', async () => {
+      getConfigValue.mockResolvedValue('128');
+      getCommandLog.mockImplementation(serverLogs({ slow: [150, 154], 'large-reply': [273, 400] }));
+      await poll();
+
+      expect(getConfigValue).toHaveBeenCalledWith('commandlog-slow-execution-max-len');
+      expect(insertedGaps().map((gap) => [gap.logType, gap.cause])).toEqual([
+        ['commandlog-large-reply', 'server_evicted'],
+      ]);
+    });
+
+    it('sees the reset from the shrunken log when CONFIG is blocked', async () => {
+      getCommandLog.mockImplementation(serverLogs({ slow: [150, 154], 'large-reply': [1, 100] }));
+      await poll();
+
+      expect(gapRepo.insert).not.toHaveBeenCalled();
     });
   });
 

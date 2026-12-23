@@ -50,7 +50,7 @@ describe('LogCaptureService', () => {
   });
 
   it('reports only the slow log when the server has no COMMANDLOG', async () => {
-    const summary = await service.getSummary('conn-1', 24 * HOUR);
+    const summary = await service.getSummary('conn-1', { windowMs: 24 * HOUR });
     expect(summary.logs.map((log) => log.logType)).toEqual(['slowlog']);
     expect(summary.totalMissingEntries).toBe(0);
     expect(summary.maxFetchPerPoll).toBe(LOG_CATCH_UP_MAX_FETCH);
@@ -58,11 +58,30 @@ describe('LogCaptureService', () => {
     expect(getConfigValue).not.toHaveBeenCalled();
   });
 
-  it('reports every command log type when the server has COMMANDLOG', async () => {
+  it('counts a burst once when the server has COMMANDLOG', async () => {
     capabilities.hasCommandLog = true;
-    const summary = await service.getSummary('conn-1', 24 * HOUR);
+    await storage.getLogCaptureGapRepository().insert(gap({ logType: 'commandlog-slow' }));
+
+    const summary = await service.getSummary('conn-1', { windowMs: 24 * HOUR });
+
+    expect(summary.totalMissingEntries).toBe(172);
+    expect(summary.logs.filter((log) => log.missingEntries > 0).map((log) => log.logType)).toEqual(['commandlog-slow']);
+  });
+
+  it('summarizes a fixed range', async () => {
+    const repo = storage.getLogCaptureGapRepository();
+    await repo.insert(gap({ detectedAt: NOW - 50 * HOUR, missingCount: 5 }));
+    await repo.insert(gap({ detectedAt: NOW - HOUR }));
+
+    const summary = await service.getSummary('conn-1', { since: NOW - 60 * HOUR, until: NOW - 40 * HOUR });
+
+    expect(summary).toMatchObject({ totalMissingEntries: 5, windowMs: 20 * HOUR, until: NOW - 40 * HOUR });
+  });
+
+  it('reports every command log type, without the slow log alias, when the server has COMMANDLOG', async () => {
+    capabilities.hasCommandLog = true;
+    const summary = await service.getSummary('conn-1', { windowMs: 24 * HOUR });
     expect(summary.logs.map((log) => log.logType)).toEqual([
-      'slowlog',
       'commandlog-slow',
       'commandlog-large-request',
       'commandlog-large-reply',
@@ -75,7 +94,7 @@ describe('LogCaptureService', () => {
     await repo.insert(gap({ detectedAt: NOW - 48 * HOUR, missingCount: 9_999 }));
     await repo.insert(gap({ connectionId: 'conn-2' }));
 
-    const summary = await service.getSummary('conn-1', 24 * HOUR);
+    const summary = await service.getSummary('conn-1', { windowMs: 24 * HOUR });
     const slowlog = summary.logs[0];
 
     expect(getConfigValue).toHaveBeenCalledWith('slowlog-max-len');
@@ -93,14 +112,14 @@ describe('LogCaptureService', () => {
 
   it('keeps a log type that has stored gaps even after the capability went away', async () => {
     await storage.getLogCaptureGapRepository().insert(gap({ logType: 'commandlog-large-reply' }));
-    const summary = await service.getSummary('conn-1', 24 * HOUR);
+    const summary = await service.getSummary('conn-1', { windowMs: 24 * HOUR });
     expect(summary.logs.map((log) => log.logType)).toEqual(['slowlog', 'commandlog-large-reply']);
   });
 
   it('leaves currentMaxLen null when CONFIG is unavailable and still recommends', async () => {
     capabilities.hasConfig = false;
     await storage.getLogCaptureGapRepository().insert(gap());
-    const [slowlog] = (await service.getSummary('conn-1', 24 * HOUR)).logs;
+    const [slowlog] = (await service.getSummary('conn-1', { windowMs: 24 * HOUR })).logs;
     expect(getConfigValue).not.toHaveBeenCalled();
     expect(slowlog.currentMaxLen).toBeNull();
     expect(slowlog.recommendedMaxLen).toBe(1024);
@@ -109,35 +128,35 @@ describe('LogCaptureService', () => {
   it('treats a CONFIG GET failure or a non-numeric value as unknown', async () => {
     await storage.getLogCaptureGapRepository().insert(gap());
     getConfigValue.mockRejectedValueOnce(new Error('NOPERM'));
-    expect((await service.getSummary('conn-1', 24 * HOUR)).logs[0].currentMaxLen).toBeNull();
+    expect((await service.getSummary('conn-1', { windowMs: 24 * HOUR })).logs[0].currentMaxLen).toBeNull();
 
     const other = new LogCaptureService(storage, registry as unknown as ConnectionRegistry);
     getConfigValue.mockResolvedValueOnce('not-a-number');
-    expect((await other.getSummary('conn-1', 24 * HOUR)).logs[0].currentMaxLen).toBeNull();
+    expect((await other.getSummary('conn-1', { windowMs: 24 * HOUR })).logs[0].currentMaxLen).toBeNull();
   });
 
   it('caches the CONFIG GET result for five minutes', async () => {
     await storage.getLogCaptureGapRepository().insert(gap());
-    await service.getSummary('conn-1', 24 * HOUR);
-    await service.getSummary('conn-1', 24 * HOUR);
+    await service.getSummary('conn-1', { windowMs: 24 * HOUR });
+    await service.getSummary('conn-1', { windowMs: 24 * HOUR });
     expect(getConfigValue).toHaveBeenCalledTimes(1);
 
     (Date.now as jest.Mock).mockReturnValue(NOW + 5 * 60_000);
-    await service.getSummary('conn-1', 24 * HOUR);
+    await service.getSummary('conn-1', { windowMs: 24 * HOUR });
     expect(getConfigValue).toHaveBeenCalledTimes(2);
   });
 
   it('re-reads max-len when a gap newer than the cached read exists', async () => {
     const repo = storage.getLogCaptureGapRepository();
     await repo.insert(gap());
-    await service.getSummary('conn-1', 24 * HOUR);
+    await service.getSummary('conn-1', { windowMs: 24 * HOUR });
     expect(getConfigValue).toHaveBeenCalledTimes(1);
 
     // An operator raised the setting after the first read; a fresh gap arrived since.
     getConfigValue.mockResolvedValue('4096');
     (Date.now as jest.Mock).mockReturnValue(NOW + 60_000);
     await repo.insert(gap({ detectedAt: NOW + 30_000 }));
-    const [slowlog] = (await service.getSummary('conn-1', 24 * HOUR)).logs;
+    const [slowlog] = (await service.getSummary('conn-1', { windowMs: 24 * HOUR })).logs;
 
     expect(getConfigValue).toHaveBeenCalledTimes(2);
     expect(slowlog.currentMaxLen).toBe(4096);
@@ -148,7 +167,7 @@ describe('LogCaptureService', () => {
     try {
       await storage.getLogCaptureGapRepository().insert(gap());
       getConfigValue.mockReturnValue(new Promise(() => undefined));
-      const pending = service.getSummary('conn-1', 24 * HOUR);
+      const pending = service.getSummary('conn-1', { windowMs: 24 * HOUR });
       await jest.advanceTimersByTimeAsync(LOG_CAPTURE_AUX_TIMEOUT_MS);
       const [slowlog] = (await pending).logs;
       expect(slowlog.currentMaxLen).toBeNull();
@@ -163,15 +182,15 @@ describe('LogCaptureService', () => {
       throw new NotFoundException('gone');
     });
     await storage.getLogCaptureGapRepository().insert(gap());
-    const summary = await service.getSummary('conn-1', 24 * HOUR);
+    const summary = await service.getSummary('conn-1', { windowMs: 24 * HOUR });
     expect(summary.logs.map((log) => log.logType)).toEqual(['slowlog']);
     expect(summary.logs[0].currentMaxLen).toBeNull();
   });
 
   it('falls back to the default connection and 404s without one', async () => {
-    expect((await service.getSummary(undefined, HOUR)).connectionId).toBe('conn-1');
+    expect((await service.getSummary(undefined, { windowMs: HOUR })).connectionId).toBe('conn-1');
     registry.getDefaultId.mockReturnValue(null);
-    await expect(service.getSummary(undefined, HOUR)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.getSummary(undefined, { windowMs: HOUR })).rejects.toBeInstanceOf(NotFoundException);
   });
 
   it('lists gaps for the resolved connection', async () => {
@@ -193,14 +212,22 @@ describe('LogCaptureController', () => {
 
   it('defaults the summary window to 24 hours', async () => {
     await controller.getSummary('conn-1');
-    expect(service.getSummary).toHaveBeenCalledWith('conn-1', DEFAULT_WINDOW_HOURS * HOUR);
+    expect(service.getSummary).toHaveBeenCalledWith('conn-1', { windowMs: DEFAULT_WINDOW_HOURS * HOUR });
   });
 
   it('accepts a window between 1 and 720 hours', async () => {
     await controller.getSummary('conn-1', '720');
-    expect(service.getSummary).toHaveBeenCalledWith('conn-1', 720 * HOUR);
+    expect(service.getSummary).toHaveBeenCalledWith('conn-1', { windowMs: 720 * HOUR });
     for (const bad of ['0', '721', '1.5', 'abc']) {
       await expect(controller.getSummary('conn-1', bad)).rejects.toBeInstanceOf(BadRequestException);
+    }
+  });
+
+  it('takes a fixed range and rejects half of one or a reversed one', async () => {
+    await controller.getSummary('conn-1', undefined, '10', '20');
+    expect(service.getSummary).toHaveBeenCalledWith('conn-1', { since: 10, until: 20 });
+    for (const [start, end] of [['10', undefined], [undefined, '20'], ['20', '10']]) {
+      await expect(controller.getSummary('conn-1', undefined, start, end)).rejects.toBeInstanceOf(BadRequestException);
     }
   });
 

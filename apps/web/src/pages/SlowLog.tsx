@@ -235,12 +235,16 @@ export function SlowLog() {
   // on every Redis SlowLog page.
   const bothMissing = !hasSlowLog && !hasCommandLog;
   // Entries the server overwrote before BetterDB read them. Checked once a
-  // minute: gaps are only written by the 30s pollers.
+  // minute: gaps are only written by the 30s pollers. Follows the time range
+  // like the entries do; without one it covers the last 24 hours.
+  const gapRange = dateRange
+    ? { startTime: dateRange.from.getTime(), endTime: dateRange.to.getTime() }
+    : undefined;
   const { data: logCaptureSummary } = usePolling({
-    fetcher: (signal) => logCaptureApi.getSummary(signal),
+    fetcher: (signal) => logCaptureApi.getSummary(signal, gapRange),
     interval: 60_000,
     enabled: true,
-    queryKey: ['log-capture-summary', currentConnection?.id],
+    queryKey: ['log-capture-summary', currentConnection?.id, gapRange?.startTime, gapRange?.endTime],
   });
   const visibleCapturedLog = hasCommandLog ? (`commandlog-${activeTab}` as const) : ('slowlog' as const);
   // Logs this page can show: the command log tabs, or the slow log. Retained

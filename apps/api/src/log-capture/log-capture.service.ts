@@ -29,11 +29,18 @@ export class LogCaptureService {
     private readonly connectionRegistry: ConnectionRegistry,
   ) {}
 
-  async getSummary(connectionId: string | undefined, windowMs: number): Promise<LogCaptureSummary> {
+  /** Totals for the last `windowMs`, or for a fixed range (epoch ms, inclusive). */
+  async getSummary(
+    connectionId: string | undefined,
+    window: { windowMs: number } | { since: number; until: number },
+  ): Promise<LogCaptureSummary> {
     const id = this.resolveConnectionId(connectionId);
     const now = Date.now();
-    const since = now - windowMs;
-    const aggregates = await this.storage.getLogCaptureGapRepository().summarize(id, since);
+    const since = 'since' in window ? window.since : now - window.windowMs;
+    const until = 'since' in window ? window.until : null;
+    const aggregates = await this.storage
+      .getLogCaptureGapRepository()
+      .summarize(id, since, until ?? undefined);
     const typesWithGaps = new Set(aggregates.map((aggregate) => aggregate.logType));
 
     const logs = [];
@@ -45,8 +52,9 @@ export class LogCaptureService {
 
     return {
       connectionId: id,
-      windowMs,
+      windowMs: (until ?? now) - since,
       since,
+      until,
       computedAt: now,
       totalMissingEntries: logs.reduce((sum, log) => sum + log.missingEntries, 0),
       maxFetchPerPoll: LOG_CATCH_UP_MAX_FETCH,
@@ -71,8 +79,9 @@ export class LogCaptureService {
   }
 
   /**
-   * Logs this connection captures: SLOWLOG always, COMMANDLOG types only when
-   * the server has COMMANDLOG. Any type that already has stored gaps is kept
+   * Logs this connection captures: the COMMANDLOG types when the server has
+   * COMMANDLOG, SLOWLOG otherwise. With COMMANDLOG, SLOWLOG is the slow type
+   * under another name, so listing both would count it twice. Any type that already has stored gaps is kept
    * even if the capability has since gone away, so history is never hidden.
    */
   private capturedLogTypes(connectionId: string, typesWithGaps: ReadonlySet<CapturedLogType>): CapturedLogType[] {
@@ -84,7 +93,7 @@ export class LogCaptureService {
     }
     return CAPTURED_LOG_TYPES.filter((logType) => {
       if (typesWithGaps.has(logType)) return true;
-      return COMMANDLOG_TYPES.has(logType) ? hasCommandLog : true;
+      return COMMANDLOG_TYPES.has(logType) === hasCommandLog;
     });
   }
 

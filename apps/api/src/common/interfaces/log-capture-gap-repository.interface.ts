@@ -18,8 +18,8 @@ export interface LogCaptureGapRepository {
   insert(gap: LogCaptureGap): Promise<void>;
   /** Newest first by detectedAt, id descending as the tie-breaker. */
   list(query: LogCaptureGapQuery): Promise<LogCaptureGap[]>;
-  /** One row per (logType, cause) with gaps detected at or after `since`. */
-  summarize(connectionId: string, since: number): Promise<LogCaptureGapAggregate[]>;
+  /** One row per (logType, cause) with gaps detected from `since` to `until` (both inclusive). */
+  summarize(connectionId: string, since: number, until?: number): Promise<LogCaptureGapAggregate[]>;
   /** Deletes gaps detected before `olderThan` (epoch ms), optionally for one connection. */
   prune(olderThan: number, connectionId?: string): Promise<number>;
 }

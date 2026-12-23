@@ -171,6 +171,11 @@ function describeRepository(
         { logType: 'slowlog', cause: 'server_evicted', gapCount: 2, missingCount: 510, peakArrivals: 628, lastGapAt: 300 },
       ]);
       expect(await repository.summarize('conn-a', 1_000)).toEqual([]);
+      // Both ends are inclusive.
+      expect((await repository.summarize('conn-a', 200, 250)).map(key).sort()).toEqual([
+        'commandlog-slow|server_evicted',
+        'slowlog|monitor_offline',
+      ]);
     });
 
     it('isolates stored rows from caller mutation', async () => {

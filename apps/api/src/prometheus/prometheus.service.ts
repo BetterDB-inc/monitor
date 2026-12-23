@@ -956,7 +956,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
 
     this.logCaptureLostEntries = this.createGauge(
       'log_capture_lost_entries_total',
-      'Slow log and command log entries BetterDB never read, dropped by the server or outside the newest 128 a poll reads, since BetterDB started',
+      'Slow log and command log entries BetterDB never read, evicted or reset on the server or not read back by a poll, since BetterDB started',
       ['log'],
     );
 

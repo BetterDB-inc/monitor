@@ -42,6 +42,8 @@ describe('SlowLogAnalyticsService capture gaps', () => {
   let getSlowLog: jest.Mock;
   let getInfo: jest.Mock;
   let getConfigValue: jest.Mock;
+  let capabilities: Record<string, boolean>;
+  let isAvailable: jest.Mock;
   let now: number;
 
   const ctx = (): ConnectionContext =>
@@ -53,7 +55,7 @@ describe('SlowLogAnalyticsService capture gaps', () => {
       client: {
         getSlowLog,
         getInfo,
-        getCapabilities: () => ({ hasConfig: true }),
+        getCapabilities: () => capabilities,
         getConfigValue,
       } as unknown as ConnectionContext['client'],
     }) as ConnectionContext;
@@ -77,11 +79,13 @@ describe('SlowLogAnalyticsService capture gaps', () => {
     getSlowLog = jest.fn();
     getInfo = jest.fn().mockResolvedValue({ server: { run_id: 'run-A' } });
     getConfigValue = jest.fn().mockResolvedValue(null);
+    capabilities = { hasConfig: true };
+    isAvailable = jest.fn().mockReturnValue(true);
     service = new SlowLogAnalyticsService(
       { getDefaultId: jest.fn().mockReturnValue('conn-1') } as unknown as ConnectionRegistry,
       storage as unknown as StoragePort,
       {} as SettingsService,
-      { isAvailable: jest.fn().mockReturnValue(true), recordFailure: jest.fn() } as unknown as RuntimeCapabilityTracker,
+      { isAvailable, recordFailure: jest.fn() } as unknown as RuntimeCapabilityTracker,
     );
     jest.spyOn((service as unknown as { logger: { warn: () => void } }).logger, 'warn').mockImplementation(() => undefined);
   });
@@ -108,7 +112,7 @@ describe('SlowLogAnalyticsService capture gaps', () => {
 
     await poll();
 
-    expect(getSlowLog.mock.calls).toEqual([[128], [300]]);
+    expect(getSlowLog.mock.calls).toEqual([[128], [428]]);
     const ids = savedIds(0);
     expect(ids).toHaveLength(300);
     expect(Math.min(...ids)).toBe(101);
@@ -138,7 +142,7 @@ describe('SlowLogAnalyticsService capture gaps', () => {
     getSlowLog.mockImplementation(serverLog(283, 410));
     await poll();
 
-    expect(getSlowLog.mock.calls.slice(1)).toEqual([[128], [300]]);
+    expect(getSlowLog.mock.calls.slice(1)).toEqual([[128], [428]]);
     expect(insertedGaps()).toEqual([
       expect.objectContaining({
         connectionId: 'conn-1',
@@ -205,7 +209,7 @@ describe('SlowLogAnalyticsService capture gaps', () => {
       .mockImplementationOnce(serverLog(151, 280));
     await poll();
 
-    expect(getSlowLog.mock.calls).toEqual([[128], [130]]);
+    expect(getSlowLog.mock.calls).toEqual([[128], [258]]);
     const ids = savedIds(0);
     expect(ids).toHaveLength(178);
     expect(Math.min(...ids)).toBe(103);
@@ -214,6 +218,56 @@ describe('SlowLogAnalyticsService capture gaps', () => {
       expect.objectContaining({ firstMissingId: 101, lastMissingId: 102, missingCount: 2, cause: 'server_evicted' }),
     ]);
     expect(service.getLastSeenId('conn-1')).toBe(280);
+  });
+
+  it('still reads the oldest entries when more are logged between the two reads', async () => {
+    storage.getLatestSlowLogId.mockResolvedValue(100);
+    getSlowLog.mockImplementationOnce(serverLog(1, 400)).mockImplementationOnce(serverLog(1, 402));
+
+    await poll();
+
+    const ids = savedIds(0);
+    expect(ids).toHaveLength(302);
+    expect(Math.min(...ids)).toBe(101);
+    expect(gapRepo.insert).not.toHaveBeenCalled();
+  });
+
+  it('does not call a failed catch-up read an eviction', async () => {
+    storage.getLatestSlowLogId.mockResolvedValue(100);
+    getSlowLog.mockImplementation(serverLog(1, 100));
+    await poll();
+
+    now = T0 + INTERVAL;
+    getConfigValue.mockResolvedValue('1024');
+    getSlowLog.mockReset();
+    getSlowLog.mockImplementationOnce(serverLog(1, 400)).mockRejectedValueOnce(new Error('timeout'));
+    await poll();
+
+    expect(insertedGaps()).toEqual([
+      expect.objectContaining({ firstMissingId: 101, lastMissingId: 272, cause: 'fetch_limit' }),
+    ]);
+  });
+
+  it('leaves the gap to the command log poller when the server has COMMANDLOG', async () => {
+    capabilities = { hasConfig: true, hasCommandLog: true };
+    storage.getLatestSlowLogId.mockResolvedValue(100);
+    getSlowLog.mockImplementation(serverLog(273, 400));
+
+    await poll();
+
+    expect(savedIds(0)).toHaveLength(128);
+    expect(gapRepo.insert).not.toHaveBeenCalled();
+  });
+
+  it('records the gap itself while COMMANDLOG is blocked', async () => {
+    capabilities = { hasConfig: true, hasCommandLog: true };
+    isAvailable.mockImplementation((_id: string, capability: string) => capability !== 'canCommandLog');
+    storage.getLatestSlowLogId.mockResolvedValue(100);
+    getSlowLog.mockImplementation(serverLog(273, 400));
+
+    await poll();
+
+    expect(insertedGaps()).toHaveLength(1);
   });
 
   it('keeps the regular batch when the catch-up read fails', async () => {
@@ -369,7 +423,7 @@ describe('SlowLogAnalyticsService capture gaps', () => {
       expect(insertedGaps().map((gap) => gap.cause)).toEqual(['server_evicted']);
     });
 
-    it('records the hole as an eviction when slowlog-max-len is unknown', async () => {
+    it('sees the reset from the shrunken log when CONFIG is blocked', async () => {
       storage.getLatestSlowLogId.mockResolvedValue(100);
       getSlowLog.mockImplementation(serverLog(1, 110));
       await poll();
@@ -378,8 +432,49 @@ describe('SlowLogAnalyticsService capture gaps', () => {
       getSlowLog.mockImplementation(serverLog(150, 154));
       await poll();
 
+      expect(gapRepo.insert).not.toHaveBeenCalled();
+    });
+
+    it('records an eviction when slowlog-max-len is unknown and the log did not shrink', async () => {
+      storage.getLatestSlowLogId.mockResolvedValue(105);
+      getSlowLog.mockImplementation(serverLog(106, 110));
+      await poll();
+
+      now = T0 + INTERVAL;
+      getSlowLog.mockImplementation(serverLog(150, 154));
+      await poll();
+
       expect(insertedGaps().map((gap) => gap.cause)).toEqual(['server_evicted']);
     });
+
+    it('still records an eviction when slowlog-max-len was raised right after it', async () => {
+      storage.getLatestSlowLogId.mockResolvedValue(100);
+      getConfigValue.mockResolvedValue('128');
+      getSlowLog.mockImplementation(serverLog(1, 110));
+      await poll();
+
+      // Evicted at 128, raised to 1024, then a few more were logged.
+      now = T0 + INTERVAL;
+      getConfigValue.mockResolvedValue('1024');
+      getSlowLog.mockImplementation(serverLog(273, 420));
+      await poll();
+
+      expect(insertedGaps().map((gap) => gap.cause)).toEqual(['server_evicted']);
+    });
+  });
+
+  it('reads slowlog-max-len once per five minutes in steady state', async () => {
+    storage.getLatestSlowLogId.mockResolvedValue(100);
+    getSlowLog.mockImplementation(serverLog(1, 110));
+    for (let i = 0; i < 10; i++) {
+      now = T0 + i * INTERVAL;
+      await poll();
+    }
+    expect(getConfigValue).toHaveBeenCalledTimes(1);
+
+    now = T0 + 10 * INTERVAL;
+    await poll();
+    expect(getConfigValue).toHaveBeenCalledTimes(2);
   });
 
   it('stops waiting for a hung gap insert and still advances the last seen id', async () => {

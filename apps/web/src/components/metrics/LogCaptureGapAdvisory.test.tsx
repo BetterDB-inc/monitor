@@ -15,6 +15,7 @@ function log(overrides: Partial<LogCaptureLogSummary> = {}): LogCaptureLogSummar
     currentMaxLen: 128,
     recommendedMaxLen: 1024,
     peakEvictedArrivals: 300,
+    peakUnreadArrivals: 0,
     burstExceedsRecommendation: false,
     ...overrides,
   };
@@ -25,6 +26,7 @@ function summary(logs: LogCaptureLogSummary[]): LogCaptureSummary {
     connectionId: 'conn-1',
     windowMs: 24 * 60 * 60 * 1000,
     since: 0,
+    until: null,
     computedAt: 0,
     totalMissingEntries: logs.reduce((sum, entry) => sum + entry.missingEntries, 0),
     maxFetchPerPoll: 1024,
@@ -52,7 +54,7 @@ describe('LogCaptureGapAdvisory', () => {
   it('explains server eviction and gives the exact CONFIG SET to run', () => {
     render(<LogCaptureGapAdvisory summary={summary([log()])} logType="slowlog" />);
     expect(screen.getByText('1,240 slow log entries were never captured in the last 24 hours')).toBeInTheDocument();
-    expect(screen.getByText(/only the newest 128 entries/)).toBeInTheDocument();
+    expect(screen.getByText(/Up to 300 entries were logged between two polls/)).toBeInTheDocument();
     expect(screen.getByText('CONFIG SET slowlog-max-len 1024')).toBeInTheDocument();
     expect(screen.getByText(/ElastiCache and MemoryDB, change it in the parameter group/)).toBeInTheDocument();
     expect(screen.getByText(/Redis Cloud, CONFIG SET works but the allowed range is 128-1024/)).toBeInTheDocument();
@@ -66,7 +68,8 @@ describe('LogCaptureGapAdvisory', () => {
         logType="slowlog"
       />,
     );
-    expect(screen.getByText(/already covers the largest burst/)).toBeInTheDocument();
+    expect(screen.getByText(/Up to 300 entries were logged between two polls/)).toBeInTheDocument();
+    expect(screen.getByText(/The current setting \(4,096\) already covers the largest burst/)).toBeInTheDocument();
     expect(screen.queryByText(/CONFIG SET/)).not.toBeInTheDocument();
   });
 
@@ -79,6 +82,7 @@ describe('LogCaptureGapAdvisory', () => {
             configParameter: 'commandlog-large-reply-max-len',
             dominantCause: 'fetch_limit',
             missingByCause: { server_evicted: 0, fetch_limit: 1240, monitor_offline: 0 },
+            peakUnreadArrivals: 2264,
           }),
         ])}
         logType="commandlog-large-reply"
@@ -87,6 +91,31 @@ describe('LogCaptureGapAdvisory', () => {
     expect(screen.getByText(/command log \(large reply\) entries were never captured/)).toBeInTheDocument();
     expect(screen.getByText('commandlog-reply-larger-than')).toBeInTheDocument();
     expect(screen.getByText(/more than BetterDB reads in one poll/)).toBeInTheDocument();
+  });
+
+  it('does not blame the read limit or the server when a smaller burst was not read', () => {
+    render(
+      <LogCaptureGapAdvisory
+        summary={summary([
+          log({
+            missingEntries: 172,
+            missingByCause: { server_evicted: 0, fetch_limit: 172, monitor_offline: 0 },
+            peakEvictedArrivals: 0,
+            peakUnreadArrivals: 300,
+            recommendedMaxLen: null,
+          }),
+        ])}
+        logType="slowlog"
+      />,
+    );
+    expect(screen.getByText(/failed or fell behind/)).toBeInTheDocument();
+    expect(screen.queryByText(/more than BetterDB reads in one poll/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/CONFIG SET/)).not.toBeInTheDocument();
+  });
+
+  it('names the selected time range when the summary covers one', () => {
+    render(<LogCaptureGapAdvisory summary={{ ...summary([log()]), until: 1_800_000_000_000 }} logType="slowlog" />);
+    expect(screen.getByText('1,240 slow log entries were never captured in the selected time range')).toBeInTheDocument();
   });
 
   it('does not ask for a server change when BetterDB itself was offline', () => {
@@ -145,7 +174,10 @@ describe('LogCaptureGapAdvisory', () => {
     render(
       <LogCaptureGapAdvisory
         summary={summary([
-          log({ missingByCause: { server_evicted: 1000, fetch_limit: 240, monitor_offline: 0 } }),
+          log({
+            missingByCause: { server_evicted: 1000, fetch_limit: 240, monitor_offline: 0 },
+            peakUnreadArrivals: 1264,
+          }),
         ])}
         logType="slowlog"
       />,
