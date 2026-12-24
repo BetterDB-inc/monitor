@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Fixed
+
+- **`BetterDBSaver` no longer drops LangGraph messages.** State was saved with `json.dumps`
+  and every value it could not encode was silently removed: `HumanMessage` / `AIMessage`,
+  Pydantic models, dataclasses, `datetime`, `bytes`. A graph with `MessagesState` forgot the
+  whole conversation between turns. State now goes through the saver's `serde`
+  (`JsonPlusSerializer`), as in LangGraph's own savers.
+- **A subgraph keeps its checkpoints apart from its parent's.** `checkpoint_ns` was ignored,
+  so a subgraph overwrote the thread's latest checkpoint and resuming after an interrupt
+  inside it lost the answer. `alist()` honours `checkpoint_ns`.
+- Interrupts are kept, so `aget_state(...).tasks[i].interrupts` is no longer empty;
+  `aput_writes()` accepts `task_path`; pending writes come back in the order a live run
+  applies them; `alist()` applies `limit` after `filter`.
+
+### Changed
+
+- Checkpoints and writes are stored in a new envelope. Existing threads are still read
+  (values dropped when they were written cannot be recovered), and a latest pointer that a
+  subgraph had overwritten is recovered from the root checkpoints. Older versions cannot
+  read threads written by this one, so upgrade every process that shares a cache together.
+- The `langgraph` extra needs `langgraph>=0.2.0`, the first with typed serialization.
+
 ## [0.14.0] - 2026-12-18
 
 ### Added
