@@ -144,6 +144,17 @@ async def test_reads_checkpoints_stored_by_older_versions() -> None:
 
 
 @pytest.mark.asyncio
+async def test_reads_an_older_write_that_has_a_v_key_of_its_own() -> None:
+    saver = _saver()
+    session = saver._cache.session
+    await session.set("old", "__checkpoint_latest", _legacy("c1", "2026-01-01T00:00:00+00:00"))
+    await session.set("old", "writes:c1|task|items|0", json.dumps({"v": 2, "name": "x"}))
+    found = await saver.aget_tuple(_config("old"))
+    assert found is not None
+    assert found.pending_writes == [("task", "items", {"v": 2, "name": "x"})]
+
+
+@pytest.mark.asyncio
 async def test_recovers_a_latest_pointer_a_subgraph_overwrote_in_an_older_version() -> None:
     saver = _saver()
     session = saver._cache.session
