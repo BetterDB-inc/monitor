@@ -54,6 +54,15 @@ the library stores `user`/`assistant`), `hasTtl` and, for every session except
 | @betterdb/agent-cache | 0.12.0 (BetterDBSaver, @langchain/langgraph-checkpoint 1.2.0) | `agent-cache@0.12.0.json` |
 | langchain-redis | 0.2.6 (langchain-core 1.6.11, redis 8.1.0, redisvl 0.28.0) | none, see below |
 
+## Python agent-cache
+
+`capture_agent_cache_py.py` runs real LangGraph graphs on fakeredis and writes
+`python/agent-cache-py.json`; it needs no server and is not part of `run.sh`.
+The Python saver encodes state with LangGraph's serializer (msgpack, base64 in a
+JSON envelope with `"v": 2`) and keeps the fields of a subgraph under
+`ns:{url-encoded checkpoint_ns}|`. The thread it captures has a tool call, a
+subgraph waiting on an interrupt and a message that is still a pending write.
+
 ## langchain-redis: not captured
 
 `langchain-redis` 0.2.6 cannot run against valkey-bundle 6384 (valkey-search
