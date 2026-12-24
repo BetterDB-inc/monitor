@@ -126,7 +126,12 @@ class BetterDBSaver(BaseCheckpointSaver):
 
     def _decode_write(self, raw: str) -> tuple[str, Any]:
         stored = json.loads(raw)
-        if isinstance(stored, dict) and stored.get("v") == _ENVELOPE_VERSION:
+        # A plain value from an older version may have a "v" key of its own.
+        if (
+            isinstance(stored, dict)
+            and stored.get("v") == _ENVELOPE_VERSION
+            and "task_path" in stored
+        ):
             return stored["task_path"], self._decode(stored["value"])
         return "", stored
 
