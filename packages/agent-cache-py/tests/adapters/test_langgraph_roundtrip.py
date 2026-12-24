@@ -1,6 +1,7 @@
 """BetterDBSaver against real LangGraph graphs, compared with LangGraph's InMemorySaver."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import operator
 from typing import Annotated, Any, TypedDict
@@ -10,12 +11,14 @@ import pytest
 pytest.importorskip("langgraph")
 fakeredis = pytest.importorskip("fakeredis")
 
+import langgraph.checkpoint.base as checkpoint_base
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Command, interrupt
 
 from betterdb_agent_cache import AgentCache
+from betterdb_agent_cache.adapters import langgraph as adapter
 from betterdb_agent_cache.adapters.langgraph import BetterDBSaver
 from betterdb_agent_cache.types import AgentCacheOptions
 
@@ -38,8 +41,22 @@ def saver(request: pytest.FixtureRequest) -> Any:
     return InMemorySaver() if request.param == "reference" else _saver()
 
 
-def _config(thread_id: str) -> dict:
-    return {"configurable": {"thread_id": thread_id}}
+def _config(thread_id: str, **configurable: str) -> dict:
+    return {"configurable": {"thread_id": thread_id, **configurable}}
+
+
+async def _put(saver: Any, ns: str, checkpoint_id: str, second: int) -> None:
+    checkpoint = {
+        **checkpoint_base.empty_checkpoint(),
+        "id": checkpoint_id,
+        "ts": f"2026-01-01T00:00:0{second}+00:00",
+    }
+    await saver.aput(_config("p", checkpoint_ns=ns), checkpoint, {}, {})
+
+
+async def _listed(saver: Any, config: dict, **options: Any) -> list[tuple[str, str]]:
+    found = [item.config["configurable"] async for item in saver.alist(config, **options)]
+    return [(c["checkpoint_ns"], c["checkpoint_id"]) for c in found]
 
 
 def _chatbot(saver: Any) -> Any:
@@ -119,6 +136,43 @@ async def test_delete_thread_removes_subgraph_checkpoints(saver: Any) -> None:
     assert [item async for item in saver.alist(_config("d"))] == []
 
 
+@pytest.mark.asyncio
+async def test_limit_one_without_a_namespace_covers_every_namespace() -> None:
+    saver = _saver()
+    await _put(saver, "", "c1", 1)
+    await _put(saver, "call:1", "s1", 2)
+    assert await _listed(saver, _config("p"), limit=1) == [("call:1", "s1")]
+    assert await _listed(saver, _config("p", checkpoint_ns=""), limit=1) == [("", "c1")]
+
+
+@pytest.mark.asyncio
+async def test_before_is_resolved_in_its_own_namespace() -> None:
+    saver = _saver()
+    await _put(saver, "", "c1", 1)
+    await _put(saver, "", "c2", 2)
+    await _put(saver, "call:1", "c2", 3)
+    root = _config("p", checkpoint_ns="")
+    # `before` names its namespace, or takes the listed one.
+    for before in (
+        _config("p", checkpoint_ns="", checkpoint_id="c2"),
+        _config("p", checkpoint_id="c2"),
+    ):
+        assert await _listed(saver, root, before=before) == [("", "c1")]
+
+
+def test_loads_with_a_checkpoint_library_that_has_no_writes_idx_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(checkpoint_base, "WRITES_IDX_MAP")
+    spec = importlib.util.spec_from_file_location(
+        "betterdb_agent_cache.adapters._langgraph_without_idx_map", adapter.__file__
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._LANGGRAPH_AVAILABLE
+
+
 def _legacy(checkpoint_id: str, ts: str, ns: str = "") -> str:
     """A checkpoint as older versions stored it."""
     configurable = {"thread_id": "old", "checkpoint_ns": ns, "checkpoint_id": checkpoint_id}
@@ -144,14 +198,22 @@ async def test_reads_checkpoints_stored_by_older_versions() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reads_an_older_write_that_has_a_v_key_of_its_own() -> None:
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"v": 2, "name": "x"},
+        {"v": 2, "task_path": "x"},
+        {"v": 2, "task_path": "x", "value": {"type": "a"}},
+    ],
+)
+async def test_reads_an_older_write_that_looks_like_an_envelope(value: dict) -> None:
     saver = _saver()
     session = saver._cache.session
     await session.set("old", "__checkpoint_latest", _legacy("c1", "2026-01-01T00:00:00+00:00"))
-    await session.set("old", "writes:c1|task|items|0", json.dumps({"v": 2, "name": "x"}))
+    await session.set("old", "writes:c1|task|items|0", json.dumps(value))
     found = await saver.aget_tuple(_config("old"))
     assert found is not None
-    assert found.pending_writes == [("task", "items", {"v": 2, "name": "x"})]
+    assert found.pending_writes == [("task", "items", value)]
 
 
 @pytest.mark.asyncio
@@ -166,3 +228,37 @@ async def test_recovers_a_latest_pointer_a_subgraph_overwrote_in_an_older_versio
     found = await saver.aget_tuple(_config("old"))
     assert found is not None
     assert found.checkpoint["id"] == "c2"
+
+
+@pytest.mark.asyncio
+async def test_reads_a_subgraph_checkpoint_stored_by_an_older_version() -> None:
+    saver = _saver()
+    session = saver._cache.session
+    # Older versions kept every namespace in the same fields.
+    await session.set("old", "checkpoint:c1", _legacy("c1", "2026-01-01T00:00:00+00:00"))
+    for ns, checkpoint_id, second in (("call:1", "s1", 1), ("call:1", "s2", 2), ("call:2", "s3", 3)):
+        stored = _legacy(checkpoint_id, f"2026-01-01T00:00:0{second}+00:00", ns=ns)
+        await session.set("old", f"checkpoint:{checkpoint_id}", stored)
+        await session.set("old", "__checkpoint_latest", stored)
+    await session.set("old", "writes:s2|task|items|0", json.dumps("older"))
+    subgraph = _config("old", checkpoint_ns="call:1")
+    by_id = _config("old", checkpoint_ns="call:1", checkpoint_id="s2")
+    await saver.aput_writes(by_id, [("items", "newer")], "task2")
+
+    writes = [("task", "items", "older"), ("task2", "items", "newer")]
+    listed = [item async for item in saver.alist(subgraph)]
+    assert [item.checkpoint["id"] for item in listed] == ["s2", "s1"]
+    for found in (await saver.aget_tuple(subgraph), await saver.aget_tuple(by_id), listed[0]):
+        assert found is not None
+        assert found.checkpoint["id"] == "s2"
+        assert found.pending_writes == writes
+    wrong_ns = _config("old", checkpoint_ns="call:2", checkpoint_id="s2")
+    assert await saver.aget_tuple(wrong_ns) is None
+
+
+@pytest.mark.asyncio
+async def test_a_new_subgraph_does_not_scan_a_thread_this_version_wrote() -> None:
+    saver = _saver()
+    await _put(saver, "", "c1", 1)
+    saver._cache.session.scan_fields_by_prefix = None  # type: ignore[assignment]
+    assert await saver.aget_tuple(_config("p", checkpoint_ns="call:1")) is None
