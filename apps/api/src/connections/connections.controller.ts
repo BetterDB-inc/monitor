@@ -1,7 +1,9 @@
-import { Controller, Get, Post, Patch, Delete, Param, Body, BadRequestException, HttpException, HttpStatus, HttpCode, Optional } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Param, Body, Req, BadRequestException, ForbiddenException, HttpException, HttpStatus, HttpCode, Optional } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiParam } from '@nestjs/swagger';
 import { CapabilityRetryVerdict, DiscoveredInstancesResponse, RuntimeCapabilities } from '@betterdb/shared';
 import { Roles } from '../auth/guards/roles.decorator';
+import type { RequestWithActor } from '../auth/guards/actor.guard';
+import { READ_ONLY_MESSAGE } from '../auth/guards/mutation.guard';
 import { DiscoveredInstancesStore } from '../external-metrics/discovered-instances.store';
 import { ConnectionRegistry } from './connection-registry.service';
 import {
@@ -18,6 +20,7 @@ import {
   SuccessResponseDto,
   SetAutoRegisterDto,
   SetNodeAvailabilityZonesDto,
+  SetManagedByDto,
 } from '../common/dto/connections.dto';
 import { withTimeout } from '../common/utils/with-timeout';
 
@@ -276,6 +279,31 @@ export class ConnectionsController {
     @Body() body: SetNodeAvailabilityZonesDto,
   ): Promise<SuccessResponseDto> {
     await this.registry.setNodeAvailabilityZones(id, body.zones);
+    return { success: true };
+  }
+
+  @Patch(':id/managed-by')
+  @Roles('admin')
+  @ApiOperation({
+    summary: 'Set the Kubernetes operator that runs a connection',
+    description:
+      'Names the hyperspike valkey-operator Valkey resource (namespace and name) that runs this connection, so BetterDB can read the config drift the operator reports on it. null clears it. Set through a cluster member, the setting is stored on its seed connection.',
+  })
+  @ApiParam({ name: 'id', description: 'Connection ID' })
+  @ApiResponse({ status: 200, description: 'Managing operator updated', type: SuccessResponseDto })
+  @ApiResponse({ status: 400, description: 'Invalid operator kind, namespace, name or refresh interval' })
+  @ApiResponse({ status: 403, description: 'Not a workspace admin' })
+  @ApiResponse({ status: 404, description: 'Connection not found' })
+  async setManagedBy(
+    @Param('id') id: string,
+    @Body() body: SetManagedByDto,
+    @Req() request: RequestWithActor,
+  ): Promise<SuccessResponseDto> {
+    // Checked here too: cloud mode has no MutationGuard, and this setting points BetterDB's
+    // Kubernetes credentials at a resource. An install without sign-in has no actor.
+    const actor = request?.actor ?? null;
+    if (actor !== null && actor.role !== 'admin') throw new ForbiddenException(READ_ONLY_MESSAGE);
+    await this.registry.setManagedBy(id, body.managedBy);
     return { success: true };
   }
 

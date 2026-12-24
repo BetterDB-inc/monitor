@@ -63,6 +63,21 @@ license:
     existingSecret: ""
     existingSecretKey: license.jwt
 
+auth:
+  # Creates the workspace owner (an admin) at first start, so nobody has to
+  # sign up through the UI and no visitor can claim an exposed install first.
+  # A Secret with the owner's email and password, mounted read-only and wired
+  # up via AUTH_BOOTSTRAP_EMAIL_FILE / AUTH_BOOTSTRAP_PASSWORD_FILE. It only
+  # seeds an empty workspace: once any user exists it does nothing, so changing
+  # the Secret later does not change the owner's password. With memory storage
+  # every start is empty, so the owner is re-created from it on each start.
+  # Unset this before deleting the Secret: a pod whose Secret is gone never
+  # starts. See docs/user-control.md.
+  bootstrapAdmin:
+    existingSecret: ""
+    emailKey: email
+    passwordKey: password
+
 # Set false to disable anonymous telemetry (BETTERDB_TELEMETRY).
 telemetry: true
 
@@ -221,6 +236,20 @@ readinessProbe:
 extraEnv: []
 # Extra envFrom sources (ConfigMaps/Secrets) passed through verbatim.
 extraEnvFrom: []
+
+# Lets BetterDB read the config drift the hyperspike valkey-operator reports on
+# a Valkey resource, and patch that resource's spec.extraConfig once an admin
+# approves (see docs/actions.md). The chart then gives BetterDB a ServiceAccount
+# and, in each namespace listed, a Role with get and patch on those Valkey
+# resources only, by name. Kubernetes RBAC cannot limit patch to one field:
+# the ServiceAccount can patch any part of the named Valkey resources. BetterDB's
+# code only ever patches spec.extraConfig. Also set BETTERDB_CONFIG_ACTIONS=true
+# in extraEnv, and mark the connection as managed in BetterDB's Actions settings.
+hyperspikeOperator:
+  enabled: false
+  valkeys: []
+  #  - namespace: valkey
+  #    name: my-valkey
 
 podAnnotations: {}
 podLabels: {}

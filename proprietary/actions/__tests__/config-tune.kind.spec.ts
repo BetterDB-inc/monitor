@@ -7,12 +7,14 @@ import {
   COB_LIMIT_CAP_BYTES,
   CONFIG_TUNE_HOLD_MS,
   ConfigTuneKind,
+  raisedBacklogSize,
   raisedMaxclients,
   raisedReplicaLimit,
   raisedReplyThreshold,
   replicaBufferParameter,
   replicaLimitOf,
 } from '../kinds/config-tune.kind';
+import { MANAGED_TUNE_NOTE } from '../kinds/config-set.kind';
 import { migrationCancelAction } from './action-fixtures';
 
 const MIB = 1024 * 1024;
@@ -47,6 +49,8 @@ function setup(
     heldLimit?: { hard: number; soft: number; seconds: number };
     // CLUSTER NODES as one node sees it; null when it cannot be read.
     clusterNodes?: string | null;
+    // A Kubernetes operator runs the connection.
+    managed?: boolean;
   } = {},
 ) {
   const values: Record<string, string> = {
@@ -119,6 +123,7 @@ function setup(
     ),
     largeReplyPressure: jest.fn((_connectionId: string) => []),
     clientRefusals: jest.fn((_connectionId: string) => []),
+    backlogPressure: jest.fn((_connectionId: string) => []),
   };
   const storage = {
     listActions: jest.fn(async () => ({ items: options.actions ?? [], nextCursor: null })),
@@ -132,7 +137,11 @@ function setup(
       })),
     ),
   };
-  const kind = new ConfigTuneKind({ cluster, findings, support, storage, now: () => NOW });
+  const managed = {
+    managedBy: () =>
+      options.managed ? { kind: 'hyperspike' as const, namespace: 'valkey', name: 'vk' } : null,
+  };
+  const kind = new ConfigTuneKind({ cluster, findings, support, storage, managed, now: () => NOW });
   const notes: ActionNodeResult[] = [];
   const context = {
     now: () => NOW,
@@ -436,6 +445,21 @@ describe('ConfigTuneKind', () => {
       expect(await kind.inPlace(action)).toBe(true);
     });
 
+    it('never runs CONFIG REWRITE where an operator runs the connection', async () => {
+      const { kind, sent, context } = setup({ managed: true });
+      const action = await proposed(kind);
+      expect((kind.withApproval(action, { persist: true }) as ConfigTunePayload).persist).toBe(
+        false,
+      );
+      const result = await kind.execute(
+        { ...action, payload: { ...(action.payload as ConfigTunePayload), persist: true } },
+        context,
+      );
+      expect(result.verified).toBe(true);
+      expect(sent.some(([, command]) => command === 'CONFIG REWRITE')).toBe(false);
+      expect(result.warnings).toEqual([MANAGED_TUNE_NOTE]);
+    });
+
     it('stops at a node whose limit changed after the proposal was checked', async () => {
       const { kind, context, values, sent } = setup();
       const action = await proposed(kind);
@@ -570,6 +594,7 @@ describe('ConfigTuneKind, plain limits', () => {
               },
             ],
       ),
+      backlogPressure: jest.fn((_connectionId: string) => []),
     };
     const storage = {
       listActions: jest.fn(async (_connectionId: string, params: { states?: string[] }) => ({
@@ -854,4 +879,265 @@ describe('ConfigTuneKind, plain limits', () => {
       );
     });
   });
+});
+
+describe('replication backlog size', () => {
+  it('raises to a power of two that holds 75 seconds at the rate, from 16 MiB to 1 GiB', () => {
+    // 10 KiB/s needs 750 KiB: the floor.
+    expect(raisedBacklogSize(MIB, 10 * 1024)).toBe(16 * MIB);
+    // 2.8 MiB/s needs 210 MiB.
+    expect(raisedBacklogSize(10 * MIB, 2.8 * MIB)).toBe(256 * MIB);
+    // Exactly a power of two is enough.
+    expect(raisedBacklogSize(10 * MIB, (64 * MIB) / 75)).toBe(64 * MIB);
+    // 50 MiB/s would need 3.7 GiB: the cap.
+    expect(raisedBacklogSize(10 * MIB, 50 * MIB)).toBe(1024 * MIB);
+    expect(raisedBacklogSize(1024 * MIB, 50 * MIB)).toBeNull();
+    expect(raisedBacklogSize(256 * MIB, 2.8 * MIB)).toBeNull();
+  });
+
+  function backlogSetup(
+    options: {
+      values?: Record<string, string>;
+      held?: Array<{
+        nodeAddr?: string;
+        since?: number;
+        lastAt?: number;
+        peak?: number;
+        size?: number;
+        coverageSec?: number;
+      }>;
+      memory?: Record<string, { maxmemory: number; used: number }>;
+      actions?: Action[];
+    } = {},
+  ) {
+    const values: Record<string, string> = {
+      n1: String(10 * MIB),
+      n2: String(10 * MIB),
+      n3: String(10 * MIB),
+      ...options.values,
+    };
+    const sent: Array<[string, string]> = [];
+    const cluster: jest.Mocked<ConfigClusterPort> = {
+      readSlotMoves: jest.fn().mockResolvedValue({
+        report: { jobViews: [], finishedJobs: [], failed: [] },
+        nodes: NODES,
+      }),
+      callNode: jest.fn(async (_connectionId, target, args): Promise<NodeCommandCall> => {
+        sent.push([target.id, args.join(' ')]);
+        if (args[0] === 'INFO' && args[1] === 'server') {
+          return { status: 'replied', reply: '# Server\r\nvalkey_version:9.2.2\r\n' };
+        }
+        if (args[0] === 'INFO' && args[1] === 'memory') {
+          const memory = options.memory?.[target.id] ?? { maxmemory: 4096 * MIB, used: 1024 * MIB };
+          return {
+            status: 'replied',
+            reply: `# Memory\r\nused_memory:${memory.used}\r\nmaxmemory:${memory.maxmemory}\r\n`,
+          };
+        }
+        if (args[1] === 'GET') return { status: 'replied', reply: [args[2], values[target.id]] };
+        if (args[1] === 'SET') {
+          values[target.id] = args[3];
+          return { status: 'replied', reply: 'OK' };
+        }
+        return { status: 'replied', reply: 'OK' };
+      }),
+    };
+    const support: ActionSupportSource = {
+      shared: () => ({
+        connected: true,
+        managedProvider: null,
+        agent: false,
+        memoryStorage: false,
+        signIn: true,
+      }),
+      clusterEnabled: () => true,
+      flag: () => true,
+    };
+    const findings = {
+      cobPressure: jest.fn((_connectionId: string) => []),
+      largeReplyPressure: jest.fn((_connectionId: string) => []),
+      clientRefusals: jest.fn((_connectionId: string) => []),
+      backlogPressure: jest.fn((_connectionId: string) =>
+        (options.held ?? [{}]).map((each) => ({
+          nodeAddr: each.nodeAddr ?? '10.0.0.1:6379',
+          level: 'warning' as 'warning' | 'critical',
+          since: each.since ?? NOW - CONFIG_TUNE_HOLD_MS,
+          lastAt: each.lastAt ?? NOW,
+          coverageSec: each.coverageSec ?? 3.6,
+          bytesPerSecEwma: 2 * MIB,
+          bytesPerSecPeak: each.peak ?? 2.8 * MIB,
+          replBacklogSize: each.size ?? 10 * MIB,
+        })),
+      ),
+    };
+    const storage = {
+      listActions: jest.fn(async (_connectionId: string, params: { states?: string[] }) => ({
+        items: (options.actions ?? []).filter(
+          (action) => !params.states || params.states.includes(action.state),
+        ),
+        nextCursor: null,
+      })),
+      listActionIgnores: jest.fn(async () => []),
+    };
+    const kind = new ConfigTuneKind({ cluster, findings, support, storage, now: () => NOW });
+    const context = { now: () => NOW, note: async (_result: ActionNodeResult) => {} };
+    return { kind, sent, values, findings, context };
+  }
+
+  it('proposes the raise on every node, primaries and replicas, with the numbers', async () => {
+    const { kind } = backlogSetup({
+      held: [{}, { nodeAddr: '10.0.0.2:6379', peak: MIB, coverageSec: 10 }],
+    });
+    const [draft] = await kind.discover('conn-1');
+    expect(draft.title).toBe('Raise repl-backlog-size to 256 MiB on 3 nodes');
+    expect(draft.payload).toMatchObject({
+      tuneId: 'repl_backlog',
+      parameter: 'repl-backlog-size',
+      target: String(256 * MIB),
+      evidence: {
+        backlog: 10 * MIB,
+        raised: 256 * MIB,
+        peakBytesPerSec: Math.round(2.8 * MIB),
+        coverageSec: 3.6,
+        leastFree: 3072 * MIB,
+      },
+    });
+    expect(draft.nodeIds).toEqual(['n1', 'n2', 'n3']);
+    expect(draft.commands.map((each) => each.command)).toEqual(
+      Array(3).fill(`CONFIG SET repl-backlog-size ${256 * MIB}`),
+    );
+    expect(draft.reason).toContain('10.0.0.1:6379, 10.0.0.2:6379');
+    expect(draft.reason).toContain('10 MiB at up to 2.8 MiB/s, 3.6 s on 10.0.0.1:6379');
+    expect(draft.reason).toContain('covers 91 s at that rate');
+    expect(draft.reason).toContain('a replica keeps its own backlog');
+    expect(draft.reason).toContain('The node with the least room has 3072 MiB free');
+  });
+
+  it('shows free memory in whole MiB, as servers rarely report a round number', async () => {
+    const { kind } = backlogSetup({
+      memory: { n2: { maxmemory: 2 * 1024 * MIB, used: 2 * 1024 * MIB - 1_977_729_424 } },
+    });
+    const [draft] = await kind.discover('conn-1');
+    expect(draft.reason).toContain('has 1886 MiB free under maxmemory');
+  });
+
+  it('says when the cap covers less than 75 seconds', async () => {
+    const { kind } = backlogSetup({ held: [{ peak: 50 * MIB }] });
+    const [draft] = await kind.discover('conn-1');
+    expect(draft.payload).toMatchObject({ target: String(1024 * MIB) });
+    expect(draft.reason).toContain('the most BetterDB sets, which covers 20 s at that rate');
+  });
+
+  it('waits 10 minutes from the start of the hold', async () => {
+    const { kind } = backlogSetup({ held: [{ since: NOW - CONFIG_TUNE_HOLD_MS + 1 }] });
+    expect(await kind.discover('conn-1')).toEqual([]);
+  });
+
+  it('proposes nothing for a hold judged against another backlog size', async () => {
+    const { kind } = backlogSetup({ held: [{ size: 1 * MIB }] });
+    expect(await kind.discover('conn-1')).toEqual([]);
+  });
+
+  it('proposes nothing while the nodes disagree', async () => {
+    const { kind } = backlogSetup({ values: { n3: String(64 * MIB) } });
+    expect(await kind.discover('conn-1')).toEqual([]);
+  });
+
+  it('proposes nothing when a node lacks the room or has no maxmemory, replicas included', async () => {
+    const short = backlogSetup({ memory: { n3: { maxmemory: 1024 * MIB, used: 1000 * MIB } } });
+    expect(await short.kind.discover('conn-1')).toEqual([]);
+    const unlimited = backlogSetup({ memory: { n2: { maxmemory: 0, used: 1000 * MIB } } });
+    expect(await unlimited.kind.discover('conn-1')).toEqual([]);
+  });
+
+  it('goes stale once the coverage recovered, and when the room is gone', async () => {
+    const { kind, findings } = backlogSetup();
+    const action = await proposedTune(kind);
+    expect(await kind.validate(action)).toEqual([]);
+    findings.backlogPressure.mockReturnValue([]);
+    expect(await kind.validate(action)).toEqual([
+      {
+        kind: 'stale',
+        detail:
+          'No primary of the cluster has a backlog that covers too few seconds of writes any more.',
+      },
+    ]);
+    const tight = backlogSetup({ memory: { n1: { maxmemory: 1100 * MIB, used: 1000 * MIB } } });
+    expect(await tight.kind.validate(action)).toEqual([
+      {
+        kind: 'stale',
+        detail:
+          '10.0.0.1:6379 has 100 MiB free under maxmemory, less than the 246 MiB the larger backlog could take.',
+      },
+    ]);
+  });
+
+  it('goes stale when a faster rate gives another size', async () => {
+    const { kind, findings } = backlogSetup();
+    const action = await proposedTune(kind);
+    findings.backlogPressure.mockReturnValue([
+      {
+        nodeAddr: '10.0.0.1:6379',
+        level: 'critical',
+        since: NOW - CONFIG_TUNE_HOLD_MS,
+        lastAt: NOW,
+        coverageSec: 1,
+        bytesPerSecEwma: 8 * MIB,
+        bytesPerSecPeak: 10 * MIB,
+        replBacklogSize: 10 * MIB,
+      },
+    ]);
+    expect(await kind.validate(action)).toEqual([
+      {
+        kind: 'stale',
+        detail: `The formula now gives ${1024 * MIB} for repl-backlog-size, not ${256 * MIB}.`,
+      },
+    ]);
+  });
+
+  it('sets the size on every node, reads it back, and reverts it', async () => {
+    const { kind, values, context } = backlogSetup();
+    const action = await proposedTune(kind);
+    const result = await kind.execute(action, context);
+    expect(result.nodes.map((each) => each.status)).toEqual(['done', 'done', 'done']);
+    expect(Object.values(values)).toEqual(Array(3).fill(String(256 * MIB)));
+    const revert = kind.revert({ ...action, state: 'succeeded', result } as Action);
+    expect(revert?.commands.map((each) => each.command)).toEqual(
+      Array(3).fill(`CONFIG SET repl-backlog-size ${10 * MIB}`),
+    );
+  });
+
+  it('waits a day after its own raise, and has its own label', async () => {
+    const { kind } = backlogSetup({
+      actions: [
+        migrationCancelAction({
+          kind: 'config_tune',
+          state: 'succeeded',
+          endedAt: NOW - 60_000,
+          payload: {
+            tuneId: 'repl_backlog',
+            parameter: 'repl-backlog-size',
+            target: String(16 * MIB),
+            persist: false,
+            nodes: [],
+            evidence: {},
+          } satisfies ConfigTunePayload,
+        }),
+      ],
+    });
+    expect(await kind.discover('conn-1')).toEqual([]);
+    expect(kind.ignoreLabelOf('repl_backlog')).toBe('Replication backlog size');
+  });
+
+  const proposedTune = async (kind: ConfigTuneKind) => {
+    const [draft] = await kind.discover('conn-1');
+    return migrationCancelAction({
+      connectionId: 'conn-1',
+      kind: 'config_tune',
+      findingKey: draft.findingKey,
+      nodeIds: draft.nodeIds,
+      commands: draft.commands,
+      payload: draft.payload,
+    });
+  };
 });

@@ -18,14 +18,21 @@ const writeEnvFile = (contents: string): string => {
   return path;
 };
 
-const DEV_ENV_FILE = ['DB_HOST=dev-host', 'DB_PORT=6380', 'DB_PASSWORD=dev-pass', 'DB_TLS=true'].join('\n');
+const DEV_ENV_FILE = [
+  'DB_HOST=dev-host',
+  'DB_PORT=6380',
+  'DB_PASSWORD=dev-pass',
+  'DB_TLS=true',
+].join('\n');
 
 describe('test env', () => {
   describe('applyEnvFile', () => {
     it('fills the connection settings the shell leaves unset', () => {
       const env: NodeJS.ProcessEnv = {};
       applyEnvFile(
-        ['DB_HOST=db.local', 'DB_TLS=true', 'DB_USERNAME=admin', 'DB_TLS_CA_FILE=/ca.pem'].join('\n'),
+        ['DB_HOST=db.local', 'DB_TLS=true', 'DB_USERNAME=admin', 'DB_TLS_CA_FILE=/ca.pem'].join(
+          '\n',
+        ),
         env,
       );
       expect(env).toEqual({
@@ -88,7 +95,11 @@ describe('test env', () => {
       };
       applyTestDbOverrides(env);
       applyEnvFile('DB_HOST=env-host\nDB_PORT=6379\nDB_PASSWORD=env-pass', env);
-      expect([env.DB_HOST, env.DB_PORT, env.DB_PASSWORD]).toEqual(['test-host', '6391', 'test-pass']);
+      expect([env.DB_HOST, env.DB_PORT, env.DB_PASSWORD]).toEqual([
+        'test-host',
+        '6391',
+        'test-pass',
+      ]);
     });
 
     it('keeps a database setting the shell already set', () => {
@@ -135,12 +146,21 @@ describe('test env', () => {
         TEST_DB_PORT: '6391',
       };
       applyConnectionSettings(env, writeEnvFile(DEV_ENV_FILE));
-      expect([env.DB_HOST, env.DB_PORT, env.DB_PASSWORD]).toEqual(['shell-host', '6391', 'dev-pass']);
+      expect([env.DB_HOST, env.DB_PORT, env.DB_PASSWORD]).toEqual([
+        'shell-host',
+        '6391',
+        'dev-pass',
+      ]);
     });
   });
 
-  it('blocks the license, cloud and schema keys', () => {
+  it('blocks the license, cloud, schema and bootstrap owner keys', () => {
     expect([...BLOCKED_KEYS].sort()).toEqual([
+      'AUTH_BOOTSTRAP_EMAIL',
+      'AUTH_BOOTSTRAP_EMAIL_FILE',
+      'AUTH_BOOTSTRAP_NAME',
+      'AUTH_BOOTSTRAP_PASSWORD',
+      'AUTH_BOOTSTRAP_PASSWORD_FILE',
       'BETTERDB_LICENSE_KEY',
       'BETTERDB_OFFLINE_LICENSE',
       'BETTERDB_OFFLINE_LICENSE_FILE',

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, realpathSync } from 'fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Logger } from '@nestjs/common';
@@ -9,6 +9,8 @@ describe('WorkspaceAuthModule', () => {
   afterEach(() => {
     delete process.env.WORKSPACE_DISABLED;
     delete process.env.CLOUD_MODE;
+    delete process.env.AUTH_BOOTSTRAP_EMAIL_FILE;
+    delete process.env.AUTH_BOOTSTRAP_PASSWORD_FILE;
   });
 
   it('mounts nothing but the guard when disabled', async () => {
@@ -84,7 +86,9 @@ describe('WorkspaceAuthModule', () => {
         STORAGE_TYPE: 'memory',
         AUTH_SECRET: 's'.repeat(40),
       });
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('STORAGE_TYPE=memory'));
+      expect(warn).toHaveBeenCalledWith(
+        'STORAGE_TYPE=memory: users and sessions are lost on restart; every restart returns to the register screen',
+      );
       await app.close();
     } finally {
       warn.mockRestore();
@@ -121,6 +125,73 @@ describe('WorkspaceAuthModule', () => {
     });
     expect(me.statusCode).toBe(401);
     await app.close();
+  });
+
+  it('starts already bootstrapped from AUTH_BOOTSTRAP_*_FILE, with sign-up closed', async () => {
+    const secrets = mkdtempSync(join(tmpdir(), 'bootstrap-owner-'));
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => {
+      return undefined;
+    });
+    try {
+      writeFileSync(join(secrets, 'email'), 'owner@example.com\n');
+      writeFileSync(join(secrets, 'password'), 'correct horse battery\n');
+      const app = await boot({
+        WORKSPACE_DISABLED: undefined,
+        STORAGE_TYPE: 'memory',
+        AUTH_SECRET: 's'.repeat(40),
+        AUTH_BOOTSTRAP_EMAIL_FILE: join(secrets, 'email'),
+        AUTH_BOOTSTRAP_PASSWORD_FILE: join(secrets, 'password'),
+      });
+      const headers = { 'content-type': 'application/json', origin: 'http://localhost:5173' };
+
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('every restart creates the owner again from AUTH_BOOTSTRAP_*'),
+      );
+      const status = await app.inject({ method: 'GET', url: '/system/workspace' });
+      expect(status.json()).toMatchObject({ mode: 'self-hosted', bootstrapped: true });
+      const signUp = await app.inject({
+        method: 'POST',
+        url: '/auth/sign-up/email',
+        headers,
+        payload: { email: 'stranger@example.com', password: 'correct horse battery', name: 'X' },
+      });
+      expect(signUp.statusCode).toBe(403);
+      expect(signUp.body).toContain('Registration is closed');
+      const signIn = await app.inject({
+        method: 'POST',
+        url: '/auth/sign-in/email',
+        headers,
+        payload: { email: 'owner@example.com', password: 'correct horse battery' },
+      });
+      expect(signIn.statusCode).toBe(200);
+
+      // docs/user-control.md tells the owner to change the seeded password
+      // through this endpoint; there is no screen for it.
+      const cookie = signIn.headers['set-cookie'];
+      const session = Array.isArray(cookie) ? cookie[0].split(';')[0] : cookie?.split(';')[0];
+      const change = await app.inject({
+        method: 'POST',
+        url: '/auth/change-password',
+        headers: { ...headers, cookie: session ?? '' },
+        payload: {
+          currentPassword: 'correct horse battery',
+          newPassword: 'a brand new passphrase',
+          revokeOtherSessions: true,
+        },
+      });
+      expect(change.statusCode).toBe(200);
+      const signInAgain = await app.inject({
+        method: 'POST',
+        url: '/auth/sign-in/email',
+        headers,
+        payload: { email: 'owner@example.com', password: 'a brand new passphrase' },
+      });
+      expect(signInAgain.statusCode).toBe(200);
+      await app.close();
+    } finally {
+      warn.mockRestore();
+      rmSync(secrets, { recursive: true, force: true });
+    }
   });
 
   it('provides ActorResolver from the module when disabled', async () => {

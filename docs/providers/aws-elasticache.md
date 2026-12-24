@@ -304,6 +304,14 @@ migration error.
 
 **Cluster mode endpoint matters.** For cluster mode enabled clusters, always use the **Configuration endpoint** - not an individual node endpoint. Using a node endpoint will only give BetterDB visibility into a single shard.
 
+**Cluster mode enabled needs node auto-registration (self-hosted, direct connection).** When BetterDB Monitor connects to a cluster mode enabled cache directly, set `CLUSTER_AUTO_REGISTER_NODES=true` on the monitor, or turn on the auto-register toggle for the connection (see [Cluster Auto-Registration](../cluster-auto-registration)). The Configuration endpoint resolves to any one node of the cluster, and that node can be a replica. Without auto-registration:
+
+- Key Analytics scans only that node, so key counts and memory cover one shard, not the cache. On a two-shard cache it reports about half the keys.
+- If the node is a replica, each Key Analytics run is answered with `MOVED` for the keys it probes. Those replies count in the node's `error_replies`, and Anomaly Detection raises `error_replies`, `input_kbps` and `output_kbps` anomalies on every run (every 5 minutes by default).
+- The Dashboard shows that one node's throughput, clients and hit rate, not the cache's.
+
+With auto-registration on, every node is registered as its own connection within about a minute, Key Analytics scans every primary and stores one merged result, and those anomalies stop. Each node is dialled at the hostname the cluster announces, with the seed's password and TLS settings, so the ElastiCache security group must allow the monitor to reach every node on the cache port, not only the Configuration endpoint.
+
 **Serverless scales to zero.** ElastiCache Serverless suspends clusters after a period of inactivity. The first connection after suspension may take a few seconds - the agent handles this automatically with reconnect backoff.
 
 ## Troubleshooting
@@ -320,3 +328,5 @@ migration error.
 | `NOAUTH` in IAM mode | TLS disabled on the cluster | IAM auth requires `transit-encryption-enabled` on the replication group; recreate or modify the cluster with TLS |
 | `Could not load credentials` at agent startup in IAM mode | No AWS credentials reachable from the agent process | Attach an EC2 instance profile, or pass `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` env vars to the container |
 | `ERR unknown command 'CONFIG'` | AWS blocks CONFIG | Expected - BetterDB handles this automatically |
+| Key Analytics shows about `1/N` of the keys on an `N`-shard cache | Only the node behind the Configuration endpoint is scanned | Set `CLUSTER_AUTO_REGISTER_NODES=true`, or turn on the connection's auto-register toggle |
+| `error_replies` anomalies every 5 minutes with top error type `MOVED` | The Configuration endpoint resolved to a replica and Key Analytics scans it | Same fix: turn on node auto-registration so the scan runs on the primaries |

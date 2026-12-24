@@ -53,6 +53,10 @@ storage:
   type: postgres                        # durable monitoring history
   existingSecret: my-monitor-storage    # key: storage-url
 
+auth:
+  bootstrapAdmin:
+    existingSecret: my-monitor-owner    # keys: email, password
+
 ingress:
   enabled: true
   className: nginx
@@ -65,6 +69,11 @@ ingress:
     - hosts: [monitor.example.com]
       secretName: monitor-tls
 ```
+
+`auth.bootstrapAdmin` creates the workspace owner at first start, so nobody
+reaching the ingress can register as the owner before you do. See
+[Creating the owner at startup](../user-control.md#creating-the-owner-at-startup)
+for what to do with the Secret afterwards.
 
 ## Persistent storage
 
@@ -96,8 +105,9 @@ extraEnv:
 ```
 
 Secrets never need to be inlined: `db.existingSecret`,
-`storage.existingSecret`, `license.existingSecret`, and
-`license.offline.existingSecret` all reference Secrets you manage yourself
+`storage.existingSecret`, `license.existingSecret`,
+`license.offline.existingSecret`, and `auth.bootstrapAdmin.existingSecret` all
+reference Secrets you manage yourself
 (External Secrets, SealedSecrets, plain `kubectl create secret`, …).
 
 ### Air-gapped licensing

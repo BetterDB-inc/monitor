@@ -1,13 +1,15 @@
 import type {
   Action,
+  BgsaveRetryPayload,
   NativeActionKind,
   NodeForgetPayload,
+  PrimaryDemotePayload,
   SlotStateResetPayload,
   OutcomeActionKind,
   OutcomeRecord,
   OutcomeVerdict,
 } from '@betterdb/shared';
-import { actionNodeMayHaveChanged } from '@betterdb/shared';
+import { actionNodeMayHaveChanged, BGSAVE_STILL_SAVING } from '@betterdb/shared';
 import { outcomeId } from '../outcome-source';
 
 const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
@@ -16,6 +18,9 @@ const KINDS: Record<NativeActionKind, OutcomeActionKind> = {
   node_forget: 'node_forget',
   config_tune: 'config_change',
   slot_state_reset: 'slot_state_reset',
+  primary_demote: 'primary_demote',
+  bgsave_retry: 'bgsave_retry',
+  operator_config: 'config_change',
 };
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
@@ -38,6 +43,30 @@ function succeededDetail(action: Action): string {
       ? `Cleared the stale slot flags on ${replica}; none were left right after.`
       : `The run was finished after an interruption: ${replica} no longer flags the slots, but the run's own check did not run.`;
   }
+  if (action.kind === 'primary_demote') {
+    const { address, ownerAddress } = action.payload as PrimaryDemotePayload;
+    if (action.result?.verified !== true) {
+      return `The run did not confirm that ${address} follows ${ownerAddress}: it was finished after an interruption, or the node did not show as a replica within a minute.`;
+    }
+    const syncing = (action.result?.nodes ?? []).some((node) =>
+      node.message?.includes('still syncing'),
+    );
+    return `Made ${address} a replica of ${ownerAddress}; ${syncing ? 'it was still syncing a minute later' : 'it was in sync right after'}.`;
+  }
+  if (action.kind === 'bgsave_retry') {
+    const { address, since, primaryAddress } = action.payload as BgsaveRetryPayload;
+    if (action.result?.verified !== true) {
+      return `The run was finished after an interruption: a snapshot on ${address} succeeded since, but the run's own check did not see it end.`;
+    }
+    if (primaryAddress) {
+      return `A snapshot on ${address} succeeded, so it no longer stops on the writes of ${primaryAddress}.`;
+    }
+    const refused = Math.max(0, Math.round(((action.endedAt ?? since) - since) / 60_000));
+    return `A snapshot on ${address} succeeded and writes are accepted again, about ${refused} minute${refused === 1 ? '' : 's'} after BetterDB first read the failed snapshot.`;
+  }
+  if (action.kind === 'operator_config' && action.result?.operatorPatch) {
+    return 'The Valkey resource was patched; every node runs the value and the drift is gone.';
+  }
   const nodes = action.result?.nodes ?? [];
   // A run found in place after a restart can hold a node that was sent the command but whose
   // answer was never stored: it counts as set.
@@ -53,8 +82,14 @@ function succeededDetail(action: Action): string {
 // node afterwards. A run found in place after a restart, or one where every node had already
 // forgotten the id, is not measured.
 function verdictOfSucceeded(action: Action): OutcomeVerdict {
-  // Cleared flags are improved when the run read the replica again and found none left.
-  if (action.kind === 'slot_state_reset') {
+  // Cleared flags are improved when the run read the replica again and found none left; a
+  // demoted primary when the run read it again as a replica of the owner; a retried snapshot
+  // when the run read it succeed.
+  if (
+    action.kind === 'slot_state_reset' ||
+    action.kind === 'primary_demote' ||
+    action.kind === 'bgsave_retry'
+  ) {
     return action.result?.verified === true ? 'improved' : 'not_measured';
   }
   if (action.kind !== 'node_forget') return 'not_measured';
@@ -68,6 +103,17 @@ function judged(action: Action): { verdict: OutcomeVerdict; detail: string } {
     case 'succeeded':
       return { verdict: verdictOfSucceeded(action), detail: succeededDetail(action) };
     case 'failed':
+      // A retried snapshot the run left running: not seen to end, so neither failed nor fixed.
+      if (
+        action.kind === 'bgsave_retry' &&
+        (action.result?.nodes ?? []).some((node) => node.message?.startsWith(BGSAVE_STILL_SAVING))
+      ) {
+        const { address } = action.payload as BgsaveRetryPayload;
+        return {
+          verdict: 'not_measured',
+          detail: `BGSAVE started a snapshot on ${address} that was still running when the run stopped watching after 2 minutes, so how it ended is not part of this record.`,
+        };
+      }
       return { verdict: 'failed', detail: action.message || 'The action failed.' };
     default:
       return { verdict: 'pending', detail: action.message || 'In progress.' };

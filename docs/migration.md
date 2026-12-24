@@ -20,8 +20,8 @@ What it checks:
   full keyspace.
 - **TTL distribution** — Groups keys into buckets (no expiry, <1 h, <24 h,
   <7 d, >7 d).
-- **Hash Field Expiry (HFE)** — Detects per-field TTLs on Valkey 8.1+ via
-  `HEXPIRETIME`. Skipped on Redis or older Valkey.
+- **Hash Field Expiry (HFE)** — Detects per-field TTLs on Valkey 9.0+ / Redis 7.4+
+  via `HEXPIRETIME`. Skipped on servers without HFE.
 - **Compatibility** — Produces a list of incompatibilities with severity levels
   (`blocking`, `warning`, `info`). See [Compatibility checks](#compatibility-checks).
 - **Command distribution** — Top commands by frequency from `COMMANDLOG` (Valkey
@@ -269,7 +269,7 @@ Analysis detects the following incompatibilities:
 | `cluster_topology` | blocking | Cluster source, standalone target |
 | `cluster_topology` | warning | Standalone source, cluster target (keys will be resharded) |
 | `type_direction` | blocking | Valkey source, Redis target (Valkey-specific features may be lost) |
-| `hfe` | blocking | Hash Field Expiry detected on source, target does not support it |
+| `hfe` | blocking | Hash Field Expiry detected on source, target does not support it (needs Valkey 9.0+ or Redis 7.4+) |
 | `modules` | blocking | Source uses a module not present on target (one entry per module) |
 | `multi_db` | blocking | Source uses multiple databases and target is a cluster (clusters only support db0) |
 | `multi_db` | warning | Source uses multiple databases, target is standalone but may not be configured for it |
@@ -376,10 +376,15 @@ connection strings) containing control characters (`\x00–\x08`, `\x0b`, `\x0c`
 
 ### Hash Field Expiry (HFE)
 
-Valkey 8.1+ supports per-field TTLs within a hash. Analysis detects HFE usage
-via `HEXPIRETIME`, but **command-mode migration does not transfer per-field
-expirations**. Only the overall key-level TTL is preserved. If the target does
-not support HFE, analysis flags this as a blocking incompatibility.
+Valkey 9.0+ and Redis 7.4+ support per-field TTLs within a hash. Analysis detects HFE usage via `HEXPIRETIME` on a sample of hashes; if the target does not support HFE, analysis flags a blocking incompatibility, so execution is rejected unless forced (see [Compatibility checks](#compatibility-checks)).
+
+**Command mode** copies per-field TTLs: for each page of fields it reads `HPTTL` on the source, then writes the fields (`HSET`) and their remaining time (`HPEXPIRE`) to the temporary key in one `MULTI`, before the key is renamed into place. Fields and their TTLs therefore land together, including on the direct-write path for keys with no usable hash tag, and the final key never exists without its field TTLs. In cluster mode the HFE commands are sent in the same batch as a command the client can route (`HLEN` on the source, `HSET` on the target), so they reach the node that owns the key's slot. Fields that had already been copied from an earlier page and have since expired are removed with `HDEL`. Fields that have expired by the time they are read are not written. A hash whose fields all expire during the copy is counted as transferred, like a string that expires mid-copy; it is not written to the target and is not a `SKIP`. If the rename then finds no key, the hash counts as expired only when every field written had a TTL; otherwise the key fails and is logged as `SKIP`.
+
+If the target cannot store field TTLs (no HFE support), hashes that have them fail (logged as `SKIP`) and the job shows a notice listing them. When the migration was forced past the blocking `hfe` issue, those hashes are copied without their field TTLs instead (the fields will not expire), and the job shows a notice with the number of field TTLs dropped. Forcing past any other blocking issue does not do this: unless `hfe` is among the bypassed issues, those hashes still fail. These notices are recorded even when the run is cancelled or fails part-way. If the source user may not run `HPTTL`, hashes are copied without field TTLs and the job shows a notice.
+
+On a source with HFE support, reading `HPTTL` costs one extra round trip per page of fields, even for hashes with no field TTLs. On a source without HFE it is probed once per run and costs nothing afterwards.
+
+Validation compares, for hashes of up to 100 fields, whether each field has a TTL on both sides. The check is skipped, and never fails validation, for larger hashes and when either side cannot run `HPTTL` (no HFE support, or the user is denied it with `NOPERM`).
 
 ### Streams and consumer groups
 

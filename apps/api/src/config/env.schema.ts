@@ -50,6 +50,56 @@ const topNEnv = (max: number, def: number) =>
       .catch(def),
   );
 
+type BootstrapOwnerEnv = {
+  AUTH_BOOTSTRAP_EMAIL?: string;
+  AUTH_BOOTSTRAP_EMAIL_FILE?: string;
+  AUTH_BOOTSTRAP_PASSWORD?: string;
+  AUTH_BOOTSTRAP_PASSWORD_FILE?: string;
+  AUTH_BOOTSTRAP_NAME?: string;
+  WORKSPACE_DISABLED: boolean;
+  CLOUD_MODE?: string;
+};
+
+// The bootstrap owner is all or nothing, each secret comes from one form
+// only, and it needs the self-hosted workspace that has users at all. The
+// _FILE contents are read later (auth/bootstrap-owner.ts); empty means unset,
+// as readEnvOrFile treats it.
+function checkBootstrapOwner(data: BootstrapOwnerEnv, ctx: z.RefinementCtx): void {
+  const issue = (message: string, path: string) => {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: [path] });
+  };
+  for (const name of ['AUTH_BOOTSTRAP_EMAIL', 'AUTH_BOOTSTRAP_PASSWORD'] as const) {
+    if (data[name] && data[`${name}_FILE`]) {
+      issue(`Set either ${name} or ${name}_FILE, not both`, name);
+    }
+  }
+  const hasEmail = Boolean(data.AUTH_BOOTSTRAP_EMAIL || data.AUTH_BOOTSTRAP_EMAIL_FILE);
+  const hasPassword = Boolean(data.AUTH_BOOTSTRAP_PASSWORD || data.AUTH_BOOTSTRAP_PASSWORD_FILE);
+  if (hasEmail === false && hasPassword === false && !data.AUTH_BOOTSTRAP_NAME) {
+    return;
+  }
+  if (hasEmail === false || hasPassword === false) {
+    issue(
+      'The bootstrap owner needs both an email (AUTH_BOOTSTRAP_EMAIL or AUTH_BOOTSTRAP_EMAIL_FILE) and a password (AUTH_BOOTSTRAP_PASSWORD or AUTH_BOOTSTRAP_PASSWORD_FILE)',
+      'AUTH_BOOTSTRAP_EMAIL',
+    );
+    return;
+  }
+  if (isCloudModeValue(data.CLOUD_MODE)) {
+    issue(
+      'AUTH_BOOTSTRAP_* cannot be used with CLOUD_MODE, where the hosted service manages users',
+      'AUTH_BOOTSTRAP_EMAIL',
+    );
+    return;
+  }
+  if (data.WORKSPACE_DISABLED) {
+    issue(
+      'AUTH_BOOTSTRAP_* cannot be used with WORKSPACE_DISABLED=true, which turns off sign-in and users',
+      'AUTH_BOOTSTRAP_EMAIL',
+    );
+  }
+}
+
 // A comma-separated allowlist validated with the parser the runtime uses, so a
 // typo fails startup instead of becoming an empty or over-broad list.
 const allowlistEnv = (parse: (raw: string) => unknown) =>
@@ -231,6 +281,13 @@ export const envSchema = z
     AUTH_BROKER_PUBLIC_KEY: z.string().optional(),
     AUTH_BROKER_KEY_ID: z.string().optional(),
     TRUST_PROXY: z.string().optional(),
+    // Seeds the workspace owner at startup when there are no users yet
+    // (auth/bootstrap-owner.ts). The secrets may come from a mounted file.
+    AUTH_BOOTSTRAP_EMAIL: z.string().optional(),
+    AUTH_BOOTSTRAP_EMAIL_FILE: z.string().optional(),
+    AUTH_BOOTSTRAP_PASSWORD: z.string().optional(),
+    AUTH_BOOTSTRAP_PASSWORD_FILE: z.string().optional(),
+    AUTH_BOOTSTRAP_NAME: z.string().optional(),
 
     // Anomaly detection
     ANOMALY_DETECTION_ENABLED: z
@@ -338,6 +395,12 @@ export const envSchema = z
       .default('false')
       .transform((v) => v === 'true')
       .describe('Allow admins to approve changes to cluster membership on the Actions page'),
+
+    BETTERDB_PERSISTENCE_ACTIONS: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to approve retrying a failed snapshot on the Actions page'),
 
     BETTERDB_ACTIONS_AUTO: z
       .string()
@@ -589,6 +652,8 @@ export const envSchema = z
         });
       }
     }
+
+    checkBootstrapOwner(data, ctx);
 
     if (
       data.AI_ENABLED &&

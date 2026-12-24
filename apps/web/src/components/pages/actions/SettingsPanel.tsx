@@ -15,6 +15,7 @@ import {
 import { useActionIgnores, useActionMutations } from '../../../hooks/useActions';
 import { formatDateTime } from '../../../lib/formatters';
 import { errorMessage } from './action-text';
+import { ManagedBySetting } from './ManagedByDialog';
 
 const MODE_LABELS: Record<ActionMode, string> = {
   observe: 'Observe',
@@ -31,6 +32,10 @@ const AUTO_SENDS: Partial<Record<ActionKind, string>> = {
   node_forget: 'CLUSTER FORGET of a ghost node id, on every node that still lists it.',
   slot_state_reset:
     'CLUSTER SETSLOT <slot> STABLE to the primary of a replica that still flags slots after a move; the primary passes it on to its replicas.',
+  primary_demote:
+    'CLUSTER REPLICATE <owner> on a primary that owns no slots and holds no keys, in the shard of the primary that owns its slots.',
+  bgsave_retry:
+    'BGSAVE on a primary that refuses writes because its last snapshot failed, first on each replica of it whose snapshot failed too, no sooner than 2 minutes after the failure and then 5, 10, 20, 40 and 60 minutes after each try that failed.',
 };
 
 function autoRules(status: ActionKindStatus): string[] {
@@ -321,6 +326,7 @@ export function SettingsPanel({ connectionId, kinds, canMutate }: SettingsPanelP
       {!canMutate && (
         <p className="text-sm text-muted-foreground">Only an admin can change modes.</p>
       )}
+      <ManagedBySetting connectionId={connectionId} canMutate={canMutate} />
       {kinds.map((status) => (
         <KindRow
           key={status.kind}

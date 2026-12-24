@@ -10,7 +10,7 @@ services:
   # ── Standalone instances ──────────────────────────────────────────
 
   source-standalone:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
     container_name: mig-source-standalone
     network_mode: host
     command: valkey-server --port 6990 --save "" --appendonly no
@@ -22,7 +22,7 @@ services:
     restart: "no"
 
   target-standalone:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
     container_name: mig-target-standalone
     network_mode: host
     command: valkey-server --port 6991 --save "" --appendonly no
@@ -36,7 +36,7 @@ services:
   # ── Source cluster (3 masters, no replicas) ───────────────────────
 
   src-node-1:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
     container_name: mig-src-node-1
     network_mode: host
     command: >
@@ -56,7 +56,7 @@ services:
     restart: "no"
 
   src-node-2:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
     container_name: mig-src-node-2
     network_mode: host
     command: >
@@ -76,7 +76,7 @@ services:
     restart: "no"
 
   src-node-3:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
     container_name: mig-src-node-3
     network_mode: host
     command: >
@@ -96,7 +96,7 @@ services:
     restart: "no"
 
   src-cluster-init:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
     container_name: mig-src-cluster-init
     network_mode: host
     depends_on:
@@ -112,7 +112,7 @@ services:
   # ── Target cluster (3 masters, no replicas) ───────────────────────
 
   tgt-node-1:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
     container_name: mig-tgt-node-1
     network_mode: host
     command: >
@@ -132,7 +132,7 @@ services:
     restart: "no"
 
   tgt-node-2:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
     container_name: mig-tgt-node-2
     network_mode: host
     command: >
@@ -152,7 +152,7 @@ services:
     restart: "no"
 
   tgt-node-3:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
     container_name: mig-tgt-node-3
     network_mode: host
     command: >
@@ -172,7 +172,7 @@ services:
     restart: "no"
 
   tgt-cluster-init:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:9-alpine
     container_name: mig-tgt-cluster-init
     network_mode: host
     depends_on:

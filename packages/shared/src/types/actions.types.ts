@@ -1,5 +1,6 @@
 import type { ActorVia } from './workspace';
 import type { PlacementMode } from './placement.types';
+import type { OperatorConfigPayload, OperatorPatchRecord } from './operator-drift.types';
 
 export type ActionMode = PlacementMode;
 
@@ -8,7 +9,10 @@ export type NativeActionKind =
   | 'config_set'
   | 'node_forget'
   | 'config_tune'
-  | 'slot_state_reset';
+  | 'slot_state_reset'
+  | 'primary_demote'
+  | 'bgsave_retry'
+  | 'operator_config';
 export type ActionKind = NativeActionKind | 'slot_move';
 
 export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
@@ -17,6 +21,9 @@ export const NATIVE_ACTION_KINDS: readonly NativeActionKind[] = [
   'node_forget',
   'config_tune',
   'slot_state_reset',
+  'primary_demote',
+  'bgsave_retry',
+  'operator_config',
 ];
 export const ACTION_KINDS: readonly ActionKind[] = [
   'slot_move',
@@ -25,6 +32,9 @@ export const ACTION_KINDS: readonly ActionKind[] = [
   'node_forget',
   'config_tune',
   'slot_state_reset',
+  'primary_demote',
+  'bgsave_retry',
+  'operator_config',
 ];
 
 export const ACTION_MODES: readonly ActionMode[] = ['observe', 'recommend', 'approve', 'auto'];
@@ -98,7 +108,8 @@ export type ActionSupportReason =
   // Auto needs sign-in, even for a kind an install without sign-in may approve.
   | 'auto_no_sign_in'
   // Auto was turned on for another address than the one this connection points at now.
-  | 'host_changed';
+  | 'host_changed'
+  | 'not_operator_managed';
 
 export interface ActionSupportIssue {
   reason: ActionSupportReason;
@@ -143,6 +154,8 @@ export interface ActionResult {
   nodes: ActionNodeResult[];
   verified: boolean;
   warnings: string[];
+  /** An operator_config action that patched the custom resource. */
+  operatorPatch?: OperatorPatchRecord;
 }
 
 export interface MigrationCancelPayload {
@@ -194,7 +207,7 @@ export interface ActionIgnoreView extends ActionIgnore {
 
 // A limit a detector names, raised to a value BetterDB works out from a fixed formula and set
 // on every node of the cluster. Values are stored as the server reports them (bytes).
-export type ConfigTuneId = 'cob_replica' | 'commandlog_reply' | 'maxclients';
+export type ConfigTuneId = 'cob_replica' | 'commandlog_reply' | 'maxclients' | 'repl_backlog';
 
 export interface ConfigTunePayload {
   tuneId: ConfigTuneId;
@@ -218,12 +231,48 @@ export interface SlotStateResetPayload {
   slots: number[];
 }
 
+// A primary that owns no slots, in the same shard as the primary that owns its slots
+// (valkey#2261), made a replica of that primary.
+export interface PrimaryDemotePayload {
+  nodeId: string;
+  address: string;
+  ownerId: string;
+  ownerAddress: string;
+  shardId: string;
+  nodeEpoch: number;
+  ownerEpoch: number;
+}
+
+// A primary whose last snapshot failed and that refuses writes for it, or a replica of it whose
+// snapshot failed too, sent one BGSAVE.
+export interface BgsaveRetryPayload {
+  address: string;
+  // INFO server run_id when proposed: a restarted node, or another node at the address, is
+  // not the one judged.
+  runId: string;
+  // When the failed snapshot was first read, in ms.
+  since: number;
+  // rdb_last_save_time, the last snapshot that succeeded, in seconds.
+  lastSaveAt: number;
+  // Tries since that snapshot, this one included.
+  attempt: number;
+  // Set on a replica, retried before its primary: it would stop on the primary's next write.
+  primaryAddress?: string;
+}
+
+// How a bgsave_retry run that left the snapshot running starts its message: the run is not
+// verified, and its outcome is not measured, as the run did not see how the snapshot ended.
+export const BGSAVE_STILL_SAVING = 'BGSAVE started; still saving after';
+
 export type ActionPayload =
   | MigrationCancelPayload
   | ConfigSetPayload
   | NodeForgetPayload
   | ConfigTunePayload
-  | SlotStateResetPayload;
+  | SlotStateResetPayload
+  | PrimaryDemotePayload
+  | BgsaveRetryPayload
+  | OperatorConfigPayload;
 
 export interface Action {
   id: string;

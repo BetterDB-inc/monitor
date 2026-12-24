@@ -2,6 +2,7 @@ import { Inject, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   actionModeRank,
+  type ConnectionManagedBy,
   type ActionKindSupport,
   type ActionMode,
   type ActionSupportIssue,
@@ -30,6 +31,7 @@ const ISSUE_MAX_MODE: Readonly<Record<ActionSupportReason, ActionMode>> = {
   tier: 'approve',
   auto_no_sign_in: 'approve',
   host_changed: 'approve',
+  not_operator_managed: 'observe',
 };
 
 export function supportIssueMaxMode(reason: ActionSupportReason): ActionMode {
@@ -171,6 +173,18 @@ export class ActionSupportReader {
     return flagOn(this.config, name);
   }
 
+  // What the connection points at, from what it reported when it connected.
+  serverMode(connectionId: string): 'cluster' | 'standalone' | 'sentinel' | 'proxy' | null {
+    try {
+      const capabilities = this.registry.get(connectionId).getCapabilities();
+      if (capabilities.isSentinel === true) return 'sentinel';
+      if (capabilities.isProxy === true) return 'proxy';
+      return capabilities.clusterEnabled === true ? 'cluster' : 'standalone';
+    } catch {
+      return null;
+    }
+  }
+
   // The name an admin types to turn on Auto, and where the connection points.
   connectionOf(connectionId: string): { name: string; host: string; port: number } {
     const config = this.registry.getConfig(connectionId);
@@ -179,5 +193,9 @@ export class ActionSupportReader {
       host: config?.host ?? '',
       port: config?.port ?? 0,
     };
+  }
+
+  managedBy(connectionId: string): ConnectionManagedBy | null {
+    return this.registry.getConfig(connectionId)?.managedBy ?? null;
   }
 }

@@ -4,13 +4,16 @@ import type {
   ActionNodeResult,
   ActionPayload,
   ActionResult,
+  BgsaveRetryPayload,
   ConfigSetPayload,
   ConfigTunePayload,
   MigrationCancelPayload,
   NativeActionKind,
   NodeForgetPayload,
+  PrimaryDemotePayload,
   SlotStateResetPayload,
 } from '../types/actions.types';
+import type { OperatorConfigPayload } from '../types/operator-drift.types';
 
 const SlotRangeSchema = z.tuple([z.number().int().min(0), z.number().int().min(0)]);
 
@@ -40,7 +43,7 @@ export const ConfigSetPayloadSchema = z.object({
 });
 
 export const ConfigTunePayloadSchema = z.object({
-  tuneId: z.enum(['cob_replica', 'commandlog_reply', 'maxclients']),
+  tuneId: z.enum(['cob_replica', 'commandlog_reply', 'maxclients', 'repl_backlog']),
   parameter: z.string().min(1),
   target: z.string(),
   persist: z.boolean(),
@@ -72,6 +75,49 @@ export const SlotStateResetPayloadSchema = z.object({
   slots: z.array(z.number().int().min(0)),
 });
 
+export const PrimaryDemotePayloadSchema = z.object({
+  nodeId: z.string().min(1),
+  address: z.string(),
+  ownerId: z.string().min(1),
+  ownerAddress: z.string(),
+  shardId: z.string(),
+  nodeEpoch: z.number().int(),
+  ownerEpoch: z.number().int(),
+});
+
+export const BgsaveRetryPayloadSchema = z.object({
+  address: z.string().min(1),
+  runId: z.string().min(1),
+  since: z.number().int(),
+  lastSaveAt: z.number().int(),
+  attempt: z.number().int().min(1),
+  primaryAddress: z.string().min(1).optional(),
+});
+
+export const OperatorConfigPayloadSchema = z.object({
+  operator: z.literal('hyperspike'),
+  mode: z.enum(['add_to_cr', 'revert_node']),
+  namespace: z.string().min(1),
+  name: z.string().min(1),
+  directive: z.string().min(1),
+  value: z.string().nullable(),
+  candidates: z.array(
+    z.object({ value: z.string(), extraConfigAfter: z.string(), diff: z.string() }),
+  ),
+  expected: z.string(),
+  drift: z.array(
+    z.object({ pod: z.string(), nodeId: z.string(), address: z.string(), live: z.string() }),
+  ),
+  nodes: z.array(z.object({ nodeId: z.string().min(1), address: z.string() })),
+  applies: z.enum(['live', 'restart', 'may_restart']),
+  operatorVersion: z.string().nullable(),
+  extraConfigBefore: z.string().nullable(),
+  previous: z.string().nullable(),
+  reconciledBy: z.string().nullable(),
+  patchAnyway: z.boolean(),
+  rollbackFrom: z.string().optional(),
+});
+
 export const ActionNodeResultSchema = z.object({
   nodeId: z.string(),
   address: z.string(),
@@ -87,6 +133,14 @@ export const ActionResultSchema = z.object({
   nodes: z.array(ActionNodeResultSchema),
   verified: z.boolean(),
   warnings: z.array(z.string()),
+  operatorPatch: z
+    .object({
+      resourceVersionBefore: z.string(),
+      resourceVersionAfter: z.string().nullable(),
+      generation: z.number().nullable(),
+      diff: z.string(),
+    })
+    .optional(),
 });
 
 export function parseActionPayload(kind: NativeActionKind, value: unknown): ActionPayload {
@@ -97,6 +151,15 @@ export function parseActionPayload(kind: NativeActionKind, value: unknown): Acti
   if (kind === 'config_tune') return ConfigTunePayloadSchema.parse(value) as ConfigTunePayload;
   if (kind === 'slot_state_reset') {
     return SlotStateResetPayloadSchema.parse(value) as SlotStateResetPayload;
+  }
+  if (kind === 'primary_demote') {
+    return PrimaryDemotePayloadSchema.parse(value) as PrimaryDemotePayload;
+  }
+  if (kind === 'bgsave_retry') {
+    return BgsaveRetryPayloadSchema.parse(value) as BgsaveRetryPayload;
+  }
+  if (kind === 'operator_config') {
+    return OperatorConfigPayloadSchema.parse(value) as OperatorConfigPayload;
   }
   return ConfigSetPayloadSchema.parse(value) as ConfigSetPayload;
 }

@@ -140,6 +140,14 @@ describe('restated service glue against the service spec cases', () => {
     assert.equal(rig.events[0].severity, 'critical');
   });
 
+  test('is a warning when a view shows the slots unassigned rather than under another owner', async () => {
+    rig.views.b = { a: { slots: '' } };
+    await rig.rounds(3);
+    assert.equal(rig.events.length, 1);
+    assert.equal(rig.events[0].severity, 'warning');
+    assert.deepEqual(rig.events[0].kinds, ['slot_owner']);
+  });
+
   test('replaces the warning with a critical when the same nodes start to dispute slot owners', async () => {
     rig.views.b = { c: { epoch: 9 } };
     await rig.rounds(3);

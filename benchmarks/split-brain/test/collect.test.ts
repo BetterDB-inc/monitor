@@ -178,3 +178,21 @@ test('a partial join counts as detected whichever event type fired first, and th
   assert.deepEqual(cell.types, { partial_membership: 1, topology_divergence: 1, 'partial_membership+topology_divergence': 1 });
   assert.deepEqual(cell.blame, { faulted: 3, healthy: 0, mixed: 0 });
 });
+
+test('the time to a slot owner dispute is the first critical event in the window, not the first event', () => {
+  const result = (events: ReplayEvent[]) => ({
+    seed: 'a',
+    result: { rounds: 0, comparable: 0, views: 0, reads: 0, bytes: 0, migrationChecks: 0, events },
+  });
+  const flags = raisedAt(20_000, 'flags');
+  const owner: ReplayEvent = { ...raisedAt(35_000, 'owner', true), severity: 'critical', kinds: ['slot_owner'] };
+  const early: ReplayEvent = { ...owner, t: 5_000 };
+  const cell = cellOf(
+    [result([flags, owner]), result([{ ...owner, t: 25_000 }]), result([flags]), result([early])],
+    { from: 10_000, to: 160_000, healedAt: 160_000 },
+    new Set(),
+  );
+  assert.equal(cell.critical, 2);
+  assert.deepEqual(cell.ttd, { n: 3, min: 10_000, p50: 10_000, p90: 15_000, max: 15_000 });
+  assert.deepEqual(cell.criticalTtd, { n: 2, min: 15_000, p50: 25_000, p90: 25_000, max: 25_000 });
+});

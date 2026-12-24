@@ -219,7 +219,11 @@ import {
   observeResyncEscalation,
   stepBacklogCoverage,
 } from './recovery-amplification-detector';
-import { detectDuplicatePrimaries, conflictSignature } from './duplicate-primary-detector';
+import {
+  detectEmptyShardPrimaries,
+  emptyShardPrimarySignature,
+  type EmptyShardPrimary,
+} from './empty-shard-primary-detector';
 import {
   DEFAULT_CONFIG_DRIFT_KEYS,
   ENCODING_THRESHOLD_CONFIG_DRIFT_KEYS,
@@ -256,7 +260,7 @@ import {
   isStuckFailingImport,
   withAdoptedSlotMigrations,
 } from './slot-migration-detector';
-import { GhostMember, detectGhostMembers, ghostMemberSignature } from './ghost-membership-detector';
+import { GhostMember, canonicalEndpoint, detectGhostMembers, ghostMemberSignature } from './ghost-membership-detector';
 import { ForgetRejoin, GhostMembershipHistory } from './ghost-membership-history';
 import {
   ClientLockoutFinding,
@@ -781,6 +785,8 @@ const SLOT_MIGRATION_BUSY_CHECK_MS = 5_000;
 const SLOT_MIGRATION_DIAL_RETRY_MS = 10 * 60_000;
 const SLOT_MIGRATION_DIAL_MISS_MS = 60_000;
 const STUCK_SLOT_MIGRATION_KEY = 'stuck:';
+/** The dedupeKey prefix of an empty primary's cluster_topology event; the signature follows it. */
+const EMPTY_SHARD_PRIMARY_KEY = 'empty-primary:';
 
 /** A shard no connection has observed for this long has its open events closed. */
 const PRIMARY_REPLICA_UNOBSERVED_MS = 5 * 60_000;
@@ -828,6 +834,18 @@ export interface CobHeld {
   limit: { hard: number; soft: number; seconds: number };
 }
 
+// A primary whose last snapshot failed, for bgsave_retry: with save points set and
+// stop-writes-on-bgsave-error on, it refuses every write until a snapshot succeeds.
+export interface FailedSnapshotHeld {
+  nodeAddr: string;
+  // The first poll that read rdb_last_bgsave_status:err, and the latest.
+  since: number;
+  lastAt: number;
+}
+
+// A failed snapshot not read again for this long holds nothing.
+export const FAILED_SNAPSHOT_SEEN_MS = 5 * 60_000;
+
 // In the loop config_tune is for, the server cuts the replica off and it comes back for a new
 // full sync, which can take minutes: pressure seen again within this long still counts as one
 // hold.
@@ -863,6 +881,25 @@ export interface ClientRefusalHeld {
   // The last poll that saw new refusals.
   lastAt: number;
 }
+
+// A primary whose replication backlog covers too few seconds of writes, for config_tune.
+export interface BacklogHeld {
+  nodeAddr: string;
+  level: 'warning' | 'critical';
+  // The first poll of this hold at warning or above, against this backlog size.
+  since: number;
+  // The last poll that read the coverage short.
+  lastAt: number;
+  coverageSec: number;
+  bytesPerSecEwma: number;
+  // The highest write rate read in the hold, in bytes per second.
+  bytesPerSecPeak: number;
+  // The repl-backlog-size the coverage was judged against, in bytes.
+  replBacklogSize: number;
+}
+
+// A backlog hold counts for config_tune only while polls keep reading it.
+export const BACKLOG_HELD_MS = 5 * 60_000;
 
 // Refusals at maxclients count for config_tune for this long after the last ones were seen.
 export const CLIENT_REFUSAL_HOLD_MS = 60 * 60_000;
@@ -1119,9 +1156,20 @@ export class AnomalyService
   private lastClusterState = new Map<string, string>();
   private clusterStateChangedAt = new Map<string, number>();
   private lastPersistenceState = new Map<string, ConnectionPersistenceState>();
-  // Per-connection set of active duplicate-primary conflict signatures, so each
-  // distinct conflict is alerted once rather than on every poll tick.
+  // Per-cluster set of alerted empty-primary signatures (valkey#2261), so each
+  // empty primary is alerted once rather than on every poll tick.
   private activeTopologyConflicts = new Map<string, Set<string>>();
+  // The empty primaries of the latest read, by signature, for the action that fixes them, and
+  // when each was first seen.
+  private emptyShardPrimaryFindings = new Map<string, Map<string, EmptyShardPrimary>>();
+  private emptyShardPrimaryFirstSeen = new Map<string, Map<string, number>>();
+  // The open event of each empty primary, by signature, so it closes once the node is fixed.
+  private emptyShardPrimaryEventIds = new Map<string, Map<string, string>>();
+  // Open empty primary events picked up after a restart, by the connection they are stored under
+  // and signature, until the reader of their cluster takes them over.
+  private adoptedEmptyShardPrimaryEvents = new Map<string, Map<string, string>>();
+  // The connection each tracked empty primary event is stored under.
+  private emptyShardPrimaryEventOwners = new Map<string, string>();
   // Stuck-replica (valkey#2090) state. `firstSeen` records when a given orphaned
   // (replica, primary) pair was first observed so we can require it to persist —
   // a brief orphaned window is normal during a healthy failover. `active` dedupes
@@ -1347,6 +1395,8 @@ export class AnomalyService
   // Primaries whose replica buffer is held at CRITICAL, or past the soft limit for its seconds,
   // by state key, with when that began: what config_tune raises the limit for.
   private cobHeld = new Map<string, CobHeld>();
+  // Primaries whose last snapshot failed, by state key: what bgsave_retry retries.
+  private failedSnapshotHeld = new Map<string, FailedSnapshotHeld>();
   // Per connection, for config_tune.
   private largeReplyHeld = new Map<string, LargeReplyHeld>();
   private clientRefusalHeld = new Map<string, ClientRefusalHeld>();
@@ -1362,6 +1412,9 @@ export class AnomalyService
   private replicationStream = new ReplicationStreamTracker();
   private backlogCoverage = new Map<string, BacklogCoverageState>();
   private backlogCoverageEventIds = new Map<string, string>();
+  // Primaries whose backlog coverage is held at warning or above, by state key: what
+  // config_tune raises repl-backlog-size for.
+  private backlogHeld = new Map<string, BacklogHeld>();
   private staleBacklogEventIds = new Map<string, string[]>();
   private openEventsAdopted = new Set<string>();
   private readonly openEventsRetry = new Map<string, { at: number; delayMs: number }>();
@@ -2058,6 +2111,10 @@ export class AnomalyService
     this.sentinelMastersConsumedAt.delete(connectionId);
     this.replicaSlotFirstSeen.delete(connectionId);
     this.replicaSlotFindings.delete(connectionId);
+    this.emptyShardPrimaryFindings.delete(connectionId);
+    this.emptyShardPrimaryFirstSeen.delete(connectionId);
+    this.emptyShardPrimaryEventIds.delete(connectionId);
+    this.adoptedEmptyShardPrimaryEvents.delete(connectionId);
     this.activeReplicaSlotAnomalies.delete(connectionId);
     this.replicaSlotEventIds.delete(connectionId);
     this.replicaSlotEventOwners.delete(connectionId);
@@ -2095,6 +2152,9 @@ export class AnomalyService
     for (const key of [...this.cobHeld.keys()]) {
       if (connectionOfStateKey(key) === connectionId) this.cobHeld.delete(key);
     }
+    for (const key of [...this.failedSnapshotHeld.keys()]) {
+      if (connectionOfStateKey(key) === connectionId) this.failedSnapshotHeld.delete(key);
+    }
     this.cobLimitCache.delete(connectionId);
     this.cobLimitRecheck.delete(connectionId);
     this.cobLastSyncFull.delete(connectionId);
@@ -2130,6 +2190,7 @@ export class AnomalyService
     this.replicationStream.forget(connectionId);
     this.backlogCoverage.delete(connectionId);
     this.backlogCoverageEventIds.delete(connectionId);
+    this.backlogHeld.delete(connectionId);
     this.staleBacklogEventIds.delete(connectionId);
     this.resyncEscalation.delete(connectionId);
     for (const key of this.divergenceKeysOf(connectionId)) {
@@ -2771,7 +2832,7 @@ export class AnomalyService
           );
         }
 
-        // Gossip-era topology detectors — two primaries per shard (#2261),
+        // Gossip-era topology detectors — an empty primary in another's shard (#2261),
         // orphaned/stuck replicas (#2090), and stale/inconsistent hostname
         // gossip (#304). Under Raft, topology is consensus-managed, so these
         // gossip-race detectors are skipped; Raft health is
@@ -2785,8 +2846,9 @@ export class AnomalyService
         // (optional refinement — never rejects). A CLUSTER NODES failure is a
         // single observation gap: skip the detectors this poll WITHOUT
         // clearing the WARNING detectors' dedupe/grace state (so a transient
-        // blip can't re-fire a duplicate), while preserving the
-        // duplicate-primary detector's deliberate re-alert-after-gap behavior.
+        // blip can't re-fire a duplicate). The empty-primary detector drops
+        // its findings, and keeps its open events so the next read does not
+        // raise them again.
         // For failover churn the skip also carries the window state — churn
         // evidence must survive a probe blip or a flapping shard could never
         // accumulate enough observations to fire.
@@ -2802,7 +2864,9 @@ export class AnomalyService
           }
         } catch (topologyErr) {
           if (this.clusterIdentity?.isReader(ctx.connectionId) ?? true) {
-            this.activeTopologyConflicts.delete(this.clusterScopeOf(ctx.connectionId));
+            const failedScope = this.clusterScopeOf(ctx.connectionId);
+            this.activeTopologyConflicts.delete(failedScope);
+            this.emptyShardPrimaryFindings.delete(failedScope);
           }
           this.logger.debug(
             `Failed to fetch cluster topology for ${ctx.connectionName}: ${topologyErr instanceof Error ? topologyErr.message : topologyErr}`,
@@ -2828,7 +2892,7 @@ export class AnomalyService
         const scope = this.clusterScopes.get(ctx.connectionId) ?? ctx.connectionId;
         const filed = this.clusterEventContext(ctx);
         if (nodes && readsForCluster) {
-          await this.detectDuplicatePrimaries(filed, scope, timestamp, nodes);
+          await this.detectEmptyShardPrimaries(filed, ctx.connectionId, scope, timestamp, nodes, shards);
           await this.detectStuckReplicas(filed, scope, timestamp, nodes);
           await this.detectHostnameStaleness(filed, scope, timestamp, nodes, shards);
           await this.detectGhostMembers(filed, scope, timestamp, nodes);
@@ -2925,6 +2989,7 @@ export class AnomalyService
 
       // Persistence-child stall detection (stuck BGSAVE / AOF rewrite) — state-based, not z-score
       await this.detectPersistenceStall(info, ctx, timestamp);
+      this.noteFailedSnapshot(ctx.connectionId, `${ctx.host}:${ctx.port}`, info, timestamp);
 
       // Fork-based-save COW/OOM memory-risk (valkey-io/valkey#3609): projected
       // peak RSS (used_memory_rss + COW growth) approaching total system memory
@@ -3247,6 +3312,11 @@ export class AnomalyService
       for (const metricType of [...ADOPTED_METRICS, ...NODE_ADOPTED_METRICS]) {
         open.set(metricType, await this.readOpenEvents(connectionId, metricType));
       }
+      // Read apart from ADOPTED_METRICS: only the empty primary rows are picked up, and a removed
+      // connection's other cluster_topology rows are not closed by the removal sweep.
+      const emptyPrimaryRows = (await this.readOpenEvents(connectionId, MetricType.CLUSTER_TOPOLOGY)).filter(
+        (event) => event.dedupeKey?.startsWith(EMPTY_SHARD_PRIMARY_KEY),
+      );
       if (!this.connectionRegistry.getConfig(connectionId)) return;
       const rows = (metricType: MetricType) => open.get(metricType) ?? [];
 
@@ -3303,6 +3373,7 @@ export class AnomalyService
         rows(MetricType.PRIMARY_WITHOUT_REPLICAS),
         timestamp,
       );
+      this.adoptEmptyShardPrimaryEvents(connectionId, emptyPrimaryRows);
       this.openEventsAdopted.add(connectionId);
       this.openEventsRetry.delete(connectionId);
     } catch (err) {
@@ -3498,6 +3569,50 @@ export class AnomalyService
     if (eventIds.has(signature)) this.closeLater(id);
     else eventIds.set(signature, id);
     this.reshardSkewEventIds.set(connectionId, eventIds);
+  }
+
+  /**
+   * Holds the open empty primary events of a connection, newest per signature, until the reader
+   * of its cluster takes them over; the older ones are closed.
+   */
+  private adoptEmptyShardPrimaryEvents(connectionId: string, open: StoredAnomalyEvent[]): void {
+    const tracked = new Set([...this.emptyShardPrimaryEventOwners.keys()]);
+    const adopted = this.adoptedEmptyShardPrimaryEvents.get(connectionId) ?? new Map<string, string>();
+    for (const event of [...open].sort((a, b) => b.timestamp - a.timestamp)) {
+      if (tracked.has(event.id)) continue;
+      const signature = event.dedupeKey!.slice(EMPTY_SHARD_PRIMARY_KEY.length);
+      const kept = adopted.get(signature);
+      if (kept === event.id) continue;
+      if (kept !== undefined) {
+        this.closeLater(event.id);
+        continue;
+      }
+      adopted.set(signature, event.id);
+      this.emptyShardPrimaryEventOwners.set(event.id, connectionId);
+    }
+    if (adopted.size > 0) this.adoptedEmptyShardPrimaryEvents.set(connectionId, adopted);
+  }
+
+  /**
+   * Moves the open empty primary events picked up by the connections of the reader's cluster into
+   * the cluster's events. One event is kept per signature; another one is closed.
+   */
+  private takeOverEmptyShardPrimaryEvents(readerId: string, filedUnder: string, eventIds: Map<string, string>): void {
+    if (this.adoptedEmptyShardPrimaryEvents.size === 0) return;
+    const members = new Set([filedUnder, readerId, ...(this.clusterIdentity?.clusterConnectionIds(readerId) ?? [])]);
+    for (const member of members) {
+      const adopted = this.adoptedEmptyShardPrimaryEvents.get(member);
+      if (!adopted) continue;
+      this.adoptedEmptyShardPrimaryEvents.delete(member);
+      for (const [signature, id] of adopted) {
+        const kept = eventIds.get(signature);
+        if (kept === undefined) eventIds.set(signature, id);
+        else if (kept !== id) {
+          this.closeLater(id);
+          this.emptyShardPrimaryEventOwners.delete(id);
+        }
+      }
+    }
   }
 
   private adoptReplicaSlotEvents(connectionId: string, open: StoredAnomalyEvent[]): void {
@@ -5873,7 +5988,7 @@ export class AnomalyService
    * never produces large replies costs nothing beyond the free cache read.
    *
    * State-based with per-offending-command dedupe (mirrors
-   * detectDuplicatePrimaries' activeTopologyConflicts): each distinct
+   * detectEmptyShardPrimaries' activeTopologyConflicts): each distinct
    * offending command is alerted once, and dropping out of the current
    * offender set (recovery, or threshold raised past its replies) clears its
    * signature so a later recurrence alerts again.
@@ -6394,6 +6509,64 @@ export class AnomalyService
     return [...this.cobHeld]
       .filter(([key, held]) => peers.has(connectionOfStateKey(key)) && now - held.lastAt <= cobHoldGap(held))
       .map(([, held]) => ({ ...held, limit: { ...held.limit } }));
+  }
+
+  // A primary whose INFO persistence reads rdb_last_bgsave_status:err is held from the first
+  // such read; ok, or the node read as a replica, ends the hold. A read without the field
+  // (a Sentinel, a proxy) leaves it as it was.
+  private noteFailedSnapshot(
+    key: string,
+    nodeAddr: string,
+    info: Record<string, string>,
+    timestamp: number,
+  ): void {
+    const status = info['rdb_last_bgsave_status'];
+    if (status === undefined || status === '') return;
+    if (status !== 'err' || info['role'] !== 'master') {
+      this.failedSnapshotHeld.delete(key);
+      return;
+    }
+    const previous = this.failedSnapshotHeld.get(key);
+    const going =
+      previous !== undefined &&
+      previous.nodeAddr === nodeAddr &&
+      timestamp - previous.lastAt <= FAILED_SNAPSHOT_SEEN_MS;
+    this.failedSnapshotHeld.set(key, {
+      nodeAddr,
+      since: going ? previous.since : timestamp,
+      lastAt: timestamp,
+    });
+  }
+
+  /**
+   * Primaries of this connection's cluster (the seed and its members), or the standalone node,
+   * whose last snapshot failed, with when that was first read.
+   */
+  failedSnapshots(connectionId: string): FailedSnapshotHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    const now = Date.now();
+    return [...this.failedSnapshotHeld]
+      .filter(
+        ([key, held]) =>
+          peers.has(connectionOfStateKey(key)) && now - held.lastAt <= FAILED_SNAPSHOT_SEEN_MS,
+      )
+      .map(([, held]) => ({ ...held }));
+  }
+
+  /**
+   * Whether the fork memory check of the node at this address is at CRITICAL, as read by this
+   * connection's cluster (the seed and its members): through the fan-out, or as a member's own
+   * node. False when no connection reads that node.
+   */
+  forkRiskCritical(connectionId: string, nodeAddr: string): boolean {
+    return this.slotMovePeersOf(connectionId).some((peer) => {
+      const config = this.connectionRegistry.getConfig(peer);
+      const keys = [
+        topologyStateKey(peer, nodeAddr),
+        ...(config && `${config.host}:${config.port}` === nodeAddr ? [peer] : []),
+      ];
+      return keys.some((key) => this.forkMemoryState.get(key)?.ackedLevel === 'critical');
+    });
   }
 
   private seedCobReads(ctx: ConnectionContext): CobReads {
@@ -7452,66 +7625,125 @@ export class AnomalyService
   }
 
   /**
-   * Detects two primaries claiming overlapping slots (the topology fault behind
-   * valkey-io/valkey#2261) from this connection's `CLUSTER NODES` view. Emits one
-   * CRITICAL anomaly per distinct conflict and clears the dedupe entry once the
-   * conflict resolves, so recovery re-arms alerting.
+   * Detects a primary that owns no slots in the same shard as the primary that owns the shard's
+   * slots (valkey-io/valkey#2261), from this connection's `CLUSTER SHARDS` and `CLUSTER NODES`.
+   * Emits one WARNING per empty primary once it has lasted EMPTY_SHARD_PRIMARY_MIN_PERSIST_MS, and
+   * closes it on the first read without it, so a recurrence alerts again. While its event is open
+   * no second one is raised, also across a missed read or a restart; an event resolved by hand is
+   * raised again. Without `CLUSTER SHARDS` this poll judges nothing and keeps the state as it was.
+   * The findings are kept, with when each was first seen, for primary_demote.
    */
-  private async detectDuplicatePrimaries(
+  private async detectEmptyShardPrimaries(
     ctx: ConnectionContext,
+    readerId: string,
     scope: string,
     timestamp: number,
     nodes: ClusterNode[],
+    shards: ClusterShard[] | undefined,
   ): Promise<void> {
+    if (!shards) return;
     try {
-      const conflicts = detectDuplicatePrimaries(nodes);
+      const findings = detectEmptyShardPrimaries(nodes, shards);
 
       const active = this.connectionClaims(this.activeTopologyConflicts, scope, () => new Set<string>());
       const activeAtStart = [...active];
-      const currentSignatures = new Set(conflicts.map((c) => conflictSignature(c)));
+      const currentSignatures = new Set(findings.map((f) => emptyShardPrimarySignature(f)));
+      const held = this.liveScopeState(
+        this.connectionClaims(this.emptyShardPrimaryFindings, scope, () => new Map<string, EmptyShardPrimary>()),
+      );
+      const firstSeen = this.liveScopeState(
+        this.connectionClaims(this.emptyShardPrimaryFirstSeen, scope, () => new Map<string, number>()),
+      );
+      const eventIds = this.connectionClaims(this.emptyShardPrimaryEventIds, scope, () => new Map<string, string>());
+      this.takeOverEmptyShardPrimaryEvents(readerId, ctx.connectionId, this.liveScopeState(eventIds));
+      held.clear();
+      for (const signature of [...firstSeen.keys()]) {
+        if (!currentSignatures.has(signature)) firstSeen.delete(signature);
+      }
 
-      for (const conflict of conflicts) {
-        const signature = conflictSignature(conflict);
+      for (const finding of findings) {
+        const signature = emptyShardPrimarySignature(finding);
+        held.set(signature, finding);
+        if (!firstSeen.has(signature)) firstSeen.set(signature, timestamp);
+
+        // One open event per node: a tracked event that is still open is kept, also after a
+        // missed read or a restart. One resolved by hand, or whose save was dropped, is let go so
+        // the node is raised again.
+        const trackedId = this.liveScopeState(eventIds).get(signature);
+        if (trackedId !== undefined) {
+          const owner = this.emptyShardPrimaryEventOwners.get(trackedId) ?? ctx.connectionId;
+          if (await this.isTrackedEventOpen(trackedId, owner, MetricType.CLUSTER_TOPOLOGY)) {
+            this.liveScopeState(active).add(signature);
+            continue;
+          }
+          const tracked = this.liveScopeState(eventIds);
+          if (tracked.get(signature) === trackedId) tracked.delete(signature);
+          this.emptyShardPrimaryEventOwners.delete(trackedId);
+          this.liveScopeState(active).delete(signature);
+        }
         const alerted = this.liveScopeState(active);
         if (alerted.has(signature)) continue;
+        // A normal failover recovery can show the old primary empty beside the new one for a
+        // poll or two, until it takes the update and becomes a replica.
+        const seenAt = this.liveScopeState(firstSeen).get(signature) ?? timestamp;
+        if (timestamp - seenAt < AnomalyService.EMPTY_SHARD_PRIMARY_MIN_PERSIST_MS) continue;
         alerted.add(signature);
 
-        const [authoritative, phantom] = conflict.masters;
-        const slotLabel =
-          conflict.slotStart === conflict.slotEnd
-            ? `slot ${conflict.slotStart}`
-            : `slots ${conflict.slotStart}-${conflict.slotEnd}`;
-
+        const node = canonicalEndpoint(finding.address) || finding.address;
+        const owner = canonicalEndpoint(finding.ownerAddress) || finding.ownerAddress;
         const event: AnomalyEvent = {
           id: randomUUID(),
           timestamp,
           metricType: MetricType.CLUSTER_TOPOLOGY,
           anomalyType: AnomalyType.SPIKE,
-          severity: AnomalySeverity.CRITICAL,
+          severity: AnomalySeverity.WARNING,
           value: 2,
           baseline: 1,
           zScore: 0,
           stdDev: 0,
           threshold: 1,
           message:
-            `CRITICAL: Two primaries claim ${slotLabel} in the same shard — split-brain topology. ` +
-            `${phantom.address} (${phantom.id.substring(0, 8)}, configEpoch ${phantom.configEpoch}) ` +
-            `is the suspected stale primary and should be a replica of ` +
-            `${authoritative.address} (${authoritative.id.substring(0, 8)}, configEpoch ${authoritative.configEpoch}).`,
+            `WARNING: ${node} (${finding.nodeId.substring(0, 8)}) is a primary with no slots in the same shard as ` +
+            `${owner} (${finding.ownerId.substring(0, 8)}), which owns the shard's slots ` +
+            '(valkey#2261, seen with `cluster-allow-replica-migration no`). ' +
+            `It stays that way until it is made a replica: run \`CLUSTER REPLICATE ${finding.ownerId}\` on ${node}.`,
+          dedupeKey: `${EMPTY_SHARD_PRIMARY_KEY}${signature}`,
           resolved: false,
           connectionId: ctx.connectionId,
-          nodeSubject: { nodeId: phantom.id, address: phantom.address },
+          nodeSubject: { nodeId: finding.nodeId, address: finding.address },
         };
 
         this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
+        this.liveScopeState(eventIds).set(signature, event.id);
+        this.emptyShardPrimaryEventOwners.set(event.id, ctx.connectionId);
         await this.addLatchedAnomaly(event, ctx, `${scope}:${signature}`, () => {
           this.liveScopeState(active).delete(signature);
+          const tracked = this.liveScopeState(eventIds);
+          if (tracked.get(signature) === event.id) tracked.delete(signature);
+          this.emptyShardPrimaryEventOwners.delete(event.id);
         });
       }
 
-      // Keep only signatures still in conflict so a resolved-then-recurring
-      // conflict alerts again. (A CLUSTER NODES observation gap is handled at the
-      // poll level, which clears this set so a missed heal re-alerts.)
+      // A node that is no longer an empty primary beside its shard's owner, as after
+      // primary_demote, closes its event. A storage blip keeps the id to try again on the next
+      // poll; a resolved or gone event drops it.
+      for (const [signature, id] of [...this.liveScopeState(eventIds)]) {
+        if (currentSignatures.has(signature)) continue;
+        let outcome: 'resolved' | 'retry' | 'gone' = 'retry';
+        try {
+          outcome = await this.resolveAnomalyOutcome(id);
+        } catch {
+          outcome = 'retry';
+        }
+        if (outcome === 'retry') continue;
+        const event = this.eventInMemory(id);
+        if (event) this.releaseLatch(event);
+        const tracked = this.liveScopeState(eventIds);
+        if (tracked.get(signature) === id) tracked.delete(signature);
+        this.emptyShardPrimaryEventOwners.delete(id);
+      }
+
+      // Keep only signatures still present so one that goes and comes back alerts again.
       const stillActive = this.liveScopeState(active);
       for (const signature of activeAtStart) {
         if (!currentSignatures.has(signature)) stillActive.delete(signature);
@@ -7522,6 +7754,13 @@ export class AnomalyService
       );
     }
   }
+
+  /**
+   * How long an empty primary beside its shard's owner must persist before it is alerted. A
+   * normal failover recovery can show the old primary that way until it takes the update and
+   * becomes a replica; valkey#2261 stays that way for good.
+   */
+  private static readonly EMPTY_SHARD_PRIMARY_MIN_PERSIST_MS = 30_000;
 
   /**
    * How long an orphaned (replica, primary) pair must persist before it is
@@ -12530,6 +12769,9 @@ export class AnomalyService
   }
 
   private forgetClusterScope(scope: string): void {
+    for (const id of this.emptyShardPrimaryEventIds.get(scope)?.values() ?? []) {
+      this.emptyShardPrimaryEventOwners.delete(id);
+    }
     this.clusterScopedState().forEach((state) => state.delete(scope));
     this.replicaSlotRotation.forget(scope);
   }
@@ -12537,6 +12779,9 @@ export class AnomalyService
   private clusterScopedState(): Array<Map<string, unknown>> {
     return [
       this.activeTopologyConflicts,
+      this.emptyShardPrimaryFindings,
+      this.emptyShardPrimaryFirstSeen,
+      this.emptyShardPrimaryEventIds,
       this.stuckReplicaFirstSeen,
       this.activeStuckReplicas,
       this.hostnameStalenessFirstSeen,
@@ -12567,6 +12812,7 @@ export class AnomalyService
 
   private clusterFirstSeenState(): Array<Map<string, Map<string, number>>> {
     return [
+      this.emptyShardPrimaryFirstSeen,
       this.stuckReplicaFirstSeen,
       this.hostnameStalenessFirstSeen,
       this.failureDomainFirstSeen,
@@ -14124,6 +14370,22 @@ export class AnomalyService
   }
 
   /**
+   * Primaries of this connection's cluster that own no slots in the same shard as the primary
+   * that owns its slots (valkey#2261) and have been alerted, with when each was first seen.
+   */
+  emptyShardPrimaries(connectionId: string): (EmptyShardPrimary & { since: number })[] {
+    const scope = this.clusterScopes.get(connectionId) ?? this.clusterScopeOf(connectionId);
+    const held = this.emptyShardPrimaryFindings.get(scope);
+    const active = this.activeTopologyConflicts.get(scope);
+    const firstSeen = this.emptyShardPrimaryFirstSeen.get(scope);
+    if (!held || !active || !firstSeen) return [];
+    return [...held].flatMap(([signature, finding]) => {
+      const since = firstSeen.get(signature);
+      return active.has(signature) && since !== undefined ? [{ ...finding, since }] : [];
+    });
+  }
+
+  /**
    * Replicas of this connection's cluster that report slots as migrating or importing on their
    * own line (valkey#1664) and have been alerted, with the slots and when each was first seen.
    * Slot-view divergence is left out: SETSLOT STABLE is not its fix.
@@ -14160,23 +14422,36 @@ export class AnomalyService
     return watch ? isStuckSlotMigration(watch, jobName) : null;
   }
 
+  // With `runId`, the command goes out only on a socket whose INFO server shows that run_id:
+  // behind a VIP each socket may reach another node.
   async callNode(
     connectionId: string,
     node: SlotMoveNode,
     args: readonly string[],
+    runId?: string,
   ): Promise<NodeCommandCall> {
     const budget = AnomalyService.FANOUT_COMMAND_TIMEOUT_MS;
     const name = args.slice(0, 2).join(' ');
     const timedOut = `${name} did not answer within ${budget}ms`;
     let sent = false;
+    let otherNode: string | null = null;
     try {
-      const reply = await this.writeShard(connectionId, node, timedOut, (client) => {
+      const reply = await this.writeShard(connectionId, node, timedOut, async (client) => {
+        if (runId !== undefined) {
+          const server = String(await client.call('INFO', 'server'));
+          const answered = /^run_id:(\S+)/m.exec(server)?.[1] ?? 'unknown';
+          if (answered !== runId) {
+            otherNode = `${node.address} answered as run_id ${answered}, not ${runId}; ${name} was not sent`;
+            throw new Error(otherNode);
+          }
+        }
         sent = true;
         return client.call(args[0], ...args.slice(1));
       });
       return { status: 'replied', reply };
     } catch (err) {
       const late = err instanceof Error && err.message === timedOut;
+      if (otherNode !== null) return { status: 'not_sent', message: otherNode };
       if (!sent) {
         return {
           status: 'not_sent',
@@ -15405,6 +15680,7 @@ export class AnomalyService
         throw err;
       }
     }
+    this.noteBacklogHeld(key, nodeAddr ?? `${ctx.host}:${ctx.port}`, coverage.level, coverageSec, sample);
     if (step.cleared) await this.settleBacklogCoverageEvent(key);
     if (backlogCoverageRecovered(coverageSec)) {
       await this.settleEvents(this.staleBacklogEventIds, key);
@@ -15449,6 +15725,58 @@ export class AnomalyService
     }
     if (pending.length > 0) this.resyncEscalationEvents.set(key, pending);
     else this.resyncEscalationEvents.delete(key);
+  }
+
+  // A primary held at warning or above keeps its hold, with the highest write rate read in it,
+  // until the coverage recovers. A poll that cannot judge the coverage keeps the hold as it was;
+  // a new backlog size starts it again, since the pressure was judged against the old one.
+  private noteBacklogHeld(
+    key: string,
+    nodeAddr: string,
+    level: BacklogCoverageLevel,
+    coverageSec: number | null,
+    sample: ReplicationStreamSample,
+  ): void {
+    if (level === 'none' || sample.role !== 'primary') {
+      this.backlogHeld.delete(key);
+      return;
+    }
+    const { replBacklogSize, bytesPerSec, bytesPerSecEwma } = sample;
+    if (
+      coverageSec === null ||
+      !Number.isFinite(coverageSec) ||
+      replBacklogSize === null ||
+      bytesPerSec === null ||
+      bytesPerSecEwma === null
+    ) {
+      return;
+    }
+    const previous = this.backlogHeld.get(key);
+    const going = previous !== undefined && previous.replBacklogSize === replBacklogSize;
+    const rate = Math.max(bytesPerSec, bytesPerSecEwma);
+    this.backlogHeld.set(key, {
+      nodeAddr,
+      level,
+      since: going ? previous.since : sample.timestamp,
+      lastAt: sample.timestamp,
+      coverageSec,
+      bytesPerSecEwma,
+      bytesPerSecPeak: going ? Math.max(previous.bytesPerSecPeak, rate) : rate,
+      replBacklogSize,
+    });
+  }
+
+  /**
+   * Primaries of this connection's cluster (the seed and its members) whose replication backlog
+   * covers less than a minute of writes, with when that began, the highest write rate read since
+   * and the backlog size it was judged against, in bytes.
+   */
+  backlogPressure(connectionId: string): BacklogHeld[] {
+    const peers = new Set(this.slotMovePeersOf(connectionId));
+    const now = Date.now();
+    return [...this.backlogHeld]
+      .filter(([key, held]) => peers.has(connectionOfStateKey(key)) && now - held.lastAt <= BACKLOG_HELD_MS)
+      .map(([, held]) => ({ ...held }));
   }
 
   private async emitBacklogCoverageRisk(
@@ -15678,6 +16006,7 @@ export class AnomalyService
     return [
       this.backlogCoverage,
       this.backlogCoverageEventIds,
+      this.backlogHeld,
       this.staleBacklogEventIds,
       this.resyncEscalation,
       this.resyncEscalationEvents,
@@ -15688,6 +16017,7 @@ export class AnomalyService
       this.cobLimitCache,
       this.cobLimitRecheck,
       this.cobHeld,
+      this.failedSnapshotHeld,
       this.fanoutNodeEventIds,
       this.restoredCobLevel,
     ];
@@ -16422,6 +16752,7 @@ export class AnomalyService
       if (target.nodeId) this.recordNodeReshardSnapshot(ctx, key, self, info, timestamp);
       this.adoptNodeOpenEvents(ctx.connectionId, key, target.addr);
       await this.detectForkMemoryRisk(info, nodeCtx, timestamp, target.addr);
+      this.noteFailedSnapshot(key, target.addr, info, timestamp);
       await this.detectCobPressure(info, nodeCtx, timestamp, target.addr, cob);
       // A cluster primary whose own CLUSTER NODES line could not be read is
       // skipped: without it the shard is unknown.

@@ -6,6 +6,7 @@ import {
   buildPartialMembershipDetail,
   capDivergenceReport,
   closingPartialMembershipDetail,
+  disagreementSeverity,
   disagreementsByFinding,
   divergenceMessage,
   divergenceSeverity,
@@ -173,6 +174,45 @@ describe('divergenceSeverity', () => {
     expect(
       divergenceSeverity(group([tracked('failure_flags', 'b'), tracked('slot_owner', 'a|b', { slots: [[1, 2]] })])),
     ).toBe(AnomalySeverity.CRITICAL);
+  });
+
+  it('is a warning when the slots are disputed only between one owner and unassigned', () => {
+    const unowned = tracked('slot_owner', 'a|unassigned', {
+      slots: [[1, 2]],
+      positions: [
+        { value: 'a', observers: ['a', 'b'] },
+        { value: 'unassigned', observers: ['c'] },
+      ],
+    });
+
+    expect(divergenceSeverity(group([unowned]))).toBe(AnomalySeverity.WARNING);
+    expect(divergenceSeverity(group([unowned, tracked('slot_owner', 'a|b', { slots: [[3, 4]] })]))).toBe(
+      AnomalySeverity.CRITICAL,
+    );
+  });
+});
+
+describe('disagreementSeverity', () => {
+  const slotDispute = (values: string[]) =>
+    tracked('slot_owner', values.join('|'), {
+      slots: [[0, 5460]],
+      positions: values.map((value, at) => ({ value, observers: [`o${at}`] })),
+    });
+
+  it('is critical for two named owners, also beside unassigned views', () => {
+    expect(disagreementSeverity(slotDispute(['a', 'b']))).toBe(AnomalySeverity.CRITICAL);
+    expect(disagreementSeverity(slotDispute(['a', 'b', 'unassigned']))).toBe(AnomalySeverity.CRITICAL);
+  });
+
+  it('is a warning for one owner against unassigned views', () => {
+    expect(disagreementSeverity(slotDispute(['a', 'unassigned']))).toBe(AnomalySeverity.WARNING);
+  });
+
+  it('follows DIVERGENCE_SEVERITY_BY_KIND for the other kinds', () => {
+    const kinds: DivergenceKind[] = ['failure_flags', 'membership', 'config_epoch'];
+    for (const kind of kinds) {
+      expect(disagreementSeverity(tracked(kind, 'b'))).toBe(DIVERGENCE_SEVERITY_BY_KIND[kind]);
+    }
   });
 });
 

@@ -45,8 +45,10 @@ export function nativeAutoDrop(input: {
   // This kind on this connection.
   recent: readonly Action[];
   now: number;
+  // The kind's own judgement of an ended action; null leaves it to the shared rule.
+  countsAgainst?: (action: Action, ended: readonly Action[]) => boolean | null;
 }): Omit<ActionAutoDrop, 'at'> | null {
-  const { optInAt, issues, recent, now } = input;
+  const { optInAt, issues, recent, now, countsAgainst } = input;
   const lasting = issues.find((issue) => DROPS_AUTO.has(issue.reason));
   if (lasting) {
     return { reason: 'unsupported', detail: `Auto is no longer supported: ${lasting.detail}` };
@@ -59,7 +61,7 @@ export function nativeAutoDrop(input: {
       action.approvedAt >= optInAt &&
       action.endedAt !== null &&
       action.endedAt >= now - ACTION_BREAKER_WINDOW_MS &&
-      endedBadly(action),
+      (countsAgainst?.(action, recent) ?? endedBadly(action)),
   );
   if (tripped.length >= ACTION_BREAKER_COUNT) {
     return {

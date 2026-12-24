@@ -1,4 +1,4 @@
-import type { Action, ActionNodeResult } from '@betterdb/shared';
+import type { Action, ActionNodeResult, BgsaveRetryPayload } from '@betterdb/shared';
 import { actionOutcomeOf } from '../sources/action-outcome.mapper';
 
 const NOW = Date.UTC(2026, 11, 1, 12, 0);
@@ -163,6 +163,150 @@ describe('actionOutcomeOf', () => {
       ).toMatchObject({
         verdict: 'failed',
         detail: 'NOREPLICAS Not enough good replicas to write.',
+      });
+    });
+  });
+
+  describe('primary_demote', () => {
+    const demote = (message: string, overrides: Partial<Action> = {}) =>
+      action({
+        kind: 'primary_demote',
+        findingKey: 'demote:e1:o1:a',
+        title: 'Make 10.0.0.2:6379 a replica of 10.0.0.8:6379',
+        payload: {
+          nodeId: 'e1',
+          address: '10.0.0.2:6379',
+          ownerId: 'o1',
+          ownerAddress: '10.0.0.8:6379',
+          shardId: 'shard-1',
+          nodeEpoch: 1,
+          ownerEpoch: 8,
+        },
+        result: {
+          nodes: [
+            {
+              ...node('e1', 'done'),
+              message,
+              before: 'primary with no slots',
+              after: 'replica of 10.0.0.8:6379',
+            },
+          ],
+          verified: true,
+          warnings: [],
+        },
+        ...overrides,
+      });
+
+    it('counts a node verified as a replica of the owner as improved', () => {
+      expect(actionOutcomeOf(demote('Following 10.0.0.8:6379, in sync.'))).toMatchObject({
+        kind: 'primary_demote',
+        verdict: 'improved',
+        detail: 'Made 10.0.0.2:6379 a replica of 10.0.0.8:6379; it was in sync right after.',
+      });
+    });
+
+    it('counts a replica still syncing a minute later as improved too', () => {
+      expect(actionOutcomeOf(demote('Following 10.0.0.8:6379, still syncing.'))).toMatchObject({
+        verdict: 'improved',
+        detail:
+          'Made 10.0.0.2:6379 a replica of 10.0.0.8:6379; it was still syncing a minute later.',
+      });
+    });
+
+    it('does not credit a run that did not see the node follow the owner', () => {
+      expect(
+        actionOutcomeOf(demote('', { result: { nodes: [], verified: false, warnings: [] } })),
+      ).toMatchObject({
+        verdict: 'not_measured',
+        detail:
+          'The run did not confirm that 10.0.0.2:6379 follows 10.0.0.8:6379: it was finished after an interruption, or the node did not show as a replica within a minute.',
+      });
+    });
+
+    it('reports a refused command as failed with the server message', () => {
+      const refusal = 'ERR To set a master the node must be empty and without assigned slots.';
+      expect(actionOutcomeOf(demote('', { state: 'failed', message: refusal }))).toMatchObject({
+        verdict: 'failed',
+        detail: refusal,
+      });
+    });
+  });
+
+  describe('bgsave_retry', () => {
+    const retry = (overrides: Partial<Action> = {}) =>
+      action({
+        kind: 'bgsave_retry',
+        findingKey: 'bgsave:10.0.0.3:6379:r1:1700000000:1',
+        title: 'Retry the snapshot on 10.0.0.3:6379',
+        payload: {
+          address: '10.0.0.3:6379',
+          runId: 'r1',
+          since: 1_000,
+          lastSaveAt: 1_700_000_000,
+          attempt: 1,
+        },
+        result: {
+          nodes: [
+            {
+              ...node('10.0.0.3:6379', 'done'),
+              message: 'Snapshot saved in 7 s; writes are accepted again.',
+              after: 'snapshot saved, writes accepted',
+            },
+          ],
+          verified: true,
+          warnings: [],
+        },
+        endedAt: 1_000 + 12 * 60_000,
+        ...overrides,
+      });
+
+    it('counts a snapshot the run saw succeed as improved, with how long writes were refused', () => {
+      expect(actionOutcomeOf(retry())).toMatchObject({
+        kind: 'bgsave_retry',
+        verdict: 'improved',
+        detail:
+          'A snapshot on 10.0.0.3:6379 succeeded and writes are accepted again, about 12 minutes after BetterDB first read the failed snapshot.',
+      });
+    });
+
+    it('says a replica no longer stops on the writes of its primary', () => {
+      const replica = retry();
+      replica.payload = {
+        ...(replica.payload as BgsaveRetryPayload),
+        address: '10.0.0.6:6379',
+        primaryAddress: '10.0.0.3:6379',
+      };
+      expect(actionOutcomeOf(replica)).toMatchObject({
+        verdict: 'improved',
+        detail:
+          'A snapshot on 10.0.0.6:6379 succeeded, so it no longer stops on the writes of 10.0.0.3:6379.',
+      });
+    });
+
+    it('does not measure a snapshot the run left running', () => {
+      const left = retry({ state: 'failed', message: 'The change could not be verified.' });
+      left.result!.verified = false;
+      left.result!.nodes[0].message =
+        'BGSAVE started; still saving after 2 minutes; BetterDB stops watching so other actions can run, and the next check reads how it ended.';
+      expect(actionOutcomeOf(left)).toMatchObject({
+        verdict: 'not_measured',
+        detail:
+          'BGSAVE started a snapshot on 10.0.0.3:6379 that was still running when the run stopped watching after 2 minutes, so how it ended is not part of this record.',
+      });
+    });
+
+    it('does not credit a run finished after an interruption', () => {
+      expect(
+        actionOutcomeOf(retry({ result: { nodes: [], verified: false, warnings: [] } })),
+      ).toMatchObject({ verdict: 'not_measured' });
+    });
+
+    it('reports a snapshot that failed again as failed with its message', () => {
+      const message =
+        "10.0.0.3:6379: The snapshot failed again; check the node's log and its disk.";
+      expect(actionOutcomeOf(retry({ state: 'failed', message }))).toMatchObject({
+        verdict: 'failed',
+        detail: message,
       });
     });
   });

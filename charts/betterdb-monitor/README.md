@@ -49,7 +49,11 @@ The full annotated reference is [values.yaml](values.yaml). The ones that matter
 | `service.loadBalancerSourceRanges` | `[]` | `LoadBalancer` only. Client CIDRs allowed through, e.g. `["203.0.113.0/24"]`. Empty = no restriction. |
 | `service.externalTrafficPolicy` | `""` | `NodePort`/`LoadBalancer` only. `Cluster` or `Local` (keeps the client source IP). Empty = Kubernetes default (`Cluster`). |
 | `ingress.enabled` | `false` | Standard Ingress block (`className`, `hosts`, `tls`). |
+| `auth.bootstrapAdmin.existingSecret` | `""` | Secret with the email and password of the workspace owner to create at first start (see below). |
+| `auth.bootstrapAdmin.emailKey` / `passwordKey` | `email` / `password` | Keys within that Secret. |
 | `persistence.enabled` | `false` | PVC at `/app/data` for license state (see below). |
+| `hyperspikeOperator.enabled` | `false` | Lets BetterDB read the config drift the hyperspike valkey-operator reports and patch `spec.extraConfig` once an admin approves. Creates a ServiceAccount and, per namespace listed, a Role with `get` and `patch` on the listed Valkey resources only. RBAC cannot limit `patch` to one field, so the ServiceAccount could change any part of those resources; BetterDB only ever patches `spec.extraConfig`. See [docs/actions.md](../../docs/actions.md#fix-drift-the-valkey-operator-reports). |
+| `hyperspikeOperator.valkeys` | `[]` | The Valkey resources BetterDB may read and patch, each `{namespace, name}`. Also needs `BETTERDB_CONFIG_ACTIONS=true` in `extraEnv` and `storage.type=postgres`. |
 | `license.key` | `""` | Online Pro/Enterprise license key. |
 | `license.offline.existingSecret` | `""` | Secret with an offline `.jwt` token for air-gapped installs. |
 | `license.offline.existingSecretKey` | `license.jwt` | Key within that Secret; also the mounted filename. Must match the Secret's key. |
@@ -148,6 +152,56 @@ Two different kinds of state, two different knobs:
   disk under `/app/data`. `persistence.enabled=true` gives it a PVC so paid
   tiers survive pod rescheduling. The pod runs as UID 1001 and the chart sets
   `fsGroup: 1001`, so the volume is writable out of the box.
+
+## Creating the owner at startup
+
+By default the first person to open the dashboard registers and becomes the
+owner. To create the owner at first start instead, so nobody can claim an
+exposed install:
+
+```bash
+kubectl create namespace betterdb
+read -rsp 'Owner password (8 to 128 characters): ' PASSWORD; echo
+printf '%s' "$PASSWORD" | kubectl create secret generic betterdb-owner -n betterdb \
+  --from-literal=email=ops@example.com --from-file=password=/dev/stdin &&
+  helm install betterdb-monitor betterdb/betterdb-monitor -n betterdb \
+    --set auth.bootstrapAdmin.existingSecret=betterdb-owner
+unset PASSWORD
+```
+
+If the Secret already exists from an earlier attempt, `kubectl create` fails and
+nothing is installed; delete it first so the password you just typed is used.
+
+Reading the password with `read` keeps it out of the shell history and the
+process list. Run it in `bash`: `zsh`'s `read` takes different options.
+
+For a release that is already installed, keep its other values; this only
+takes effect while the workspace has no users. The upgrade restarts the pod, so
+with the default `memory` storage it drops the users and sessions the pod held
+and starts again with only the owner from the Secret. If `image.tag` is pinned,
+set it to 0.62.0 or later in the same upgrade: older images ignore the Secret,
+and with `memory` storage the restarted pod would open registration to the first
+visitor.
+
+```bash
+helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb \
+  --reset-then-reuse-values --set auth.bootstrapAdmin.existingSecret=betterdb-owner
+```
+
+The Secret is mounted as files, so the password is not in the container's
+environment. It only seeds an empty workspace: once any user exists, changing
+the Secret does nothing.
+
+- **With `postgres` storage**, change the owner's password after the first
+  start, then unset `auth.bootstrapAdmin.existingSecret` and only then delete
+  the Secret. A pod whose Secret is gone never starts.
+- **With the default `memory` storage**, every pod start has no users, so the
+  owner is created again from the Secret each time, and a changed password lasts
+  only until the next restart. Keep the Secret and the value set: without them a
+  restarted pod goes back to the register screen.
+
+See [docs/user-control.md](../../docs/user-control.md#creating-the-owner-at-startup),
+which also shows how to change the password.
 
 ## Air-gapped licensing
 

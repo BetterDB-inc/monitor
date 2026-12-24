@@ -1,5 +1,5 @@
 {
-  "commit": "f3bdbf69",
+  "commit": "98623d11",
   "files": {
     "apps/api/src/cluster/shard-load.ts": "d984d27ee33c32feec820cc29e11092fa65abc3bdb21407582fd5bd54b96d2e6",
     "apps/api/src/common/utils/cloud-mode.ts": "967e14987609251d0202c74027df487178604f3c22d1c696fb536f5912304a04",
@@ -15,7 +15,7 @@
     "proprietary/placement/placement-balance.ts": "b9ac473f744ff33e7661179c1a66f045f77c6f652662d7ed1a31f0e3d2237239",
     "proprietary/placement/placement-export-buffer.ts": "8a985a16ec403d199299f1075370fea6a2cd0f05a4731cd458ce0ce0705e0095",
     "proprietary/placement/placement-facts.ts": "cd78cf41d862980eb925a8674e753d15e1d073d724dd13564aecb31a0448c110",
-    "proprietary/placement/placement-gate.ts": "743af727f688c48c2aa577bbf543ff92b2b555720fb4b7ecdaeb596a708f1b17",
+    "proprietary/placement/placement-gate.ts": "2d6ff65021d490664592d7184ec1cf9f9d9385b9a284551dfcff90e939d75c03",
     "proprietary/placement/placement-guard.ts": "2341c983368b7a7193d02ef3361a7e19a8bbb15ffd8025b39442dd072069a4f7",
     "proprietary/placement/placement-node-cpu.ts": "c7f7b6ffbb5c33731233358eff5e4fe672c40ee376a8fdaef6785ce526b11cec",
     "proprietary/placement/placement-primaries.ts": "e5efc043455c3d7a9ecd3891216ef4c74e28e4b9b595e2e086d68aea6dbb2b0b",

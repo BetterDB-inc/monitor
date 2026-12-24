@@ -13,6 +13,7 @@ import {
   parseMembership,
   parseTlsConfig,
   parseNodeAvailabilityZones,
+  parseManagedBy,
   readStoredAutoOptIn,
   readStoredPlacementMode,
   placementAutoFieldsOf,
@@ -7693,6 +7694,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         auto_register_nodes INTEGER,
         membership TEXT,
         node_availability_zones TEXT,
+        managed_by TEXT,
         node_username TEXT,
         node_password TEXT,
         node_password_encrypted INTEGER,
@@ -7739,6 +7741,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!columns.some((c) => c.name === 'node_availability_zones')) {
       this.db.exec('ALTER TABLE connections ADD COLUMN node_availability_zones TEXT');
     }
+    if (!columns.some((c) => c.name === 'managed_by')) {
+      this.db.exec('ALTER TABLE connections ADD COLUMN managed_by TEXT');
+    }
   }
 
   async saveConnection(config: DatabaseConnectionConfig): Promise<void> {
@@ -7747,8 +7752,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     this.ensureConnectionsSchema();
 
     const stmt = this.db.prepare(`
-      INSERT INTO connections (id, name, host, port, username, password, password_encrypted, node_username, node_password, node_password_encrypted, db_index, tls, tls_config, auth_mode, ssh_tunnel, connection_type, auto_register_nodes, membership, node_availability_zones, is_default, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO connections (id, name, host, port, username, password, password_encrypted, node_username, node_password, node_password_encrypted, db_index, tls, tls_config, auth_mode, ssh_tunnel, connection_type, auto_register_nodes, membership, node_availability_zones, managed_by, is_default, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         host = excluded.host,
@@ -7768,6 +7773,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         auto_register_nodes = excluded.auto_register_nodes,
         membership = excluded.membership,
         node_availability_zones = excluded.node_availability_zones,
+        managed_by = excluded.managed_by,
         is_default = excluded.is_default,
         updated_at = excluded.updated_at
     `);
@@ -7793,6 +7799,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       config.autoRegisterNodes === undefined ? null : config.autoRegisterNodes ? 1 : 0,
       config.membership ? JSON.stringify(config.membership) : null,
       config.nodeAvailabilityZones ? JSON.stringify(config.nodeAvailabilityZones) : null,
+      config.managedBy ? JSON.stringify(config.managedBy) : null,
       config.isDefault ? 1 : 0,
       config.createdAt,
       config.updatedAt || null,
@@ -7835,6 +7842,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           : row.auto_register_nodes === 1,
       membership: parseMembership(row.membership),
       nodeAvailabilityZones: parseNodeAvailabilityZones(row.node_availability_zones),
+      managedBy: parseManagedBy(row.managed_by),
       isDefault: row.is_default === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at || undefined,
@@ -7875,6 +7883,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
           : row.auto_register_nodes === 1,
       membership: parseMembership(row.membership),
       nodeAvailabilityZones: parseNodeAvailabilityZones(row.node_availability_zones),
+      managedBy: parseManagedBy(row.managed_by),
       isDefault: row.is_default === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at || undefined,
@@ -7950,6 +7959,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if ('nodeAvailabilityZones' in updates) {
       setClauses.push('node_availability_zones = ?');
       params.push(updates.nodeAvailabilityZones ? JSON.stringify(updates.nodeAvailabilityZones) : null);
+    }
+    if ('managedBy' in updates) {
+      setClauses.push('managed_by = ?');
+      params.push(updates.managedBy ? JSON.stringify(updates.managedBy) : null);
     }
 
     if (setClauses.length === 0) return;
