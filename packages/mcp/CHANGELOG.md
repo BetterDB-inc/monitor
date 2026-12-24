@@ -15,7 +15,9 @@ older monitors answer the new tools with "unavailable".
 - **3 read-only tools for the Actions inbox** *(Pro)*:
   - `get_actions_inbox`: every proposed, running and ended change from every
     pipeline (native actions, slot moves, cache proposals, scaling
-    recommendations), filtered by open or ended and by kind, paged.
+    recommendations), filtered by open or ended and by kind, paged. The
+    monitor caps how much it reads from each source (500 items), so the oldest
+    ended ones can be missing.
   - `get_action`: one native action with its result per node and, while it is
     proposed or approved, a fresh safety gate.
   - `get_action_kinds`: the mode, support, Auto opt-in and Auto drop of each
