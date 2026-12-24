@@ -69,6 +69,8 @@ HTTP API and UI bundle, watches the Valkey instances a user enabled, and streams
 each instance to BetterDB with the instance's connection credentials, read-only. It needs a
 Kubernetes ServiceAccount and is installed by the `betterdb-openeverest` Helm chart; see
 [docs/install/openeverest.md](../../docs/install/openeverest.md) rather than setting it up by hand.
+Calls to the Kubernetes API verify the server against the pod's ServiceAccount CA and give up after
+10 seconds without an answer (watches excepted).
 
 ## Managed Services
 
