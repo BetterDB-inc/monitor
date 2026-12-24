@@ -414,6 +414,9 @@ def _extract_pending_writes(
     All components are URL-encoded; literal ``|`` inside values appears as ``%7C``.
 
     Ordered by (task_path, task_id, idx), the order a live run applies them in.
+
+    A task has one write per reserved channel (interrupt, resume, ...). Older versions numbered
+    those by position, so a thread can hold theirs next to ours, which has the lower, negative idx.
     """
     prefix = f"writes:{quote(checkpoint_id, safe='')}|"
     items: list[tuple[tuple[str, str, int], tuple[str, str, Any]]] = []
@@ -432,5 +435,14 @@ def _extract_pending_writes(
             continue
         items.append(((task_path, task_id, idx), (task_id, channel, value)))
 
+    current: dict[tuple[str, str], int] = {}
+    for (_, task_id, idx), (_, channel, _) in items:
+        if channel in WRITES_IDX_MAP:
+            current[task_id, channel] = min(idx, current.get((task_id, channel), idx))
+
     items.sort(key=lambda item: item[0])
-    return [write for _, write in items]
+    return [
+        write
+        for (_, task_id, idx), write in items
+        if current.get((task_id, write[1]), idx) == idx
+    ]

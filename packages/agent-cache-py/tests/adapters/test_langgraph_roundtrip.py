@@ -231,6 +231,22 @@ async def test_recovers_a_latest_pointer_a_subgraph_overwrote_in_an_older_versio
 
 
 @pytest.mark.asyncio
+async def test_an_answer_replaces_the_one_an_older_version_stored() -> None:
+    saver = _saver()
+    session = saver._cache.session
+    stored = _legacy("c1", "2026-01-01T00:00:00+00:00")
+    await session.set("old", "checkpoint:c1", stored)
+    await session.set("old", "__checkpoint_latest", stored)
+    # Older versions numbered a resume by its position among the writes of the task.
+    await session.set("old", "writes:c1|task|__resume__|1", json.dumps(["a1"]))
+    config = _config("old", checkpoint_ns="", checkpoint_id="c1")
+    await saver.aput_writes(config, [("__resume__", ["a1", "a2"])], "task")
+    found = await saver.aget_tuple(config)
+    assert found is not None
+    assert found.pending_writes == [("task", "__resume__", ["a1", "a2"])]
+
+
+@pytest.mark.asyncio
 async def test_reads_a_subgraph_checkpoint_stored_by_an_older_version() -> None:
     saver = _saver()
     session = saver._cache.session
