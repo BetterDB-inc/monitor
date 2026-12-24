@@ -180,9 +180,11 @@ async def test_aput_writes_raises_without_checkpoint_id():
 async def test_alist_fast_path_limit_1():
     saver, agent_cache = _make_saver()
     agent_cache.session.get = AsyncMock(return_value=_stored_tuple())
+    config = _config("t1")
+    config["configurable"]["checkpoint_ns"] = ""
 
     results = []
-    async for t in saver.alist(_config("t1"), limit=1):
+    async for t in saver.alist(config, limit=1):
         results.append(t)
 
     assert len(results) == 1

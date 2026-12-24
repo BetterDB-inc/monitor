@@ -56,19 +56,20 @@ def _stored_config(thread_id: str, ns: str, checkpoint_id: str | None) -> dict[s
     }
 
 try:
-    from langgraph.checkpoint.base import (
-        WRITES_IDX_MAP,
-        BaseCheckpointSaver,
-        CheckpointTuple,
-    )
+    from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
     from langchain_core.runnables import RunnableConfig
     _LANGGRAPH_AVAILABLE = True
 except ImportError:
     _LANGGRAPH_AVAILABLE = False
-    WRITES_IDX_MAP = {}  # type: ignore[assignment]
     BaseCheckpointSaver = object  # type: ignore[assignment,misc]
     CheckpointTuple = Any  # type: ignore[misc,assignment]
     RunnableConfig = Any  # type: ignore[misc,assignment]
+
+try:
+    from langgraph.checkpoint.base import WRITES_IDX_MAP
+except ImportError:
+    # The first langgraph-checkpoint 1.0 releases number every write by its position.
+    WRITES_IDX_MAP = {}
 
 from ..errors import AgentCacheUsageError
 
@@ -93,11 +94,26 @@ def _split_ns(field: str) -> tuple[str, str]:
     return unquote(encoded), rest
 
 
+def _is_checkpoint_envelope(data: dict[str, Any]) -> bool:
+    return data.get("v") == _ENVELOPE_VERSION
+
+
+def _is_write_envelope(stored: Any) -> bool:
+    """Whether a stored write is ours. A plain value from an older version can be any JSON."""
+    return (
+        isinstance(stored, dict)
+        and stored.keys() == {"v", "task_path", "value"}
+        and stored["v"] == _ENVELOPE_VERSION
+        and isinstance(stored["value"], dict)
+        and stored["value"].keys() == {"type", "data"}
+    )
+
+
 def _checkpoint_ref(data: dict[str, Any]) -> tuple[str, str, str]:
     """(checkpoint_ns, checkpoint_id, ts) of a stored checkpoint, in either format."""
     configurable = (data.get("config") or {}).get("configurable") or {}
     ns = configurable.get("checkpoint_ns") or ""
-    if data.get("v") == _ENVELOPE_VERSION:
+    if _is_checkpoint_envelope(data):
         return ns, configurable.get("checkpoint_id") or "", data.get("ts") or ""
     checkpoint = data.get("checkpoint") or {}
     return ns, checkpoint.get("id") or "", checkpoint.get("ts") or ""
@@ -126,12 +142,7 @@ class BetterDBSaver(BaseCheckpointSaver):
 
     def _decode_write(self, raw: str) -> tuple[str, Any]:
         stored = json.loads(raw)
-        # A plain value from an older version may have a "v" key of its own.
-        if (
-            isinstance(stored, dict)
-            and stored.get("v") == _ENVELOPE_VERSION
-            and "task_path" in stored
-        ):
+        if _is_write_envelope(stored):
             return stored["task_path"], self._decode(stored["value"])
         return "", stored
 
@@ -140,7 +151,7 @@ class BetterDBSaver(BaseCheckpointSaver):
     ) -> CheckpointTuple:
         ns, checkpoint_id, _ = _checkpoint_ref(data)
         pending = _extract_pending_writes(write_fields, checkpoint_id, self._decode_write)
-        if data.get("v") == _ENVELOPE_VERSION:
+        if _is_checkpoint_envelope(data):
             checkpoint, metadata = self._decode(data["checkpoint"]), self._decode(data["metadata"])
         else:
             checkpoint, metadata = data.get("checkpoint"), data.get("metadata")
@@ -159,29 +170,52 @@ class BetterDBSaver(BaseCheckpointSaver):
         if not thread_id:
             return None
 
-        prefix = _ns_prefix(ns)
         checkpoint_id: str | None = (config.get("configurable") or {}).get("checkpoint_id")
-        field = f"checkpoint:{checkpoint_id}" if checkpoint_id else _LATEST_FIELD
-
-        data = _parse(await self._cache.session.get(thread_id, prefix + field))
-        if checkpoint_id is None and data is not None and _checkpoint_ref(data)[0] != ns:
-            # Older versions let a subgraph overwrite the root graph's latest pointer. The root
-            # checkpoints themselves are intact, so take the newest of them.
-            data = await self._newest_legacy_root(thread_id)
-        if data is None or _checkpoint_ref(data)[0] != ns:
+        if checkpoint_id:
+            data = await self._checkpoint_by_id(thread_id, ns, checkpoint_id)
+        else:
+            data = await self._latest_checkpoint(thread_id, ns)
+        if data is None:
             return None
 
-        resolved_id = _checkpoint_ref(data)[1]
-        write_fields = await self._cache.session.scan_fields_by_prefix(
-            thread_id, f"{prefix}writes:{quote(resolved_id, safe='')}|"
-        )
-        return self._to_tuple(thread_id, data, _strip_prefix(write_fields, prefix))
+        prefixes = [_ns_prefix(ns)]
+        if ns and not _is_checkpoint_envelope(data):
+            prefixes.insert(0, "")  # writes from an older version; those added since have a prefix
+        writes: dict[str, str] = {}
+        for prefix in prefixes:
+            fields = await self._cache.session.scan_fields_by_prefix(
+                thread_id, f"{prefix}writes:{quote(_checkpoint_ref(data)[1], safe='')}|"
+            )
+            writes.update(_strip_prefix(fields, prefix))
+        return self._to_tuple(thread_id, data, writes)
 
-    async def _newest_legacy_root(self, thread_id: str) -> Optional[dict[str, Any]]:
+    async def _read(self, thread_id: str, field: str) -> Optional[dict[str, Any]]:
+        return _parse(await self._cache.session.get(thread_id, field))
+
+    async def _checkpoint_by_id(
+        self, thread_id: str, ns: str, checkpoint_id: str
+    ) -> Optional[dict[str, Any]]:
+        field = f"checkpoint:{checkpoint_id}"
+        data = await self._read(thread_id, _ns_prefix(ns) + field)
+        if data is None and ns:
+            data = await self._read(thread_id, field)  # where older versions put it
+        return data if data is not None and _checkpoint_ref(data)[0] == ns else None
+
+    async def _latest_checkpoint(self, thread_id: str, ns: str) -> Optional[dict[str, Any]]:
+        latest = await self._read(thread_id, _ns_prefix(ns) + _LATEST_FIELD)
+        if latest is None and ns:
+            latest = await self._read(thread_id, _LATEST_FIELD)
+        if latest is None or _checkpoint_ref(latest)[0] == ns:
+            return latest
+        if _is_checkpoint_envelope(latest):
+            return None  # the root graph's: this subgraph has not stored anything yet
+
+        # Older versions shared one latest pointer between all namespaces, and another one wrote it
+        # last. The checkpoints themselves are intact, so take the newest of this namespace.
         fields = await self._cache.session.scan_fields_by_prefix(thread_id, "checkpoint:")
         parsed = [data for data in map(_parse, fields.values()) if data is not None]
-        roots = [data for data in parsed if _checkpoint_ref(data)[0] == ""]
-        return max(roots, key=_sort_key, default=None)
+        own = [data for data in parsed if _checkpoint_ref(data)[0] == ns]
+        return max(own, key=_sort_key, default=None)
 
     async def alist(  # type: ignore[override]
         self,
@@ -199,9 +233,8 @@ class BetterDBSaver(BaseCheckpointSaver):
         wanted_ns: str | None = configurable.get("checkpoint_ns")
         wanted_id: str | None = configurable.get("checkpoint_id")
 
-        # Fast path: the latest checkpoint of the namespace (the root graph's when none is
-        # given), without loading the thread.
-        if limit == 1 and not before and not filter and wanted_id is None:
+        # Fast path: the latest checkpoint of one namespace, without loading the thread.
+        if limit == 1 and not before and not filter and wanted_id is None and wanted_ns is not None:
             latest = await self.aget_tuple(config)  # type: ignore[arg-type]
             if latest is not None:
                 yield latest
@@ -220,9 +253,18 @@ class BetterDBSaver(BaseCheckpointSaver):
                     checkpoints.append(data)
         checkpoints.sort(key=_sort_key, reverse=True)
 
-        before_id: str | None = ((before or {}).get("configurable") or {}).get("checkpoint_id")
+        before_configurable = (before or {}).get("configurable") or {}
+        before_id: str | None = before_configurable.get("checkpoint_id")
         if before_id:
-            index = next((i for i, d in enumerate(checkpoints) if _checkpoint_ref(d)[1] == before_id), None)
+            before_ns = before_configurable.get("checkpoint_ns", wanted_ns)
+            index = next(
+                (
+                    i
+                    for i, (ns, checkpoint_id, _) in enumerate(map(_checkpoint_ref, checkpoints))
+                    if checkpoint_id == before_id and before_ns in (None, ns)
+                ),
+                None,
+            )
             if index is None:
                 return
             checkpoints = checkpoints[index + 1:]
@@ -236,7 +278,10 @@ class BetterDBSaver(BaseCheckpointSaver):
                 continue
             if wanted_id is not None and checkpoint_id != wanted_id:
                 continue
-            item = self._to_tuple(thread_id, data, writes_by_ns.get(ns, {}))
+            writes = writes_by_ns.get(ns, {})
+            if not _is_checkpoint_envelope(data):
+                writes = {**writes_by_ns.get("", {}), **writes}
+            item = self._to_tuple(thread_id, data, writes)
             if filter and any((item.metadata or {}).get(k) != v for k, v in filter.items()):
                 continue
             yield item
