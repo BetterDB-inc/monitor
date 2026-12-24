@@ -1,5 +1,9 @@
+import { mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { MigrationService } from '../migration.service';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { probeTargetCapacity } from '../analysis/capacity-checker';
 
 // Mock dependencies to prevent actual analysis from running
 jest.mock('../analysis/type-sampler', () => ({
@@ -16,6 +20,10 @@ jest.mock('../analysis/hfe-detector', () => ({
     hfeDetected: false, hfeSupported: true, hfeKeyCount: 0,
     hfeOversizedHashesSkipped: 0, sampledHashCount: 0,
   }),
+}));
+jest.mock('../analysis/capacity-checker', () => ({
+  ...jest.requireActual('../analysis/capacity-checker'),
+  probeTargetCapacity: jest.fn().mockResolvedValue([]),
 }));
 jest.mock('../analysis/commandlog-analyzer', () => ({
   collectCommandAnalysis: jest.fn().mockResolvedValue({
@@ -224,6 +232,163 @@ describe('MigrationService', () => {
   });
 });
 
+describe('MigrationService capacity preflight', () => {
+  const probe = probeTargetCapacity as jest.MockedFunction<typeof probeTargetCapacity>;
+  const OLD_VERDICT_DIR = process.env.MIGRATION_VERDICT_DIR;
+  let verdictDir: string;
+
+  beforeEach(() => {
+    verdictDir = mkdtempSync(join(tmpdir(), 'verdicts-'));
+    process.env.MIGRATION_VERDICT_DIR = verdictDir;
+    probe.mockReset();
+  });
+
+  afterEach(() => {
+    rmSync(verdictDir, { recursive: true, force: true });
+    if (OLD_VERDICT_DIR === undefined) delete process.env.MIGRATION_VERDICT_DIR;
+    else process.env.MIGRATION_VERDICT_DIR = OLD_VERDICT_DIR;
+  });
+
+  async function analyze(
+    usedMemory?: string,
+    sections: Record<string, unknown> = {},
+    sourceConfig: Record<string, unknown> = {},
+  ) {
+    const mock = createMockRegistry();
+    if (Object.keys(sourceConfig).length > 0) {
+      const base = mock.getConfig() as Record<string, unknown>;
+      mock.getConfig.mockImplementation((id: string) => (id === 'conn-1' ? { ...base, ...sourceConfig } : base));
+    }
+    if (usedMemory || Object.keys(sections).length > 0) {
+      mock.mockAdapter.getInfo.mockResolvedValue({
+        ...(await mock.mockAdapter.getInfo()),
+        ...(usedMemory ? { memory: { used_memory: usedMemory } } : {}),
+        ...sections,
+      });
+    }
+    const registry = mock as unknown as ConstructorParameters<typeof MigrationService>[0];
+    const service = new MigrationService(registry);
+    const { id } = await service.startAnalysis({ sourceConnectionId: 'conn-1', targetConnectionId: 'conn-2' });
+    for (let i = 0; i < 100 && service.getJob(id)?.status !== 'completed'; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return service.getJob(id)!;
+  }
+
+  it('adds the probe issues to the analysis and counts a capacity blocker', async () => {
+    probe.mockResolvedValue([
+      { severity: 'blocking', category: 'capacity', title: 'Target does not have enough memory', detail: 'd' },
+      { severity: 'warning', category: 'key_overlap', title: 'Source keys already exist on the target', detail: 'd' },
+    ]);
+
+    const job = await analyze();
+
+    expect(job.status).toBe('completed');
+    expect(probe).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetIsCluster: false,
+        sourceBytes: 1000000,
+        roughSourceSize: true,
+        sampledKeys: [],
+        sourceExpiringKeys: 0,
+      }),
+    );
+    expect(job.incompatibilities).toEqual(
+      expect.arrayContaining([expect.objectContaining({ category: 'capacity', severity: 'blocking' })]),
+    );
+    expect(job.blockingCount).toBe(1);
+    expect(job.warningCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it('sizes the source by its used_memory and flags it rough when sampling gave no estimate', async () => {
+    probe.mockResolvedValue([]);
+
+    const job = await analyze('5000000');
+
+    expect(job.totalMemoryBytes).toBe(5000000);
+    expect(probe).toHaveBeenCalledWith(
+      expect.objectContaining({ sourceBytes: 5000000, roughSourceSize: true }),
+    );
+  });
+
+  it('passes no all-db sizing when the source only has db0', async () => {
+    probe.mockResolvedValue([]);
+    await analyze();
+    expect(probe.mock.calls[0][0].allDbsSource).toBeUndefined();
+  });
+
+  it('sizes RedisShake by every db and command mode by db0 TTLs when the source has keys outside db0', async () => {
+    probe.mockResolvedValue([]);
+    await analyze(undefined, {
+      keyspace: {
+        db0: 'keys=100,expires=0,avg_ttl=0',
+        db1: 'keys=300,expires=40,avg_ttl=0',
+      },
+      memory: { used_memory: '9000000', used_memory_dataset: '7000000' },
+    });
+    expect(probe).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceExpiringKeys: 0,
+        allDbsSource: { bytes: 7000000, rough: false, expiringKeys: 40 },
+        sourceDbs: [0, 1],
+      }),
+    );
+  });
+
+  it('skips the preflight with an info item when a standalone source selects another db', async () => {
+    const job = await analyze(undefined, {}, { dbIndex: 3 });
+
+    expect(probe).not.toHaveBeenCalled();
+    expect(job.blockingCount).toBe(0);
+    const item = job.incompatibilities?.find((i) => i.title.includes('source uses a non-default db'));
+    expect(item?.severity).toBe('info');
+    expect(item?.detail).toContain('db3');
+  });
+
+  it('does not probe when the analysis is cancelled before the preflight', async () => {
+    const mock = createMockRegistry();
+    const registry = mock as unknown as ConstructorParameters<typeof MigrationService>[0];
+    const service = new MigrationService(registry);
+    let jobId = '';
+    mock.mockAdapter.getClient().call.mockImplementation(async (command: string) => {
+      if (command === 'MODULE') service.cancelJob(jobId);
+      return [];
+    });
+    ({ id: jobId } = await service.startAnalysis({ sourceConnectionId: 'conn-1', targetConnectionId: 'conn-2' }));
+    await new Promise((r) => setTimeout(r, 300));
+
+    expect(service.getJob(jobId)?.status).toBe('cancelled');
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('passes the source db list to the probe', async () => {
+    probe.mockResolvedValue([]);
+    await analyze();
+    expect(probe.mock.calls[0][0].sourceDbs).toEqual([0]);
+  });
+
+  it('reports that the preflight did not run when the target cannot be probed', async () => {
+    probe.mockRejectedValue(new Error('NOPERM this user has no permissions to run the info command'));
+
+    const job = await analyze();
+
+    expect(job.status).toBe('completed');
+    expect(job.blockingCount).toBe(0);
+    expect(job.incompatibilities).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          severity: 'info',
+          category: 'capacity',
+          title: 'Capacity and key-overlap checks did not run',
+        }),
+      ]),
+    );
+    expect(
+      job.incompatibilities?.find((i) => i.title === 'Capacity and key-overlap checks did not run')?.detail,
+    ).toContain('NOPERM');
+  });
+});
+
 describe('MigrationService with external connections', () => {
   const EXTERNAL_MESSAGE =
     'One or more selected instances only pushes OTLP metrics. Migration needs a live connection to both instances.';
@@ -304,6 +469,61 @@ describe('MigrationService with SSH-tunneled connections', () => {
     expect(job.status).toBe('failed');
     expect(job.error).toMatch(/cluster reached through an SSH tunnel/);
     expect(registry.mockAdapter.getClusterNodes).not.toHaveBeenCalled();
+  });
+});
+
+describe('MigrationService HFE detection', () => {
+  const hashKey = { key: 'h:1', rawKey: Buffer.from('h:1'), keyBytes: 3, type: 'hash', clientIndex: 0 };
+
+  async function analyseRedisSource(version: string) {
+    const { sampleKeyTypes } = require('../analysis/type-sampler');
+    const { detectHfe } = require('../analysis/hfe-detector');
+    jest.mocked(sampleKeyTypes).mockResolvedValueOnce([hashKey]);
+    jest.mocked(detectHfe).mockClear();
+    const registry = createMockRegistry();
+    registry.mockAdapter.getCapabilities.mockReturnValue({ dbType: 'redis', version, hasCommandLog: false });
+    // A sampled key makes later steps (memory sampling, overlap) pipeline commands: answer each with null.
+    (registry.mockClient as Record<string, unknown>).pipeline = () => {
+      const queued: unknown[] = [];
+      const chain: Record<string, unknown> = new Proxy({}, {
+        get: (_t, prop) => prop === 'exec'
+          ? async () => queued.map(() => [null, null])
+          : (..._args: unknown[]) => { queued.push(prop); return chain; },
+      });
+      return chain;
+    };
+    const service = new MigrationService(registry as any);
+    const { id } = await service.startAnalysis({ sourceConnectionId: 'conn-1', targetConnectionId: 'conn-2' });
+    return { job: await waitForTerminal(service, id), detectHfe: jest.mocked(detectHfe) };
+  }
+
+  it('runs HFE detection on a sampled hash of a Redis source', async () => {
+    const { detectHfe: mocked } = require('../analysis/hfe-detector');
+    jest.mocked(mocked).mockResolvedValueOnce({
+      hfeDetected: true, hfeSupported: true, hfeKeyCount: 1, hfeOversizedHashesSkipped: 0, sampledHashCount: 1,
+    });
+
+    const { job, detectHfe } = await analyseRedisSource('8.2.1');
+
+    expect(job.error).toBeUndefined();
+    expect(job.status).toBe('completed');
+    expect(detectHfe).toHaveBeenCalledTimes(1);
+    expect(detectHfe.mock.calls[0][1]).toEqual([hashKey.rawKey]);
+    expect(job.hfeSupported).toBe(true);
+    expect(job.hfeDetected).toBe(true);
+  });
+
+  it('reports a Redis source without HFE as unsupported because the server rejects HEXPIRETIME', async () => {
+    const { detectHfe: mocked } = require('../analysis/hfe-detector');
+    jest.mocked(mocked).mockResolvedValueOnce({
+      hfeDetected: false, hfeSupported: false, hfeKeyCount: 0, hfeOversizedHashesSkipped: 0, sampledHashCount: 1,
+    });
+
+    const { job, detectHfe } = await analyseRedisSource('7.2.5');
+
+    expect(detectHfe).toHaveBeenCalledTimes(1);
+    expect(job.hfeSupported).toBe(false);
+    expect(job.hfeDetected).toBe(false);
   });
 });
 

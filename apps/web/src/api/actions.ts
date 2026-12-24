@@ -7,7 +7,14 @@ import type {
   ActionMode,
   ActionView,
   InboxPage,
+  OperatorDriftView,
 } from '@betterdb/shared';
+
+export interface ApproveOptions {
+  persist?: boolean;
+  value?: string;
+  patchAnyway?: boolean;
+}
 
 export interface InboxParams {
   open: boolean;
@@ -33,11 +40,21 @@ export const actionsApi = {
       signal,
       headers: { 'x-connection-id': connectionId },
     }),
-  setMode: (connectionId: string, kind: ActionKind, mode: ActionMode) =>
+  // Auto is confirmed with the connection's name and the address the admin was shown.
+  setMode: (
+    connectionId: string,
+    kind: ActionKind,
+    mode: ActionMode,
+    confirm?: { name: string; address: string },
+  ) =>
     fetchApi<ActionKindStatus>(`/actions/kinds/${encodeURIComponent(kind)}/mode`, {
       method: 'PUT',
       headers: { 'x-connection-id': connectionId },
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify(
+        confirm === undefined
+          ? { mode }
+          : { mode, confirmName: confirm.name, confirmAddress: confirm.address },
+      ),
     }),
   inbox: (connectionId: string, params: InboxParams, signal?: AbortSignal) =>
     fetchApi<InboxPage>(`/actions/inbox${inboxQuery(params)}`, {
@@ -49,7 +66,7 @@ export const actionsApi = {
       signal,
       headers: { 'x-connection-id': connectionId },
     }),
-  approve: (connectionId: string, id: string, options: { persist?: boolean } = {}) =>
+  approve: (connectionId: string, id: string, options: ApproveOptions = {}) =>
     fetchApi<Action>(`${actionPath(id)}/approve`, {
       method: 'POST',
       headers: { 'x-connection-id': connectionId },
@@ -60,6 +77,11 @@ export const actionsApi = {
       method: 'POST',
       headers: { 'x-connection-id': connectionId },
       body: JSON.stringify({ ...(reason ? { reason } : {}), ...(ignore ? { ignore: true } : {}) }),
+    }),
+  operatorDrift: (connectionId: string, signal?: AbortSignal) =>
+    fetchApi<OperatorDriftView>('/actions/operator-drift', {
+      signal,
+      headers: { 'x-connection-id': connectionId },
     }),
   ignores: (connectionId: string, signal?: AbortSignal) =>
     fetchApi<ActionIgnoreView[]>('/actions/ignores', {

@@ -66,10 +66,17 @@ export {
 } from '../../../proprietary/placement/placement-proposer';
 export { quarantinedShardIds } from '../../../proprietary/placement/placement-rollback';
 export { nodeCpuBeforeOf } from '../../../proprietary/placement/placement-node-cpu';
+export { staleClientsOf } from '../../../proprietary/placement/placement-redirects';
 export {
   PLACEMENT_GUARD_PING_MS,
   pingBaselineFrom,
 } from '../../../proprietary/placement/placement-guard';
+export {
+  type ExportBufferLimit,
+  type PlacementExportFacts,
+  PLACEMENT_EXPORT_OVERRUN_HOLD_MS,
+  exportRateOf,
+} from '../../../proprietary/placement/placement-export-buffer';
 export { MemoryAdapter } from '../../../apps/api/src/storage/adapters/memory.adapter';
 export { placementBalance } from '../../../proprietary/placement/placement-balance';
 export { PlacementTriggers } from '../../../proprietary/placement/placement-trigger';
@@ -78,6 +85,7 @@ export {
   type PlacementGateFacts,
   type PlacementGateIncident,
   type PlacementGateSignal,
+  type PlacementNodeMemory,
   PLACEMENT_EPOCH_WINDOW_MS,
   insideMaintenanceWindow,
   placementGate,
@@ -115,12 +123,14 @@ export const PINNED_FILES = [
   'proprietary/anomaly-detection/slot-rebalance-run.ts',
   'proprietary/placement/placement-actor.ts',
   'proprietary/placement/placement-balance.ts',
+  'proprietary/placement/placement-export-buffer.ts',
   'proprietary/placement/placement-facts.ts',
   'proprietary/placement/placement-gate.ts',
   'proprietary/placement/placement-guard.ts',
   'proprietary/placement/placement-node-cpu.ts',
   'proprietary/placement/placement-primaries.ts',
   'proprietary/placement/placement-proposer.ts',
+  'proprietary/placement/placement-redirects.ts',
   'proprietary/placement/placement-rollback.ts',
   'proprietary/placement/placement-runner.ts',
   'proprietary/placement/placement-steps.ts',

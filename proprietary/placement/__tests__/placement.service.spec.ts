@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import {
   DEFAULT_PLACEMENT_SETTINGS,
   type DatabaseConnectionConfig,
+  type PlacementGateResult,
   type PlacementPolicy,
 } from '@betterdb/shared';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
@@ -23,6 +24,7 @@ import type { ServedHotShardDetail } from '../../anomaly-detection/hot-shard-det
 import type { RebalanceNoPlan, RebalancePlan } from '../../anomaly-detection/rebalance-planner';
 import type { PlacementNodeFacts } from '../placement-facts';
 import type { PlacementGateSignal } from '../placement-gate';
+import type { ExportBufferLimit } from '../placement-export-buffer';
 import {
   PlacementRunner,
   type PlacementPolicyOf,
@@ -52,6 +54,7 @@ function healthyNodes(): PlacementNodeFacts {
     persistence: each({ forkRunning: false }),
     replication: each({ replicasInSync: true }),
     pingP50Ms: each(1),
+    memory: each({ usedBytes: 0, maxBytes: 0, policy: 'noeviction' }),
   };
 }
 
@@ -154,13 +157,26 @@ async function setup(options: Setup = {}) {
     placementOpenEvents: jest.fn(async (): Promise<PlacementGateSignal[]> => []),
     placementIncidents: jest.fn(async () => ({ incidents: [], historyFrom: null })),
     readPlacementNodeFacts: jest.fn(async () => healthyNodes()),
+    readExportLimit: jest.fn(
+      async (): Promise<ExportBufferLimit | null> => ({
+        hardBytes: 256 * 1024 ** 2,
+        softBytes: 64 * 1024 ** 2,
+        softSeconds: 60,
+      }),
+    ),
+    readReplicationRate: jest.fn(async (): Promise<number | null> => 100 * 1024 ** 2),
+    writeStreamUnavailable: jest.fn((): boolean => false),
+    slotBytesInOf: jest.fn((): number | null => 0),
     bytesPerKeyOf: jest.fn(async (): Promise<number | null> => 10),
     prepareSlotMove: jest.fn(
       async (): Promise<{ status: string; reason?: string }> => ({ status: 'ready' }),
     ),
     placementActionProposed: jest.fn(),
     readPrimaryCpu: jest.fn(
-      async (): Promise<Record<string, { cpuSec: number; at: number }> | null> => null,
+      async (): Promise<Record<
+        string,
+        { cpuSec: number; at: number; moved?: number; commands?: number }
+      > | null> => null,
     ),
   };
   const real = new PlacementRunner({ store: storage, port: {} as never });
@@ -190,6 +206,7 @@ async function setup(options: Setup = {}) {
     monitorId: 'monitor-1',
     actionOpen: jest.fn(() => false),
     observeNodeCpu: jest.fn(),
+    observeNodeRedirects: jest.fn(),
   };
   const activity = { record: jest.fn(async () => {}) };
   const env = {
@@ -368,7 +385,12 @@ describe('PlacementService', () => {
         gate: {
           allowed: false,
           blockers: [expect.objectContaining({ kind: 'fork', scope: 'target', nodeId: 'c' })],
-          warnings: [],
+          warnings: ['b', 'c'].map((target) =>
+            expect.objectContaining({
+              kind: 'export_buffer_estimate',
+              detail: expect.stringContaining(`The size of the move to ${target} is not known yet`),
+            }),
+          ),
         },
         execution: { available: false, blockedBy: 'plan_outdated' },
         autoHold: null,
@@ -485,6 +507,26 @@ describe('PlacementService', () => {
       { a: 12.5, b: 3 },
       { a: 100, b: 200 },
     );
+  });
+
+  it('hands the MOVED and command counters of the primaries to the runner when they were read', async () => {
+    const { service, storage, anomaly, runner, listeners } = await setup();
+    await storage.savePlacementMode({ connectionId: 'seed', mode: 'approve', updatedAt: 1 });
+    await service.settingsOf('seed');
+    anomaly.readPrimaryCpu.mockResolvedValue({
+      a: { cpuSec: 12.5, at: 100, moved: 40, commands: 9000 },
+      b: { cpuSec: 3, at: 200 },
+    });
+
+    for (const listener of listeners) listener.sample('seed', sample);
+    await settled();
+
+    expect(runner.observeNodeRedirects).toHaveBeenCalledWith('seed', {
+      at: expect.any(Number),
+      movedByNode: { a: 40 },
+      commandsByNode: { a: 9000 },
+      atByNode: { a: 100 },
+    });
   });
 
   it('reads no CPU of the primaries in Observe unless an action is open', async () => {
@@ -3483,15 +3525,60 @@ describe('PlacementService in Approve mode', () => {
       support: 'valkey_atomic',
     }) as unknown as RebalancePlan;
 
+  async function storeStaleMove(
+    storage: Awaited<ReturnType<typeof setup>>['storage'],
+    now: number,
+  ) {
+    await propose(storage, { id: 's1', createdAt: now - 2 * 60 * 60_000 });
+    await storage.transitionPlacementAction('s1', ['proposed'], {
+      state: 'succeeded',
+      verifiedAt: now - 60 * 60_000,
+      verdict: {
+        verdict: 'pass',
+        projectedDrop: 1,
+        actualDrop: 1,
+        nodeRatioBefore: 2,
+        projectedNodeRatio: 1,
+        measuredNodeRatio: 1,
+        worse: [],
+        carried: [],
+        explanation: 'stale_slot_maps',
+        redirects: [
+          {
+            nodeId: 'a',
+            movedPerSecond: 500,
+            beforePerSecond: 0,
+            commandsPerSecond: 20000,
+            shareOfRequests: 0.024,
+            lastThirdPerSecond: 500,
+            sustained: true,
+          },
+        ],
+      },
+    });
+  }
+
   async function propose(
     storage: Awaited<ReturnType<typeof setup>>['storage'],
-    { id = 'p1', connectionId = 'seed', createdAt = Date.now() } = {},
+    {
+      id = 'p1',
+      connectionId = 'seed',
+      createdAt = Date.now(),
+      targets = moves,
+      plan = proposalPlan(targets),
+    }: {
+      id?: string;
+      connectionId?: string;
+      createdAt?: number;
+      targets?: typeof moves;
+      plan?: ReturnType<typeof proposalPlan>;
+    } = {},
+    stepBytes: number[] = [],
   ): Promise<PlacementAction> {
-    const plan = proposalPlan();
     const action: PlacementAction = {
       id,
       connectionId,
-      clusterNodes: ['a', 'b'],
+      clusterNodes: ['a', ...new Set(plan.moves.map((move) => move.targetShardId))],
       kind: 'spread',
       state: 'proposed',
       modeAtCreation: 'approve',
@@ -3518,7 +3605,7 @@ describe('PlacementService in Approve mode', () => {
     };
     return storage.createPlacementAction(
       action,
-      stepsOf(id, plan, () => 1000),
+      stepsOf(id, plan, (move) => stepBytes[plan.moves.indexOf(move)] ?? 1000),
     );
   }
 
@@ -3944,6 +4031,50 @@ describe('PlacementService in Approve mode', () => {
     expect((await t.service.getAction('seed', 'p1'))?.action.gate).toEqual(blocked);
   });
 
+  it('adds no step bytes to a target in the memory check of a proposal it shows', async () => {
+    const t = await approving();
+    // Two targets, 1000 bytes per step. b has 9500 of 10 000 bytes: room for b's own
+    // step only if no other step's bytes are counted against it.
+    await propose(t.storage, {
+      id: 'p1',
+      targets: [
+        { targetShardId: 'b', ranges: [[0, 10]] },
+        { targetShardId: 'c', ranges: [[11, 20]] },
+      ],
+    });
+    const facts = healthyNodes();
+    facts.memory.b = { usedBytes: 9_500, maxBytes: 10_000, policy: 'noeviction' };
+    t.anomaly.readPlacementNodeFacts.mockResolvedValue(facts);
+
+    const shown = (await t.service.listActions('seed', {})).items[0].gate;
+
+    expect(shown?.allowed).toBe(true);
+    expect([...(shown?.blockers ?? []), ...(shown?.warnings ?? [])]).not.toContainEqual(
+      expect.objectContaining({ kind: 'target_memory' }),
+    );
+  });
+
+  it('counts a step bytes against its own target in the step gate', async () => {
+    const { anomaly, runner, storage } = await setup();
+    await storage.savePlacementMode({ connectionId: 'seed', mode: 'recommend', updatedAt: 1 });
+    const [gate] = runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+    const facts = healthyNodes();
+    facts.memory.b = { usedBytes: 9_500, maxBytes: 10_000, policy: 'noeviction' };
+    anomaly.readPlacementNodeFacts.mockResolvedValue(facts);
+    const action = { id: 'action-1', connectionId: 'seed', modeAtCreation: 'approve' };
+    const step = {
+      sourceNodeId: 'a',
+      targetNodeId: 'b',
+      ranges: [[0, 2]],
+      bytesEstimated: 1_000,
+    } as PlacementStep;
+
+    await expect(gate(action as PlacementAction, step)).resolves.toMatchObject({
+      allowed: false,
+      blockers: [expect.objectContaining({ kind: 'target_memory', nodeId: 'b' })],
+    });
+  });
+
   it('runs the safety checks again on approval instead of reusing the listed ones', async () => {
     const { service, storage, runner, anomaly } = await approving();
     await propose(storage, { id: 'p1' });
@@ -4180,6 +4311,23 @@ describe('PlacementService in Approve mode', () => {
         step,
       ),
     ).resolves.toMatchObject({ allowed: true });
+  });
+
+  it('holds Auto after a move whose clients did not follow it, and only warns in Approve', async () => {
+    const { service, storage } = await approving();
+    const now = Date.now();
+    await storeStaleMove(storage, now);
+    const subject = { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 };
+    const stale = expect.objectContaining({ kind: 'stale_clients', scope: 'cluster' });
+
+    const approve = await service.gateFor('seed', subject, 'approve', { now });
+    const auto = await service.gateFor('seed', subject, 'auto', { now });
+    const rollback = await service.gateFor('seed', subject, 'rollback', { now });
+
+    expect(approve.warnings).toContainEqual(stale);
+    expect(approve.blockers).not.toContainEqual(stale);
+    expect(auto.blockers).toContainEqual(stale);
+    expect([...rollback.blockers, ...rollback.warnings]).not.toContainEqual(stale);
   });
 
   it('quarantines the source of a move found ineffective in the last 24 hours', async () => {
@@ -4517,6 +4665,40 @@ describe('PlacementService in Approve mode', () => {
       });
     });
 
+    it('holds the next step of an Auto action after a move whose clients did not follow it, not one of an Approve action', async () => {
+      const t = await automatic();
+      await storeStaleMove(t.storage, Date.now());
+      const [gate] = t.runner.setGate.mock.calls[0] as unknown as [PlacementStepGate];
+      const step = { sourceNodeId: 'a', targetNodeId: 'b', ranges: [[0, 2]] } as PlacementStep;
+      const next = (modeAtCreation: 'auto' | 'approve') =>
+        ({ connectionId: 'seed', kind: 'spread', modeAtCreation }) as PlacementAction;
+      const stale = expect.objectContaining({ kind: 'stale_clients' });
+
+      const auto = await gate(next('auto'), step);
+      const approve = await gate(next('approve'), step);
+
+      expect(auto.allowed).toBe(false);
+      expect(auto.blockers).toContainEqual(stale);
+      expect(approve.allowed).toBe(true);
+      expect(approve.warnings).toContainEqual(stale);
+    });
+
+    it('launches nothing from the proposer tick after a move whose clients did not follow it', async () => {
+      const t = await automatic();
+      await warm(t);
+      await storeStaleMove(t.storage, Date.now());
+
+      await tickOf(t)();
+
+      expect(await t.storage.listOpenPlacementActions()).toEqual([]);
+      expect(t.runner.launchApproved).not.toHaveBeenCalled();
+      const [shown] = (await t.service.getStatus('seed')).recommendations;
+      expect(shown.autoHold).toMatchObject({
+        reason: 'gate',
+        detail: expect.stringContaining('slot map'),
+      });
+    });
+
     it('starts nothing while the gate with purpose auto is closed', async () => {
       const t = await automatic();
       await outsideEveryWindow(t);
@@ -4843,6 +5025,326 @@ describe('PlacementService in Approve mode', () => {
 
       expect(await t.storage.listOpenPlacementActions()).toEqual([]);
       expect(t.runner.launchApproved).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the slot export buffer', () => {
+    const MIB = 1024 ** 2;
+    const subject = (sourceShardId = 'a', targetShardId = 'b') => ({
+      sourceShardId,
+      targetShardIds: [targetShardId],
+      moveCount: 1,
+      moveBytes: 4096 * MIB,
+      moves: [{ targetShardId, ranges: [[0, 9]] as Array<[number, number]> }],
+    });
+
+    const stepped = async (
+      storage: Awaited<ReturnType<typeof setup>>['storage'],
+      id: string,
+      now: number,
+      patch: Partial<PlacementStep>,
+    ) => {
+      await propose(storage, { id, createdAt: now - 3 * 60 * 60_000 });
+      await storage.transitionPlacementAction(id, ['proposed'], {
+        state: 'failed',
+        startedAt: now - 2 * 60 * 60_000,
+        endedAt: patch.endedAt ?? now - 60 * 60_000,
+      });
+      await storage.updatePlacementStep(id, 0, ['planned'], {
+        state: patch.state ?? 'failed',
+        job: patch.job ?? null,
+        startedAt: patch.startedAt ?? now - 2 * 60 * 60_000,
+        endedAt: patch.endedAt ?? now - 60 * 60_000,
+      });
+    };
+
+    const overrun = (hardBytes: number | null = 256 * MIB): PlacementStep['job'] => ({
+      state: 'failed',
+      message: 'Connection lost to target.',
+      exportOverrun: { evidence: 'counter', hardBytes, peakBytes: 100 * MIB },
+    });
+
+    const moves = [
+      { targetShardId: 'b', ranges: [[0, 9]] as Array<[number, number]> },
+      { targetShardId: 'c', ranges: [[10, 19]] as Array<[number, number]> },
+    ];
+    const twoMoves = { sourceShardId: 'a', targetShardIds: ['b', 'c'], moveCount: 2, moves };
+    const exportRows = (gate: PlacementGateResult) =>
+      [...gate.blockers, ...gate.warnings].filter((each) => each.kind.startsWith('export_buffer'));
+
+    it('forecasts each of several moves on its own bytes', async () => {
+      const { service, anomaly } = await approving();
+      anomaly.slotBytesInOf.mockReturnValue(4 * MIB);
+
+      const result = await service.gateFor(
+        'seed',
+        { ...twoMoves, moveBytes: 1024 * MIB, moveBytesEach: [1024 * MIB, 3072 * MIB] },
+        'auto',
+        { now: Date.now() },
+      );
+
+      const rows = exportRows(result);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].detail).toContain('copies about 3072 MiB');
+    });
+
+    it('warns for each move and holds nothing when several moves have no bytes of their own', async () => {
+      const { service, anomaly } = await approving();
+      anomaly.slotBytesInOf.mockReturnValue(4 * MIB);
+
+      const result = await service.gateFor(
+        'seed',
+        { ...twoMoves, moveBytes: 4096 * MIB },
+        'auto',
+        { now: Date.now() },
+      );
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+      expect(exportRows(result).map((each) => each.detail)).toEqual(
+        ['b', 'c'].map((target) => expect.stringContaining(`The size of the move to ${target}`)),
+      );
+    });
+
+    it.each([
+      [undefined, 1],
+      [0, 0],
+    ])('for a single move of %s bytes gives %i size warnings', async (moveBytes, count) => {
+      const { service, anomaly } = await approving();
+      anomaly.slotBytesInOf.mockReturnValue(4 * MIB);
+
+      const result = await service.gateFor('seed', { ...subject(), moveBytes }, 'approve', {
+        now: Date.now(),
+      });
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+      const rows = exportRows(result);
+      expect(rows).toHaveLength(count);
+      for (const row of rows) {
+        expect(row).toMatchObject({ kind: 'export_buffer_estimate' });
+        expect(row.detail).toContain('The size of the move to b is not known yet');
+      }
+    });
+
+    it('passes the stored bytes of each step to the gate of a listed proposal', async () => {
+      const { service, storage, anomaly } = await approving();
+      anomaly.slotBytesInOf.mockReturnValue(4 * MIB);
+      await propose(storage, { id: 'two', plan: { ...proposalPlan(), moves } as never }, [
+        1024 * MIB,
+        3072 * MIB,
+      ]);
+
+      const [listed] = (await service.listActions('seed', {})).items;
+
+      const rows = exportRows(listed.gate!);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].detail).toContain('copies about 3072 MiB');
+    });
+
+    it('builds the forecast from the limit, the slot traffic and the stored snapshot rate', async () => {
+      const { service, storage, anomaly } = await approving();
+      const now = Date.now();
+      await stepped(storage, 'timed', now, {
+        state: 'done',
+        job: { state: 'succeeded', snapshotMs: 40_000 },
+      });
+      anomaly.slotBytesInOf.mockReturnValue(4 * MIB);
+
+      const result = await service.gateFor('seed', subject(), 'auto', { now });
+
+      expect(anomaly.readExportLimit).toHaveBeenCalledWith('seed', 'a');
+      expect(anomaly.slotBytesInOf).toHaveBeenCalledWith('seed', 'a', [[0, 9]]);
+      const held = [...result.blockers, ...result.warnings].filter((each) =>
+        each.kind.startsWith('export_buffer'),
+      );
+      expect(held).toHaveLength(1);
+      expect(held[0]).toMatchObject({ scope: 'source', nodeId: 'a' });
+      expect(held[0].detail).toContain('(measured on this cluster)');
+    });
+
+    it('holds no rollback on ingress while the source write stream is not measured', async () => {
+      const { service, storage, anomaly } = await approving();
+      const now = Date.now();
+      await stepped(storage, 'timed', now, {
+        state: 'done',
+        job: { state: 'succeeded', snapshotMs: 40_000 },
+      });
+      anomaly.slotBytesInOf.mockReturnValue(40 * MIB);
+      anomaly.readReplicationRate.mockResolvedValue(null);
+
+      const result = await service.gateFor(
+        'seed',
+        { ...subject(), moveBytes: 4096 * MIB },
+        'rollback',
+        { now },
+      );
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+    });
+
+    it('holds Auto as unmeasured when the source backlog is inactive', async () => {
+      const { service, storage, anomaly } = await approving();
+      const now = Date.now();
+      await stepped(storage, 'timed', now, {
+        state: 'done',
+        job: { state: 'succeeded', snapshotMs: 40_000 },
+      });
+      anomaly.slotBytesInOf.mockReturnValue(40 * MIB);
+      anomaly.readReplicationRate.mockResolvedValue(null);
+      anomaly.writeStreamUnavailable.mockReturnValue(true);
+
+      const auto = await service.gateFor(
+        'seed',
+        { ...subject(), moveBytes: 4096 * MIB },
+        'auto',
+        { now },
+      );
+
+      expect(auto.allowed).toBe(false);
+      expect(auto.blockers.map((each) => each.kind)).toContain('export_buffer_unmeasured');
+    });
+
+    it('holds a move off the source of a step that failed on its export buffer', async () => {
+      const { service, storage } = await approving();
+      const now = Date.now();
+      await stepped(storage, 'failed', now, { job: overrun() });
+
+      const same = await service.gateFor('seed', subject('a', 'b'), 'auto', { now });
+      const other = await service.gateFor('seed', subject('b', 'a'), 'auto', { now });
+
+      expect(same.allowed).toBe(false);
+      expect(same.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'export_buffer', scope: 'source', nodeId: 'a' }),
+      );
+      expect(other.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+    });
+
+    it('holds nothing for a close that could not be tied to the move', async () => {
+      const { service, storage } = await approving();
+      const now = Date.now();
+      const job = overrun()!;
+      await stepped(storage, 'failed', now, {
+        job: { ...job, exportOverrun: { ...job.exportOverrun!, evidence: 'unconfirmed' } },
+      });
+
+      const result = await service.gateFor('seed', subject(), 'auto', { now });
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+    });
+
+    it('lifts the hold once the hard limit is raised', async () => {
+      const { service, storage, anomaly } = await approving();
+      const now = Date.now();
+      await stepped(storage, 'failed', now, { job: overrun() });
+      anomaly.readExportLimit.mockResolvedValue({
+        hardBytes: 1024 * MIB,
+        softBytes: 512 * MIB,
+        softSeconds: 60,
+      });
+
+      const result = await service.gateFor('seed', subject(), 'auto', { now });
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+    });
+
+    it('keeps the hold of a source when 25 newer actions on other sources follow the overrun', async () => {
+      const { service, storage } = await approving();
+      const now = Date.now();
+      await stepped(storage, 'old-overrun', now, {
+        job: overrun(),
+        endedAt: now - 6 * 60 * 60_000,
+      });
+      for (let i = 0; i < 25; i += 1) {
+        await stepped(storage, `newer-${i}`, now, {
+          state: 'done',
+          job: { state: 'succeeded' },
+          endedAt: now - 30 * 60_000,
+        });
+        await storage.transitionPlacementAction(`newer-${i}`, ['failed'], {
+          state: 'succeeded',
+          startedAt: now - 60 * 60_000 + i,
+        });
+      }
+
+      const result = await service.gateFor('seed', subject(), 'auto', { now });
+
+      expect(result.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'export_buffer', scope: 'source', nodeId: 'a' }),
+      );
+    });
+
+    it('holds the plan back as unknown when a failed action of the history cannot be read', async () => {
+      const { service, storage } = await approving();
+      const now = Date.now();
+      await stepped(storage, 'failed', now, { job: overrun() });
+      const read = storage.getPlacementAction.bind(storage);
+      jest.spyOn(storage, 'getPlacementAction').mockImplementation(async (id) => {
+        if (id === 'failed') throw new Error('row is unreadable');
+        return read(id);
+      });
+
+      const result = await service.gateFor('seed', subject(), 'auto', { now });
+
+      expect(result.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'unknown', detail: 'Could not read the slot move history.' }),
+      );
+    });
+
+    it('keeps the hold of an action created before the window whose step overran inside it', async () => {
+      const { service, storage } = await approving();
+      const now = Date.now();
+      await propose(storage, { id: 'late', createdAt: now - 30 * 60 * 60_000 });
+      await storage.transitionPlacementAction('late', ['proposed'], {
+        state: 'failed',
+        startedAt: now - 29 * 60 * 60_000,
+        endedAt: now - 2 * 60 * 60_000,
+      });
+      await storage.updatePlacementStep('late', 0, ['planned'], {
+        state: 'failed',
+        job: overrun(),
+        endedAt: now - 2 * 60 * 60_000,
+      });
+
+      const result = await service.gateFor('seed', subject(), 'auto', { now });
+
+      expect(result.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'export_buffer', scope: 'source', nodeId: 'a' }),
+      );
+    });
+
+    it('does not hold a plan back for a history that is readable and has no overrun', async () => {
+      const { service, storage } = await approving();
+      const now = Date.now();
+      await stepped(storage, 'plain', now, { job: { state: 'failed', message: 'target refused' } });
+
+      const result = await service.gateFor('seed', subject(), 'auto', { now });
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('unknown');
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+    });
+
+    it('skips the check when the gate is asked about no moves', async () => {
+      const { service, anomaly } = await approving();
+
+      await service.gateFor('seed', { sourceShardId: 'a', targetShardIds: ['b'], moveCount: 1 }, 'auto', {
+        now: Date.now(),
+      });
+
+      expect(anomaly.readExportLimit).not.toHaveBeenCalled();
+    });
+
+    it('treats an unreadable history as no measured rate and an unknown hold', async () => {
+      const { service, storage, anomaly } = await approving();
+      const now = Date.now();
+      jest.spyOn(storage, 'listPlacementActions').mockRejectedValue(new Error('down'));
+      anomaly.slotBytesInOf.mockReturnValue(4 * MIB);
+
+      const result = await service.gateFor('seed', subject(), 'auto', { now });
+
+      expect(result.blockers.map((each) => each.kind)).not.toContain('export_buffer');
+      expect(result.warnings.map((each) => each.kind)).toContain('export_buffer_estimate');
+      expect(result.blockers).toContainEqual(
+        expect.objectContaining({ kind: 'unknown', detail: 'Could not read the slot move history.' }),
+      );
     });
   });
 });

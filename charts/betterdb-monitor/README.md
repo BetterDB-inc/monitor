@@ -49,7 +49,11 @@ The full annotated reference is [values.yaml](values.yaml). The ones that matter
 | `service.loadBalancerSourceRanges` | `[]` | `LoadBalancer` only. Client CIDRs allowed through, e.g. `["203.0.113.0/24"]`. Empty = no restriction. |
 | `service.externalTrafficPolicy` | `""` | `NodePort`/`LoadBalancer` only. `Cluster` or `Local` (keeps the client source IP). Empty = Kubernetes default (`Cluster`). |
 | `ingress.enabled` | `false` | Standard Ingress block (`className`, `hosts`, `tls`). |
+| `auth.bootstrapAdmin.existingSecret` | `""` | Secret with the email and password of the workspace owner to create at first start (see below). |
+| `auth.bootstrapAdmin.emailKey` / `passwordKey` | `email` / `password` | Keys within that Secret. |
 | `persistence.enabled` | `false` | PVC at `/app/data` for license state (see below). |
+| `hyperspikeOperator.enabled` | `false` | Lets BetterDB read the config drift the hyperspike valkey-operator reports and patch `spec.extraConfig` once an admin approves. Creates a ServiceAccount and, per namespace listed, a Role with `get` and `patch` on the listed Valkey resources only. RBAC cannot limit `patch` to one field, so the ServiceAccount could change any part of those resources; BetterDB only ever patches `spec.extraConfig`. See [docs/actions.md](../../docs/actions.md#fix-drift-the-valkey-operator-reports). |
+| `hyperspikeOperator.valkeys` | `[]` | The Valkey resources BetterDB may read and patch, each `{namespace, name}`. Also needs `BETTERDB_CONFIG_ACTIONS=true` in `extraEnv` and `storage.type=postgres`. |
 | `license.key` | `""` | Online Pro/Enterprise license key. |
 | `license.offline.existingSecret` | `""` | Secret with an offline `.jwt` token for air-gapped installs. |
 | `license.offline.existingSecretKey` | `license.jwt` | Key within that Secret; also the mounted filename. Must match the Secret's key. |
@@ -58,6 +62,63 @@ The full annotated reference is [values.yaml](values.yaml). The ones that matter
 | `webhooks.allowedPrivateCidrs` | `[]` | Private CIDRs webhooks may deliver to, e.g. `["10.244.0.0/16"]`. Empty = public receivers only. See [docs/webhooks.md](../../docs/webhooks.md#receivers-on-a-private-network). |
 | `webhooks.allowedPrivateHosts` | `[]` | Hostnames (exact or `*.suffix`) that may resolve to a private address, e.g. `["*.svc.cluster.local"]`. |
 | `extraEnv` / `extraEnvFrom` | `[]` | Any other env from [docs/configuration.md](../../docs/configuration.md). |
+| `metrics.token` / `metrics.existingSecret` | `""` | Bearer token required to scrape `/api/prometheus/metrics`; also used by the ServiceMonitor. |
+| `metrics.serviceMonitor.enabled` | `false` | Create a Prometheus Operator `ServiceMonitor`. |
+| `metrics.prometheusRule.enabled` | `false` | Install the alert pack as a `PrometheusRule`. |
+| `metrics.grafanaDashboards.enabled` | `false` | Publish the Grafana dashboard pack as sidecar ConfigMaps. |
+
+## Prometheus Operator / kube-prometheus-stack
+
+One release wires the monitor into an existing kube-prometheus-stack: a
+ServiceMonitor for scraping, the alert pack as a PrometheusRule, and the
+Grafana dashboards as ConfigMaps the Grafana sidecar loads.
+
+```bash
+kubectl create secret generic betterdb-scrape -n betterdb \
+  --from-literal=metrics-token="$(openssl rand -hex 32)"
+
+helm upgrade --install betterdb-monitor betterdb/betterdb-monitor -n betterdb \
+  --set db.host=my-valkey.default.svc.cluster.local \
+  --set metrics.existingSecret=betterdb-scrape \
+  --set metrics.serviceMonitor.enabled=true \
+  --set metrics.serviceMonitor.labels.release=kube-prometheus-stack \
+  --set metrics.prometheusRule.enabled=true \
+  --set metrics.prometheusRule.labels.release=kube-prometheus-stack \
+  --set metrics.grafanaDashboards.enabled=true \
+  --set metrics.grafanaDashboards.namespace=monitoring
+```
+
+- The `release` label must match your Prometheus's `serviceMonitorSelector` /
+  `ruleSelector` (kube-prometheus-stack selects on its own release name).
+- The token Secret is read by both the pod (`PROMETHEUS_METRICS_TOKEN`) and the
+  ServiceMonitor, so it lives in the release namespace with them. Set the token
+  through `metrics.token` / `metrics.existingSecret`, not `extraEnv`: a token
+  passed only through `extraEnv`/`extraEnvFrom` makes the endpoint require it
+  while the ServiceMonitor sends none, so scrapes fail with 401.
+- The pod reads the token at start. After rotating an `existingSecret`, restart
+  it (`kubectl rollout restart deployment/<fullname> -n <namespace>`);
+  an inline `metrics.token` change rolls the pod automatically.
+- `metrics.serviceMonitor.scrapeTimeout` must not exceed `interval`.
+- Enable `metrics.grafanaDashboards` on **one release per Grafana**. The
+  dashboards have fixed UIDs and file names, so a second release publishing
+  to the same Grafana overwrites the first one's copies, and uninstalling
+  either release removes them. One copy serves every release: each dashboard
+  has a "Scrape job" picker. Turn the ServiceMonitor and PrometheusRule on per
+  release as usual.
+- Dashboards go to the namespace the Grafana sidecar watches. They are labelled
+  `grafana_dashboard: "1"` and annotated `grafana_folder: BetterDB`; folder
+  placement needs the sidecar's `folderAnnotation` set to `grafana_folder`.
+- The ServiceMonitor and PrometheusRule need the `monitoring.coreos.com` CRDs.
+- Every alert names the monitored instance in its `connection` label, except
+  `BetterDBUnresolvedCriticalAnomalies` and `BetterDBPersistentAnomalies`, which
+  are fleet-wide per monitor and carry `job`/`namespace`/`instance` instead. The rules
+  are [docs/alertmanager-rules.yml](../../docs/alertmanager-rules.yml); add your
+  own groups with `metrics.prometheusRule.additionalGroups`.
+
+The dashboards and rules in this chart are byte-identical copies of
+`deploy/observability/dashboards/` and `docs/alertmanager-rules.yml` (Helm can
+only package files inside the chart). Edit the originals, then run
+`node scripts/sync-chart-observability.mjs`; CI fails if the copies drift.
 
 The `service.*` options are rendered only for the Service types Kubernetes
 accepts them on, so a value set for one type is ignored, not an error, after a
@@ -91,6 +152,56 @@ Two different kinds of state, two different knobs:
   disk under `/app/data`. `persistence.enabled=true` gives it a PVC so paid
   tiers survive pod rescheduling. The pod runs as UID 1001 and the chart sets
   `fsGroup: 1001`, so the volume is writable out of the box.
+
+## Creating the owner at startup
+
+By default the first person to open the dashboard registers and becomes the
+owner. To create the owner at first start instead, so nobody can claim an
+exposed install:
+
+```bash
+kubectl create namespace betterdb
+read -rsp 'Owner password (8 to 128 characters): ' PASSWORD; echo
+printf '%s' "$PASSWORD" | kubectl create secret generic betterdb-owner -n betterdb \
+  --from-literal=email=ops@example.com --from-file=password=/dev/stdin &&
+  helm install betterdb-monitor betterdb/betterdb-monitor -n betterdb \
+    --set auth.bootstrapAdmin.existingSecret=betterdb-owner
+unset PASSWORD
+```
+
+If the Secret already exists from an earlier attempt, `kubectl create` fails and
+nothing is installed; delete it first so the password you just typed is used.
+
+Reading the password with `read` keeps it out of the shell history and the
+process list. Run it in `bash`: `zsh`'s `read` takes different options.
+
+For a release that is already installed, keep its other values; this only
+takes effect while the workspace has no users. The upgrade restarts the pod, so
+with the default `memory` storage it drops the users and sessions the pod held
+and starts again with only the owner from the Secret. If `image.tag` is pinned,
+set it to 0.62.0 or later in the same upgrade: older images ignore the Secret,
+and with `memory` storage the restarted pod would open registration to the first
+visitor.
+
+```bash
+helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb \
+  --reset-then-reuse-values --set auth.bootstrapAdmin.existingSecret=betterdb-owner
+```
+
+The Secret is mounted as files, so the password is not in the container's
+environment. It only seeds an empty workspace: once any user exists, changing
+the Secret does nothing.
+
+- **With `postgres` storage**, change the owner's password after the first
+  start, then unset `auth.bootstrapAdmin.existingSecret` and only then delete
+  the Secret. A pod whose Secret is gone never starts.
+- **With the default `memory` storage**, every pod start has no users, so the
+  owner is created again from the Secret each time, and a changed password lasts
+  only until the next restart. Keep the Secret and the value set: without them a
+  restarted pod goes back to the register screen.
+
+See [docs/user-control.md](../../docs/user-control.md#creating-the-owner-at-startup),
+which also shows how to change the password.
 
 ## Air-gapped licensing
 

@@ -40,9 +40,17 @@ const HEALTHY = [
   cnode('nodeBBBBBBBB', '10.0.0.2', { slots: [[5461, 10922]] }),
   cnode('nodeCCCCCCCC', '10.0.0.3', { slots: [[10923, 16383]] }),
 ];
-const SPLIT = [
-  ...HEALTHY,
-  cnode('nodeDDDDDDDD', '10.0.0.4', { slots: [[0, 5460]], configEpoch: 9 }),
+// nodeD gave up its slots to nodeA and stayed a primary in nodeA's shard (valkey#2261).
+const SPLIT = [...HEALTHY, cnode('nodeDDDDDDDD', '10.0.0.4', { configEpoch: 0 })];
+const SPLIT_SHARDS = [
+  {
+    shardId: 'shard-a',
+    slots: [[0, 5460]],
+    nodes: [
+      { id: 'nodeAAAAAAAA', role: 'master' },
+      { id: 'nodeDDDDDDDD', role: 'master' },
+    ],
+  },
 ];
 
 // A prometheus stub that accepts any call: this spec is only about webhooks.
@@ -63,6 +71,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
   let clusterState: Record<string, string>;
   let unreadable: Set<string>;
   let now: number;
+  let env: Record<string, string>;
 
   const autoMember = (nodeId: string) => ({
     membership: { seedId: SEED, nodeId, origin: 'auto', source: 'cluster' },
@@ -88,6 +97,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
         getClusterInfo: jest.fn(async () => ({
           cluster_state: clusterState[connectionId] ?? 'ok',
         })),
+        getClusterShards: jest.fn(async () => SPLIT_SHARDS),
         getClusterNodes: jest.fn(async () => {
           if (unreadable.has(connectionId)) throw new Error('CLUSTER NODES failed');
           return topology.map((node) =>
@@ -151,7 +161,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
         { provide: 'STORAGE_CLIENT', useValue: storage },
         {
           provide: ConfigService,
-          useValue: { get: jest.fn((_key: string, fallback?: unknown) => fallback) },
+          useValue: { get: jest.fn((key: string, fallback?: unknown) => env[key] ?? fallback) },
         },
         { provide: PrometheusService, useValue: anyMethod() },
         {
@@ -195,12 +205,17 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
     for (const id of Object.keys(ctxs)) await poll(id);
   }
 
+  // The empty primary is raised once it has lasted 30 seconds.
+  const EMPTY_PRIMARY_GATE_MS = 31_000;
+
   async function splitTheCluster(): Promise<void> {
     await pollAll();
     topology = SPLIT;
     now += 1000;
     await pollAll();
     now += 1000;
+    await pollAll();
+    now += EMPTY_PRIMARY_GATE_MS;
     await pollAll();
   }
 
@@ -215,6 +230,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
 
   beforeEach(() => {
     now = 1_700_000_000_000;
+    env = {};
     jest.spyOn(Date, 'now').mockImplementation(() => now);
     topology = HEALTHY;
     clusterState = {};
@@ -223,7 +239,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
 
   afterEach(() => jest.restoreAllMocks());
 
-  it('names the other members for a split brain filed under the seed', async () => {
+  it('names the other members for an empty primary filed under the seed', async () => {
     await build(threeFromASeed());
 
     await splitTheCluster();
@@ -267,6 +283,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
   });
 
   it('passes no audience for an alert each connection raises for itself, the reader included', async () => {
+    env.ANOMALY_OUTAGE_GROUP_WINDOW_MS = '0';
     await build(threeFromASeed());
     await pollAll();
     clusterState = { 'conn-a': 'fail', 'conn-b': 'fail' };
@@ -287,7 +304,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
     saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
     now += 1000;
     await pollAll();
-    now += 1000;
+    now += EMPTY_PRIMARY_GATE_MS;
     await pollAll();
     expect(webhookCalls(MetricType.CLUSTER_TOPOLOGY)).toHaveLength(0);
 

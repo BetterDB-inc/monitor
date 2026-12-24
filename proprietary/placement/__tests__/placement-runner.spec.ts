@@ -9,7 +9,7 @@ import {
 import type { ActivityInput } from '@app/activity/activity.service';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import type { RebalancePlan } from '../../anomaly-detection/rebalance-planner';
-import type { RunReport } from '../../anomaly-detection/slot-rebalance-run';
+import { REBALANCE_FOLLOW_MS, type RunReport } from '../../anomaly-detection/slot-rebalance-run';
 import {
   PlacementRunner,
   type SlotMoveCall,
@@ -138,6 +138,8 @@ class FakePort implements SlotMovePort {
   pingKept: Set<string> | null = null;
   tripped: Array<{ connectionId: string; actionId: string; message: string }> = [];
   slotCpu = new Map<string, number>();
+  readExportState?: SlotMovePort['readExportState'];
+  readExportLimit?: SlotMovePort['readExportLimit'];
 
   seedOf(connectionId: string) {
     return connectionId.startsWith('seed') ? 'seed' : connectionId;
@@ -1807,6 +1809,70 @@ describe('PlacementRunner', () => {
     });
   });
 
+  describe('runsSnapshot', () => {
+    const storeWrites = () =>
+      (
+        [
+          'createPlacementAction',
+          'transitionPlacementAction',
+          'updatePlacementStep',
+          'claimPlacementStep',
+          'freeOrphanedPlacementLocks',
+        ] as const
+      ).map((method) => jest.spyOn(store, method));
+
+    it('lists what the last follow left without reading the cluster or writing anything', async () => {
+      const one = runner();
+      await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const followed = await one.followRuns('seed-a');
+      expect(followed).toHaveLength(1);
+
+      const reads = jest.spyOn(port, 'readSlotMoves');
+      const writes = storeWrites();
+      const sends = port.sends.length;
+      const cancels = port.cancels.length;
+      now += 10 * REBALANCE_FOLLOW_MS; // a follow would be due now
+
+      expect(await one.runsSnapshot('seed-a')).toEqual(followed);
+      expect(reads).not.toHaveBeenCalled();
+      for (const write of writes) expect(write).not.toHaveBeenCalled();
+      expect(port.sends).toHaveLength(sends);
+      expect(port.cancels).toHaveLength(cancels);
+    });
+
+    it('lists stored runs on a runner that has not loaded them, as after a restart', async () => {
+      await runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const restarted = runner();
+      const reads = jest.spyOn(port, 'readSlotMoves');
+
+      const views = await restarted.runsSnapshot('seed-a');
+      expect(views.map((view) => view.sourceShardId)).toEqual(['src']);
+      expect(views[0].actionId).toBe('action-1');
+      expect(reads).not.toHaveBeenCalled();
+    });
+
+    it('is empty for a cluster with no run', async () => {
+      expect(await runner().runsSnapshot('seed-b')).toEqual([]);
+    });
+
+    it('takes the action and its steps from one stored entry, not the cached steps', async () => {
+      const one = runner();
+      await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const [followed] = await one.followRuns('seed-a');
+      expect(followed.jobs.some((job) => job.state !== 'cancelled')).toBe(true);
+      // Another monitor cancels the run and ends its steps; this runner's cache has them open.
+      const { action, steps } = (await store.getPlacementAction('action-1'))!;
+      await store.transitionPlacementAction('action-1', [action.state], { state: 'aborted' });
+      for (const step of steps) {
+        await store.updatePlacementStep('action-1', step.index, null, { state: 'cancelled' });
+      }
+
+      const [snapshot] = await one.runsSnapshot('seed-a');
+      expect(snapshot.state).toBe('cancelled');
+      expect(snapshot.jobs.map((job) => job.state)).toEqual(steps.map(() => 'cancelled'));
+    });
+  });
+
   describe('after the first step', () => {
     let one: PlacementRunner;
     let targets: string[] | null = null;
@@ -1943,10 +2009,11 @@ describe('PlacementRunner', () => {
       await one.tick();
 
       const stored = await store.getPlacementAction('action-1');
-      expect(stored?.action.gateDecisions.map((each) => each.result.blockers[0].kind)).toEqual([
-        'latency',
-        'budget',
-      ]);
+      // The first decision is the first step's, allowed when the run started.
+      expect(stored?.action.gateDecisions[0]).toMatchObject({ stepIndex: 0, result: { allowed: true } });
+      expect(
+        stored?.action.gateDecisions.slice(1).map((each) => each.result.blockers[0].kind),
+      ).toEqual(['latency', 'budget']);
     });
 
     it('sends no cancel when the step ended before the cancel was marked', async () => {
@@ -2247,8 +2314,10 @@ describe('PlacementRunner', () => {
       expect(port.sends).toHaveLength(1);
       expect(gate).toHaveBeenCalledTimes(2);
       const stored = await store.getPlacementAction('action-1');
-      expect(stored?.action.gateDecisions).toHaveLength(1);
-      expect(stored?.action.gateDecisions[0]).toMatchObject({ stepIndex: 1, result: blocked });
+      // The first step's allowed decision from the start, then one for step 1 while it stays blocked.
+      expect(stored?.action.gateDecisions).toHaveLength(2);
+      expect(stored?.action.gateDecisions[0]).toMatchObject({ stepIndex: 0, result: { allowed: true } });
+      expect(stored?.action.gateDecisions[1]).toMatchObject({ stepIndex: 1, result: blocked });
     });
 
     it('records a budget block when a claim is given back, so the step times out', async () => {
@@ -4066,6 +4135,48 @@ describe('PlacementRunner', () => {
       expect((await store.listOpenPlacementActions()).map((each) => each.id)).toEqual([id]);
     });
 
+    it('checks the first step of a proposal with its own bytes before approving it', async () => {
+      const id = await propose();
+      const made = runner();
+      const full: PlacementGateResult = {
+        allowed: false,
+        blockers: [{ kind: 'target_memory', scope: 'target', nodeId: 't1', detail: 'full' }],
+        warnings: [],
+      };
+      const gate = jest.fn(async (_action: PlacementAction, step: PlacementStep) =>
+        step.index === 0 ? full : { allowed: true, blockers: [], warnings: [] },
+      );
+      made.setGate(gate);
+
+      const result = await made.approve(id, confirmed(), ACTOR, 'ui', POLICY);
+
+      expect(result).toEqual({ status: 'blocked', blockedBy: 'gate', blockers: full.blockers });
+      expect(gate).toHaveBeenCalledWith(
+        expect.objectContaining({ id }),
+        expect.objectContaining({ index: 0, bytesEstimated: expect.any(Number) }),
+        undefined,
+      );
+      expect(port.sends).toEqual([]);
+      expect((await store.getPlacementAction(id))?.action.state).toBe('proposed');
+    });
+
+    it('stores the first step decision with the approval', async () => {
+      const id = await propose();
+      const warned: PlacementGateResult = {
+        allowed: true,
+        blockers: [],
+        warnings: [{ kind: 'target_memory', scope: 'target', nodeId: 't1', detail: '85%' }],
+      };
+      const made = runner();
+      made.setGate(async () => warned);
+
+      expect((await made.approve(id, confirmed(), ACTOR, 'ui', POLICY)).status).toBe('started');
+
+      expect((await store.getPlacementAction(id))?.action.gateDecisions).toEqual([
+        { at: now, stepIndex: 0, result: warned },
+      ]);
+    });
+
     it('starts an approved proposal with the moves it showed', async () => {
       const id = await propose();
       const prepare = jest.spyOn(port, 'prepareSlotMove');
@@ -4681,8 +4792,32 @@ describe('PlacementRunner', () => {
         cpuSec[node] = (cpuSec[node] ?? 0) + (rate * READ_MS) / 1_000_000_000;
       }
       one.observeNodeCpu('seed', now, { ...cpuSec });
+      if (redirectRates) {
+        for (const [node, rate] of Object.entries(redirectRates)) {
+          movedCount[node] = (movedCount[node] ?? 0) + (rate(now) * READ_MS) / 1_000;
+          commandCount[node] = (commandCount[node] ?? 0) + (20_000 * READ_MS) / 1_000;
+        }
+        const readable = (entry: [string, number]) => !unreadable(entry[0], now);
+        one.observeNodeRedirects('seed', {
+          at: now,
+          movedByNode: Object.fromEntries(Object.entries(movedCount).filter(readable)),
+          commandsByNode: Object.fromEntries(Object.entries(commandCount).filter(readable)),
+          atByNode: {},
+        });
+      }
     };
     let lastRates: Record<string, number> = BEFORE;
+    let redirectRates: Record<string, (at: number) => number> | null = null;
+    let movedCount: Record<string, number> = {};
+    let commandCount: Record<string, number> = {};
+    /** A node whose INFO read failed at that time: its counters are not in the read. */
+    let unreadable: (node: string, at: number) => boolean = () => false;
+    beforeEach(() => {
+      unreadable = () => false;
+      redirectRates = null;
+      movedCount = {};
+      commandCount = {};
+    });
 
     const runFor = async (ms: number, rates: Record<string, number> | null) => {
       for (let passed = 0; passed < ms; passed += READ_MS) {
@@ -4972,6 +5107,140 @@ describe('PlacementRunner', () => {
       expect(action.verdict).toMatchObject({ verdict: 'ineffective' });
       expect(port.resolved).toEqual([['event-1']]);
       expect(await store.getPlacementAction('action-2')).toBeNull();
+    });
+
+    describe('MOVED replies', () => {
+      let staleFrom = Infinity;
+      const STALE = { src: (at: number) => (at >= staleFrom ? 500 : 0) };
+      beforeEach(() => {
+        staleFrom = Infinity;
+      });
+
+      it('stores the MOVED rate of every primary over verifyMinutes before the move', async () => {
+        redirectRates = { src: () => 30, t1: () => 0 };
+
+        await start();
+
+        const { redirects } = (await stored()).loadBefore as { redirects: Record<string, number> };
+        expect(redirects.src).toBeCloseTo(30);
+        expect(redirects.t1).toBeCloseTo(0);
+      });
+
+      it('stores no redirects before the move when none were read', async () => {
+        await start();
+
+        expect((await stored()).loadBefore).not.toHaveProperty('redirects');
+      });
+
+      it('records a stale rate on the source of a pass without changing the verdict or the state', async () => {
+        redirectRates = STALE;
+        await start();
+        staleFrom = now;
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        const stale = await stored();
+        expect(stale.state).toBe('succeeded');
+        expect(stale.verdict).toMatchObject({
+          verdict: 'pass',
+          worse: [],
+          explanation: 'stale_slot_maps',
+          redirects: [{ nodeId: 'src', sustained: true }],
+        });
+        const { redirects, explanation, ...rest } = stale.verdict as unknown as Record<
+          string,
+          unknown
+        >;
+        expect(redirects).toHaveLength(1);
+        expect(explanation).toBe('stale_slot_maps');
+        expect(rest.measuredNodeRatio).toBeCloseTo(350 / 237.5);
+        expect(stale.loadMeasured).toEqual({ measuredNodeRatio: rest.measuredNodeRatio });
+      });
+
+      it('takes no rate from before the move from two early reads, and holds nothing', async () => {
+        // The source already answered 500 MOVED/s before the move, but only its first two reads
+        // of the 10 minutes before it succeeded.
+        redirectRates = { src: () => 500 };
+        const moveAt = now;
+        unreadable = (node, at) =>
+          node === 'src' && at > moveAt - 10 * MINUTE + 2 * READ_MS && at <= moveAt;
+        await start();
+        expect((await stored()).loadBefore).not.toHaveProperty('redirects.src');
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        const action = await stored();
+        expect(action.state).toBe('succeeded');
+        expect(action.verdict).toMatchObject({
+          verdict: 'pass',
+          redirects: [{ nodeId: 'src', beforePerSecond: null, sustained: false }],
+        });
+        expect(action.verdict).not.toHaveProperty('explanation');
+      });
+
+      it('keeps an ineffective move ineffective, and rolls nothing back', async () => {
+        redirectRates = STALE;
+        await start();
+        staleFrom = now;
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, { ...PROJECTED, src: 500_000 });
+
+        const action = await stored();
+        expect(action.state).toBe('ineffective');
+        expect(action.verdict).toMatchObject({
+          verdict: 'ineffective',
+          explanation: 'stale_slot_maps',
+        });
+        expect(await store.getPlacementAction('action-2')).toBeNull();
+      });
+
+      it('still rolls back a worse move, with the rows on its verdict', async () => {
+        redirectRates = STALE;
+        await start();
+        staleFrom = now;
+        port.pings.set('t1', 80);
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        const action = await stored();
+        expect(['rolling_back', 'rolled_back']).toContain(action.state);
+        expect(action.verdict).toMatchObject({
+          verdict: 'worse',
+          redirects: [{ nodeId: 'src', sustained: true }],
+        });
+      });
+
+      it('marks a constant stale rate over the shortest window, read every 10 seconds', async () => {
+        redirectRates = STALE;
+        await start({ verifyMinutes: 1 });
+        for (let passed = 0; passed <= 2 * MINUTE; passed += 10_000) {
+          now += 10_000;
+          movedCount.src += 5_000;
+          commandCount.src += 200_000;
+          one.observeNodeRedirects('seed', {
+            at: now,
+            movedByNode: { ...movedCount },
+            commandsByNode: { ...commandCount },
+            atByNode: {},
+          });
+          await one.tick();
+        }
+
+        expect((await stored()).verdict).toMatchObject({
+          explanation: 'stale_slot_maps',
+          redirects: [{ nodeId: 'src', sustained: true }],
+        });
+      });
+
+      it('adds no key to the verdict when no redirects were read', async () => {
+        await start();
+
+        await runFor(MINUTE + 10 * MINUTE + READ_MS, PROJECTED);
+
+        const verdict = (await stored()).verdict as object;
+        expect(verdict).not.toHaveProperty('redirects');
+        expect(verdict).not.toHaveProperty('explanation');
+      });
     });
 
     it('ends a move inconclusive when no node CPU was read', async () => {
@@ -6235,6 +6504,46 @@ describe('PlacementRunner', () => {
           expect(reads.mock.calls.filter(([id]) => id === linked)).toHaveLength(1);
         });
 
+        it('lists a finished rollback by hand from runsSnapshot without settling its move', async () => {
+          await retried();
+          const ended = (await stored()).rolledBackBy!;
+          await store.transitionPlacementAction(ended, ['running'], { state: 'rolled_back' });
+          const before = await stored();
+          const writes = jest.spyOn(store, 'transitionPlacementAction');
+          const reads = jest.spyOn(port, 'readSlotMoves');
+
+          const [snapshot] = await one.runsSnapshot('seed-a');
+
+          expect(writes).not.toHaveBeenCalled();
+          expect(reads).not.toHaveBeenCalled();
+          expect(await stored()).toEqual(before);
+          expect(snapshot).toMatchObject({ actionId: 'action-1', rollback: 'done' });
+          expect(snapshot.state).not.toBe('rolling_back');
+
+          jest
+            .spyOn(one as unknown as { follow: () => Promise<undefined> }, 'follow')
+            .mockResolvedValue(undefined);
+          const [followed] = await one.followRuns('seed-a');
+
+          expect(writes).toHaveBeenCalled();
+          expect((await stored()).rolledBackBy).toBe(ended);
+          expect((await stored()).state).not.toBe(before.state);
+          expect(followed).toMatchObject({ state: snapshot.state, rollback: snapshot.rollback });
+        });
+
+        it('fails runsSnapshot when the rollback of a move cannot be read', async () => {
+          await retried();
+          const linked = (await stored()).rolledBackBy!;
+          const read = store.getPlacementAction.bind(store);
+          jest.spyOn(store, 'getPlacementAction').mockImplementation(async (id) => {
+            if (id === linked) throw new Error('storage down');
+            return read(id);
+          });
+
+          // Taking the failed read for "no rollback" would drop the move and return an empty list.
+          await expect(one.runsSnapshot('seed-a')).rejects.toThrow('storage down');
+        });
+
         it('shows the newer retry when one is linked while the ended one is settled', async () => {
           await retried();
           const ended = (await stored()).rolledBackBy!;
@@ -6993,6 +7302,26 @@ describe('PlacementRunner', () => {
       return 'auto-1';
     };
 
+    it('sends nothing for an Auto action whose first step the gate holds as export_buffer', async () => {
+      const made = autoRunner();
+      const held = {
+        kind: 'export_buffer' as const,
+        scope: 'source' as const,
+        detail: 'Moving 10 slots would pass the hard limit.',
+      };
+      made.setGate(
+        async () => ({ allowed: false, blockers: [held], warnings: [] }),
+        async () => ({ ...storedPolicy(), mode: policyMode, paused: false }),
+      );
+
+      const id = await launchAuto(made);
+
+      const stored = await store.getPlacementAction(id);
+      expect(port.sends).toEqual([]);
+      expect(stored?.steps.map((step) => step.state)).toEqual(['planned', 'planned']);
+      expect(stored?.action.gateDecisions.at(-1)?.result.blockers).toEqual([held]);
+    });
+
     const finishFirstStep = async (made: PlacementRunner) => {
       port.report = {
         jobViews: [{ jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9' }],
@@ -7528,6 +7857,857 @@ describe('PlacementRunner', () => {
       await made.followRuns('seed-a');
 
       expect(paused).toEqual([]);
+    });
+  });
+
+  describe('the slot export buffer', () => {
+    const LOST =
+      'Connection lost to target. Check CLUSTER GETSLOTMIGRATIONS on the target node for more information.';
+    const HARD = 256 * 1024 ** 2;
+    let one: PlacementRunner;
+    let state: { bufferBytes: number | null; disconnections: number | null } | null;
+
+    const listed = (phase: string) => ({
+      jobViews: [
+        { jobName: 'job-1', sourceNodeId: 'src', targetNodeId: 't1', slotRange: '0-9', phase },
+      ],
+      finishedJobs: [],
+      failed: [],
+    });
+    const lost = (message = LOST) => ({
+      jobViews: [],
+      finishedJobs: [],
+      failed: [
+        {
+          jobName: 'job-1',
+          message,
+          sourceNodeId: 'src',
+          targetNodeId: 't1',
+          slotRange: '0-9',
+        },
+      ],
+    });
+    const stored = async () => (await store.getPlacementAction('action-1'))!;
+    const NEAR = HARD / 2;
+    const grow = async () => {
+      state = { bufferBytes: NEAR, disconnections: 4 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+    };
+
+    beforeEach(async () => {
+      state = { bufferBytes: 10, disconnections: 4 };
+      port.plans.set('src', plan('src', ['t1']));
+      port.readExportState = jest.fn(async () => state);
+      port.readExportLimit = jest.fn(async () => ({
+        hardBytes: HARD,
+        softBytes: 64 * 1024 ** 2,
+        softSeconds: 60,
+      }));
+      one = runner(port, 'instance-1:host-a');
+      await one.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      port.report = listed('snapshotting');
+      now += 5_000;
+      await one.followRuns('seed-a');
+    });
+
+    it('records the peak buffer on each follow and the disconnect counter once', async () => {
+      expect((await stored()).steps[0].job).toMatchObject({
+        state: 'running',
+        exportPeakBytes: 10,
+        exportDisconnectsBefore: 4,
+      });
+
+      state = { bufferBytes: 30, disconnections: 7 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+      state = { bufferBytes: 20, disconnections: 7 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      expect((await stored()).steps[0].job).toMatchObject({
+        exportPeakBytes: 30,
+        exportDisconnectsBefore: 4,
+      });
+    });
+
+    it('says a counter rise cannot be tied to the move when the buffer stayed small', async () => {
+      state = { bufferBytes: 100, disconnections: 5 };
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportOverrun).toMatchObject({ evidence: 'unconfirmed' });
+      expect(action.message).toContain("the close can't be tied to this move");
+      expect(action.message).not.toContain('Raise the replica class limit');
+    });
+
+    it('ends the action naming the buffer when the disconnect counter rose', async () => {
+      await grow();
+      state = { bufferBytes: 100, disconnections: 5 };
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportOverrun).toEqual({
+        evidence: 'counter',
+        hardBytes: HARD,
+        softBytes: 64 * 1024 ** 2,
+        softSeconds: 60,
+        peakBytes: NEAR,
+      });
+      expect(action.message).toContain(LOST);
+      expect(action.message).toContain('The slot export buffer on');
+      expect(action.message).toContain('client_output_buffer_limit_disconnections rose');
+      expect(steps[0].job?.message).toBe(action.message);
+    });
+
+    it('does not name an overrun when the counter was read and did not move, whatever the peak', async () => {
+      state = { bufferBytes: HARD / 2, disconnections: 4 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(steps[0].job?.exportOverrun).toBeUndefined();
+      expect(action.message).toBe(LOST);
+    });
+
+    it('falls back to the peak when the counter cannot be read but the buffer reached half the limit', async () => {
+      state = { bufferBytes: HARD / 2, disconnections: 4 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+      state = { bufferBytes: null, disconnections: null };
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(steps[0].job?.exportOverrun).toMatchObject({ evidence: 'peak', peakBytes: HARD / 2 });
+      expect(action.message).toContain('most likely passed it');
+    });
+
+    it('leaves the message alone when the buffer stayed low and the counter did not rise', async () => {
+      state = { bufferBytes: 5, disconnections: 4 };
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action).toMatchObject({ state: 'failed', message: LOST });
+      expect(steps[0].job?.exportOverrun).toBeUndefined();
+    });
+
+    it('never classifies a failure with another message', async () => {
+      state = { bufferBytes: HARD, disconnections: 9 };
+      port.report = lost('Failed to AUTH to target node');
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.message).toBe('Failed to AUTH to target node');
+      expect(steps[0].job?.exportOverrun).toBeUndefined();
+    });
+
+    it('uses the counter taken before the send when the step fails on its first follow', async () => {
+      store = new MemoryAdapter();
+      await store.initialize();
+      ids = 0;
+      const fresh = new FakePort();
+      fresh.plans.set('src', plan('src', ['t1']));
+      const counter = [3, 4];
+      fresh.readExportState = jest.fn(async () => ({
+        bufferBytes: null,
+        disconnections: counter.length > 1 ? (counter.shift() as number) : counter[0],
+      }));
+      fresh.readExportLimit = jest.fn(async () => ({
+        hardBytes: HARD,
+        softBytes: 64 * 1024 ** 2,
+        softSeconds: 60,
+      }));
+      const two = runner(fresh, 'instance-2:host-a');
+      await two.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      expect((await stored()).steps[0].job?.exportDisconnectsBefore).toBe(3);
+
+      fresh.report = lost();
+      now += 5_000;
+      await two.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportOverrun?.evidence).toBe('counter');
+      expect(action.message).toContain('The slot export buffer on');
+    });
+
+    it('tries again on the next follow when the first check could not be stored', async () => {
+      const update = store.updatePlacementStep.bind(store);
+      let failures = 1;
+      jest.spyOn(store, 'updatePlacementStep').mockImplementation(async (...args) => {
+        const patch = args[3] as { job?: { exportChecked?: boolean } };
+        if (patch.job?.exportChecked && failures-- > 0) throw new Error('disk full');
+        return update(...args);
+      });
+      await grow();
+      state = { bufferBytes: 100, disconnections: 5 };
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      expect((await stored()).action.state).toBe('running');
+
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportChecked).toBe(true);
+      expect(action.message).toContain('The slot export buffer on');
+    });
+
+    it('ends with the plain message once the checks keep failing for two minutes', async () => {
+      port.readExportState = jest.fn(async () => {
+        throw new Error('INFO timed out');
+      });
+      port.readExportLimit = jest.fn(async () => null);
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+
+      now += 2 * MINUTE;
+      await one.followRuns('seed-a');
+
+      expect(await stored()).toMatchObject({ action: { state: 'failed', message: LOST } });
+    });
+
+    it('names an overrun on a failure first found by recovery after a restart', async () => {
+      await grow();
+      await one.stop();
+      state = { bufferBytes: 100, disconnections: 5 };
+      port.report = lost();
+      now += 2 * MINUTE;
+      const restarted = runner(port, 'instance-3:host-a');
+      await restarted.recover();
+      await restarted.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportOverrun?.evidence).toBe('counter');
+    });
+
+    const deferred = <T>() => {
+      let resolve: (value: T) => void = () => {};
+      const promise = new Promise<T>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    };
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+    it('bounds the snapshot start of a step it sends by the send', async () => {
+      const [step] = (await stored()).steps;
+
+      expect(step.job?.snapshotStartedAt).toBe(step.sendingAt);
+    });
+
+    it('starts the snapshot clock when a slow or handed-over read was started', async () => {
+      store = new MemoryAdapter();
+      await store.initialize();
+      ids = 0;
+      const fresh = new FakePort();
+      fresh.plans.set('src', plan('src', ['t1']));
+      const two = runner(fresh, 'instance-6:host-a');
+      await two.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      const startAfter = async () => (await stored()).steps[0].job?.snapshotStartAfter;
+
+      now += 5_000;
+      const readAt = now;
+      const waiting = listed('waiting-to-snapshot');
+      fresh.readSlotMoves = async () => {
+        now += 4_000;
+        return { report: waiting, nodes: fresh.nodes };
+      };
+      await two.followRuns('seed-a');
+      expect(await startAfter()).toBe(readAt);
+
+      now += 5_000;
+      await two.followOnPoll('seed-a', {
+        report: waiting,
+        reportReadFrom: now - 3_000,
+        nodes: fresh.nodes,
+      });
+      expect(await startAfter()).toBe(now - 3_000);
+    });
+
+    it('keeps the higher peak when a slower write of a lower one is still pending', async () => {
+      const update = store.updatePlacementStep.bind(store);
+      let release: () => void = () => {};
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let held = false;
+      jest.spyOn(store, 'updatePlacementStep').mockImplementation(async (...args) => {
+        const patch = args[3] as { job?: { exportPeakBytes?: number } };
+        if (patch.job?.exportPeakBytes === 30) {
+          held = true;
+          await pending;
+        }
+        return update(...args);
+      });
+      state = { bufferBytes: 30, disconnections: 4 };
+      now += 5_000;
+      const first = one.followRuns('seed-a');
+      while (!held) await new Promise((resolve) => setImmediate(resolve));
+
+      const report = listed('snapshotting');
+      const second = one.followOnPoll('seed-a', {
+        report: { ...report, jobViews: [{ ...report.jobViews[0], remainingReplBytes: 900 }] },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      release();
+      await Promise.all([first, second]);
+
+      expect((await stored()).steps[0].job?.exportPeakBytes).toBe(900);
+    });
+
+    it('queues writes of one step in call order without blocking another', async () => {
+      const order: string[] = [];
+      let release: () => void = () => {};
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      jest.spyOn(store, 'updatePlacementStep').mockImplementation(async (id, _index, _from, patch) => {
+        const name = (patch as { job: { message: string } }).job.message;
+        if (name === 'first') await pending;
+        order.push(`${id}:${name}`);
+        return null;
+      });
+      const write = (id: string, message: string) =>
+        (one as any).writeStep(id, 0, ['running'], { job: { state: 'running', message } });
+
+      const queued = [write('x', 'first'), write('x', 'second')];
+      await write('y', 'other');
+      release();
+      await Promise.all(queued);
+
+      expect(order).toEqual(['y:other', 'x:first', 'x:second']);
+    });
+
+    it('keeps a higher peak stored while a read was pending, and reads one at a time', async () => {
+      const slow = deferred<typeof state>();
+      const read = jest.fn(() => slow.promise);
+      port.readExportState = read;
+      now += 5_000;
+      const first = one.followRuns('seed-a');
+      while (read.mock.calls.length === 0) await turn();
+
+      const report = listed('snapshotting');
+      await one.followOnPoll('seed-a', {
+        report: { ...report, jobViews: [{ ...report.jobViews[0], remainingReplBytes: 900 }] },
+      });
+      slow.resolve({ bufferBytes: 30, disconnections: 4 });
+      await first;
+
+      expect(read).toHaveBeenCalledTimes(1);
+      expect((await stored()).steps[0].job?.exportPeakBytes).toBe(900);
+    });
+
+    it('sends nothing when stopped while the baseline is being read', async () => {
+      store = new MemoryAdapter();
+      await store.initialize();
+      ids = 0;
+      const fresh = new FakePort();
+      fresh.plans.set('src', plan('src', ['t1']));
+      const slow = deferred<typeof state>();
+      const read = jest.fn(() => slow.promise);
+      fresh.readExportState = read;
+      const two = runner(fresh, 'instance-5:host-a');
+      const running = two.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      while (read.mock.calls.length === 0) await turn();
+
+      const stopping = two.stop();
+      slow.resolve({ bufferBytes: 0, disconnections: 4 });
+      const [answer] = await Promise.all([running, stopping]);
+
+      expect(answer.status).toBe('refused');
+      expect(fresh.sends).toEqual([]);
+      // A start by hand that is refused drops the step it gave back.
+      expect((await stored()).steps[0].state).toBe('cancelled');
+    });
+
+    it('stays open while neither the counter nor the limit can be read, then classifies', async () => {
+      state = { bufferBytes: HARD / 2, disconnections: 4 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+      state = { bufferBytes: null, disconnections: null };
+      const limit = port.readExportLimit!;
+      port.readExportLimit = jest.fn(async () => null);
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+
+      port.readExportLimit = limit;
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportOverrun?.evidence).toBe('peak');
+    });
+
+    it('takes no counter evidence from a read after the first one failed', async () => {
+      const limit = port.readExportLimit!;
+      port.readExportLimit = jest.fn(async () => null);
+      state = null;
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+
+      port.readExportLimit = limit;
+      state = { bufferBytes: 100, disconnections: 9 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action).toMatchObject({ state: 'failed', message: LOST });
+      expect(steps[0].job?.exportOverrun).toBeUndefined();
+    });
+
+    it('keeps the counter as first read after the failure when the check is retried', async () => {
+      const update = store.updatePlacementStep.bind(store);
+      let failures = 1;
+      jest.spyOn(store, 'updatePlacementStep').mockImplementation(async (...args) => {
+        const patch = args[3] as { job?: { exportChecked?: boolean } };
+        if (patch.job?.exportChecked && failures-- > 0) throw new Error('disk full');
+        return update(...args);
+      });
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+
+      state = { bufferBytes: 100, disconnections: 9 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action).toMatchObject({ state: 'failed', message: LOST });
+      expect(steps[0].job).toMatchObject({ exportDisconnectsAfter: 4, exportChecked: true });
+      expect(steps[0].job?.exportOverrun).toBeUndefined();
+    });
+
+    it('reads the limit again on a counter rise, keeping the first counter sample', async () => {
+      const limit = port.readExportLimit!;
+      port.readExportLimit = jest.fn(async () => null);
+      state = { bufferBytes: 100, disconnections: 5 };
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+      expect((await stored()).steps[0].job).toMatchObject({ exportDisconnectsAfter: 5 });
+
+      // An unrelated disconnect after the first sample is not used.
+      port.readExportLimit = limit;
+      state = { bufferBytes: 100, disconnections: 9 };
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job).toMatchObject({ exportDisconnectsAfter: 5 });
+      // A 100-byte peak does not back the rise against a limit that was read.
+      expect(steps[0].job?.exportOverrun?.evidence).toBe('unconfirmed');
+      expect(steps[0].job?.exportOverrun?.hardBytes).not.toBeNull();
+    });
+
+    it('leaves a counter rise unconfirmed when the limit stays unreadable for the retry window', async () => {
+      port.readExportLimit = jest.fn(async () => null);
+      state = { bufferBytes: 100, disconnections: 5 };
+      port.report = lost();
+      now += 5_000;
+      await one.followRuns('seed-a');
+      expect((await stored()).action.state).toBe('running');
+
+      now += 2 * 60_000;
+      await one.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action.state).toBe('failed');
+      expect(steps[0].job?.exportOverrun).toMatchObject({
+        evidence: 'unconfirmed',
+        hardBytes: null,
+      });
+      expect(action.message).toContain('client-output-buffer-limit could not be read');
+    });
+
+    it('refuses a run whose first step the gate holds as export_buffer, before storing or sending anything', async () => {
+      store = new MemoryAdapter();
+      await store.initialize();
+      ids = 0;
+      const fresh = new FakePort();
+      fresh.plans.set('src', plan('src', ['t1']));
+      const three = runner(fresh, 'instance-4:host-a');
+      const held = {
+        kind: 'export_buffer' as const,
+        scope: 'source' as const,
+        detail: 'Moving 10 slots would pass the hard limit.',
+      };
+      const gate = jest.fn(async (_action: PlacementAction, step: PlacementStep) =>
+        step.bytesEstimated > 1000
+          ? { allowed: false, blockers: [held], warnings: [] }
+          : { allowed: true, blockers: [], warnings: [] },
+      );
+      three.setGate(gate);
+
+      const answer = await three.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+      expect(answer).toMatchObject({ status: 'blocked', blockedBy: 'gate', blockers: [held] });
+      expect(gate).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'spread', modeAtCreation: 'approve' }),
+        expect.objectContaining({ index: 0, bytesEstimated: 5000 }),
+        undefined,
+      );
+      expect(fresh.sends).toEqual([]);
+      expect((await store.listPlacementActions('seed', { limit: 10 })).items).toEqual([]);
+    });
+
+    it('starts a run whose first step the gate allows', async () => {
+      store = new MemoryAdapter();
+      await store.initialize();
+      ids = 0;
+      const fresh = new FakePort();
+      fresh.plans.set('src', plan('src', ['t1']));
+      const three = runner(fresh, 'instance-4:host-a');
+      const gate = jest.fn(async () => ({ allowed: true, blockers: [], warnings: [] }));
+      three.setGate(gate);
+
+      const answer = await three.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+
+      expect(answer.status).toBe('started');
+      expect(fresh.sends).toHaveLength(1);
+      expect(gate).toHaveBeenCalled();
+    });
+
+    it('changes nothing and throws nothing on a port without the reads', async () => {
+      store = new MemoryAdapter();
+      await store.initialize();
+      ids = 0;
+      const bare = new FakePort();
+      bare.plans.set('src', plan('src', ['t1']));
+      const two = runner(bare, 'instance-2:host-a');
+      await two.run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      bare.report = listed('snapshotting');
+      now += 5_000;
+      await two.followRuns('seed-a');
+      bare.report = lost();
+      now += 5_000;
+      await two.followRuns('seed-a');
+
+      const { action, steps } = await stored();
+      expect(action).toMatchObject({ state: 'failed', message: LOST });
+      expect(steps[0].job?.exportPeakBytes).toBeUndefined();
+      expect(warnings).toEqual([]);
+    });
+
+    it('survives a failed read of the buffer', async () => {
+      port.readExportState = jest.fn(async () => {
+        throw new Error('INFO timed out');
+      });
+      now += 5_000;
+      await one.followRuns('seed-a');
+
+      expect((await stored()).steps[0].state).toBe('running');
+    });
+  });
+
+  describe('history', () => {
+    // One step per run, each on nodes of its own, so no run waits for another.
+    const startOn = async (
+      on: PlacementRunner,
+      source: string,
+      target: string,
+      connectionId = 'seed-a',
+    ) => {
+      port.plans.set(source, plan(source, [target]));
+      const result = await on.run(connectionId, source, confirmed(source), ACTOR, POLICY);
+      expect(result.status).toBe('started');
+    };
+    const sources = async (on: PlacementRunner, since: number, limit?: number) =>
+      (await on.historyRuns('seed-a', { since, limit })).map((view) => view.sourceShardId);
+
+    beforeEach(() => {
+      port.nodes = [...port.nodes, node('src2', [[800, 900]]), node('src3', [[1000, 1100]])];
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('lists a run with its outcome after the live list dropped it', async () => {
+      // The store stamps the end of an action with the wall clock.
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      port.nodes = port.nodes.map((each) =>
+        each.id === 't1' ? { ...each, slots: [...each.slots, [0, 9]] } : each,
+      );
+      now += 10_000;
+      await one.followRuns('seed-a');
+      now += 10 * MINUTE;
+      await one.tick();
+      // The move is judged after its verification window, which also ends the action.
+      now += 120 * MINUTE;
+      await one.tick();
+      await one.followRuns('seed-a');
+      expect((await store.getPlacementAction('action-1'))?.action.endedAt).not.toBeNull();
+      now += 61 * MINUTE;
+
+      expect(await one.followRuns('seed-a')).toEqual([]);
+      for (const each of [one, runner()]) {
+        expect(await each.historyRuns('seed-b', { since: START - MINUTE })).toEqual([
+          expect.objectContaining({
+            sourceShardId: 'src',
+            state: 'succeeded',
+            startedBy: expect.objectContaining({ email: 'ops@example.com' }),
+            outcomeUnavailable: true,
+          }),
+        ]);
+      }
+    });
+
+    it('leaves out runs started before since', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      now += 60 * MINUTE;
+      await startOn(one, 'src2', 't2');
+
+      expect(await sources(one, START + MINUTE)).toEqual(['src2']);
+      expect(await sources(one, now)).toEqual(['src2']);
+      expect(await sources(one, now + 1)).toEqual([]);
+    });
+
+    it('keeps a run that was approved before since and started after it', async () => {
+      const create = store.createPlacementAction.bind(store);
+      jest.spyOn(store, 'createPlacementAction').mockImplementationOnce(async (...args) => {
+        const created = await create(...args);
+        now += 30_000;
+        return created;
+      });
+      const one = runner();
+      await startOn(one, 'src', 't1');
+
+      expect(await sources(one, START + 1_000)).toEqual(['src']);
+    });
+
+    it('lists the newest runs first, at most the limit', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      now += MINUTE;
+      await startOn(one, 'src2', 't2');
+      now += MINUTE;
+      await startOn(one, 'src3', 't3');
+
+      expect(await sources(one, START)).toEqual(['src3', 'src2', 'src']);
+      expect(await sources(one, START, 2)).toEqual(['src3', 'src2']);
+      expect(await sources(one, START, 0)).toEqual(['src3']);
+    });
+
+    it('returns 50 runs by default and never more than 200', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      jest.spyOn(store, 'listPlacementActions').mockResolvedValue({
+        items: Array.from({ length: 250 }, (_, index) => ({
+          ...stored.action,
+          id: `listed-${index}`,
+        })),
+        nextCursor: null,
+      });
+      jest.spyOn(store, 'getPlacementAction').mockResolvedValue(stored);
+
+      expect(await sources(one, START)).toHaveLength(50);
+      expect(await sources(one, START, 10_000)).toHaveLength(200);
+    });
+
+    it('reads further pages past actions it leaves out', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      const list = jest
+        .spyOn(store, 'listPlacementActions')
+        .mockResolvedValueOnce({
+          items: [{ ...stored.action, id: 'never-started', startedAt: null }],
+          nextCursor: 'next',
+        })
+        .mockResolvedValueOnce({ items: [stored.action], nextCursor: null });
+
+      expect(await sources(one, START)).toEqual(['src']);
+      expect(list).toHaveBeenLastCalledWith('seed', expect.objectContaining({ cursor: 'next' }));
+    });
+
+    it('leaves out an action that never started', async () => {
+      jest
+        .spyOn(store, 'transitionPlacementAction')
+        .mockImplementationOnce(() => new Promise(() => undefined));
+      void runner().run('seed-a', 'src', confirmed(), ACTOR, POLICY);
+      for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      now += PLACEMENT_APPROVED_START_MS;
+      const other = runner(new FakePort());
+      await other.tick();
+
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('expired');
+      expect(await sources(other, START - MINUTE)).toEqual([]);
+    });
+
+    it('lists only the runs of the asked cluster', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1', 'other-conn');
+
+      expect(await sources(one, START)).toEqual([]);
+      expect(await one.historyRuns('other-conn', { since: START })).toHaveLength(1);
+    });
+
+    it('keeps a proposal stored long before since that was approved and started after it', async () => {
+      // A proposal in Approve waits up to 30 minutes for a person, keeping its createdAt.
+      const create = store.createPlacementAction.bind(store);
+      jest.spyOn(store, 'createPlacementAction').mockImplementationOnce(async (...args) => {
+        const created = await create(...args);
+        now += 20 * MINUTE;
+        return created;
+      });
+      const one = runner();
+      await startOn(one, 'src', 't1');
+
+      expect(await sources(one, START + 10 * MINUTE)).toEqual(['src']);
+    });
+
+    it('lists only started actions, from a day before since', async () => {
+      const one = runner();
+      const list = jest.spyOn(store, 'listPlacementActions');
+
+      await sources(one, START);
+
+      expect(list).toHaveBeenCalledWith(
+        'seed',
+        expect.objectContaining({ startedOnly: true, from: START - 24 * 60 * MINUTE }),
+      );
+    });
+
+    it('reads every page it needs, past ten', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      const pages = 15;
+      jest.spyOn(store, 'listPlacementActions').mockImplementation(async (_seed, params) => {
+        const index = params.cursor === undefined ? 0 : Number(params.cursor);
+        return {
+          items: [
+            {
+              ...stored.action,
+              id: `listed-${index}`,
+              createdAt: START - index * MINUTE,
+              startedAt: START - index * MINUTE,
+            },
+          ],
+          nextCursor: index + 1 < pages ? String(index + 1) : null,
+        };
+      });
+      jest.spyOn(store, 'getPlacementAction').mockResolvedValue(stored);
+
+      expect(await sources(one, START - 60 * MINUTE)).toHaveLength(pages);
+    });
+
+    it('stops reading once no older page can hold a newer run', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      const list = jest.spyOn(store, 'listPlacementActions').mockResolvedValueOnce({
+        items: [
+          { ...stored.action, id: 'newest', createdAt: START, startedAt: START },
+          { ...stored.action, id: 'old', createdAt: START - 2 * 24 * 60 * MINUTE, startedAt: null },
+        ],
+        nextCursor: 'next',
+      });
+      jest.spyOn(store, 'getPlacementAction').mockResolvedValue(stored);
+
+      expect(await sources(one, 0, 1)).toHaveLength(1);
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it('orders by start, not by when the action was stored', async () => {
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const stored = (await store.getPlacementAction('action-1'))!;
+      jest.spyOn(store, 'listPlacementActions').mockResolvedValue({
+        items: [
+          {
+            ...stored.action,
+            id: 'stored-late',
+            sourceShardId: 'early',
+            createdAt: START,
+            startedAt: START,
+          },
+          {
+            ...stored.action,
+            id: 'stored-early',
+            sourceShardId: 'late',
+            createdAt: START - 20 * MINUTE,
+            startedAt: START + MINUTE,
+          },
+        ],
+        nextCursor: null,
+      });
+      jest
+        .spyOn(store, 'getPlacementAction')
+        .mockImplementation(async (id) => ({ ...stored, action: { ...stored.action, id } }));
+      jest
+        .spyOn(
+          one as unknown as { settledRollback: (a: PlacementAction) => unknown },
+          'settledRollback',
+        )
+        .mockImplementation(async (action) => ({ action, rollback: null }));
+
+      expect(await sources(one, START, 1)).toEqual(['late']);
+    });
+
+    it('shows a move rolled back by hand with its rollback', async () => {
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      const one = runner();
+      await startOn(one, 'src', 't1');
+      const original = (await store.getPlacementAction('action-1'))!;
+      await store.transitionPlacementAction('action-1', ['running'], {
+        state: 'succeeded',
+        endedAt: now,
+      });
+      await store.createPlacementAction(
+        {
+          ...original.action,
+          id: 'action-9',
+          kind: 'rollback',
+          rollbackOf: 'action-1',
+          state: 'rolled_back',
+          approvedBy: { ...original.action.approvedBy!, source: 'ui' },
+          startedAt: now,
+          endedAt: now,
+        },
+        [],
+      );
+      await store.transitionPlacementAction('action-1', ['succeeded'], {
+        state: 'succeeded',
+        rolledBackBy: 'action-9',
+      });
+
+      const [run] = await one.historyRuns('seed-a', { since: START - MINUTE });
+
+      // The original stays succeeded with only rolledBackBy set; the rollback is read through it.
+      expect((await store.getPlacementAction('action-1'))?.action.state).toBe('succeeded');
+      expect(run).toMatchObject({ sourceShardId: 'src', rollback: 'done' });
     });
   });
 });

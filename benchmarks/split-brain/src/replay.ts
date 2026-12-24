@@ -1,11 +1,10 @@
 import { TICK_MS, hashSeed, mulberry32 } from './config';
-import { Judge, type MigrationReader, parseSlotMigrationJobs } from './judge';
+import { type EventType, Judge, type JudgedMonitor, type MigrationReader, parseSlotMigrationJobs } from './judge';
 import {
   type ClusterNode,
   type DivergenceKind,
   MetricsParser,
   TopologyDivergenceMonitor,
-  detectDuplicatePrimaries,
 } from './product';
 import type { Sample } from './recorder';
 import type { TrialMeta } from './scenarios';
@@ -64,6 +63,7 @@ export interface ReplayParams {
 
 export interface ReplayEvent {
   t: number;
+  type: EventType;
   signature: string;
   severity: string;
   kinds: DivergenceKind[];
@@ -165,10 +165,14 @@ async function replayOnce(
     mulberry32(hashSeed(trace.meta.trial, strategy.name, vantage, seed, params.phase, params.draw)),
   );
   let restarted = false;
-  const restartable = {
-    restart: (clusterKey: string, key: string) => {
+  const restartable: JudgedMonitor = {
+    restart: (clusterKey, key) => {
       restarted = true;
       monitor.restart(clusterKey, key);
+    },
+    recount: (round, keys) => {
+      restarted = true;
+      monitor.recount(round, keys);
     },
   };
   const judges = settings.map(
@@ -236,6 +240,7 @@ async function replayOnce(
         t,
         judged.raised.map((event) => ({
           t,
+          type: event.type,
           signature: event.signature,
           severity: event.severity,
           kinds: event.kinds,
@@ -265,13 +270,12 @@ export async function replay(
 }
 
 export interface SeedOnlyResult {
-  duplicatePrimaryAt: number | null;
   clusterStateFailAt: number | null;
   longestSilentTicks: number;
 }
 
 export function seedOnly(trace: PreparedTrace, seed: string, from: number, to: number): SeedOnlyResult {
-  const result: SeedOnlyResult = { duplicatePrimaryAt: null, clusterStateFailAt: null, longestSilentTicks: 0 };
+  const result: SeedOnlyResult = { clusterStateFailAt: null, longestSilentTicks: 0 };
   let previousState: string | null = null;
   let silentRun = 0;
   for (let index = 0; index < trace.length; index++) {
@@ -284,14 +288,8 @@ export function seedOnly(trace: PreparedTrace, seed: string, from: number, to: n
       continue;
     }
     silentRun = 0;
-    if (inWindow) {
-      const view = trace.view(index, seed) as ClusterNode[];
-      if (result.duplicatePrimaryAt === null && detectDuplicatePrimaries(view).length > 0) {
-        result.duplicatePrimaryAt = t;
-      }
-      if (result.clusterStateFailAt === null && previousState === 'ok' && sample.info.state === 'fail') {
-        result.clusterStateFailAt = t;
-      }
+    if (inWindow && result.clusterStateFailAt === null && previousState === 'ok' && sample.info.state === 'fail') {
+      result.clusterStateFailAt = t;
     }
     previousState = sample.info.state;
   }

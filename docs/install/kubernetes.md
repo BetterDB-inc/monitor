@@ -53,6 +53,10 @@ storage:
   type: postgres                        # durable monitoring history
   existingSecret: my-monitor-storage    # key: storage-url
 
+auth:
+  bootstrapAdmin:
+    existingSecret: my-monitor-owner    # keys: email, password
+
 ingress:
   enabled: true
   className: nginx
@@ -65,6 +69,11 @@ ingress:
     - hosts: [monitor.example.com]
       secretName: monitor-tls
 ```
+
+`auth.bootstrapAdmin` creates the workspace owner at first start, so nobody
+reaching the ingress can register as the owner before you do. See
+[Creating the owner at startup](../user-control.md#creating-the-owner-at-startup)
+for what to do with the Secret afterwards.
 
 ## Persistent storage
 
@@ -96,8 +105,9 @@ extraEnv:
 ```
 
 Secrets never need to be inlined: `db.existingSecret`,
-`storage.existingSecret`, `license.existingSecret`, and
-`license.offline.existingSecret` all reference Secrets you manage yourself
+`storage.existingSecret`, `license.existingSecret`,
+`license.offline.existingSecret`, and `auth.bootstrapAdmin.existingSecret` all
+reference Secrets you manage yourself
 (External Secrets, SealedSecrets, plain `kubectl create secret`, …).
 
 ### Air-gapped licensing
@@ -117,6 +127,41 @@ persistence:
 
 With an offline token and no online key the monitor makes zero outbound
 requests. Details: [Offline licenses](../offline-licenses.md).
+
+## Prometheus Operator and Grafana
+
+If the cluster runs kube-prometheus-stack (or any Prometheus Operator setup),
+the chart can wire the monitor into it: a `ServiceMonitor` to scrape
+`/api/prometheus/metrics`, the [alert pack](../alertmanager-rules.yml) as a
+`PrometheusRule`, and the Grafana dashboard pack as ConfigMaps for the Grafana
+sidecar.
+
+```yaml
+metrics:
+  existingSecret: betterdb-scrape   # key metrics-token; omit for an open endpoint
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+  prometheusRule:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+  grafanaDashboards:
+    enabled: true
+    namespace: monitoring
+```
+
+The `release` label has to match your Prometheus's `serviceMonitorSelector` and
+`ruleSelector`. Every alert names the monitored instance in its `connection`
+label, so one monitor watching many instances raises one alert per instance
+(except `BetterDBUnresolvedCriticalAnomalies` and `BetterDBPersistentAnomalies`,
+which are fleet-wide per monitor and carry `job`/`namespace`/`instance` instead).
+Enable `grafanaDashboards` on one release per Grafana: the dashboards have fixed
+UIDs, so a second release publishing to the same Grafana overwrites the first
+one's, and each dashboard's "Scrape job" picker already covers every release.
+See the [chart README](https://github.com/BetterDB-inc/monitor/tree/master/charts/betterdb-monitor#prometheus-operator--kube-prometheus-stack)
+for the token Secret and dashboard folder details.
 
 ## Upgrade the helm chart
 

@@ -68,6 +68,8 @@ import {
   CaptureSessionQueryOptions,
   StoredCaptureChunk,
   CaptureSessionPatch,
+  CaptureChunkStats,
+  UpdateCaptureSessionOptions,
   StoredCaptureTrigger,
   CaptureTriggerQueryOptions,
   CaptureTriggerPatch,
@@ -195,6 +197,9 @@ import type {
   ActionIgnore,
   ActionListParams,
   ActionMode,
+  ActionModeRecord,
+  ActionAutoOptIn,
+  ActionAutoDrop,
   ActionPage,
   ActionPatch,
   ActionState,
@@ -800,6 +805,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     }
     this.anomalyEvents.set(event.id, {
       ...existing,
+      message: event.message ?? existing.message,
       correlationId: event.correlationId ?? existing.correlationId,
       relatedMetrics: event.relatedMetrics ?? existing.relatedMetrics,
       replicaAddr: event.replicaAddr ?? existing.replicaAddr,
@@ -810,6 +816,11 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       eventSequence: existing.eventSequence ?? event.eventSequence,
       kind: existing.kind ?? event.kind,
       retryTrigger: existing.retryTrigger ?? event.retryTrigger,
+      fleetEpisodeId: existing.fleetEpisodeId ?? event.fleetEpisodeId,
+      clusterWide: event.clusterWide ?? existing.clusterWide,
+      affectedConnections: event.affectedConnections ?? existing.affectedConnections,
+      scopeConnections: event.scopeConnections ?? existing.scopeConnections,
+      fleetJoinedLate: existing.fleetJoinedLate ?? event.fleetJoinedLate,
       resolved: existing.resolved || event.resolved,
       resolvedAt: existing.resolvedAt ?? event.resolvedAt,
       durationMs: existing.durationMs ?? event.durationMs,
@@ -859,8 +870,18 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async getAnomalyEvents(options: AnomalyQueryOptions = {}): Promise<StoredAnomalyEvent[]> {
     let filtered = [...this.anomalyEvents.values()];
 
-    if (options.connectionId)
-      filtered = filtered.filter((e) => e.connectionId === options.connectionId);
+    if (options.connectionId) {
+      const connectionId = options.connectionId;
+      const about = options.aboutNode;
+      filtered = filtered.filter(
+        (e) =>
+          e.connectionId === connectionId ||
+          (about !== undefined &&
+            e.connectionId !== undefined &&
+            about.connectionIds.includes(e.connectionId) &&
+            e.node?.nodeId === about.nodeId),
+      );
+    }
     if (options.startTime) filtered = filtered.filter((e) => e.timestamp >= options.startTime!);
     if (options.endTime) filtered = filtered.filter((e) => e.timestamp <= options.endTime!);
     if (options.savedAfter !== undefined) {
@@ -889,6 +910,11 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (options.dedupeKeys) {
       const keys = new Set(options.dedupeKeys);
       filtered = filtered.filter((e) => e.dedupeKey !== undefined && keys.has(e.dedupeKey));
+    }
+    if (options.excludeFleetMembers) filtered = filtered.filter((e) => !e.fleetEpisodeId);
+    if (options.fleetEpisodeId) {
+      const episode = options.fleetEpisodeId;
+      filtered = filtered.filter((e) => e.id === episode || e.fleetEpisodeId === episode);
     }
 
     const direction = options.order === 'asc' ? 1 : -1;
@@ -1583,9 +1609,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   // Per cluster, ascending by timestamp: the collector writes each tick after the last.
   private clusterNodeLoadSamples = new Map<string, ClusterNodeLoadSample[]>();
-  // Insert clock for each row, so a sample committed into a cached hour can be found.
-  // One process is one clock; the value only rises.
-  private clusterNodeLoadStoredAt = new Map<string, number>();
+  // Per cluster, every insert in order, with the insert clock, so a sample committed into
+  // a cached hour can be found without scanning the window: the clock only rises, so the
+  // inserts after a mark are a suffix. One process is one clock.
+  private clusterNodeLoadInserts = new Map<string, { storedAt: number; timestamp: number }[]>();
   private clusterNodeLoadStoredClock = 0;
   private scaleEvaluations = new Map<string, ScaleEvaluation>();
   private scaleRecommendationSettings = new Map<string, StoredScaleRecommendationSettings>();
@@ -1603,12 +1630,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       rows.splice(firstAtOrAfter(rows, sample.timestamp + 1), 0, { ...sample });
       this.clusterNodeLoadSamples.set(sample.clusterId, rows);
       this.clusterNodeLoadStoredClock = Math.max(Date.now(), this.clusterNodeLoadStoredClock + 1);
-      this.clusterNodeLoadStoredAt.set(this.storedAtKey(sample), this.clusterNodeLoadStoredClock);
+      const inserts = this.clusterNodeLoadInserts.get(sample.clusterId) ?? [];
+      inserts.push({ storedAt: this.clusterNodeLoadStoredClock, timestamp: sample.timestamp });
+      this.clusterNodeLoadInserts.set(sample.clusterId, inserts);
     }
-  }
-
-  private storedAtKey(sample: { clusterId: string; timestamp: number; nodeId: string }): string {
-    return `${sample.clusterId}\0${sample.timestamp}\0${sample.nodeId}`;
   }
 
   private loadSamplesIn(query: ClusterNodeLoadSampleQuery): ClusterNodeLoadSample[] {
@@ -1628,16 +1653,22 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   async clusterNodeLoadWatermark(
     query: ClusterNodeLoadSampleQuery & { storedAfter: number },
   ): Promise<{ latestStoredAt: number; earliestTimestamp: number | null }> {
+    // Called every minute over the whole scale-in window, so it reads from the newest
+    // insert back: the latest insert in range comes first, and only the inserts after
+    // storedAfter can carry the earliest new timestamp.
+    const inserts = this.clusterNodeLoadInserts.get(query.clusterId) ?? [];
     let latestStoredAt = 0;
     let earliestTimestamp: number | null = null;
-    for (const row of this.loadSamplesIn(query)) {
-      const storedAt = this.clusterNodeLoadStoredAt.get(this.storedAtKey(row)) ?? 0;
-      if (storedAt > latestStoredAt) latestStoredAt = storedAt;
+    for (let i = inserts.length - 1; i >= 0; i--) {
+      const { storedAt, timestamp } = inserts[i];
+      if (storedAt <= query.storedAfter && latestStoredAt > 0) break;
+      if (timestamp < query.from || timestamp > query.to) continue;
+      if (latestStoredAt === 0) latestStoredAt = storedAt;
       if (
         storedAt > query.storedAfter &&
-        (earliestTimestamp === null || row.timestamp < earliestTimestamp)
+        (earliestTimestamp === null || timestamp < earliestTimestamp)
       ) {
-        earliestTimestamp = row.timestamp;
+        earliestTimestamp = timestamp;
       }
     }
     return { latestStoredAt, earliestTimestamp };
@@ -1675,8 +1706,11 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       if (clusterId !== undefined && id !== clusterId) continue;
       const keepFrom = firstAtOrAfter(rows, cutoffTimestamp);
       pruned += keepFrom;
-      for (const row of rows.slice(0, keepFrom)) {
-        this.clusterNodeLoadStoredAt.delete(this.storedAtKey(row));
+      if (keepFrom > 0) {
+        const inserts = this.clusterNodeLoadInserts.get(id) ?? [];
+        const kept = inserts.filter((insert) => insert.timestamp >= cutoffTimestamp);
+        if (kept.length > 0) this.clusterNodeLoadInserts.set(id, kept);
+        else this.clusterNodeLoadInserts.delete(id);
       }
       if (keepFrom === rows.length) this.clusterNodeLoadSamples.delete(id);
       else if (keepFrom > 0) this.clusterNodeLoadSamples.set(id, rows.slice(keepFrom));
@@ -2272,15 +2306,13 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return pruned;
   }
 
-  private actionModes = new Map<string, { kind: string; mode: ActionMode; updatedAt: number }>();
+  private actionModes = new Map<string, ActionModeRecord>();
   private actions = new Map<string, Action>();
 
-  async getActionModes(
-    connectionId: string,
-  ): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]> {
+  async getActionModes(connectionId: string): Promise<ActionModeRecord[]> {
     return [...this.actionModes.entries()]
       .filter(([key]) => key.startsWith(`${connectionId}\u0000`))
-      .map(([, value]) => ({ ...value }))
+      .map(([, value]) => structuredClone(value))
       .sort((a, b) => (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
   }
 
@@ -2289,8 +2321,34 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     kind: string,
     mode: ActionMode,
     updatedAt: number,
+    autoOptIn: ActionAutoOptIn | null = null,
   ): Promise<void> {
-    this.actionModes.set(`${connectionId}\u0000${kind}`, { kind, mode, updatedAt });
+    this.actionModes.set(`${connectionId}\u0000${kind}`, {
+      kind,
+      mode,
+      updatedAt,
+      autoOptIn: autoOptIn ? { ...autoOptIn } : null,
+      autoDrop: null,
+    });
+  }
+
+  async dropActionAuto(
+    connectionId: string,
+    kind: string,
+    optInAt: number,
+    drop: ActionAutoDrop,
+  ): Promise<boolean> {
+    const key = `${connectionId}\u0000${kind}`;
+    const current = this.actionModes.get(key);
+    if (current?.mode !== 'auto' || current.autoOptIn?.at !== optInAt) return false;
+    this.actionModes.set(key, {
+      ...current,
+      mode: 'approve',
+      updatedAt: drop.at,
+      autoOptIn: null,
+      autoDrop: { ...drop },
+    });
+    return true;
   }
 
   async createActionIfNoneOpen(action: Action): Promise<Action | null> {
@@ -3601,9 +3659,14 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     return session ? { ...session } : null;
   }
 
-  async updateCaptureSession(id: string, patch: CaptureSessionPatch): Promise<boolean> {
+  async updateCaptureSession(
+    id: string,
+    patch: CaptureSessionPatch,
+    options: UpdateCaptureSessionOptions = {},
+  ): Promise<boolean> {
     const session = this.captureSessions.get(id);
     if (!session) return false;
+    if (options.ifStatus !== undefined && session.status !== options.ifStatus) return false;
     if (patch.status !== undefined) session.status = patch.status;
     if (patch.endedAt !== undefined) session.endedAt = patch.endedAt;
     if (patch.durationMs !== undefined) session.durationMs = patch.durationMs;
@@ -3611,6 +3674,7 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (patch.lineCount !== undefined) session.lineCount = patch.lineCount;
     if (patch.terminationReason !== undefined) session.terminationReason = patch.terminationReason;
     if (patch.nodeSegments !== undefined) session.nodeSegments = patch.nodeSegments;
+    if (patch.counterSnapshots !== undefined) session.counterSnapshots = patch.counterSnapshots;
     return true;
   }
 
@@ -3624,6 +3688,25 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
       .filter((c) => c.sessionId === sessionId)
       .sort((a, b) => a.chunkIndex - b.chunkIndex)
       .map((c) => ({ ...c, bytes: Buffer.from(c.bytes) }));
+  }
+
+  async getCaptureChunkStats(sessionId: string): Promise<CaptureChunkStats | null> {
+    let overall: CaptureChunkStats | null = null;
+    for (const c of this.captureChunks) {
+      if (c.sessionId !== sessionId) continue;
+      const bytes = c.bytes.length + 1;
+      overall ??= { lastTs: c.lastTs, byteCount: 0, lineCount: 0, byNode: {} };
+      overall.lastTs = Math.max(overall.lastTs, c.lastTs);
+      overall.byteCount += bytes;
+      overall.lineCount += c.lineCount;
+      if (c.nodeId) {
+        const n = (overall.byNode[c.nodeId] ??= { lastTs: c.lastTs, byteCount: 0, lineCount: 0 });
+        n.lastTs = Math.max(n.lastTs, c.lastTs);
+        n.byteCount += bytes;
+        n.lineCount += c.lineCount;
+      }
+    }
+    return overall;
   }
 
   async getCaptureSessions(

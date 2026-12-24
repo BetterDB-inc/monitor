@@ -613,15 +613,23 @@ describe('AnomalyService', () => {
       expect(slowlogEvents()).toHaveLength(0);
     });
 
-    it('raises one critical slowlog_last_id when the external count rises by 2', async () => {
+    it('does not raise slowlog_last_id when the external count rises by 2', async () => {
       slowLogAnalytics.getExternalEntryCount.mockReturnValue(0);
       for (let i = 0; i < 30; i++) await poll();
       slowLogAnalytics.getExternalEntryCount.mockReturnValue(2);
       await poll();
+      expect(slowlogEvents()).toHaveLength(0);
+    });
+
+    it('raises one critical slowlog_last_id when the external count rises by 5', async () => {
+      slowLogAnalytics.getExternalEntryCount.mockReturnValue(0);
+      for (let i = 0; i < 30; i++) await poll();
+      slowLogAnalytics.getExternalEntryCount.mockReturnValue(5);
+      await poll();
       const events = slowlogEvents();
       expect(events).toHaveLength(1);
       expect(events[0].severity).toBe(AnomalySeverity.CRITICAL);
-      expect(events[0].value).toBe(2);
+      expect(events[0].value).toBe(5);
     });
   });
 
@@ -986,6 +994,16 @@ describe('AnomalyService', () => {
       expect(detectors.has(MetricType.CPU_UTILIZATION)).toBe(true);
     });
 
+    it('lets only the fragmentation_ratio threshold set the severity', async () => {
+      await poll();
+      const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
+      const setsSeverity = (metric: MetricType) =>
+        detectors.get(metric).options.thresholdSetsSeverity;
+      expect(setsSeverity(MetricType.FRAGMENTATION_RATIO)).toBe(true);
+      expect(setsSeverity(MetricType.ACL_DENIED)).toBe(false);
+      expect(setsSeverity(MetricType.CONNECTIONS)).toBe(false);
+    });
+
     it('CPU detector has detectDrops enabled', async () => {
       await poll();
       const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
@@ -993,13 +1011,27 @@ describe('AnomalyService', () => {
       expect(config.detectDrops).toBe(true);
     });
 
-    it('CPU detector uses DEFAULT_SPIKE_CONFIG thresholds, not connections', async () => {
-      const { DEFAULT_SPIKE_CONFIG } = await import('@app/anomaly/anomaly.types');
+    it('CPU detector uses its own defaults with the CPU noise floors, not connections', async () => {
+      const { DETECTOR_DEFAULTS } = await import('@app/anomaly/anomaly.types');
       await poll();
       const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
       const config = detectors.get(MetricType.CPU_UTILIZATION).getConfig();
-      expect(config.warningZScore).toBe(DEFAULT_SPIKE_CONFIG.warningZScore);
-      expect(config.criticalZScore).toBe(DEFAULT_SPIKE_CONFIG.criticalZScore);
+      expect(config.warningZScore).toBe(DETECTOR_DEFAULTS.cpu_utilization.warningZScore);
+      expect(config.criticalZScore).toBe(DETECTOR_DEFAULTS.cpu_utilization.criticalZScore);
+      expect(config.minAbsoluteChange).toBe(10);
+      expect(config.minStdDev).toBe(1);
+      expect(config.detectDrops).toBe(true);
+    });
+
+    it('hot-reloads a CPU override and keeps drop detection on', async () => {
+      await poll();
+      service.reloadDetectorConfig({
+        cpu_utilization: { warningZScore: 2.5, minAbsoluteChange: 25 },
+      });
+      const detectors: Map<MetricType, any> = (service as any).detectors.get('conn-1');
+      const config = detectors.get(MetricType.CPU_UTILIZATION).getConfig();
+      expect(config.warningZScore).toBe(2.5);
+      expect(config.minAbsoluteChange).toBe(25);
       expect(config.detectDrops).toBe(true);
     });
   });
@@ -1359,6 +1391,32 @@ describe('AnomalyService', () => {
       await poll();
 
       expect(eventsOf(MetricType.LARGE_REPLY_PRESSURE)).toHaveLength(2);
+    });
+
+    it('holds the hot commands for config_tune, with the threshold and the largest reply', async () => {
+      dbClient.getConfigValue = jest.fn().mockResolvedValue('8192');
+      const recently = Math.floor(Date.now() / 1000) - 60;
+      const entries = Array.from({ length: 5 }, (_, i) =>
+        largeReplyEntry(['GET', `k${i}`], 20000 + i, i + 1, recently),
+      );
+      commandLogAnalytics.getCachedEntries.mockReturnValue(entries);
+      await poll();
+      expect(service.largeReplyPressure('conn-1')).toEqual([
+        expect.objectContaining({ thresholdBytes: 8192, worstBytes: 20004, commands: ['GET'] }),
+      ]);
+
+      // The same replies logged two hours ago still alert, but hold nothing for config_tune.
+      const twoHoursAgo = Math.floor(Date.now() / 1000) - 2 * 3600;
+      commandLogAnalytics.getCachedEntries.mockReturnValue(
+        entries.map((entry) => ({ ...entry, timestamp: twoHoursAgo })),
+      );
+      await poll();
+      expect(service.largeReplyPressure('conn-1')).toEqual([]);
+
+      // The offenders cleared: nothing is held.
+      commandLogAnalytics.getCachedEntries.mockReturnValue([]);
+      await poll();
+      expect(service.largeReplyPressure('conn-1')).toEqual([]);
     });
 
     it('does not fire for a single rare large reply below the frequency floor', async () => {
@@ -5037,6 +5095,8 @@ describe('AnomalyService', () => {
             store = new MemoryAdapter();
             await store.initialize();
             runner = new PlacementRunner({ store, port: service });
+            // PlacementService wires the step gate in production; the first step is checked too.
+            runner.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
             service.setSlotMoveFollower(runner);
           });
           const execution = () => (rebalance() as { execution?: unknown } | undefined)?.execution;
@@ -5128,6 +5188,48 @@ describe('AnomalyService', () => {
             await planned();
 
             expect(service.cancelBlocker('conn-a')).toBeNull();
+          });
+
+          it('reads each node\'s memory in the same INFO call, for the target memory check', async () => {
+            const reply = (used: number, max: number | null) =>
+              `# Persistence\r\nrdb_bgsave_in_progress:0\r\naof_rewrite_in_progress:0\r\n` +
+              `# Replication\r\nrole:master\r\nconnected_slaves:0\r\n` +
+              `# Memory\r\nused_memory:${used}\r\n` +
+              (max === null ? '' : `maxmemory:${max}\r\n`);
+            const { clients, discovery } = dialMemory({
+              a0000000: reply(3_000, 4_000),
+              b0000000: reply(1_000, null),
+            });
+            for (const client of Object.values(clients)) {
+              (client as unknown as { ping: jest.Mock }).ping = jest.fn(async () => 'PONG');
+            }
+            (discovery as any).discoverNodesIsolated = jest.fn(async () =>
+              IDS.map((id, i) => ({
+                id,
+                address: ADDRS[i],
+                role: 'master',
+                state: 'healthy',
+                flags: ['master'],
+                slots: [],
+                configEpoch: i + 1,
+              })),
+            );
+            (service as any).connectionRegistry.get.mockReturnValue({
+              getClusterInfo: jest.fn(async () => ({ cluster_state: 'ok' })),
+            });
+
+            const facts = await service.readPlacementNodeFacts('conn-a', ['a0000000', 'b0000000']);
+
+            expect(clients.a0000000.info).toHaveBeenCalledTimes(1);
+            expect(clients.a0000000.info).toHaveBeenCalledWith('persistence', 'replication', 'memory');
+            expect(facts.memory).toEqual({
+              a0000000: { usedBytes: 3_000, maxBytes: 4_000, policy: null },
+              b0000000: null,
+            });
+            expect(facts.persistence).toEqual({
+              a0000000: { forkRunning: false },
+              b0000000: { forkRunning: false },
+            });
           });
 
           it('reads the placement facts of the shards it is asked about', async () => {
@@ -5233,10 +5335,30 @@ describe('AnomalyService', () => {
               a0000000: { cpuSec: 4, at: expect.any(Number) },
               b0000000: { cpuSec: 4, at: expect.any(Number) },
             });
-            expect(clients.a0000000.info).toHaveBeenCalledWith('cpu');
+            expect(clients.a0000000.info).toHaveBeenCalledWith('cpu', 'stats', 'errorstats');
             expect(clients.d0000000.info).not.toHaveBeenCalled();
             expect((discovery as any).discoverNodes).toHaveBeenCalledWith('conn-a');
             expect((discovery as any).discoverNodesIsolated).not.toHaveBeenCalled();
+          });
+
+          it('reads MOVED replies and commands with the CPU, and none without a stats section', async () => {
+            const cpu = '# CPU\r\nused_cpu_sys:1\r\nused_cpu_user:1\r\n';
+            const stats = (commands: string) =>
+              '# Stats\r\ntotal_commands_processed:' + commands + '\r\n';
+            const { discovery } = dialMemory({
+              a0000000: cpu + stats('5000') + '# Errorstats\r\nerrorstat_MOVED:count=12\r\n',
+              b0000000: cpu + stats('70'),
+              c0000000: cpu,
+            });
+            (discovery as any).discoverNodes = jest.fn(async () =>
+              ['a0000000', 'b0000000', 'c0000000'].map((id) => ({ id, role: 'master' })),
+            );
+
+            expect(await service.readPrimaryCpu('conn-a')).toEqual({
+              a0000000: { cpuSec: 2, at: expect.any(Number), moved: 12, commands: 5000 },
+              b0000000: { cpuSec: 2, at: expect.any(Number), moved: 0, commands: 70 },
+              c0000000: { cpuSec: 2, at: expect.any(Number) },
+            });
           });
 
           it('reads no primary CPU when the cluster cannot be listed', async () => {
@@ -7067,7 +7189,9 @@ describe('AnomalyService', () => {
               [source, 'conn-a', budget],
             ]);
             const lent = (discovery.getNodeConnection as jest.Mock).mock.calls.slice(shared);
-            expect(lent.map(([nodeId]) => nodeId)).toEqual(['a0000000']);
+            // Two reads are INFO of the source's slot export buffer: the baseline taken before
+            // the send and the follow's.
+            expect(lent.map(([nodeId]) => nodeId)).toEqual(['a0000000', 'a0000000', 'a0000000']);
           });
 
           it('dials the hot shard at the address the re-check read', async () => {
@@ -9785,10 +9909,16 @@ describe('AnomalyService', () => {
       });
 
       it('still raises the cluster state anomaly on every connection', async () => {
-        await pollCluster(CLUSTER_A);
-        setState(CLUSTER_A, 'fail');
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+        try {
+          await pollCluster(CLUSTER_A);
+          setState(CLUSTER_A, 'fail');
 
-        await pollCluster(CLUSTER_A);
+          await pollCluster(CLUSTER_A);
+          await jest.advanceTimersByTimeAsync(10_000);
+        } finally {
+          jest.useRealTimers();
+        }
 
         const raisedOn = storage.saveAnomalyEvent.mock.calls
           .map(([event]) => event)
@@ -10176,6 +10306,98 @@ describe('AnomalyService', () => {
       expect(persistenceEvents()).toHaveLength(2);
     });
 
+    it('holds a failed snapshot of a primary for bgsave_retry from its first read until ok', async () => {
+      mockPersistence({ rdb_last_bgsave_status: 'ok' });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+
+      mockPersistence({ rdb_last_bgsave_status: 'err' });
+      await poll();
+      const first = now;
+      now += 30_000;
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([
+        { nodeAddr: 'localhost:6379', since: first, lastAt: now },
+      ]);
+
+      // Not read again for 5 minutes: it holds nothing, and a later read starts over.
+      now += 5 * 60_000 + 1;
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([
+        expect.objectContaining({ since: now, lastAt: now }),
+      ]);
+
+      now += 1_000;
+      mockPersistence({ rdb_last_bgsave_status: 'ok' });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+    });
+
+    it('sends a command pinned to a run_id only on a socket that shows that run_id', async () => {
+      const calls: string[][] = [];
+      let runId = 'a'.repeat(40);
+      const client = {
+        call: jest.fn(async (...args: string[]) => {
+          calls.push(args);
+          return args[0] === 'INFO' ? `# Server\r\nrun_id:${runId}\r\n` : 'Background saving started';
+        }),
+      };
+      (service as any).clusterDiscovery = {
+        onNodeClientOnce: jest.fn(
+          async (_node: unknown, _connectionId: string, _timeoutMs: number, run: (c: unknown) => unknown) =>
+            run(client),
+        ),
+      };
+      const node = { id: '10.0.0.3:6379', role: 'master' as const, state: 'healthy' as const, slots: [], address: '10.0.0.3:6379' };
+
+      expect(await service.callNode('conn-1', node, ['BGSAVE'], 'a'.repeat(40))).toEqual({
+        status: 'replied',
+        reply: 'Background saving started',
+      });
+      expect(calls).toEqual([['INFO', 'server'], ['BGSAVE']]);
+
+      // Another node behind the same address: nothing is sent.
+      calls.length = 0;
+      runId = 'b'.repeat(40);
+      expect(await service.callNode('conn-1', node, ['BGSAVE'], 'a'.repeat(40))).toEqual({
+        status: 'not_sent',
+        message: `10.0.0.3:6379 answered as run_id ${'b'.repeat(40)}, not ${'a'.repeat(40)}; BGSAVE was not sent`,
+      });
+      expect(calls).toEqual([['INFO', 'server']]);
+    });
+
+    it('reads the fork memory check of a node by its address, own or through the fan-out', async () => {
+      // The connection's own node is found by the address it is registered with.
+      ((service as any).connectionRegistry.getConfig as jest.Mock).mockImplementation((id: string) =>
+        id === 'conn-1' ? { id, host: 'localhost', port: 6379 } : null,
+      );
+      expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(false);
+      (service as any).forkMemoryState.set('conn-1', { ackedLevel: 'critical', ackedKind: 'live-fork-oom' });
+      expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(true);
+      expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(false);
+      (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { ackedLevel: 'critical', ackedKind: 'live-fork-oom' });
+      expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(true);
+      (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { ackedLevel: 'warning', ackedKind: 'live-fork-oom' });
+      expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(false);
+    });
+
+    it('holds no failed snapshot for a replica, and drops it with the connection', async () => {
+      mockPersistence({ rdb_last_bgsave_status: 'err' });
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...(await (dbClient.getInfoParsed as jest.Mock)()),
+        server: { role: 'slave' },
+      });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+
+      mockPersistence({ rdb_last_bgsave_status: 'err' });
+      await poll();
+      expect(service.failedSnapshots('conn-1')).toHaveLength(1);
+      (service as any).onConnectionRemoved('conn-1');
+      expect(service.failedSnapshots('conn-1')).toEqual([]);
+    });
+
     it('fires CRITICAL with the time-ceiling reason when elapsed crosses the crit ceiling', async () => {
       // Distinct from a frozen-progress stall: keys may still be advancing, so
       // the event reports the duration ceiling rather than "no progress".
@@ -10449,8 +10671,8 @@ describe('AnomalyService', () => {
     });
   });
 
-  // ─── Duplicate-primary (split-brain) detection ─────────────────────────────
-  describe('duplicate primary detection', () => {
+  // ─── Empty primary in another's shard (valkey-io/valkey#2261) ──────────────
+  describe('empty shard primary detection', () => {
     const clusterInfoResponse = {
       server: { role: 'master' },
       clients: { connected_clients: '10', blocked_clients: '0' },
@@ -10467,10 +10689,50 @@ describe('AnomalyService', () => {
       },
     };
 
+    // CLUSTER SHARDS puts each empty primary in the shard of the node that owns its slots.
+    const conflictShards = [
+      {
+        shardId: 'shard-c',
+        slots: [[0, 5460]],
+        nodes: [
+          { id: 'nodeCCCCCCCC', role: 'master' },
+          { id: 'nodeAAAAAAAA', role: 'master' },
+        ],
+      },
+      {
+        shardId: 'shard-y',
+        slots: [[5461, 10922]],
+        nodes: [
+          { id: 'nodeYYYYYYYY', role: 'master' },
+          { id: 'nodeXXXXXXXX', role: 'master' },
+        ],
+      },
+    ];
+
+    // EMPTY_SHARD_PRIMARY_MIN_PERSIST_MS (30 s) and a second.
+    const GATE_MS = 31_000;
+    let now: number;
+
     beforeEach(() => {
       (dbClient.getInfoParsed as jest.Mock).mockResolvedValue(clusterInfoResponse);
       dbClient.getClusterInfo = jest.fn().mockResolvedValue({ cluster_state: 'ok' });
+      dbClient.getClusterShards = jest.fn().mockResolvedValue(conflictShards);
+      now = 1_700_000_000_000;
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
     });
+
+    afterEach(() => {
+      (Date.now as jest.Mock).mockRestore();
+    });
+
+    const conflicts = () => service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
+
+    // Polls the conflict as it is first seen and once it has lasted past the 30 seconds.
+    async function pollPastGate(): Promise<void> {
+      await poll();
+      now += GATE_MS;
+      await poll();
+    }
 
     const healthyNodes = [
       {
@@ -10497,6 +10759,7 @@ describe('AnomalyService', () => {
       },
     ];
 
+    // Node A gave up its slots to node C and stayed a primary in C's shard.
     const splitBrainNodes = [
       {
         id: 'nodeAAAAAAAA',
@@ -10507,7 +10770,7 @@ describe('AnomalyService', () => {
         pongReceived: 0,
         configEpoch: 4,
         linkState: 'connected',
-        slots: [[0, 5460]],
+        slots: [] as number[][],
       },
       {
         id: 'nodeCCCCCCCC',
@@ -10522,19 +10785,138 @@ describe('AnomalyService', () => {
       },
     ];
 
-    it('emits a CRITICAL anomaly when two primaries claim the same slots', async () => {
+    it('emits a WARNING when a primary with no slots shares a shard with the owner of its slots', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
-      await poll();
+      await pollPastGate();
 
       const events = service
         .getRecentEvents()
         .filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
       expect(events).toHaveLength(1);
-      expect(events[0].severity).toBe(AnomalySeverity.CRITICAL);
-      // Phantom is the lower-epoch node A; message points it at authoritative node C.
-      expect(events[0].message).toContain('nodeAAAA');
-      expect(events[0].message).toContain('nodeCCCC');
-      expect(events[0].message).toContain('split-brain');
+      expect(events[0].severity).toBe(AnomalySeverity.WARNING);
+      expect(events[0].message).toBe(
+        'WARNING: 10.0.0.1:6379 (nodeAAAA) is a primary with no slots in the same shard as 10.0.0.3:6379 (nodeCCCC), ' +
+          "which owns the shard's slots (valkey#2261, seen with `cluster-allow-replica-migration no`). " +
+          'It stays that way until it is made a replica: run `CLUSTER REPLICATE nodeCCCCCCCC` on 10.0.0.1:6379.',
+      );
+      expect(events[0].dedupeKey).toBe('empty-primary:nodeAAAAAAAA|nodeCCCCCCCC');
+    });
+
+    it('raises the warning only once the empty primary has lasted 30 seconds', async () => {
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await poll();
+      now += 29_000;
+      await poll();
+      expect(conflicts()).toHaveLength(0);
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([]);
+
+      now += 1_000;
+      await poll();
+
+      expect(conflicts()).toHaveLength(1);
+      expect(conflicts()[0].timestamp).toBe(now);
+    });
+
+    it('raises nothing for an empty primary that is gone within 30 seconds, as in a failover recovery', async () => {
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await poll();
+      now += 10_000;
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
+      await poll();
+      // Seen again: the 30 seconds start over.
+      now += 10_000;
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
+      await poll();
+      now += 25_000;
+      await poll();
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
+      now += 1_000;
+      await poll();
+
+      expect(conflicts()).toHaveLength(0);
+    });
+
+    it('closes the event once the empty primary is a replica of the owner', async () => {
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await pollPastGate();
+      const [event] = service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
+      expect(event.resolved).toBe(false);
+
+      const [empty, owner] = splitBrainNodes;
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue([
+        { ...empty, flags: ['myself', 'slave'], master: owner.id, configEpoch: owner.configEpoch },
+        owner,
+      ]);
+      dbClient.getClusterShards = jest.fn().mockResolvedValue([
+        { shardId: 'shard-c', slots: [[0, 5460]], nodes: [
+          { id: 'nodeCCCCCCCC', role: 'master' },
+          { id: 'nodeAAAAAAAA', role: 'replica' },
+        ] },
+      ]);
+      now += 5_000;
+      await poll();
+
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(event.id, expect.any(Number));
+      expect(event.resolved).toBe(true);
+
+      // Back in the stuck state, it is raised again once that lasts 30 seconds.
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
+      dbClient.getClusterShards = jest.fn().mockResolvedValue(conflictShards);
+      now += 5_000;
+      await pollPastGate();
+      const open = service
+        .getRecentEvents()
+        .filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY && !e.resolved);
+      expect(open).toHaveLength(1);
+      expect(open[0].id).not.toBe(event.id);
+    });
+
+    it('judges nothing without CLUSTER SHARDS', async () => {
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      dbClient.getClusterShards = jest.fn().mockRejectedValue(new Error('unknown command'));
+      await poll();
+
+      expect(service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY)).toEqual([]);
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([]);
+    });
+
+    it('reports the empty primary for primary_demote with when it was first seen', async () => {
+      const firstPoll = now;
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await poll();
+      now += 5_000;
+      await poll();
+      // Not before its warning is raised.
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([]);
+      now += GATE_MS;
+      await poll();
+
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([
+        {
+          nodeId: 'nodeAAAAAAAA',
+          address: '10.0.0.1:6379@16379',
+          ownerId: 'nodeCCCCCCCC',
+          ownerAddress: '10.0.0.3:6379@16379',
+          shardId: 'shard-c',
+          nodeEpoch: 4,
+          ownerEpoch: 9,
+          since: firstPoll,
+        },
+      ]);
+
+      // Gone on a failed read, and back on the next one with its first sighting kept.
+      (dbClient.getClusterNodes as jest.Mock).mockRejectedValue(new Error('CLUSTER NODES failed'));
+      await poll();
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([]);
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
+      await poll();
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([
+        expect.objectContaining({ nodeId: 'nodeAAAAAAAA', since: firstPoll }),
+      ]);
+
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
+      await poll();
+      expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([]);
     });
 
     it('names the stale primary on the event when another node reports the conflict', async () => {
@@ -10543,11 +10925,11 @@ describe('AnomalyService', () => {
         { ...stale, flags: ['master'] },
         { ...authoritative, flags: ['myself', 'master'] },
       ]);
-      await poll();
+      await pollPastGate();
 
       const [event] = service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
 
-      expect(event.node).toEqual({ nodeId: 'nodeAAAAAAAA', address: '10.0.0.1:6379', role: 'primary' });
+      expect(event.node).toEqual({ nodeId: 'nodeAAAAAAAA', address: '10.0.0.1:6379', role: 'primary', shardId: 'shard-c' });
     });
 
     it('emits no topology anomaly for a healthy cluster', async () => {
@@ -10563,7 +10945,7 @@ describe('AnomalyService', () => {
     it('keeps one event for an unsaved conflict that has left the ring', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
       storage.saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
-      await poll();
+      await pollPastGate();
       (service as any).recentAnomalies = [];
 
       await poll();
@@ -10576,16 +10958,15 @@ describe('AnomalyService', () => {
     it('raises the conflict again when the outbox drops its unsaved event', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
       storage.saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
+      await pollPastGate();
       await poll();
-      await poll();
-      const conflicts = () =>
-        service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
       const [first] = conflicts();
       expect(conflicts()).toHaveLength(1);
 
-      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + OUTBOX_MAX_AGE_MS + 1);
+      const raisedAt = now;
+      now += OUTBOX_MAX_AGE_MS + 1;
       await (service as any).drainPersistenceOutbox();
-      (Date.now as jest.Mock).mockRestore();
+      now = raisedAt + 1_000;
       storage.saveAnomalyEvent.mockResolvedValue(undefined);
       await poll();
 
@@ -10600,7 +10981,8 @@ describe('AnomalyService', () => {
         id,
         address: `10.0.0.${i + 8}:6379@16379`,
         flags: ['master'],
-        slots: [[5461, 10922]],
+        configEpoch: i + 2,
+        slots: i === 0 ? [] : [[5461, 10922]],
       }));
       const raisedFor = (id: string) =>
         service
@@ -10612,17 +10994,26 @@ describe('AnomalyService', () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
       storage.saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
       await poll();
-
+      // The second conflict is first seen 20 seconds later, so it is raised a poll after the first.
+      now += 20_000;
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue([
         ...splitBrainNodes,
         ...secondConflict,
       ]);
+      await poll();
+      now += 11_000;
+      await poll();
+      expect(raisedFor('nodeAAAAAAAA')).toHaveLength(1);
+      expect(raisedFor('nodeXXXXXXXX')).toHaveLength(0);
+
+      now += 20_000;
       storage.saveAnomalyEvent.mockImplementationOnce(() => {
         (service as any).persistenceOutbox.due(Date.now() + OUTBOX_MAX_AGE_MS + 1);
         return Promise.reject(new Error('storage down'));
       });
       await poll();
       storage.saveAnomalyEvent.mockResolvedValue(undefined);
+      now += 1_000;
       await poll();
 
       expect(raisedFor('nodeAAAAAAAA')).toHaveLength(2);
@@ -10630,16 +11021,14 @@ describe('AnomalyService', () => {
     });
 
     it('stays quiet when an older conflict is dropped after a newer one was saved', async () => {
-      const conflicts = () =>
-        service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
       storage.saveAnomalyEvent.mockRejectedValue(new Error('storage down'));
-      await poll();
+      await pollPastGate();
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
       await poll();
       storage.saveAnomalyEvent.mockResolvedValue(undefined);
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
-      await poll();
+      await pollPastGate();
       expect(conflicts()).toHaveLength(2);
 
       (service as any).persistenceOutbox.due(Date.now() + OUTBOX_MAX_AGE_MS + 1);
@@ -10650,7 +11039,7 @@ describe('AnomalyService', () => {
 
     it('dedupes a persistent conflict to a single alert across polls', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
-      await poll();
+      await pollPastGate();
       await poll();
       await poll();
 
@@ -10662,13 +11051,13 @@ describe('AnomalyService', () => {
 
     it('re-alerts when a conflict resolves and later recurs', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
-      await poll(); // conflict → 1 alert
+      await pollPastGate(); // conflict → 1 alert
 
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
       await poll(); // resolved → clears dedupe
 
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
-      await poll(); // recurs → new alert
+      await pollPastGate(); // recurs → new alert
 
       const events = service
         .getRecentEvents()
@@ -10686,24 +11075,108 @@ describe('AnomalyService', () => {
       expect(events).toHaveLength(0);
     });
 
-    it('re-alerts on a recurring conflict after an intervening failed poll (no stale dedupe)', async () => {
-      // Poll 1: conflict observed → alert, signature stored.
+    it('keeps one open event across a failed poll and closes it once the node is fixed', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
-      await poll();
+      await pollPastGate();
+      const [event] = conflicts();
 
-      // Poll 2: poll fails — no observation, dedupe state must be cleared so a
-      // possible missed heal cannot suppress the next alert.
       (dbClient.getClusterNodes as jest.Mock).mockRejectedValue(new Error('CLUSTER NODES failed'));
       await poll();
-
-      // Poll 3: conflict present again → must re-alert.
       (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(splitBrainNodes);
       await poll();
 
-      const events = service
-        .getRecentEvents()
-        .filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY);
-      expect(events).toHaveLength(2);
+      expect(conflicts()).toEqual([event]);
+      expect(event.resolved).toBe(false);
+
+      (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
+      await poll();
+
+      expect(event.resolved).toBe(true);
+      expect(storage.resolveAnomaly).toHaveBeenCalledWith(event.id, expect.any(Number));
+    });
+
+    it('raises the warning again on the next poll when it was resolved by hand while the node is still stuck', async () => {
+      dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+      await pollPastGate();
+      const [first] = conflicts();
+
+      await service.resolveAnomaly(first.id);
+      await poll();
+
+      const open = conflicts().filter((e) => !e.resolved);
+      expect(conflicts()).toHaveLength(2);
+      expect(open).toHaveLength(1);
+      expect(open[0].id).not.toBe(first.id);
+    });
+
+    describe('with its warning left open before a restart', () => {
+      const SIGNATURE = 'nodeAAAAAAAA|nodeCCCCCCCC';
+      const row = (id: string, timestamp: number, dedupeKey?: string) => ({
+        id,
+        timestamp,
+        metricType: MetricType.CLUSTER_TOPOLOGY,
+        severity: AnomalySeverity.WARNING,
+        message: 'msg',
+        resolved: false,
+        connectionId: mockCtx.connectionId,
+        ...(dedupeKey === undefined ? {} : { dedupeKey }),
+      });
+      let rows: ReturnType<typeof row>[];
+      const closedIds = (): string[] => storage.resolveAnomaly.mock.calls.map(([id]) => id).sort();
+
+      beforeEach(() => {
+        rows = [
+          row('stored-new', now - 60_000, `empty-primary:${SIGNATURE}`),
+          row('stored-old', now - 600_000, `empty-primary:${SIGNATURE}`),
+          // A stuck replica warning, and a duplicate primary warning of an older release.
+          row('stuck-replica', now - 60_000),
+          row('legacy-duplicate-primary', now - 900_000),
+        ];
+        storage.getAnomalyEvents.mockImplementation(async ({ metricType, offset, resolved }) =>
+          metricType === MetricType.CLUSTER_TOPOLOGY && !offset && resolved === false
+            ? rows.filter((r) => !closedIds().includes(r.id))
+            : [],
+        );
+        (service as any).connectionRegistry.getConfig.mockImplementation((id: string) => ({ id }));
+      });
+
+      it('picks up the open event instead of raising a second one, and closes it once the node is fixed', async () => {
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+        await pollPastGate();
+        await (service as any).drainPersistenceOutbox();
+
+        expect(conflicts()).toHaveLength(0);
+        expect(closedIds()).toEqual(['stored-old']);
+        expect(service.emptyShardPrimaries(mockCtx.connectionId)).toEqual([
+          expect.objectContaining({ nodeId: 'nodeAAAAAAAA', ownerId: 'nodeCCCCCCCC' }),
+        ]);
+
+        (dbClient.getClusterNodes as jest.Mock).mockResolvedValue(healthyNodes);
+        await poll();
+        await (service as any).drainPersistenceOutbox();
+
+        expect(closedIds()).toEqual(['stored-new', 'stored-old']);
+        expect(conflicts()).toHaveLength(0);
+      });
+
+      it('leaves the other cluster_topology rows alone', async () => {
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(healthyNodes);
+        await pollPastGate();
+        await (service as any).drainPersistenceOutbox();
+
+        expect(closedIds()).toEqual(['stored-new', 'stored-old']);
+      });
+
+      it('raises the warning again when the picked up event is resolved by hand', async () => {
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(splitBrainNodes);
+        await poll();
+        rows = rows.filter((r) => r.id !== 'stored-new');
+        now += GATE_MS;
+        await poll();
+
+        expect(conflicts()).toHaveLength(1);
+        expect(conflicts()[0].dedupeKey).toBe(`empty-primary:${SIGNATURE}`);
+      });
     });
   });
 
@@ -10987,6 +11460,33 @@ describe('AnomalyService', () => {
     const slotEvents = () =>
       service.getRecentEvents().filter((e) => e.metricType === MetricType.REPLICA_SLOT_STATE);
 
+    it('reports replica slot flags for slot_state_reset once alerted, but not slot-view divergence', async () => {
+      // repC owns slots without migration markers: a divergence, which SETSLOT STABLE does not fix.
+      const divergentReplica = {
+        ...badReplicaNodes[1],
+        id: 'repC',
+        address: '10.0.0.3:6380@16380',
+        slots: [[100, 101]],
+        importingSlots: undefined,
+      };
+      dbClient.getClusterNodes = jest
+        .fn()
+        .mockResolvedValue([...badReplicaNodes, divergentReplica]);
+      dbClient.getClusterShards = jest.fn().mockResolvedValue([
+        { slots: [[0, 16383]], nodes: [...shards[0].nodes, { id: 'repC', role: 'replica' }] },
+      ]);
+      const firstPoll = now;
+      await poll();
+      expect(service.replicaSlotFlags(mockCtx.connectionId)).toEqual([]);
+
+      now += 31_000;
+      await poll();
+      expect(slotEvents()).toHaveLength(2);
+      expect(service.replicaSlotFlags(mockCtx.connectionId)).toEqual([
+        { replicaId: 'repB', replicaAddress: '10.0.0.2:6380@16380', slots: [42], since: firstPoll },
+      ]);
+    });
+
     it('does not alert within the persistence grace window', async () => {
       dbClient.getClusterNodes = jest.fn().mockResolvedValue(badReplicaNodes);
       dbClient.getClusterShards = jest.fn().mockResolvedValue(shards);
@@ -11009,6 +11509,12 @@ describe('AnomalyService', () => {
       expect(events[0].message).toContain('1664');
       expect(events[0].message).toContain('CLUSTER SETSLOT');
       expect(events[0].message).toContain('IMPORTING');
+      // A replica refuses SETSLOT from a client: the advice names its primary.
+      expect(events[0].message).toContain(
+        'Only once its primary 10.0.0.1:6379 shows no migrating or importing flag for those slots and no slot move is running, ' +
+          'run `CLUSTER SETSLOT <slot> STABLE` on it for each affected slot (42); a primary of Valkey 8.0 or later passes it on to its replicas. ' +
+          'While the primary still flags a slot, the move is still running, and STABLE would abort it.',
+      );
     });
 
     it('raises the state again when the outbox drops its unsaved event', async () => {
@@ -15831,6 +16337,1020 @@ describe('AnomalyService', () => {
       }
       expect(activeCriticalRaft()).toHaveLength(1);
     });
+
+    describe('grouped across nodes', () => {
+      const NODES = ['r0', 'r1', 'r2'];
+      let registered: string[];
+      let roles: Record<string, string>;
+      let terms: Record<string, number>;
+      let contexts: Map<string, ConnectionContext>;
+
+      const raftCtx = (id: string): ConnectionContext => {
+        const known = contexts.get(id);
+        if (known) return known;
+        const created = {
+          ...mockCtx,
+          connectionId: id,
+          connectionName: id,
+          client: {
+            ...dbClient,
+            getClusterInfo: jest.fn(async () =>
+              raftInfo({
+                cluster_raft_role: roles[id] ?? 'leader',
+                cluster_raft_current_term: String(terms[id] ?? 1),
+              }),
+            ),
+          },
+        } as unknown as ConnectionContext;
+        contexts.set(id, created);
+        return created;
+      };
+      const pollAll = async (ids: string[] = registered) => {
+        for (const id of ids) await poll(raftCtx(id));
+      };
+      const setRole = (ids: string[], role: string) => ids.forEach((id) => (roles[id] = role));
+      const afterWindow = async () => {
+        now += 10_000;
+        await jest.advanceTimersByTimeAsync(10_000);
+        await new Promise((resolve) => setImmediate(resolve));
+      };
+      const loseQuorum = async (ids: string[]) => {
+        setRole(ids, 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        await pollAll();
+        await afterWindow();
+      };
+      const recover = async (ids: string[]) => {
+        setRole(ids, 'leader');
+        await pollAll([...registered.filter((id) => !ids.includes(id)), ...ids]);
+      };
+      const webhooks = (severity: AnomalySeverity) =>
+        anomalyWebhookSink.dispatchAnomalyWebhook.mock.calls
+          .map(([event]) => event)
+          .filter((event) => event.metricType === MetricType.RAFT_HEALTH && event.severity === severity);
+      const stored = (severity: AnomalySeverity) => [
+        ...new Map(
+          storage.saveAnomalyEvent.mock.calls
+            .map(([event]) => event)
+            .filter((event) => event.metricType === MetricType.RAFT_HEALTH && event.severity === severity)
+            .map((event) => [event.id, event]),
+        ).values(),
+      ];
+      const leaderOf = (severity: AnomalySeverity) => {
+        const leader = service
+          .getRecentEvents()
+          .find((e) => e.metricType === MetricType.RAFT_HEALTH && e.severity === severity && e.clusterWide);
+        if (!leader) throw new Error('no grouped leader');
+        return leader;
+      };
+      const isResolved = (id: string) => service.getRecentEvents().find((e) => e.id === id)?.resolved === true;
+      const restart = () => {
+        const internals = service as unknown as Record<string, { clear(): void } | number | undefined>;
+        const state = ['lastPolledAt', 'raftMode', 'raftLeaderlessSince', 'raftWatchCommit', 'raftLastSeeking', 'raftObserved'];
+        for (const name of state) (internals[name] as { clear(): void } | undefined)?.clear();
+        internals.pollingStartedAt = undefined;
+      };
+
+      beforeEach(async () => {
+        jest.useFakeTimers({ doNotFake: ['Date', 'setImmediate', 'nextTick', 'performance'] });
+        registered = [...NODES];
+        roles = {};
+        terms = {};
+        contexts = new Map();
+        (anomalyWebhookSink as unknown as Record<string, jest.Mock>).dispatchScopedAnomalyWebhook = jest
+          .fn()
+          .mockResolvedValue(undefined);
+        const registry = (service as any).connectionRegistry;
+        registry.getConfig.mockImplementation((id: string) =>
+          registered.includes(id)
+            ? { id, membership: { seedId: 'raft-seed', nodeId: id, origin: 'auto', source: 'cluster' } }
+            : null,
+        );
+        registry.list = jest.fn(() => registered.map((id) => ({ id, host: '10.0.0.1', port: 6379 })));
+        registry.isListed.mockImplementation((id: string) => registered.includes(id));
+        await pollAll();
+      });
+      afterEach(() => jest.useRealTimers());
+
+      it('three nodes losing quorum send one CRITICAL', async () => {
+        await loseQuorum(NODES);
+
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(1);
+        expect(sent[0].message).toMatch(/^Raft has no reachable leader on 3 of 3 nodes/);
+      });
+
+      it('no duplicate while pending', async () => {
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        await pollAll();
+        now += 1_000;
+        await pollAll();
+        now += 1_000;
+        await pollAll();
+        await afterWindow();
+
+        expect(stored(AnomalySeverity.CRITICAL).filter((event) => event.connectionId === 'r1')).toHaveLength(1);
+      });
+
+      it('the leader stays active until the last node recovers', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const others = NODES.filter((id) => id !== leader.connectionId);
+
+        await recover([leader.connectionId!]);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await recover(others);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a removed member does not hold the leader', async () => {
+        registered = ['r0', 'r1'];
+        await pollAll();
+        await loseQuorum(registered);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = registered.find((id) => id !== leader.connectionId)!;
+
+        registered = [leader.connectionId!];
+        (service as any).onConnectionRemoved(member);
+        await recover(registered);
+
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a second quorum loss after recovery pages again', async () => {
+        await loseQuorum(NODES);
+        await recover(NODES);
+        await pollAll();
+        await loseQuorum(NODES);
+
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(2);
+        sent.forEach((event) => expect(event.message).toMatch(/^Raft has no reachable leader on 3 of 3 nodes/));
+      });
+
+      it('a re-pin after the grouped leader is dismissed pages, and so does the next loss', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        await service.resolveAnomaly(leader.id);
+
+        now += 1_000;
+        await pollAll();
+        await afterWindow();
+        expect(webhooks(AnomalySeverity.CRITICAL)).toHaveLength(2);
+        expect(webhooks(AnomalySeverity.CRITICAL)[1].connectionId).toBe(leader.connectionId);
+
+        await recover(NODES);
+        await pollAll();
+        await loseQuorum(NODES);
+
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(3);
+        expect(sent[2].message).toMatch(/^Raft has no reachable leader on 3 of 3 nodes/);
+      });
+
+      it('a leader with two members stays open until both recover', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const [first, second] = NODES.filter((id) => id !== leader.connectionId);
+
+        await recover([leader.connectionId!, first]);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await recover([second]);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a leader whose grown count failed to save still waits for its member', async () => {
+        await loseQuorum(['r0']);
+        const leader = service.getRecentEvents().find((e) => e.metricType === MetricType.RAFT_HEALTH)!;
+        let failed = false;
+        storage.saveAnomalyEvent.mockImplementation(async (event: { id: string }) => {
+          if (event.id === leader.id && !failed) {
+            failed = true;
+            throw new Error('storage down');
+          }
+        });
+        now += 1_000;
+        await loseQuorum(['r0', 'r1']);
+        expect(failed).toBe(true);
+        delete leader.clusterWide;
+        leader.affectedConnections = 1;
+
+        await recover(['r0']);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await recover(['r1']);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('members of a dismissed leader re-emit and regroup into one page', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const oldMembers = service
+          .getRecentEvents()
+          .filter((e) => e.fleetEpisodeId === leader.id)
+          .map((e) => e.id);
+        await service.resolveAnomaly(leader.id);
+
+        now += 1_000;
+        await pollAll();
+        await afterWindow();
+
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(2);
+        expect(sent[1].message).toMatch(/^Raft has no reachable leader on 3 of 3 nodes/);
+        oldMembers.forEach((id) => expect(isResolved(id)).toBe(true));
+      });
+
+      it('members of a removed leader regroup into one page and then stay quiet', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const members = NODES.filter((id) => id !== leader.connectionId);
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, unknown>) =>
+          options.connectionId === leader.connectionId &&
+          options.metricType === MetricType.RAFT_HEALTH &&
+          options.resolved === false
+            ? [{ id: leader.id, metricType: MetricType.RAFT_HEALTH, connectionId: leader.connectionId }]
+            : [],
+        );
+        registered = members;
+        (service as any).onConnectionRemoved(leader.connectionId);
+        await (service as any).sweepRemovedConnections();
+        storage.getAnomalyEvents.mockResolvedValue([]);
+        expect(isResolved(leader.id)).toBe(true);
+
+        for (let round = 0; round < 3; round++) {
+          now += 1_000;
+          await pollAll(members);
+        }
+        await afterWindow();
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(2);
+        expect(sent[1].message).toMatch(/^Raft has no reachable leader on 2 of 2 nodes/);
+
+        const saves = stored(AnomalySeverity.CRITICAL).length;
+        for (let round = 0; round < 3; round++) {
+          now += 1_000;
+          await pollAll(members);
+        }
+        expect(stored(AnomalySeverity.CRITICAL)).toHaveLength(saves);
+      });
+
+      it('a re-pin after a single-node outage is dismissed pages', async () => {
+        await loseQuorum(['r1']);
+        const [first] = webhooks(AnomalySeverity.CRITICAL);
+        await service.resolveAnomaly(first.id);
+
+        now += 1_000;
+        await pollAll();
+        await afterWindow();
+
+        const sent = webhooks(AnomalySeverity.CRITICAL);
+        expect(sent).toHaveLength(2);
+        expect(sent[1].connectionId).toBe('r1');
+        expect(sent[1].id).not.toBe(first.id);
+      });
+
+      it('after a restart, members not yet polled still hold the leader', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const others = NODES.filter((id) => id !== leader.connectionId);
+        const internals = service as unknown as {
+          lastPolledAt: Map<string, number>;
+          raftMode: Map<string, boolean>;
+          pollingStartedAt?: number;
+        };
+        internals.lastPolledAt.clear();
+        internals.raftMode.clear();
+        internals.pollingStartedAt = undefined;
+
+        now += 5_000;
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await pollAll(others);
+        await recover(others);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it("a node's recovery does not end the hold another node's outage opened", async () => {
+        (service as any).fleetSpikes.options.outages[MetricType.RAFT_HEALTH].maxHoldMs = 120_000;
+        await loseQuorum(['r0']);
+        now += 121_000;
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        await pollAll();
+        await afterWindow();
+        expect(webhooks(AnomalySeverity.CRITICAL).map((event) => event.connectionId)).toEqual(['r0', 'r1']);
+
+        await recover(['r0']);
+        setRole(['r2'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        await pollAll();
+        await afterWindow();
+
+        expect(webhooks(AnomalySeverity.CRITICAL)).toHaveLength(2);
+      });
+
+      it('after a restart, members recovering first do not close a leader that has not polled yet', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const others = NODES.filter((id) => id !== leader.connectionId);
+        restart();
+
+        now += 5_000;
+        setRole(others, 'leader');
+        await pollAll(others);
+        expect(isResolved(leader.id)).toBe(false);
+
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('after a restart, a leader whose Raft check failed is not closed by its members', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const others = NODES.filter((id) => id !== leader.connectionId);
+        restart();
+
+        now += 5_000;
+        const clusterInfo = raftCtx(leader.connectionId!).client.getClusterInfo as jest.Mock;
+        const healthy = clusterInfo.getMockImplementation();
+        clusterInfo.mockRejectedValue(new Error('CLUSTER INFO timed out'));
+        await pollAll([leader.connectionId!]);
+        setRole(others, 'leader');
+        await pollAll(others);
+        expect(isResolved(leader.id)).toBe(false);
+
+        clusterInfo.mockImplementation(healthy);
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it("a member's poll during the outage reads only the leader row", async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        storage.getAnomalyEvents.mockClear();
+
+        now += 1_000;
+        await pollAll();
+
+        const episodeReads = storage.getAnomalyEvents.mock.calls
+          .map(([options]) => options)
+          .filter((options) => options.fleetEpisodeId === leader.id);
+        expect(episodeReads.length).toBeGreaterThan(0);
+        episodeReads.forEach((options) =>
+          expect(options).toEqual(expect.objectContaining({ excludeFleetMembers: true, limit: 1 })),
+        );
+      });
+
+      it('a failed episode read does not close the leader', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        (service as any).keepRecentAnomalies((event: AnomalyEvent) => event.fleetEpisodeId !== leader.id);
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, unknown>) => {
+          if (options.fleetEpisodeId) throw new Error('storage down');
+          return [];
+        });
+
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+
+        expect(isResolved(leader.id)).toBe(false);
+      });
+
+      it('fresh churn after a grouped churn warning settles warns again', async () => {
+        const churn = async () => {
+          for (let election = 0; election < 3; election++) {
+            now += 1_000;
+            NODES.forEach((id) => (terms[id] = (terms[id] ?? 1) + 1));
+            await pollAll();
+          }
+          await afterWindow();
+        };
+        await churn();
+        const leader = leaderOf(AnomalySeverity.WARNING);
+        now += 61_000;
+        await pollAll();
+        now += 1_000;
+        await pollAll();
+        expect(isResolved(leader.id)).toBe(true);
+
+        await churn();
+
+        expect(webhooks(AnomalySeverity.WARNING)).toHaveLength(2);
+      });
+
+      it('churn from three nodes sends one WARNING', async () => {
+        for (let election = 0; election < 3; election++) {
+          now += 1_000;
+          NODES.forEach((id) => (terms[id] = (terms[id] ?? 1) + 1));
+          await pollAll();
+        }
+        await afterWindow();
+
+        const sent = webhooks(AnomalySeverity.WARNING);
+        expect(sent).toHaveLength(1);
+        expect(sent[0].message).toMatch(/^Raft leadership is flapping on 3 of 3 nodes/);
+      });
+
+      it('a churn leader settles after its members', async () => {
+        for (let election = 0; election < 3; election++) {
+          now += 1_000;
+          NODES.forEach((id) => (terms[id] = (terms[id] ?? 1) + 1));
+          await pollAll();
+        }
+        await afterWindow();
+        const leader = leaderOf(AnomalySeverity.WARNING);
+        const others = NODES.filter((id) => id !== leader.connectionId);
+
+        now += 49_000;
+        await pollAll();
+        now += 1_000;
+        await pollAll([leader.connectionId!, ...others]);
+        expect(isResolved(leader.id)).toBe(false);
+
+        now += 1_000;
+        await pollAll();
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      const activeFeed = () =>
+        service.getRecentAnomalies(undefined, undefined, AnomalySeverity.CRITICAL, MetricType.RAFT_HEALTH, 100, undefined, true);
+      const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+      it('a node confirming quorum loss while the leader is closing keeps an active alert', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        let release: (() => void) | undefined;
+        storage.resolveAnomaly.mockImplementationOnce(
+          () => new Promise((done) => (release = () => done(true))),
+        );
+        setRole(['r0'], 'leader');
+        const closing = poll(raftCtx('r0'));
+        for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+        expect(release).toBeDefined();
+
+        await pollAll(['r1', 'r2']);
+        release!();
+        await closing;
+        await nextTurn();
+
+        expect(isResolved(leader.id)).toBe(true);
+        expect((await activeFeed()).map((event) => event.connectionId)).toEqual(['r1']);
+        expect(webhooks(AnomalySeverity.CRITICAL).map((event) => event.connectionId)).toEqual(['r0', 'r1']);
+      });
+
+      it('a retried close of the leader waits for a node that joined after the first attempt failed', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0', 'r1']);
+        expect(isResolved(leader.id)).toBe(false);
+        expect(
+          service.getRecentEvents().filter((event) => event.fleetEpisodeId === leader.id).map((event) => event.connectionId),
+        ).toEqual(['r1']);
+
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+
+        await recover(['r1']);
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a dismissal made while a retried close waits on its member read still saves', async () => {
+        await loseQuorum(['r0', 'r1']);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = ['r0', 'r1'].find((id) => id !== leader.connectionId)!;
+        now += 5_000;
+        (service as any).lastPolledAt.set(member, now - 10 * (service as any).getIntervalMs());
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+        expect(isResolved(leader.id)).toBe(false);
+        await pollAll([member]);
+        let release: (() => void) | undefined;
+        storage.getAnomalyEvents.mockImplementation((options: Record<string, unknown>) =>
+          options.fleetEpisodeId && !options.excludeFleetMembers && !release
+            ? new Promise((done) => (release = () => done([])))
+            : Promise.resolve([]),
+        );
+        const tick = (service as any).outboxTick();
+        for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+        expect(release).toBeDefined();
+
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        expect(await service.resolveAnomaly(leader.id)).toBe(false);
+        release!();
+        await tick;
+
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a retried close of the leader stays queued when the member read fails', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0']);
+        expect(isResolved(leader.id)).toBe(false);
+        let failures = 1;
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, unknown>) => {
+          if (options.fleetEpisodeId && !options.excludeFleetMembers && failures > 0) {
+            failures -= 1;
+            throw new Error('storage down');
+          }
+          return [];
+        });
+
+        await (service as any).outboxTick();
+        expect(failures).toBe(0);
+        expect(isResolved(leader.id)).toBe(false);
+        now += 11_000;
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a retried rewrite that carries an automatic close keeps the leader while a joined node is down', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0']);
+        let rewriteFailed = false;
+        storage.saveAnomalyEvent.mockImplementation(async (event: { id: string }) => {
+          if (event.id === leader.id && !rewriteFailed) {
+            rewriteFailed = true;
+            throw new Error('storage down');
+          }
+        });
+        await pollAll(['r1']);
+        expect(rewriteFailed).toBe(true);
+
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+        const saved = storage.saveAnomalyEvent.mock.calls.map(([event]) => event).filter((event) => event.id === leader.id);
+        expect(saved[saved.length - 1]).toEqual(expect.objectContaining({ resolved: false, affectedConnections: 2 }));
+      });
+
+      it('a node that joins after a failed close and a failed count update keeps the leader open', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1', 'r2'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0']);
+        let rewriteFailed = false;
+        storage.saveAnomalyEvent.mockImplementation(async (event: { id: string }) => {
+          if (event.id === leader.id && !rewriteFailed) {
+            rewriteFailed = true;
+            throw new Error('storage down');
+          }
+        });
+        await pollAll(['r1']);
+        expect(rewriteFailed).toBe(true);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await pollAll(['r2']);
+        await nextTurn();
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+        const saved = storage.saveAnomalyEvent.mock.calls.map(([event]) => event).filter((event) => event.id === leader.id);
+        expect(saved.some((event) => event.resolved)).toBe(false);
+        expect(saved[saved.length - 1]).toEqual(expect.objectContaining({ resolved: false, affectedConnections: 3 }));
+        const members = service
+          .getRecentEvents()
+          .filter((event) => event.fleetEpisodeId === leader.id && !event.resolved)
+          .map((event) => event.connectionId);
+        expect(members.sort()).toEqual(['r1', 'r2']);
+      });
+
+      it('a close canceled by a join while the outbox drain is paused is not retried', async () => {
+        await loseQuorum(['r0']);
+        const [leader] = webhooks(AnomalySeverity.CRITICAL);
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        (service as any).persistenceOutbox.enqueueResolve('queued-dismissal', now, now);
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole(['r0'], 'leader');
+        await pollAll(['r0']);
+        expect((service as any).persistenceOutbox.has(leader.id)).toBe(true);
+        const original = storage.resolveAnomaly.getMockImplementation();
+        let release: (() => void) | undefined;
+        storage.resolveAnomaly.mockImplementation((id: string, ...rest: unknown[]) =>
+          id === 'queued-dismissal' && !release
+            ? new Promise((done) => (release = () => done(true)))
+            : original!(id, ...rest),
+        );
+        const draining = (service as any).outboxTick();
+        for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+        expect(release).toBeDefined();
+
+        await pollAll(['r1']);
+        expect(isResolved(leader.id)).toBe(false);
+        release!();
+        await draining;
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+        expect(storage.resolveAnomaly.mock.calls.filter(([id]) => id === leader.id)).toHaveLength(1);
+      });
+
+      it('an existing member that polls while the leader close is writing keeps an active alert', async () => {
+        await loseQuorum(['r0', 'r1']);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = ['r0', 'r1'].find((id) => id !== leader.connectionId)!;
+        now += 5_000;
+        let release: (() => void) | undefined;
+        storage.resolveAnomaly.mockImplementationOnce(
+          () => new Promise((done) => (release = () => done(true))),
+        );
+        setRole([leader.connectionId!], 'leader');
+        const closing = poll(raftCtx(leader.connectionId!));
+        for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+        expect(release).toBeDefined();
+
+        await pollAll([member]);
+        release!();
+        await closing;
+        await nextTurn();
+
+        expect(isResolved(leader.id)).toBe(true);
+        expect((await activeFeed()).map((event) => event.connectionId)).toEqual([member]);
+      });
+
+      it('an existing member that polls during a leader close that fails stays a single member', async () => {
+        await loseQuorum(['r0', 'r1']);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = ['r0', 'r1'].find((id) => id !== leader.connectionId)!;
+        now += 5_000;
+        let fail: (() => void) | undefined;
+        storage.resolveAnomaly.mockImplementationOnce(
+          () => new Promise((_, reject) => (fail = () => reject(new Error('storage down')))),
+        );
+        setRole([leader.connectionId!], 'leader');
+        const closing = poll(raftCtx(leader.connectionId!));
+        for (let turn = 0; turn < 50 && !fail; turn++) await nextTurn();
+        expect(fail).toBeDefined();
+
+        await pollAll([member]);
+        fail!();
+        await closing;
+        await nextTurn();
+
+        expect(isResolved(leader.id)).toBe(false);
+        expect((await activeFeed()).map((event) => event.id)).toEqual([leader.id]);
+        const open = service.getRecentEvents().filter((event) => event.connectionId === member && !event.resolved);
+        expect(open).toHaveLength(1);
+      });
+
+      describe('a member removed while the leader close is writing', () => {
+        const pauseLeaderClose = async (leaderConnection: string) => {
+          let settle: ((landed: boolean) => void) | undefined;
+          storage.resolveAnomaly.mockImplementationOnce(
+            () =>
+              new Promise((done, reject) => {
+                settle = (landed) => (landed ? done(true) : reject(new Error('storage down')));
+              }),
+          );
+          setRole([leaderConnection], 'leader');
+          const closing = poll(raftCtx(leaderConnection));
+          for (let turn = 0; turn < 50 && !settle; turn++) await nextTurn();
+          expect(settle).toBeDefined();
+          return async (landed: boolean) => {
+            settle!(landed);
+            await closing;
+            await nextTurn();
+          };
+        };
+        const removeNode = async (id: string) => {
+          registered = registered.filter((node) => node !== id);
+          (service as any).onConnectionRemoved(id);
+          await (service as any).sweepRemovedConnections();
+        };
+        const setup = async () => {
+          await loseQuorum(['r0', 'r1']);
+          const leader = leaderOf(AnomalySeverity.CRITICAL);
+          const member = ['r0', 'r1'].find((id) => id !== leader.connectionId)!;
+          now += 5_000;
+          return { leader, member };
+        };
+        const expectNothingFor = async (member: string, leaderId: string) => {
+          expect(await activeFeed()).toEqual([]);
+          expect(webhooks(AnomalySeverity.CRITICAL).map((event) => event.id)).toEqual([leaderId]);
+          expect(raftEvents().filter((event) => event.connectionId === member)).toHaveLength(1);
+        };
+
+        it('is not raised when it polled before the removal and the close lands', async () => {
+          const { leader, member } = await setup();
+          const settle = await pauseLeaderClose(leader.connectionId!);
+
+          await pollAll([member]);
+          await removeNode(member);
+          await settle(true);
+
+          expect(isResolved(leader.id)).toBe(true);
+          await expectNothingFor(member, leader.id);
+        });
+
+        it('is not raised when its poll finishes after the removal and the close lands', async () => {
+          const { leader, member } = await setup();
+          const settle = await pauseLeaderClose(leader.connectionId!);
+          let resume: (() => void) | undefined;
+          storage.getAnomalyEvents.mockImplementation((options: Record<string, unknown>) =>
+            options.excludeFleetMembers && options.fleetEpisodeId === leader.id && !resume
+              ? new Promise((done) => (resume = () => done([])))
+              : Promise.resolve([]),
+          );
+          const polling = poll(raftCtx(member));
+          for (let turn = 0; turn < 50 && !resume; turn++) await nextTurn();
+          expect(resume).toBeDefined();
+
+          await removeNode(member);
+          resume!();
+          await polling;
+          await settle(true);
+
+          expect(isResolved(leader.id)).toBe(true);
+          await expectNothingFor(member, leader.id);
+        });
+
+        it('is not raised when it is removed while its old row is being resolved', async () => {
+          const { leader, member } = await setup();
+          const settle = await pauseLeaderClose(leader.connectionId!);
+          await pollAll([member]);
+          const [memberRow] = raftEvents().filter((event) => event.connectionId === member);
+          const original = storage.resolveAnomaly.getMockImplementation();
+          let release: (() => void) | undefined;
+          storage.resolveAnomaly.mockImplementation((id: string, ...rest: unknown[]) =>
+            id === memberRow.id && !release
+              ? new Promise((done) => (release = () => done(true)))
+              : original!(id, ...rest),
+          );
+
+          const landing = settle(true);
+          for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+          expect(release).toBeDefined();
+          await removeNode(member);
+          release!();
+          await landing;
+
+          expect(isResolved(leader.id)).toBe(true);
+          await expectNothingFor(member, leader.id);
+        });
+
+        it('is not raised when it is retired with its config kept while its old row is being resolved', async () => {
+          const { leader, member } = await setup();
+          const settle = await pauseLeaderClose(leader.connectionId!);
+          await pollAll([member]);
+          const [memberRow] = raftEvents().filter((event) => event.connectionId === member);
+          const original = storage.resolveAnomaly.getMockImplementation();
+          let release: (() => void) | undefined;
+          storage.resolveAnomaly.mockImplementation((id: string, ...rest: unknown[]) =>
+            id === memberRow.id && !release
+              ? new Promise((done) => (release = () => done(true)))
+              : original!(id, ...rest),
+          );
+
+          const landing = settle(true);
+          for (let turn = 0; turn < 50 && !release; turn++) await nextTurn();
+          expect(release).toBeDefined();
+          const registry = (service as any).connectionRegistry;
+          const retiredConfig = registry.getConfig(member);
+          const configOf = registry.getConfig.getMockImplementation();
+          registry.getConfig.mockImplementation((id: string) => (id === member ? retiredConfig : configOf(id)));
+          await removeNode(member);
+          expect(registry.getConfig(member)).toBeTruthy();
+          release!();
+          await landing;
+          await (service as any).outboxTick();
+
+          expect(isResolved(leader.id)).toBe(true);
+          await expectNothingFor(member, leader.id);
+        });
+
+        it('leaves no member row when the close fails after the removal', async () => {
+          const { leader, member } = await setup();
+          const settle = await pauseLeaderClose(leader.connectionId!);
+
+          await pollAll([member]);
+          await removeNode(member);
+          await settle(false);
+          expect(isResolved(leader.id)).toBe(false);
+          await (service as any).outboxTick();
+
+          expect(isResolved(leader.id)).toBe(true);
+          await expectNothingFor(member, leader.id);
+        });
+      });
+
+      it('a member close that lands from the outbox rechecks its unreachable leader', async () => {
+        registered = ['r0', 'r1'];
+        await pollAll();
+        await loseQuorum(registered);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = registered.find((id) => id !== leader.connectionId)!;
+        now += 1_000;
+        storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+        setRole([member], 'leader');
+        await pollAll([member]);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a node removed while its quorum-loss report is held does not page later', async () => {
+        setRole(['r1'], 'pre-candidate');
+        await pollAll();
+        now += 61_000;
+        await pollAll();
+        expect(webhooks(AnomalySeverity.CRITICAL)).toHaveLength(0);
+
+        registered = ['r0', 'r2'];
+        (service as any).onConnectionRemoved('r1');
+        await (service as any).sweepRemovedConnections();
+        await afterWindow();
+
+        expect(webhooks(AnomalySeverity.CRITICAL)).toHaveLength(0);
+        expect(raftEvents().filter((event) => !event.resolved)).toEqual([]);
+      });
+
+      describe('a dismissed grouped churn warning', () => {
+        const churn = async () => {
+          for (let election = 0; election < 3; election++) {
+            now += 1_000;
+            NODES.forEach((id) => (terms[id] = (terms[id] ?? 1) + 1));
+            await pollAll();
+          }
+          await afterWindow();
+        };
+        const cachedLeader = () =>
+          (service as any).recentAnomalies.find((e: AnomalyEvent) => e.id === leaderOf(AnomalySeverity.WARNING).id);
+
+        it('lets the next churn warn again', async () => {
+          await churn();
+          expect(await service.resolveAnomaly(leaderOf(AnomalySeverity.WARNING).id)).toBe(true);
+
+          await churn();
+
+          expect(webhooks(AnomalySeverity.WARNING)).toHaveLength(2);
+        });
+
+        it('lets the next churn warn again when the dismissal saves on retry', async () => {
+          await churn();
+          storage.resolveAnomaly.mockRejectedValueOnce(new Error('storage down'));
+          expect(await service.resolveAnomaly(leaderOf(AnomalySeverity.WARNING).id)).toBe(false);
+          await (service as any).outboxTick();
+
+          await churn();
+
+          expect(webhooks(AnomalySeverity.WARNING)).toHaveLength(2);
+        });
+
+        it('lets the next churn warn again when it is dismissed with its group', async () => {
+          await churn();
+          (service as any).recentGroups.push({ correlationId: 'churn-group', anomalies: [cachedLeader()] });
+          expect(await service.resolveGroup('churn-group')).toBe(true);
+
+          await churn();
+
+          expect(webhooks(AnomalySeverity.WARNING)).toHaveLength(2);
+        });
+      });
+
+      it('a leader check that failed once is retried until the unreachable leader closes', async () => {
+        registered = ['r0', 'r1'];
+        await pollAll();
+        await loseQuorum(registered);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const member = registered.find((id) => id !== leader.connectionId)!;
+        let failures = 1;
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, unknown>) => {
+          if (options.fleetEpisodeId && failures > 0) {
+            failures -= 1;
+            throw new Error('storage down');
+          }
+          return [];
+        });
+
+        now += 1_000;
+        setRole([member], 'leader');
+        await pollAll([member]);
+        expect(failures).toBe(0);
+        expect(isResolved(leader.id)).toBe(false);
+
+        await (service as any).outboxTick();
+
+        expect(isResolved(leader.id)).toBe(true);
+      });
+
+      it('a live member behind 500 newer rows from gone nodes still holds the leader', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const members = service.getRecentEvents().filter((event) => event.fleetEpisodeId === leader.id);
+        expect(members).toHaveLength(2);
+        const gone = Array.from({ length: 500 }, (_, i) => ({
+          ...members[0],
+          id: `gone-row-${i}`,
+          connectionId: `gone-${i}`,
+          timestamp: now + i + 1,
+        }));
+        const oldestFirst = [...members, ...gone];
+        const newestFirst = [...oldestFirst].reverse();
+        now += 1_000;
+        await pollAll(NODES.filter((id) => id !== leader.connectionId));
+        (service as any).keepRecentAnomalies((event: AnomalyEvent) => event.fleetEpisodeId !== leader.id);
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, any>) => {
+          if (options.fleetEpisodeId !== leader.id || options.excludeFleetMembers) return [];
+          const rows = options.order === 'asc' ? oldestFirst : newestFirst;
+          const start = options.after ? rows.findIndex((row) => row.id === options.after.id) + 1 : 0;
+          return rows.slice(start, start + (options.limit ?? rows.length));
+        });
+
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+
+        expect(isResolved(leader.id)).toBe(false);
+      });
+
+      it('a member that polls again during a later page read still holds the leader', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const members = service.getRecentEvents().filter((event) => event.fleetEpisodeId === leader.id);
+        const gone = Array.from({ length: 500 }, (_, i) => ({
+          ...members[0],
+          id: `gone-row-${i}`,
+          connectionId: `gone-${i}`,
+          timestamp: now + i + 1,
+        }));
+        const rows = [...members, ...gone];
+        (service as any).keepRecentAnomalies((event: AnomalyEvent) => event.fleetEpisodeId !== leader.id);
+        storage.getAnomalyEvents.mockImplementation(async (options: Record<string, any>) => {
+          if (options.fleetEpisodeId !== leader.id || options.excludeFleetMembers) return [];
+          if (options.after) members.forEach((member) => (service as any).lastPolledAt.set(member.connectionId, now));
+          const start = options.after ? rows.findIndex((row) => row.id === options.after.id) + 1 : 0;
+          return rows.slice(start, start + options.limit);
+        });
+
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+
+        expect(isResolved(leader.id)).toBe(false);
+      });
+
+      it('a live member whose save is still queued holds the leader', async () => {
+        await loseQuorum(NODES);
+        const leader = leaderOf(AnomalySeverity.CRITICAL);
+        const members = service.getRecentEvents().filter((event) => event.fleetEpisodeId === leader.id);
+        const outbox = (service as any).persistenceOutbox;
+        members.forEach((member) => {
+          const cached = (service as any).recentAnomalies.find((event: AnomalyEvent) => event.id === member.id);
+          outbox.enqueueSave(cached, undefined, now);
+          (service as any).lastPolledAt.set(member.connectionId, now);
+        });
+        (service as any).keepRecentAnomalies((event: AnomalyEvent) => event.fleetEpisodeId !== leader.id);
+
+        setRole([leader.connectionId!], 'leader');
+        await pollAll([leader.connectionId!]);
+
+        expect(isResolved(leader.id)).toBe(false);
+      });
+    });
   });
 
   // ─── Failover churn, gossip mode (valkey#3996) ─────────────────────────────
@@ -16811,7 +18331,7 @@ describe('AnomalyService', () => {
       });
 
       it('names the node on an event raised before the cluster key is set', async () => {
-        const event = await raisedDuring('detectDuplicatePrimaries');
+        const event = await raisedDuring('detectEmptyShardPrimaries');
 
         expect(event?.node).toEqual(PRIMARY_NODE);
       });
@@ -18044,7 +19564,7 @@ describe('AnomalyService', () => {
       const after = jest.fn();
       anomalySavedBus.subscribe(after);
 
-      await expect((service as any).persistAnomaly(anomaly(), mockCtx)).resolves.toBeUndefined();
+      await expect((service as any).persistAnomaly(anomaly(), mockCtx)).resolves.toBe(false);
 
       expect(after).toHaveBeenCalledTimes(1);
       expect(anomalyWebhookSink.dispatchAnomalyWebhook).toHaveBeenCalledTimes(1);
@@ -18117,7 +19637,7 @@ describe('AnomalyService', () => {
       const second = (service as any).persistAnomaly(event, mockCtx);
 
       await expect(first).rejects.toThrow('storage down');
-      await expect(second).resolves.toBeUndefined();
+      await expect(second).resolves.toBe(false);
       expect(anomalyWebhookSink.dispatchAnomalyWebhook).toHaveBeenCalledTimes(1);
       expect((service as any).saveTails.size).toBe(0);
     });
@@ -18453,6 +19973,161 @@ describe('AnomalyService', () => {
       expect(events[0].message).toContain('10.0.0.5:6380');
     });
 
+    it('holds the pressure for config_tune while CRITICAL, from when it began, through a short gap', async () => {
+      const first = now;
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      const held = (lastAt: number) => ({
+        nodeAddr: expect.stringMatching(/:\d+$/),
+        since: first,
+        lastAt,
+        cutOffs: 0,
+        limit: { hard: HARD, soft: 64 * MB, seconds: 60 },
+      });
+      expect(service.cobPressure('conn-1')).toEqual([held(first)]);
+      // The server cut the replica off; it syncs again and comes back pressured.
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      now += 60_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([held(first)]);
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      now += 60_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([held(now)]);
+
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(0));
+      now += 5 * 60_000 + 1;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([]);
+    });
+
+    it('counts a pressured replica cut off while sync_full rose, the loop config_tune is for', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      // The pressured replica vanished and a full sync started: a cut-off.
+      now += 5_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([expect.objectContaining({ cutOffs: 1 })]);
+    });
+
+    it('counts no cut-off while CLIENT LIST cannot be read, however often sync_full rises', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      dbClient.getClients = jest.fn().mockRejectedValue(new Error('NOPERM'));
+      for (const syncFull of ['2', '3', '4']) {
+        now += 60_000;
+        (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+          ...replicatedInfo(),
+          memory: {
+            used_memory: '1000000',
+            allocator_frag_ratio: '1.1',
+            mem_clients_slaves: String(Math.round(HARD * 0.95)),
+          },
+          replication: { connected_slaves: '1', sync_full: syncFull },
+        });
+        await poll();
+      }
+      expect(service.cobPressure('conn-1')).toEqual([expect.objectContaining({ cutOffs: 0 })]);
+    });
+
+    it('keeps a hold that saw a cut-off through a sync longer than the short gap', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      now += 5_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      await poll();
+      const since = now - 5_000;
+      // A large primary: the next sync takes 12 minutes before the buffer fills again.
+      now += 12 * 60_000;
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since, cutOffs: 1 }),
+      ]);
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since, lastAt: now, cutOffs: 1 }),
+      ]);
+
+      now += 15 * 60_000 + 1;
+      expect(service.cobPressure('conn-1')).toEqual([]);
+    });
+
+    it('keeps a hold that saw a cut-off while the primary has no replica for a while', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      const since = now;
+      now += 5_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue([]);
+      await poll();
+      // The replica stays away for minutes before its next sync.
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '0', sync_full: '2' },
+      });
+      for (const minutes of [3, 6, 9]) {
+        now = since + minutes * 60_000;
+        await poll();
+      }
+      now = since + 12 * 60_000;
+      (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+        ...replicatedInfo(),
+        replication: { connected_slaves: '1', sync_full: '2' },
+      });
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since, lastAt: now, cutOffs: 1 }),
+      ]);
+    });
+
+    it('does not let a hold without a cut-off span more than the short gap', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(0));
+      now += 6 * 60_000;
+      await poll();
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      now += 5_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since: now, cutOffs: 0 }),
+      ]);
+    });
+
+    it('holds for config_tune over the soft limit itself, not over 60% of it', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 0.8)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([]);
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(64 * MB * 1.2)));
+      now += 5_000;
+      await poll();
+      expect(service.cobPressure('conn-1')).toEqual([
+        expect.objectContaining({ since: now, lastAt: now }),
+      ]);
+    });
+
+    it('drops the config_tune hold once nothing has been read or seen for the gap', async () => {
+      dbClient.getClients = jest.fn().mockResolvedValue(replicaClient(Math.round(HARD * 0.95)));
+      await poll();
+      expect(service.cobPressure('conn-1')).toHaveLength(1);
+      // No poll ran since: time without reads does not keep it.
+      now += 5 * 60_000 + 1;
+      expect(service.cobPressure('conn-1')).toEqual([]);
+    });
+
     it('does not re-emit while pressure holds steady (hysteresis)', async () => {
       (dbClient.getClients as jest.Mock).mockResolvedValue(replicaClient(HARD * 0.7));
       await poll();
@@ -18694,6 +20369,39 @@ describe('AnomalyService', () => {
       });
       await pollSaturated(1);
       expect(saturationEvents()).toHaveLength(1);
+    });
+
+    it('corroborates from a cluster finding still held for grouping', async () => {
+      const registry = (service as any).connectionRegistry;
+      registry.getConfig.mockImplementation((id: string) => ({
+        id,
+        membership: { seedId: 'seed', nodeId: id, origin: 'auto', source: 'cluster' },
+      }));
+      registry.list = jest.fn(() => [{ id: 'conn-1' }, { id: 'conn-2' }]);
+      const collapser = (service as any).fleetSpikes;
+      await pollSaturated(4);
+      collapser.offer({
+        id: 'held-cluster-state',
+        timestamp: now - 5_000,
+        metricType: MetricType.CLUSTER_STATE,
+        anomalyType: AnomalyType.DROP,
+        severity: AnomalySeverity.CRITICAL,
+        value: 0,
+        baseline: 1,
+        zScore: 0,
+        stdDev: 0,
+        threshold: 0,
+        message: 'cluster state fail',
+        resolved: false,
+        connectionId: 'conn-1',
+      });
+      expect(collapser.hasPending('conn-1', MetricType.CLUSTER_STATE, AnomalyType.DROP)).toBe(true);
+      try {
+        await pollSaturated(1);
+        expect(saturationEvents()).toHaveLength(1);
+      } finally {
+        collapser.flush();
+      }
     });
 
     it('does not corroborate from a fan-out node event', async () => {
@@ -18994,6 +20702,78 @@ describe('AnomalyService', () => {
 
       expect((service as any).ghostMemberFirstSeen.has('conn-1')).toBe(false);
       expect((service as any).activeGhostMembers.has('conn-1')).toBe(false);
+      expect((service as any).ghostMemberFindings.has('conn-1')).toBe(false);
+    });
+
+    describe('ghostMembers accessor', () => {
+      const staleTwin = [
+        gnode('oldGhostIdd', '10.0.0.1:6379@16379', ['master', 'fail']),
+        gnode('newLiveIddd', '10.0.0.1:6379@16379', ['master']),
+        gnode('otherCCCCCC', '10.0.0.2:6379@16379', ['myself', 'master']),
+      ];
+
+      it('holds a stale twin only once it is past the grace window', async () => {
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(staleTwin);
+        const firstPoll = now;
+        await poll();
+        expect(service.ghostMembers('conn-1')).toEqual([]);
+
+        now += 31_000;
+        await poll();
+        expect(service.ghostMembers('conn-1')).toEqual([
+          {
+            finding: expect.objectContaining({
+              reason: 'stale_twin',
+              endpoint: '10.0.0.1:6379',
+              ghostIds: ['oldGhostIdd'],
+              liveId: 'newLiveIddd',
+            }),
+            since: firstPoll,
+          },
+        ]);
+      });
+
+      it('leaves out the reasons CLUSTER FORGET does not fix', async () => {
+        dbClient.getClusterNodes = jest
+          .fn()
+          .mockResolvedValue([
+            gnode('liveAAAAAAA', '10.0.0.1:6379@16379', ['master']),
+            gnode('liveBBBBBBB', '10.0.0.1:6379@16379', ['master']),
+            gnode('otherCCCCCC', '10.0.0.2:6379@16379', ['myself', 'master']),
+          ]);
+        await pollPastGate();
+        expect(ghostEvents()).toHaveLength(1);
+        expect(service.ghostMembers('conn-1')).toEqual([]);
+      });
+
+      it("finds the cluster's findings for a seed that is not the reader", () => {
+        const finding = {
+          reason: 'stale_twin',
+          endpoint: '10.0.0.1:6379',
+          ghostIds: ['oldGhostIdd'],
+          liveId: 'newLiveIddd',
+          liveFlags: [],
+          collidingIds: [],
+          selfReplicatingIds: [],
+          stableIds: [],
+        };
+        (service as any).clusterIdentity = { clusterKeyOf: () => 'cluster-key' };
+        (service as any).ghostMemberFindings.set('cluster-key', new Map([['sig', finding]]));
+        (service as any).activeGhostMembers.set('cluster-key', new Set(['sig']));
+        (service as any).ghostMemberFirstSeen.set('cluster-key', new Map([['sig', 5]]));
+        expect(service.ghostMembers('seed-without-a-read')).toEqual([{ finding, since: 5 }]);
+      });
+
+      it('drops a stale twin once the cluster forgot it', async () => {
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(staleTwin);
+        await pollPastGate();
+        expect(service.ghostMembers('conn-1')).toHaveLength(1);
+
+        dbClient.getClusterNodes = jest.fn().mockResolvedValue(staleTwin.slice(1));
+        now += 31_000;
+        await poll();
+        expect(service.ghostMembers('conn-1')).toEqual([]);
+      });
     });
   });
 
@@ -19190,6 +20970,25 @@ describe('AnomalyService', () => {
       });
       expect(critical).toBeDefined();
       expect(critical?.message).toContain('turning connections away right now');
+    });
+
+    it('holds new refusals at maxclients for config_tune, not utilization alone', async () => {
+      await pollWith({ connected_clients: '900', rejected_connections: '10' });
+      await pollWith({ connected_clients: '950', rejected_connections: '10' });
+      await pollWith({ connected_clients: '990', rejected_connections: '10' });
+      expect(service.clientRefusals('conn-1')).toEqual([]);
+
+      await pollWith({ connected_clients: '1000', rejected_connections: '25' });
+      await pollWith({ connected_clients: '1000', rejected_connections: '27' });
+      expect(service.clientRefusals('conn-1')).toEqual([
+        expect.objectContaining({ maxClients: 1000, refused: 17 }),
+      ]);
+
+      // Refusals at a raised maxclients start a new count.
+      await pollWith({ connected_clients: '1000', rejected_connections: '30', maxclients: '1500' });
+      expect(service.clientRefusals('conn-1')).toEqual([
+        expect.objectContaining({ maxClients: 1500, refused: 3 }),
+      ]);
     });
 
     it('reports only WARNING when refusals arrive without sustained utilization', async () => {
@@ -21218,7 +23017,7 @@ describe('AnomalyService', () => {
         await poll(externalCtx);
       }
       for (let i = 30; i < 33; i++) {
-        push(with_(base(i), 'used_memory', '5000000'));
+        push(with_(base(i), 'used_memory', '50000000'));
         await poll(externalCtx);
       }
       const memoryEvents = storage.saveAnomalyEvent.mock.calls.filter(
@@ -24872,6 +26671,53 @@ describe('AnomalyService', () => {
       expect(events(MetricType.BACKLOG_COVERAGE_RISK)[0].values).toEqual([
         { setting: 'repl-backlog-size', current: 1, target: 2.2, unit: 'MB' },
       ]);
+    });
+
+    it('holds the primary for config_tune from the first warning, with the peak rate', async () => {
+      for (let i = 0; i < 3; i += 1) await pollPrimary({ bytes: 30_000 });
+      expect(service.backlogPressure('conn-1')).toEqual([]);
+
+      await pollPrimary({ bytes: 30_000 });
+      const start = clock;
+      expect(service.backlogPressure('conn-1')).toEqual([
+        expect.objectContaining({
+          nodeAddr: 'localhost:6379',
+          level: 'warning',
+          since: start,
+          lastAt: start,
+          replBacklogSize: 1_000_000,
+        }),
+      ]);
+
+      await pollPrimary({ bytes: 90_000 });
+      await pollPrimary({ bytes: 40_000 });
+      const [held] = service.backlogPressure('conn-1');
+      expect(held.since).toBe(start);
+      expect(held.lastAt).toBe(clock);
+      expect(held.bytesPerSecPeak).toBe(90_000);
+
+      // A new backlog size starts the hold again.
+      await pollPrimary({ bytes: 40_000, backlogSize: 2_000_000 });
+      expect(service.backlogPressure('conn-1')[0]).toMatchObject({
+        since: clock,
+        replBacklogSize: 2_000_000,
+      });
+
+      for (let i = 0; i < 20; i += 1) await pollPrimary({ bytes: 2000 });
+      expect(service.backlogPressure('conn-1')).toEqual([]);
+    });
+
+    it('lets a backlog hold go once the primary is no longer read, and on removal', async () => {
+      for (let i = 0; i < 5; i += 1) await pollPrimary({ bytes: 30_000 });
+      expect(service.backlogPressure('conn-1')).toHaveLength(1);
+
+      clock += 5 * 60_000 + 1;
+      expect(service.backlogPressure('conn-1')).toEqual([]);
+
+      clock -= 5 * 60_000 + 1;
+      expect(service.backlogPressure('conn-1')).toHaveLength(1);
+      await (service as any).onConnectionRemoved('conn-1');
+      expect((service as any).backlogHeld.size).toBe(0);
     });
 
     it('keeps a sub-megabyte backlog from displaying the same current and target', async () => {
@@ -29214,6 +31060,34 @@ describe('AnomalyService', () => {
 
             expect(latest()).toMatchObject({ topology: 'cluster', notDialed: 1, reason: 'agent_connection' });
             expect(getNodeConnection).not.toHaveBeenCalled();
+          });
+
+          it('reports no gap when the other primaries are agent connections of their own', async () => {
+            discovery();
+            clusterNodes({ host: 'agent', port: 0 });
+            (service as any).connectionRegistry.list.mockReturnValue([
+              { id: 'conn-1', host: 'agent', port: 0, isConnected: true, connectionType: 'agent' },
+              { id: 'conn-b', host: 'agent', port: 0, isConnected: true, connectionType: 'agent' },
+            ]);
+            (service as any).connectionRegistry.noteObservedNodeId('conn-b', 'node-b');
+
+            await (service as any).pollConnection(mockCtx);
+
+            expect(latest()).toMatchObject({ topology: 'cluster', notDialed: 0, reason: 'no_targets' });
+          });
+
+          it('keeps the gap while the other agent connection is disconnected', async () => {
+            discovery();
+            clusterNodes({ host: 'agent', port: 0 });
+            (service as any).connectionRegistry.list.mockReturnValue([
+              { id: 'conn-1', host: 'agent', port: 0, isConnected: true, connectionType: 'agent' },
+              { id: 'conn-b', host: 'agent', port: 0, isConnected: false, connectionType: 'agent' },
+            ]);
+            (service as any).connectionRegistry.noteObservedNodeId('conn-b', 'node-b');
+
+            await (service as any).pollConnection(mockCtx);
+
+            expect(latest()).toMatchObject({ topology: 'cluster', notDialed: 1, reason: 'agent_connection' });
           });
         });
 
@@ -33978,8 +35852,8 @@ describe('AnomalyService', () => {
               .getTopologyDisagreements('conn-1')
               .disagreements.map((line) => [line.kind, line.eventId, line.eventType]);
             expect(held).toEqual([
-              ['slot_owner', ids['partial_membership:m'], MetricType.PARTIAL_MEMBERSHIP],
               ['membership', ids['partial_membership:m'], MetricType.PARTIAL_MEMBERSHIP],
+              ['slot_owner', ids['partial_membership:m'], MetricType.PARTIAL_MEMBERSHIP],
             ]);
           });
         });
@@ -34190,6 +36064,8 @@ describe('AnomalyService', () => {
       });
 
       describe('whose own view lacks a slot owner', () => {
+        // A view that shows the slots unassigned raises a warning; one that names another owner a critical.
+        const slotAlerts = () => divergenceEvents().filter((e) => e.message.includes('the owner of slots'));
         const criticalEvents = () => divergenceEvents().filter((e) => e.severity === AnomalySeverity.CRITICAL);
 
         beforeEach(() => {
@@ -34326,26 +36202,27 @@ describe('AnomalyService', () => {
             expect(divergenceEvents()).toHaveLength(0);
 
             await rounds(1);
-            expect(criticalEvents()).toHaveLength(1);
-            expect(criticalEvents()[0].message).toContain('the owner of slots 5461-10922');
+            expect(slotAlerts()).toHaveLength(1);
+            expect(slotAlerts()[0].severity).toBe(AnomalySeverity.WARNING);
+            expect(slotAlerts()[0].message).toContain('the owner of slots 5461-10922');
           });
 
           it('closes the slot alert when the node lacks the owner again and warns 90 seconds later', async () => {
             await rounds(3);
-            const [critical] = criticalEvents();
-            const openCritical = () => criticalEvents().filter((e) => !e.resolved);
+            const [alert] = slotAlerts();
+            const openAlerts = () => slotAlerts().filter((e) => !e.resolved);
             knows.n = ['a', 'c', 'n'];
             slotsBy = {};
 
             await rounds(2);
-            expect(openCritical().map((e) => e.id)).toEqual([critical.id]);
-            expect(report().divergences).toMatchObject([{ eventId: critical.id, confirmed: true, disagreements: [] }]);
+            expect(openAlerts().map((e) => e.id)).toEqual([alert.id]);
+            expect(report().divergences).toMatchObject([{ eventId: alert.id, confirmed: true, disagreements: [] }]);
             expect(report().partialMembership).toMatchObject([
               { eventId: null, node: { nodeId: 'n' }, disagreements: [{ kind: 'membership' }, { kind: 'slot_owner' }] },
             ]);
 
             await rounds(1);
-            expect(openCritical()).toEqual([]);
+            expect(openAlerts()).toEqual([]);
             expect(report().divergences).toEqual([]);
 
             await rounds(15);
@@ -34371,13 +36248,13 @@ describe('AnomalyService', () => {
 
             it('raises no second slot alert after one that had passed the migration check', async () => {
               await rounds(3);
-              expect(criticalEvents()).toHaveLength(1);
+              expect(slotAlerts()).toHaveLength(1);
               await hold();
-              expect(criticalEvents().filter((e) => !e.resolved)).toEqual([]);
+              expect(slotAlerts().filter((e) => !e.resolved)).toEqual([]);
 
               await release();
 
-              expect(criticalEvents()).toHaveLength(1);
+              expect(slotAlerts()).toHaveLength(1);
             });
 
             it('raises no slot alert when none was raised before the hold', async () => {
@@ -34385,7 +36262,7 @@ describe('AnomalyService', () => {
 
               await release();
 
-              expect(criticalEvents()).toHaveLength(0);
+              expect(slotAlerts()).toHaveLength(0);
             });
           });
 
@@ -34405,7 +36282,7 @@ describe('AnomalyService', () => {
             expect(divergenceEvents()).toHaveLength(0);
 
             await rounds(1);
-            expect(criticalEvents()).toHaveLength(1);
+            expect(slotAlerts()).toHaveLength(1);
           });
 
           it('counts three rounds again when the rounds seen so far are lost', async () => {
@@ -34416,7 +36293,7 @@ describe('AnomalyService', () => {
             expect(divergenceEvents()).toHaveLength(0);
 
             await rounds(1);
-            expect(criticalEvents()).toHaveLength(1);
+            expect(slotAlerts()).toHaveLength(1);
           });
         });
 
@@ -34432,7 +36309,7 @@ describe('AnomalyService', () => {
           expect(divergenceEvents()).toHaveLength(0);
 
           await rounds(1);
-          expect(criticalEvents()).toHaveLength(1);
+          expect(slotAlerts()).toHaveLength(1);
         });
 
         it('raises the slot alert after three rounds when the node names another owner', async () => {
@@ -34447,16 +36324,17 @@ describe('AnomalyService', () => {
         });
       });
 
-      it('raises the slot alert on time for a dispute between two primaries every node knows', async () => {
+      it('raises the slot alert on time when a node every node knows shows the slots unassigned', async () => {
         slotsBy = { c: { b: '' } };
 
         await rounds(2);
         expect(divergenceEvents()).toHaveLength(0);
 
         await rounds(1);
-        const critical = divergenceEvents().filter((e) => e.severity === AnomalySeverity.CRITICAL);
-        expect(critical).toHaveLength(1);
-        expect(critical[0].message).toContain('the owner of slots 5461-10922');
+        const alerts = divergenceEvents().filter((e) => e.message.includes('the owner of slots'));
+        expect(alerts).toHaveLength(1);
+        expect(alerts[0].severity).toBe(AnomalySeverity.WARNING);
+        expect(alerts[0].message).toContain('the owner of slots 5461-10922');
         expect(report().partialMembership).toMatchObject([
           { node: { nodeId: 'n' }, disagreements: [{ kind: 'membership' }] },
         ]);
@@ -35833,6 +37711,7 @@ describe('AnomalyService', () => {
       const store = new MemoryAdapter();
       await store.initialize();
       runner = new PlacementRunner({ store, port: service });
+      runner.setGate(async () => ({ allowed: true, blockers: [], warnings: [] }));
       service.setSlotMoveFollower(runner);
       const seedId = service.seedOf(connectionId);
       const sourceNodeId = nodeIdOf(sourceIndex);
@@ -35957,19 +37836,37 @@ describe('AnomalyService', () => {
       expect(shardReads).toEqual([5, 10]);
     });
 
-    it('raises a cluster-wide warning on the next read of the reader', async () => {
+    it('raises a cluster-wide warning on the first read of the reader once it has lasted 30 seconds', async () => {
       grow(12);
       await pollAll();
       await pollAfter(1000);
       const conflicts = () =>
         service.getRecentEvents().filter((e) => e.metricType === MetricType.CLUSTER_TOPOLOGY).length;
-      topology[2] = { ...topology[2], slots: topology[1].slots };
+      // Node 2 gives up its slots and stays a primary in node 1's shard (valkey#2261).
+      topology[2] = { ...topology[2], slots: [] };
+      const shards = [
+        {
+          shardId: 'shard-1',
+          slots: topology[1].slots,
+          nodes: [
+            { id: nodeIdOf(1), role: 'master' },
+            { id: nodeIdOf(2), role: 'master' },
+          ],
+        },
+      ];
+      Object.values(ctxs).forEach((ctx) => (ctx.client.getClusterShards as jest.Mock).mockResolvedValue(shards));
 
       await pollTimes(4);
       const beforeTheRead = conflicts();
       await pollAfter(1000);
+      const onTheFirstRead = conflicts();
+      await pollTimes(29);
+      const beforeThirtySeconds = conflicts();
+      await pollAfter(1000);
 
       expect(beforeTheRead).toBe(0);
+      expect(onTheFirstRead).toBe(0);
+      expect(beforeThirtySeconds).toBe(0);
       expect(conflicts()).toBe(1);
     });
 
@@ -36748,7 +38645,10 @@ describe('AnomalyService', () => {
     const NODE_B = cnode('nodeBBBBBBBB', '10.0.0.2', ['master'], { slots: [[5461, 10922]] });
     const NODE_C = cnode('nodeCCCCCCCC', '10.0.0.3', ['master'], { slots: [[10923, 16383]] });
     const HEALTHY = [NODE_A, NODE_B, NODE_C];
-    const SPLIT = [...HEALTHY, cnode('nodeDDDDDDDD', '10.0.0.4', ['master'], { slots: [[0, 5460]], configEpoch: 9 })];
+    // nodeD gave up slots 0-5460 to nodeA and stayed a primary in nodeA's shard (valkey#2261).
+    const SPLIT = [...HEALTHY, cnode('nodeDDDDDDDD', '10.0.0.4', ['master'], { configEpoch: 0 })];
+    // nodeD made a replica of nodeA, as primary_demote does.
+    const FIXED = [...HEALTHY, cnode('nodeDDDDDDDD', '10.0.0.4', ['slave'], { master: NODE_A.id })];
     const ORPHANED = [
       ...HEALTHY,
       cnode('replicaEEEEE', '10.0.0.5', ['slave'], { master: 'deadprimFFFF' }),
@@ -36763,6 +38663,26 @@ describe('AnomalyService', () => {
     let unreadable: Set<string>;
     let configs: Record<string, unknown>;
     let ctxs: Record<string, ConnectionContext>;
+    // Empty primary id -> the owner whose shard CLUSTER SHARDS puts it in.
+    let joins: Record<string, string>;
+
+    // CLUSTER SHARDS of a view: each primary with slots and its replicas, and an empty primary in
+    // the shard `joins` names. Only a view with such an empty primary answers, so the other
+    // checks of this block run as they do without CLUSTER SHARDS.
+    function shardsOf(nodes: ClusterNode[]) {
+      if (!nodes.some((node) => joins[node.id])) throw new Error('unknown command');
+      const owners = nodes.filter((node) => node.flags.includes('master') && node.slots.length > 0);
+      return owners.map((owner) => ({
+        shardId: `shard-${owner.id}`,
+        slots: owner.slots,
+        nodes: [
+          { id: owner.id, role: 'master' },
+          ...nodes
+            .filter((node) => node.master === owner.id || joins[node.id] === owner.id)
+            .map((node) => ({ id: node.id, role: node.master === owner.id ? 'replica' : 'master' })),
+        ],
+      }));
+    }
 
     function memberCtx(connectionId: string): ConnectionContext {
       const host = HOSTS[connectionId];
@@ -36775,6 +38695,7 @@ describe('AnomalyService', () => {
           ...dbClient,
           getInfoParsed: jest.fn().mockResolvedValue(clusterInfoResponse),
           getClusterInfo: jest.fn().mockResolvedValue({ cluster_state: 'ok' }),
+          getClusterShards: jest.fn(async () => shardsOf(views[connectionId] ?? topology)),
           getClusterNodes: jest.fn(async () => {
             if (unreadable.has(connectionId)) throw new Error('CLUSTER NODES failed');
             return (views[connectionId] ?? topology).map((node) =>
@@ -36807,6 +38728,7 @@ describe('AnomalyService', () => {
       jest.spyOn(Date, 'now').mockImplementation(() => now);
       topology = HEALTHY;
       views = {};
+      joins = { nodeDDDDDDDD: NODE_A.id };
       unreadable = new Set();
       configs = {
         'conn-a': { id: 'conn-a' },
@@ -36827,29 +38749,46 @@ describe('AnomalyService', () => {
       (Date.now as jest.Mock).mockRestore();
     });
 
-    it('raises one split-brain alert when every connection sees two primaries for the same slots', async () => {
+    it('raises one alert when every connection sees an empty primary in the shard of the owner of its slots', async () => {
       await pollAll();
       topology = SPLIT;
 
       await pollAfter(1000);
       await pollAfter(1000);
+      await pollAfter(GATE_MS);
 
       const events = eventsOf(MetricType.CLUSTER_TOPOLOGY);
       expect(events).toHaveLength(1);
       expect(events[0].connectionId).toBe(SEED);
     });
 
-    it('links the node on a split-brain alert filed under a seed that has never read', async () => {
+    it('links the node on an empty primary alert filed under a seed that has never read', async () => {
       unreadable.add(SEED);
       topology = SPLIT;
       await pollAll();
 
       await pollAfter(1000);
-      await pollAfter(1000);
+      await pollAfter(GATE_MS);
 
       const [event] = eventsOf(MetricType.CLUSTER_TOPOLOGY);
       expect(event.connectionId).toBe(SEED);
-      expect(event.node).toMatchObject({ nodeId: NODE_A.id, address: '10.0.0.1:6379' });
+      expect(event.node).toMatchObject({ nodeId: 'nodeDDDDDDDD', address: '10.0.0.4:6379' });
+    });
+
+    it('reports the empty primary to every connection of the cluster', async () => {
+      topology = SPLIT;
+      await pollAll();
+      const firstSeen = now;
+      await pollAfter(GATE_MS);
+
+      for (const id of MEMBERS) {
+        expect(service.emptyShardPrimaries(id)).toEqual([
+          expect.objectContaining({ nodeId: 'nodeDDDDDDDD', ownerId: NODE_A.id, since: firstSeen }),
+        ]);
+      }
+      MEMBERS.forEach(remove);
+      expect((service as any).emptyShardPrimaryFindings.size).toBe(0);
+      expect((service as any).emptyShardPrimaryFirstSeen.size).toBe(0);
     });
 
     it('raises one stuck replica warning for the cluster', async () => {
@@ -36961,9 +38900,10 @@ describe('AnomalyService', () => {
       expect(stuckReplicaEvents().map((e) => e.connectionId)).toEqual([SEED]);
     });
 
-    it('does not raise the split-brain alert again when a member fails to read the topology', async () => {
+    it('does not raise the empty primary alert again when a member fails to read the topology', async () => {
       topology = SPLIT;
       await pollAll();
+      await pollAfter(GATE_MS);
       unreadable.add('conn-b');
       await pollAfter(1000);
       unreadable.delete('conn-b');
@@ -36973,16 +38913,66 @@ describe('AnomalyService', () => {
       expect(eventsOf(MetricType.CLUSTER_TOPOLOGY)).toHaveLength(1);
     });
 
-    it('raises the split-brain alert again after the reader missed a read', async () => {
+    it('keeps one empty primary alert across a read the reader missed, and closes it once the node is fixed', async () => {
       topology = SPLIT;
       await pollAll();
+      await pollAfter(GATE_MS);
       unreadable.add(SEED);
       await pollAfter(1000);
       unreadable.delete(SEED);
 
       await pollAfter(1000);
+      await pollAfter(GATE_MS);
 
-      expect(eventsOf(MetricType.CLUSTER_TOPOLOGY)).toHaveLength(2);
+      const events = eventsOf(MetricType.CLUSTER_TOPOLOGY);
+      expect(events).toHaveLength(1);
+      expect(events[0].resolved).toBe(false);
+
+      topology = FIXED;
+      await pollAfter(1000);
+
+      expect(events[0].resolved).toBe(true);
+    });
+
+    describe('with an empty primary alert left open before a restart', () => {
+      const KEY = 'empty-primary:nodeDDDDDDDD|nodeAAAAAAAA';
+      const closedIds = (): string[] => storage.resolveAnomaly.mock.calls.map(([id]) => id).sort();
+      let rows: Record<string, { id: string; timestamp: number; dedupeKey?: string }[]>;
+
+      beforeEach(() => {
+        storage.getAnomalyEvents.mockImplementation(async ({ connectionId, metricType, offset, resolved }) =>
+          metricType === MetricType.CLUSTER_TOPOLOGY && !offset && resolved === false
+            ? (rows[connectionId] ?? [])
+                .filter((row) => !closedIds().includes(row.id))
+                .map((row) => ({ ...row, metricType, message: 'msg', resolved: false, connectionId }))
+            : [],
+        );
+      });
+
+      it('picks up the alert filed under the seed, closes a second one a member holds, and closes it once the node is fixed', async () => {
+        rows = {
+          [SEED]: [
+            { id: 'seed-row', timestamp: now - 60_000, dedupeKey: KEY },
+            { id: 'stuck-replica-row', timestamp: now - 60_000 },
+          ],
+          'conn-b': [{ id: 'member-row', timestamp: now - 120_000, dedupeKey: KEY }],
+        };
+        topology = SPLIT;
+        await pollAll();
+        await pollAfter(GATE_MS);
+        await pollAfter(GATE_MS);
+        await (service as any).drainPersistenceOutbox();
+
+        expect(eventsOf(MetricType.CLUSTER_TOPOLOGY)).toHaveLength(0);
+        expect(closedIds()).toEqual(['member-row']);
+
+        topology = FIXED;
+        await pollAfter(1000);
+        await (service as any).drainPersistenceOutbox();
+
+        expect(closedIds()).toEqual(['member-row', 'seed-row']);
+        expect(eventsOf(MetricType.CLUSTER_TOPOLOGY)).toHaveLength(0);
+      });
     });
 
     function remove(connectionId: string): void {
@@ -37003,13 +38993,14 @@ describe('AnomalyService', () => {
       expect(stuckReplicaEvents().map((e) => e.connectionId)).toEqual([SEED]);
     });
 
-    it('does not raise the split-brain alert again when the seed it was filed under is removed', async () => {
+    it('does not raise the empty primary alert again when the seed it was filed under is removed', async () => {
       topology = SPLIT;
       await pollAll();
+      await pollAfter(GATE_MS);
       remove(SEED);
 
       await pollAfter(1000, ['conn-b', 'conn-c']);
-      await pollAfter(1000, ['conn-b', 'conn-c']);
+      await pollAfter(GATE_MS, ['conn-b', 'conn-c']);
 
       expect(eventsOf(MetricType.CLUSTER_TOPOLOGY).map((e) => e.connectionId)).toEqual([SEED]);
     });
@@ -37062,16 +39053,29 @@ describe('AnomalyService', () => {
           ...dbClient,
           getInfoParsed: jest.fn().mockResolvedValue(clusterInfoResponse),
           getClusterInfo: jest.fn().mockResolvedValue({ cluster_state: 'ok' }),
+          getClusterShards: jest.fn(async () => [
+            {
+              shardId: 'shard-x',
+              slots: [[0, 8000]],
+              nodes: [
+                { id: 'otherXXXXXXX', role: 'master' },
+                { id: 'otherZZZZZZZ', role: 'master' },
+              ],
+            },
+          ]),
           getClusterNodes: jest.fn(async () => [
             other,
             cnode('otherYYYYYYY', '10.0.9.2', ['master'], { slots: [[8001, 16383]] }),
-            cnode('otherZZZZZZZ', '10.0.9.3', ['master'], { slots: [[0, 8000]], configEpoch: 9 }),
+            cnode('otherZZZZZZZ', '10.0.9.3', ['master']),
           ]),
         },
       } as unknown as ConnectionContext;
       configs['conn-x'] = { id: 'conn-x' };
       topology = SPLIT;
 
+      await pollAll();
+      await poll(otherCtx);
+      now += GATE_MS;
       await pollAll();
       await poll(otherCtx);
 
@@ -37238,7 +39242,7 @@ describe('AnomalyService', () => {
       expect(eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => /replicaE|replicaH/.test(e.message))).toHaveLength(2);
     });
 
-    it('raises one split-brain alert per conflict when two halves turn out to be one cluster while an alert is stored', async () => {
+    it('raises one alert per empty primary when two halves turn out to be one cluster while an alert is stored', async () => {
       const halves = [SEED, 'conn-c'];
       delete configs['conn-b'];
       configs['conn-c'] = { id: 'conn-c' };
@@ -37246,18 +39250,20 @@ describe('AnomalyService', () => {
       const right = [NODE_C, cnode('nodeXXXXXXXX', '10.0.0.7', ['master'])];
       const half: Record<string, ClusterNode[]> = { [SEED]: left, 'conn-c': right };
       const splitBrainAlerts = (): AnomalyEvent[] =>
-        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('split-brain'));
+        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('is a primary with no slots'));
       views = half;
       await pollAll(halves);
       const keyOf = (id: string): string => (service as any).clusterIdentity.clusterKeyOf(id);
       const [kept, joined] = [...halves].sort((a, b) => keyOf(a).localeCompare(keyOf(b)));
-      const [from] = (joined === SEED ? NODE_A : NODE_C).slots[0];
+      const owner = (joined === SEED ? NODE_A : NODE_C).id;
       const twins = [
-        cnode('nodeSSSSSSSS', '10.0.0.13', ['master'], { slots: [[from, from + 100]], configEpoch: 9 }),
-        cnode('nodeTTTTTTTT', '10.0.0.14', ['master'], { slots: [[from + 200, from + 300]], configEpoch: 9 }),
+        cnode('nodeSSSSSSSS', '10.0.0.13', ['master'], { configEpoch: 0 }),
+        cnode('nodeTTTTTTTT', '10.0.0.14', ['master'], { configEpoch: 0 }),
       ];
+      joins = { nodeSSSSSSSS: owner, nodeTTTTTTTT: owner };
       views = { ...half, [joined]: [...half[joined], ...twins] };
-      now += 1000;
+      await pollAfter(1000, halves);
+      now += GATE_MS;
       const store = (service as any).addLatchedAnomaly.bind(service);
       let seenWhole = false;
       jest.spyOn(service as any, 'addLatchedAnomaly').mockImplementation(async (...args: unknown[]) => {
@@ -37276,7 +39282,7 @@ describe('AnomalyService', () => {
       expect(splitBrainAlerts()).toHaveLength(2);
     });
 
-    it('keeps the split-brain alert of the other half when two halves join while an alert is stored', async () => {
+    it('keeps the empty primary alert of the other half when two halves join while an alert is stored', async () => {
       const halves = [SEED, 'conn-c'];
       delete configs['conn-b'];
       configs['conn-c'] = { id: 'conn-c' };
@@ -37284,10 +39290,10 @@ describe('AnomalyService', () => {
       const right = [NODE_C, cnode('nodeXXXXXXXX', '10.0.0.7', ['master'])];
       const half: Record<string, ClusterNode[]> = { [SEED]: left, 'conn-c': right };
       const splitBrainAlerts = (): AnomalyEvent[] =>
-        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('split-brain'));
+        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('is a primary with no slots'));
       const twinOf = (connectionId: string, id: string, host: string): ClusterNode => {
-        const [from] = (connectionId === SEED ? NODE_A : NODE_C).slots[0];
-        return cnode(id, host, ['master'], { slots: [[from, from + 100]], configEpoch: 9 });
+        joins[id] = (connectionId === SEED ? NODE_A : NODE_C).id;
+        return cnode(id, host, ['master'], { configEpoch: 0 });
       };
       views = half;
       await pollAll(halves);
@@ -37296,10 +39302,12 @@ describe('AnomalyService', () => {
       const keptTwin = twinOf(kept, 'nodeSSSSSSSS', '10.0.0.13');
       const joinedTwin = twinOf(joined, 'nodeTTTTTTTT', '10.0.0.14');
       views = { ...half, [kept]: [...half[kept], keptTwin] };
-      await pollAfter(1000, [kept]);
+      await pollAfter(1000, halves);
+      await pollAfter(GATE_MS, halves);
       const raisedInTheKeptHalf = splitBrainAlerts().length;
       views = { ...views, [joined]: [...half[joined], joinedTwin] };
-      now += 1000;
+      await pollAfter(1000, halves);
+      now += GATE_MS;
       const store = (service as any).addLatchedAnomaly.bind(service);
       let seenWhole = false;
       jest.spyOn(service as any, 'addLatchedAnomaly').mockImplementation(async (...args: unknown[]) => {
@@ -37319,7 +39327,7 @@ describe('AnomalyService', () => {
       expect(splitBrainAlerts()).toHaveLength(2);
     });
 
-    it('raises no second split-brain alert when the metrics read sees two halves join before the reader polls', async () => {
+    it('raises no second empty primary alert when the metrics read sees two halves join before the reader polls', async () => {
       const halves = [SEED, 'conn-c'];
       delete configs['conn-b'];
       configs['conn-c'] = { id: 'conn-c' };
@@ -37327,17 +39335,19 @@ describe('AnomalyService', () => {
       const right = [NODE_C, cnode('nodeXXXXXXXX', '10.0.0.7', ['master'])];
       const half: Record<string, ClusterNode[]> = { [SEED]: left, 'conn-c': right };
       const splitBrainAlerts = (): AnomalyEvent[] =>
-        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('split-brain'));
+        eventsOf(MetricType.CLUSTER_TOPOLOGY).filter((e) => e.message.includes('is a primary with no slots'));
       views = half;
       await pollAll(halves);
       const identity: ClusterIdentityService = (service as any).clusterIdentity;
       const [kept, joined] = [...halves].sort((a, b) =>
         identity.clusterKeyOf(a).localeCompare(identity.clusterKeyOf(b)),
       );
-      const [from] = (joined === SEED ? NODE_A : NODE_C).slots[0];
-      const twin = cnode('nodeSSSSSSSS', '10.0.0.13', ['master'], { slots: [[from, from + 100]], configEpoch: 9 });
+      joins = { nodeSSSSSSSS: (joined === SEED ? NODE_A : NODE_C).id };
+      const twin = cnode('nodeSSSSSSSS', '10.0.0.13', ['master'], { configEpoch: 0 });
       views = { ...half, [joined]: [...half[joined], twin] };
       await pollAfter(1000, halves);
+      await pollAfter(GATE_MS, halves);
+      expect(splitBrainAlerts()).toHaveLength(1);
       views = {};
       topology = [...left, ...right, twin];
       identity.observe(kept, topology);
@@ -38112,6 +40122,141 @@ describe('AnomalyService', () => {
     });
   });
 
+  describe('slot traffic of a moving range', () => {
+    const rate = (slot: number, bytesIn: number) => ({
+      slot,
+      cpuUsecPerSecond: 0,
+      networkBytesInPerSecond: bytesIn,
+      networkBytesOutPerSecond: 0,
+      keyCount: 1,
+    });
+    const measured = (ageMs: number, rates: ReturnType<typeof rate>[]) => {
+      (prometheusService as any).shardLoadStalenessMs = 60_000;
+      (service as any).shardLoad = {
+        getSlots: () => rates,
+        getLatest: () => ({ timestamp: Date.now() - ageMs, shards: [], settling: false }),
+      };
+      return service.slotBytesInOf('conn-a', 'b0000000', [[0, 1]]);
+    };
+
+    it('adds up the inbound bytes of a fresh sample, keeping an exact zero', () => {
+      expect(measured(0, [rate(0, 10), rate(1, 20), rate(2, 99)])).toBe(30);
+      expect(measured(0, [rate(0, 0), rate(1, 0)])).toBe(0);
+    });
+
+    it('says nothing for a stale sample', () => {
+      expect(measured(61_000, [rate(0, 10), rate(1, 20)])).toBeNull();
+    });
+
+    it('says nothing when one of the moving slots is not measured', () => {
+      expect(measured(0, [rate(0, 0)])).toBeNull();
+    });
+  });
+
+  describe('write stream of a source', () => {
+    const MIB = 1024 ** 2;
+    let clock: jest.SpyInstance;
+    let now: number;
+    let info: { offset: number; backlog: 0 | 1 };
+
+    beforeEach(() => {
+      now = 1_000_000;
+      info = { offset: 0, backlog: 1 };
+      clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+      (service as any).readShard = jest.fn(
+        async () =>
+          `# Replication\r\nmaster_repl_offset:${info.offset}\r\nrepl_backlog_active:${info.backlog}\r\n`,
+      );
+    });
+    afterEach(() => clock.mockRestore());
+
+    const read = (afterMs: number, offset: number) => {
+      now += afterMs;
+      info.offset = offset;
+      return service.readReplicationRate('conn-a', 'node-a');
+    };
+
+    const poll = async (afterMs: number, offset: number) => {
+      now += afterMs;
+      info.offset = offset;
+      (service as any).pollWriteStreams('conn-a');
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    it('is the offset growth once the polls cover 30 s', async () => {
+      await expect(read(0, 0)).resolves.toBeNull();
+      await poll(10_000, 100 * MIB);
+      await poll(10_000, 200 * MIB);
+      await expect(read(9_000, 290 * MIB)).resolves.toBeNull();
+      await expect(read(1_000, 300 * MIB)).resolves.toBeCloseTo(10 * MIB, 0);
+    });
+
+    it('marks a source with an inactive backlog as unmeasurable, and clears it once active', async () => {
+      info.backlog = 0;
+      await expect(read(0, 0)).resolves.toBeNull();
+      expect(service.writeStreamUnavailable('conn-a', 'node-a')).toBe(true);
+      info.backlog = 1;
+      await read(2_000, 0);
+      expect(service.writeStreamUnavailable('conn-a', 'node-a')).toBe(false);
+      expect(service.writeStreamUnavailable('conn-a', 'node-b')).toBe(false);
+    });
+
+    it('follows writes that began 30 s ago as closely as the slot rates do', async () => {
+      await read(0, 0);
+      for (let i = 0; i < 21; i += 1) await poll(10_000, 0);
+      await poll(10_000, 40 * MIB);
+      await poll(10_000, 80 * MIB);
+
+      const rate = await read(10_000, 120 * MIB);
+
+      const slotRate = 4 * MIB * (1 - Math.exp(-1));
+      expect(rate).toBeGreaterThanOrEqual(slotRate);
+      expect(rate).toBeLessThan(1.01 * slotRate);
+    });
+
+    it('says nothing after a gap, rather than an average over it', async () => {
+      await read(0, 0);
+      await expect(read(240_000, 120 * MIB)).resolves.toBeNull();
+    });
+
+    it('says nothing for an offset that went back', async () => {
+      await read(0, 100);
+      await expect(read(30_000, 200)).resolves.not.toBeNull();
+      await expect(read(10_000, 50)).resolves.toBeNull();
+    });
+
+    it('says nothing when the newest read failed and the last one is old', async () => {
+      await read(0, 0);
+      await read(30_000, 100);
+      (service as any).readShard.mockRejectedValue(new Error('down'));
+      await expect(read(5_000, 200)).resolves.not.toBeNull();
+      await expect(read(6_000, 300)).resolves.toBeNull();
+    });
+
+    it('polls only nodes a check asked about, until 10 minutes after the last one', async () => {
+      const reads = (service as any).readShard as jest.Mock;
+      await poll(0, 0);
+      expect(reads).not.toHaveBeenCalled();
+
+      await read(0, 0);
+      await poll(5_000, 0);
+      expect(reads).toHaveBeenCalledTimes(1);
+      await poll(5_000, 0);
+      expect(reads).toHaveBeenCalledTimes(2);
+      await poll(10 * 60_000, 0);
+      expect(reads).toHaveBeenCalledTimes(2);
+    });
+
+    it('says nothing for a node with no backlog, whose offset stands still', async () => {
+      info.backlog = 0;
+      await read(0, 0);
+      await expect(read(30_000, 0)).resolves.toBeNull();
+      const reads = ((service as any).readShard as jest.Mock).mock.calls.length;
+      await poll(1_000, 0);
+      expect((service as any).readShard).toHaveBeenCalledTimes(reads);
+    });
+  });
+
   describe('placement action events', () => {
     const action = (over: Partial<PlacementAction> = {}): PlacementAction =>
       ({
@@ -38426,6 +40571,40 @@ describe('AnomalyService', () => {
           ([data]: [{ windowMinutes: number | null }]) => data.windowMinutes,
         );
         expect(sent).toEqual([59, null]);
+      });
+
+      it('sends the redirect rows and says when clients did not follow the move', async () => {
+        const redirects = [
+          {
+            nodeId: 'a0000000',
+            movedPerSecond: 1240.4,
+            beforePerSecond: 0,
+            commandsPerSecond: 19000,
+            shareOfRequests: 0.06,
+            lastThirdPerSecond: 1200,
+            sustained: true,
+          },
+        ];
+        await service.placementActionOutcome(
+          action({
+            state: 'succeeded',
+            verdict: { ...verdict('pass'), redirects, explanation: 'stale_slot_maps' },
+          }),
+        );
+        await service.placementActionOutcome(
+          action({ id: 'action-2', state: 'succeeded', verdict: verdict('pass') }),
+        );
+
+        const [stale, plain] =
+          webhookEventsProService.dispatchPlacementActionCompleted.mock.calls.map(
+            ([data]: [{ message: string; redirects?: unknown }]) => data,
+          );
+        expect(stale.redirects).toEqual(redirects);
+        expect(stale.message).toBe(
+          'The slot move off 10.0.0.1:6379 lowered its node CPU as projected. 10.0.0.1:6379 answered 1240 MOVED/s above its rate before the move: the slot maps of some clients are stale.',
+        );
+        expect(plain).not.toHaveProperty('redirects');
+        expect(plain.message).not.toContain('slot maps');
       });
 
       it('sends completed with the worse verdict for a move kept without autoRollback', async () => {

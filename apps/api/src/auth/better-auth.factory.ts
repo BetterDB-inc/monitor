@@ -11,7 +11,7 @@ export const BETTER_AUTH = 'BETTER_AUTH';
 const SESSION_SECONDS = 7 * 24 * 60 * 60;
 const SESSION_CACHE_SECONDS = 30;
 const SIGN_UP_PATH = '/sign-up/email';
-const REGISTRATION_CLOSED = 'Registration is closed. Ask a workspace admin for an invite.';
+export const REGISTRATION_CLOSED = 'Registration is closed. Ask a workspace admin for an invite.';
 
 export const CLIENT_IP_HEADER = 'x-betterdb-client-ip';
 

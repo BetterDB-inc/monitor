@@ -71,6 +71,9 @@ import type {
   ActionIgnore,
   ActionListParams,
   ActionMode,
+  ActionModeRecord,
+  ActionAutoOptIn,
+  ActionAutoDrop,
   ActionPage,
   ActionPatch,
   ActionState,
@@ -172,6 +175,7 @@ import type {
   CaptureSessionQueryOptions,
   StoredCaptureChunk,
   CaptureSessionPatch,
+  CaptureSessionStatus,
   CaptureTriggerStatus,
   StoredCaptureTrigger,
   CaptureTriggerQueryOptions,
@@ -181,6 +185,27 @@ import type {
   ScheduledCapturePatch,
 } from '@betterdb/shared';
 import type { AgentToken, ClusterNodeRef, TokenType } from '@betterdb/shared';
+
+/**
+ * Totals over stored capture chunks. byteCount uses CaptureWriter's accounting
+ * (line bytes + 1 per line), i.e. SUM(chunk bytes) + one per chunk, so it equals
+ * what the writer would have finalized for every flushed line.
+ */
+export interface CaptureChunkTotals {
+  lastTs: number;
+  byteCount: number;
+  lineCount: number;
+}
+
+export interface CaptureChunkStats extends CaptureChunkTotals {
+  /** Per node id; chunks without a node id count only in the overall totals. */
+  byNode: Record<string, CaptureChunkTotals>;
+}
+
+export interface UpdateCaptureSessionOptions {
+  /** Compare-and-set: apply the patch only while the stored status equals this. */
+  ifStatus?: CaptureSessionStatus;
+}
 
 // Anomaly Event Types
 export type AnomalyKind = 'upgrade_regression' | 'sustained_degradation';
@@ -207,6 +232,11 @@ export interface StoredAnomalyEvent {
   eventSequence?: number;
   kind?: AnomalyKind;
   retryTrigger?: string;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
+  fleetJoinedLate?: boolean;
   resolved: boolean;
   resolvedAt?: number;
   durationMs?: number;
@@ -286,6 +316,11 @@ export interface AnomalyScopeFilter {
   connectionIds: string[];
 }
 
+export interface AnomalyAboutNodeFilter {
+  nodeId: string;
+  connectionIds: string[];
+}
+
 export interface AnomalyQueryOptions {
   startTime?: number;
   endTime?: number;
@@ -296,12 +331,15 @@ export interface AnomalyQueryOptions {
   limit?: number;
   offset?: number;
   connectionId?: string;
+  aboutNode?: AnomalyAboutNodeFilter;
   order?: 'asc' | 'desc';
   after?: AnomalyEventCursor;
   scope?: AnomalyScopeFilter;
   nodeAddr?: string | null;
   commands?: string[];
   dedupeKeys?: string[];
+  excludeFleetMembers?: boolean;
+  fleetEpisodeId?: string;
   /** Insert time, epoch ms. A row saved later still matches an older timestamp. */
   savedAfter?: number;
 }
@@ -309,7 +347,7 @@ export interface AnomalyQueryOptions {
 export interface CorrelatedGroupQueryOptions
   extends Omit<
     AnomalyQueryOptions,
-    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands' | 'dedupeKeys'
+    'metricType' | 'resolved' | 'order' | 'after' | 'nodeAddr' | 'commands' | 'dedupeKeys' | 'aboutNode'
   > {
   patterns?: string[];
   involvingConnectionId?: string;
@@ -410,7 +448,7 @@ export interface StoredLatencySnapshot {
   timestamp: number; // When we captured this snapshot (ms)
   eventName: string;
   latestEventTimestamp: number; // Unix timestamp from LATENCY LATEST
-  maxLatency: number; // Microseconds
+  maxLatency: number; // Milliseconds, as LATENCY LATEST reports it
   connectionId?: string;
 }
 
@@ -1021,8 +1059,18 @@ export interface StoragePort {
   prunePlacementActions(before: number): Promise<number>;
 
   // Actions
-  getActionModes(connectionId: string): Promise<{ kind: string; mode: ActionMode; updatedAt: number }[]>;
-  saveActionMode(connectionId: string, kind: string, mode: ActionMode, updatedAt: number): Promise<void>;
+  getActionModes(connectionId: string): Promise<ActionModeRecord[]>;
+  // Saving a mode clears a drop, and stores the opt-in when given (null clears it).
+  saveActionMode(
+    connectionId: string,
+    kind: string,
+    mode: ActionMode,
+    updatedAt: number,
+    autoOptIn?: ActionAutoOptIn | null,
+  ): Promise<void>;
+  // Sets a kind from Auto to Approve and stores why, only while it is in Auto under the
+  // opt-in made at optInAt. False when another writer got there first.
+  dropActionAuto(connectionId: string, kind: string, optInAt: number, drop: ActionAutoDrop): Promise<boolean>;
   createActionIfNoneOpen(action: Action): Promise<Action | null>;
   getAction(id: string): Promise<Action | null>;
   listActions(connectionId: string | null, params: ActionListParams): Promise<ActionPage>;
@@ -1110,11 +1158,18 @@ export interface StoragePort {
 
   // Monitor Capture Session Methods - connectionId required for writes, optional filter for reads
   saveCaptureSession(session: StoredCaptureSession, connectionId: string): Promise<string>;
-  updateCaptureSession(id: string, patch: CaptureSessionPatch): Promise<boolean>;
+  /** Returns false when no row matched (missing id, or `ifStatus` did not match). */
+  updateCaptureSession(
+    id: string,
+    patch: CaptureSessionPatch,
+    options?: UpdateCaptureSessionOptions,
+  ): Promise<boolean>;
   getCaptureSession(id: string): Promise<StoredCaptureSession | null>;
   getCaptureSessions(options?: CaptureSessionQueryOptions): Promise<StoredCaptureSession[]>;
   saveCaptureChunk(chunk: StoredCaptureChunk): Promise<number>;
   getCaptureChunks(sessionId: string): Promise<StoredCaptureChunk[]>;
+  /** Max last_ts and byte/line totals over a session's chunks, overall and per node. Null when no chunks. Chunk bytes are never loaded. */
+  getCaptureChunkStats(sessionId: string): Promise<CaptureChunkStats | null>;
 
   // Monitor Capture Trigger Methods (Pro+)
   saveCaptureTrigger(trigger: StoredCaptureTrigger): Promise<string>;

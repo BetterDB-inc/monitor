@@ -8,6 +8,7 @@ import * as path from 'path';
 import { Client, Pool } from 'pg';
 import { adapters } from './anomaly-storage-adapters';
 import { PostgresAdapter } from '../postgres.adapter';
+import { MemoryAdapter } from '../memory.adapter';
 import { SqliteAdapter } from '../sqlite.adapter';
 import { loadBetterSqlite3 } from '../better-sqlite3-driver';
 import {
@@ -1010,4 +1011,49 @@ const postgresEnabled = adapters.some(([name]) => name === 'PostgresAdapter');
       }
     }
   }, 60_000);
+});
+
+describe('MemoryAdapter load-sample watermark', () => {
+  const range = { clusterId: 'seed-a', from: 0, to: 200_000 };
+
+  it('finds the latest row in range past newer rows, and new rows from the mark', async () => {
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    await storage.saveClusterNodeLoadSamples([sample({ timestamp: 120_000 })]);
+    const first = await storage.clusterNodeLoadWatermark({ ...range, storedAfter: 0 });
+    // Rows of the hour in progress are newer, but outside the range.
+    await storage.saveClusterNodeLoadSamples([
+      sample({ timestamp: 300_000 }),
+      sample({ timestamp: 360_000 }),
+    ]);
+    expect(await storage.clusterNodeLoadWatermark({ ...range, storedAfter: 0 })).toEqual({
+      latestStoredAt: first.latestStoredAt,
+      earliestTimestamp: 120_000,
+    });
+    expect(
+      await storage.clusterNodeLoadWatermark({ ...range, storedAfter: first.latestStoredAt }),
+    ).toEqual({ latestStoredAt: first.latestStoredAt, earliestTimestamp: null });
+    // A late row into an old minute, after the newer ones, is found from the mark.
+    await storage.saveClusterNodeLoadSamples([sample({ timestamp: 60_000, nodeId: 'n2' })]);
+    const late = await storage.clusterNodeLoadWatermark({
+      ...range,
+      storedAfter: first.latestStoredAt,
+    });
+    expect(late.earliestTimestamp).toBe(60_000);
+    expect(late.latestStoredAt).toBeGreaterThan(first.latestStoredAt);
+  });
+
+  it('forgets the rows it prunes', async () => {
+    const storage = new MemoryAdapter();
+    await storage.initialize();
+    await storage.saveClusterNodeLoadSamples([
+      sample({ timestamp: 60_000 }),
+      sample({ timestamp: 300_000 }),
+    ]);
+    await storage.pruneOldClusterNodeLoadSamples(200_000);
+    expect(await storage.clusterNodeLoadWatermark({ ...range, storedAfter: 0 })).toEqual({
+      latestStoredAt: 0,
+      earliestTimestamp: null,
+    });
+  });
 });

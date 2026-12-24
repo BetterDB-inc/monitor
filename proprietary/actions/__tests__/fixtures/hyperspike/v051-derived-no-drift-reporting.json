@@ -1,0 +1,132 @@
+{
+  "apiVersion": "hyperspike.io/v1",
+  "kind": "Valkey",
+  "metadata": {
+    "annotations": {},
+    "creationTimestamp": "2026-12-19T13:07:07Z",
+    "generation": 1,
+    "name": "vk",
+    "namespace": "upg",
+    "resourceVersion": "1136",
+    "uid": "891cdfa4-3e72-4e95-a4ba-c7f02bb5f913"
+  },
+  "spec": {
+    "anonymousAuth": false,
+    "certIssuerType": "ClusterIssuer",
+    "clusterDomain": "cluster.local",
+    "clusterPreferredEndpointType": "ip",
+    "nodes": 3,
+    "platformManagedSecurityContext": false,
+    "prometheus": false,
+    "replicas": 1,
+    "serviceMonitor": false,
+    "standalone": false,
+    "tls": false,
+    "volumePermissions": true
+  },
+  "status": {
+    "aclRevision": "54bd389d2602eb76",
+    "conditions": [
+      {
+        "lastTransitionTime": "2026-12-19T13:07:07Z",
+        "message": "the last reconcile succeeded",
+        "observedGeneration": 1,
+        "reason": "AsExpected",
+        "status": "False",
+        "type": "Degraded"
+      },
+      {
+        "lastTransitionTime": "2026-12-19T13:07:35Z",
+        "message": "the cluster matches the spec",
+        "observedGeneration": 1,
+        "reason": "Complete",
+        "status": "False",
+        "type": "Progressing"
+      },
+      {
+        "lastTransitionTime": "2026-12-19T13:07:35Z",
+        "message": "every node is reachable and the cluster owns every slot",
+        "observedGeneration": 1,
+        "reason": "ClusterHealthy",
+        "status": "True",
+        "type": "Available"
+      },
+      {
+        "lastTransitionTime": "2026-12-19T13:07:35Z",
+        "message": "the cluster is serving",
+        "observedGeneration": 1,
+        "reason": "Ready",
+        "status": "True",
+        "type": "Ready"
+      },
+      {
+        "lastTransitionTime": "2026-12-19T13:07:07Z",
+        "message": "spec.storage matches the StatefulSet's volume claim template",
+        "observedGeneration": 1,
+        "reason": "Matches",
+        "status": "True",
+        "type": "StorageSynced"
+      }
+    ],
+    "nodes": [
+      {
+        "host": "betterdb-drift-upg-control-plane",
+        "id": "7d40c0501a8755ab89a500822ed41177e8ede717",
+        "name": "vk-0",
+        "reachable": true,
+        "role": "primary",
+        "slots": "0-5460"
+      },
+      {
+        "host": "betterdb-drift-upg-control-plane",
+        "id": "ad47199de08d4e19fa3244f14365a71e1f95ecce",
+        "name": "vk-1",
+        "reachable": true,
+        "role": "primary",
+        "slots": "5461-10921"
+      },
+      {
+        "host": "betterdb-drift-upg-control-plane",
+        "id": "868eedc6d5825ed392613e56036cceb71733f3a7",
+        "name": "vk-2",
+        "reachable": true,
+        "role": "primary",
+        "slots": "10922-16383"
+      },
+      {
+        "host": "betterdb-drift-upg-control-plane",
+        "id": "5ac88d40c8f9ee8198f6e092975b3b172b72c516",
+        "name": "vk-3",
+        "primary": "vk-0",
+        "reachable": true,
+        "role": "replica",
+        "synced": true
+      },
+      {
+        "host": "betterdb-drift-upg-control-plane",
+        "id": "bf4f28206ce006d0665025368e22f7595d943cc1",
+        "name": "vk-4",
+        "primary": "vk-1",
+        "reachable": true,
+        "role": "replica",
+        "synced": true
+      },
+      {
+        "host": "betterdb-drift-upg-control-plane",
+        "id": "6912465a2d3036c8ec95c3887735a0e6e66e9515",
+        "name": "vk-5",
+        "primary": "vk-2",
+        "reachable": true,
+        "role": "replica",
+        "synced": true
+      }
+    ],
+    "observedGeneration": 1,
+    "ready": true,
+    "workload": {
+      "operatorVersion": "v0.5.1",
+      "valkeyImage": "ghcr.io/hyperspike/valkey:9.2.1"
+    }
+  },
+  "_comment": "Derived: the v0.5.1 CR recorded on kind had these status keys and conditions (no ConfigDrift, no configDrift); taken from the same CR after the upgrade with the ConfigDrift condition and version put back."
+}

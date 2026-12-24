@@ -19,8 +19,8 @@ diff, and export.
    background; close the tab and come back any time — the session keeps
    running until the duration cap, byte cap, line cap, or a manual stop.
 4. When the session finishes, the detail page surfaces filters, export
-   (JSON / CSV), a four-axis cross-reference against connection history,
-   and (Pro+) a capture-vs-capture diff.
+   (JSON / CSV), a four-axis cross-reference against connection history
+   plus INFO counter deltas for the capture window, and (Pro+) a capture-vs-capture diff.
 
 ## Tiers and feature gating
 
@@ -105,6 +105,16 @@ expression.
 `DELETE /api/monitor/schedules/:id`. Disabled rows older than the
 retention cutoff are pruned by the data-retention sweep.
 
+## If the API restarts during a capture
+
+A capture runs inside the API process, so a restart, crash or out-of-memory kill ends it without a final write. With SQLite or in-memory storage, the API marks every capture it left `running` as `failed` with `terminationReason: api_restart` on startup. `endedAt` is the time of the last stored chunk (or the restart time when nothing was stored), byte and line counts are rebuilt from the stored chunks, and the captured data stays available.
+
+With PostgreSQL or Turso storage the startup pass is off by default, since several API instances may share the database (see `MONITOR_CAPTURE_RECONCILE_ON_STARTUP` in [Configuration](configuration.md)). On every storage type a background sweep fails, once a minute, `running` sessions older than 17 minutes (the 15-minute maximum plus 2 minutes) that this process does not own, with `terminationReason: stale`. `failed` sessions send no `monitor.session.ended` webhook.
+
+The sweep assumes every API instance enforces the 15-minute maximum and that instance clocks agree within 2 minutes. During a rolling upgrade from a version without the limit, a longer capture still running on an old instance is marked `stale` after 17 minutes; if it then finishes normally, its final status overwrites `failed`.
+
+Capture length and size are bounded: `durationMs` must be an integer from 500 ms to 15 minutes, and `byteCap` / `lineCap` must be positive integers at most `MONITOR_MAX_BYTE_CAP` / `MONITOR_MAX_LINE_CAP`. Out-of-range values answer `400`.
+
 ## Top keys of a capture
 
 The cross-reference result also carries `topKeys`: the 10 keys with the
@@ -128,8 +138,84 @@ reference engine with another capture as the baseline source. The
 session detail page exposes this via the **Compare with another
 capture** card — pick any other completed capture on the same
 connection and the four-section panel populates with the new shapes
-and hot-key delta. Slowlog and ACL deltas are scoped to connection
-history and stay empty in this mode.
+and hot-key delta. Slowlog regressions and the audit-entry count are
+scoped to connection history and stay empty in this mode; INFO counter
+deltas are shown for both captures side by side.
+
+## Session-boundary INFO counters
+
+Every capture that opens MONITOR samples `INFO` on each captured node twice.
+Each node's start sample is taken immediately before its own MONITOR open, and
+its end sample immediately after its own stop (so the probe itself is never
+captured), so each node's window matches its captured traffic. If MONITOR fails
+to open, only the start sample is taken and the node is reported with no end
+sample. Each sample is one default `INFO` command, which carries both the
+`# Stats` counters and `# Server` `run_id` / `uptime_in_seconds`. The
+cross-reference panel shows the difference for 16 monotonic counters —
+commands processed, connections received/rejected, keyspace hits/misses,
+expired and evicted keys, network bytes in, error replies, ACL denials
+(auth / command / key / channel) and full/partial resyncs — plus
+commands/sec and the keyspace hit ratio over the window. Fan-out captures
+sum across primaries; commands/sec is the sum of each node's own rate
+(its delta over its own span).
+
+- Each sample has a 2 s budget and fails open: a slow or unreachable node
+  never fails the capture and is reported as not measured. In a fan-out
+  capture each node is sampled and then opened independently and in parallel,
+  so a slow node does not delay the others. Each node's writer starts right
+  after its own open, so a hung node never leaves another node's MONITOR
+  without a reader. The session row is created before any sampling. The end
+  probe is additionally bounded by the writer (3 s).
+- The MONITOR open is bounded at 8 s, inside the 10 s start-step bound. A
+  node that does not answer fails the capture (or, in a fan-out, that node's
+  segment) with `monitor_open_failed: MONITOR open timed out after 8000 ms`,
+  the duplicate connection is closed, and the connection is free again
+  for new starts, schedules, triggers and stops.
+- A node is measured only when at least one counter appears in both of its
+  samples. A node with no parsable `# Stats` (a proxy, restricted `INFO`) is
+  not measured, so coverage is `partial` or `unavailable`, never `complete`.
+- Restarts and stat resets: a node whose `run_id` changed, or whose
+  `uptime_in_seconds` ended lower than its start uptime plus the elapsed
+  capture time, restarted during the window. Uptime is compared against the
+  elapsed capture time, so a restart is detected even when the node's uptime at
+  the end is higher than at the start. A node where
+  any counter went backwards ran `CONFIG RESETSTAT`. Either way the whole
+  node is excluded from every sum and from the hit ratio, and it is named
+  with the reason. A `CONFIG RESETSTAT` after which every counter climbs back
+  past its start value is not visible in `INFO` and cannot be detected.
+- Coverage is `complete`, `partial` (a node is missing a sample, or restarted
+  or reset its stats while at least one other node is measured, or a counter
+  is reported by only some nodes — e.g. `total_error_replies` during a rolling
+  upgrade from before Redis 6.2 — listed in `incompleteCounters`), or
+  `unavailable` (no node could be measured: none has both samples, or every
+  node that has them restarted or reset its stats during the capture).
+- Any session row still `running` reports `pending: "capture_running"`; the
+  values appear when it ends. This holds on every API instance, including one
+  that shares the database but is not running the capture. A row the capture
+  reconciler marked `failed` as orphaned (`terminationReason` `api_restart` or
+  `stale`) reports `pending: "capture_interrupted"`: it never got an end
+  sample.
+- `aclDeltas.counters.aclAccessDeniedAuthDelta` / `rejectedConnectionsDelta`
+  in the API response are populated from the same samples.
+- Self-measurement: each node's window includes the capture's own footprint.
+  That is the start `INFO`, the MONITOR connection's handshake (`AUTH` when
+  configured, the client's ready-check `INFO`, `SELECT` / `CLIENT SETNAME`
+  when configured) and `MONITOR` itself, so a few commands and 1 connection.
+  Other BetterDB polling of the same node during the window is counted too.
+  Outbound network bytes are not tracked because the server counts the
+  MONITOR stream itself in `total_net_output_bytes`.
+- Counters a server version does not report are shown as `—`, never as 0.
+- Stopping a capture while it is still starting (row created, MONITOR not
+  open yet) waits for the start to finish and then stops it. A stop requested
+  while MONITOR is still opening returns after at most 5 s; the capture stops
+  as soon as the open completes.
+  In that case `DELETE /api/monitor/sessions/:id` returns **202** with
+  `{ ...session, stopPending: true }` (the open settles within 10 s), and the
+  UI keeps showing "Stopping…" until the session leaves `running`.
+- While a capture is starting, a second start on the same connection is
+  rejected with `409 Conflict`. Scheduled captures treat the connection as busy
+  and skip (recorded in `lastSkipReason`); triggered captures are queued and
+  retried, as described above.
 
 ## Value redaction
 
@@ -165,6 +251,7 @@ Manual lifecycle:
 - `GET  /api/monitor/sessions/:id`
 - `DELETE /api/monitor/sessions/:id`
 - `GET  /api/monitor/sessions/:id/cross-reference?baseline=<6h|24h|7d|same-hour-last-week>`
+  Response includes `counterDeltas` (and `baselineCounterDeltas` on the capture diff).
 - `GET  /api/monitor/sessions/:id/export?format=<json|csv>&command=&client=&key=&afterTs=&beforeTs=`
 
 Pro+:

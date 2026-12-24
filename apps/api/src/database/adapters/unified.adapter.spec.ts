@@ -70,12 +70,12 @@ describe('UnifiedDatabaseAdapter.getInfo — Redis 6 / KeyDB compatibility', () 
 });
 
 describe('UnifiedDatabaseAdapter.getCapabilities — sentinel detection', () => {
-  function makeSentinelAdapter(serverMode: string) {
+  function makeSentinelAdapter(serverMode: string, extraServer = '') {
     const adapter = Object.create(UnifiedDatabaseAdapter.prototype) as UnifiedDatabaseAdapter;
     const info = jest.fn((section?: string) =>
       Promise.resolve(
         section === 'server'
-          ? `# Server\r\nredis_version:7.0.0\r\nserver_mode:${serverMode}\r\n`
+          ? `# Server\r\nredis_version:7.0.0\r\nserver_mode:${serverMode}\r\n${extraServer}`
           : `# ${section}\r\n`,
       ),
     );
@@ -111,6 +111,18 @@ describe('UnifiedDatabaseAdapter.getCapabilities — sentinel detection', () => 
     const capabilities = adapter.getCapabilities();
 
     expect(capabilities.isSentinel).toBe(false);
+  });
+
+  it('reports LATENCY and MEMORY DOCTOR as unavailable through valkey-proxy, and keeps ACL', async () => {
+    const { adapter } = makeSentinelAdapter('standalone', 'proxy_version:0.1.0\r\n');
+
+    await (adapter as unknown as { detectCapabilities(): Promise<void> }).detectCapabilities();
+    const capabilities = adapter.getCapabilities();
+
+    expect(capabilities.isProxy).toBe(true);
+    expect(capabilities.hasLatencyMonitor).toBe(false);
+    expect(capabilities.hasAclLog).toBe(true);
+    expect(capabilities.hasMemoryDoctor).toBe(false);
   });
 });
 

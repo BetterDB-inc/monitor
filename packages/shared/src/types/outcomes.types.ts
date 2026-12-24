@@ -21,6 +21,10 @@ export type OutcomeActionKind =
   | 'bulk_delete'
   | 'config_change'
   | 'migration_cancel'
+  | 'node_forget'
+  | 'slot_state_reset'
+  | 'primary_demote'
+  | 'bgsave_retry'
   | 'scale_out'
   | 'scale_in';
 
@@ -32,6 +36,10 @@ export const OUTCOME_ACTION_KINDS: readonly OutcomeActionKind[] = [
   'bulk_delete',
   'config_change',
   'migration_cancel',
+  'node_forget',
+  'slot_state_reset',
+  'primary_demote',
+  'bgsave_retry',
   'scale_out',
   'scale_in',
 ];

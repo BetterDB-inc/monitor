@@ -26,6 +26,10 @@ export const OUTCOME_KIND_LABELS: Record<OutcomeActionKind, string> = {
   bulk_delete: 'Bulk delete',
   config_change: 'Config change',
   migration_cancel: 'Migration cancel',
+  node_forget: 'Ghost node forgotten',
+  slot_state_reset: 'Slot flags cleared',
+  primary_demote: 'Empty primary demoted',
+  bgsave_retry: 'Snapshot retried',
   scale_out: 'Shards added',
   scale_in: 'Shards removed',
 };

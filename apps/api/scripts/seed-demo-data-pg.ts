@@ -245,14 +245,14 @@ async function seedLatencySnapshots(pool: Pool): Promise<number> {
     for (const eventName of activeEvents) {
       let baseLatency: number;
       switch (eventName) {
-        case 'fork':             baseLatency = randomInt(5_000, 50_000); break;
-        case 'aof-fsync-always': baseLatency = randomInt(1_000, 20_000); break;
-        case 'aof-write':        baseLatency = randomInt(500, 10_000); break;
-        case 'expire-cycle':     baseLatency = randomInt(200, 5_000); break;
-        case 'eviction-cycle':   baseLatency = randomInt(500, 8_000); break;
-        case 'command':          baseLatency = randomInt(100, 3_000); break;
-        case 'fast-command':     baseLatency = randomInt(50, 500); break;
-        default:                 baseLatency = randomInt(100, 2_000);
+        case 'fork':             baseLatency = randomInt(5, 50); break;
+        case 'aof-fsync-always': baseLatency = randomInt(1, 20); break;
+        case 'aof-write':        baseLatency = randomInt(1, 10); break;
+        case 'expire-cycle':     baseLatency = randomInt(1, 5); break;
+        case 'eviction-cycle':   baseLatency = randomInt(1, 8); break;
+        case 'command':          baseLatency = randomInt(1, 3); break;
+        case 'fast-command':     baseLatency = randomInt(1, 2); break;
+        default:                 baseLatency = randomInt(1, 2);
       }
       if (Math.random() < 0.1) baseLatency = Math.floor(baseLatency * randomFloat(3, 10));
 
@@ -263,7 +263,7 @@ async function seedLatencySnapshots(pool: Pool): Promise<number> {
         ts,             // timestamp (ms)
         eventName,
         eventTs,        // latest_event_timestamp (seconds)
-        baseLatency,    // max_latency (microseconds)
+        baseLatency,    // max_latency (milliseconds)
         CONNECTION_ID,
       ]);
 

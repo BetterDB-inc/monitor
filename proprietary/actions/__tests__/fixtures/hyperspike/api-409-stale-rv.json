@@ -1,0 +1,14 @@
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "Operation cannot be fulfilled on valkeys.hyperspike.io \"vk\": the object has been modified; please apply your changes to the latest version and try again",
+  "reason": "Conflict",
+  "details": {
+    "name": "vk",
+    "group": "hyperspike.io",
+    "kind": "valkeys"
+  },
+  "code": 409
+}

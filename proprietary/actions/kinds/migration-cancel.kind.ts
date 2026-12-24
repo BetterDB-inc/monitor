@@ -133,6 +133,7 @@ export class MigrationCancelKind implements ActionKindHandler {
   readonly description =
     'Sends CLUSTER CANCELSLOTMIGRATIONS to the source of an atomic slot migration that has stopped making progress.';
   readonly anonymousApprove = true;
+  readonly modeCeiling = 'auto' as const;
   readonly gateChecks = { clusterState: false, allNodesReachable: false };
 
   private readonly refused: RefusedCommands;

@@ -18,6 +18,16 @@ import type { MonitorTarget } from './monitor-target.js';
 import { MonitorSession, isSameMonitor } from './session.js';
 import { runPlacementTool, type PlacementApi } from './placement-actions.js';
 import { httpErrorOf } from './http-error.js';
+import {
+  ApiHttpError,
+  type ToolResult,
+  instanceNotFoundResult,
+  isLicenseError,
+  licenseErrorResult,
+  readToolDataResult,
+  readToolErrorResult,
+  unavailableResult,
+} from './results.js';
 
 const require = createRequire(import.meta.url);
 const packageJson = require('../package.json') as { version: string };
@@ -117,16 +127,6 @@ async function detectPrefix(to: MonitorTarget, timeoutMs: number): Promise<strin
   return '/api';
 }
 
-class ApiHttpError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly body?: unknown,
-  ) {
-    super(message);
-  }
-}
-
 function sendTelemetry(to: MonitorTarget, events: TelemetryEvent[]): Promise<unknown> {
   return requestTo(to, 'POST', '/mcp/telemetry', { events }, 5_000);
 }
@@ -176,65 +176,33 @@ async function apiFetch(path: string): Promise<unknown> {
   return apiRequest('GET', path);
 }
 
-function isLicenseError(
-  data: unknown,
-): data is { __licenseError: true; requiredTier: string; currentTier: string; upgradeUrl: string } {
-  return data != null && typeof data === 'object' && (data as any).__licenseError === true;
-}
-
-function licenseErrorResult(data: {
-  requiredTier: string;
-  currentTier: string;
-  upgradeUrl: string;
-}): string {
-  return `This feature requires a ${data.requiredTier} license (current tier: ${data.currentTier}). Upgrade at ${data.upgradeUrl}`;
-}
-
-function unavailableResult(
-  featureLabel: string,
-  requiresPro = true,
-): {
-  content: Array<{ type: 'text'; text: string }>;
-} {
-  const reason =
-    requiresPro === true
-      ? 'this monitor build does not include it (requires BetterDB Pro) or predates this tool — check license tier and monitor version.'
-      : 'this monitor build predates this tool — update the monitor to use it.';
-  return {
-    content: [
-      {
-        type: 'text' as const,
-        text: `${featureLabel} is unavailable: ${reason}`,
-      },
-    ],
-  };
-}
-
-function instanceNotFoundResult(instanceId: string): {
-  content: Array<{ type: 'text'; text: string }>;
-  isError: true;
-} {
-  return {
-    content: [
-      {
-        type: 'text' as const,
-        text: `Instance '${instanceId}' not found. Use list_instances to see available instances.`,
-      },
-    ],
-    isError: true,
-  };
-}
-
 async function unavailableOrNotFoundResult(
   instanceId: string,
   feature: string,
+  requiresPro = true,
 ): Promise<ReturnType<typeof unavailableResult> | ReturnType<typeof instanceNotFoundResult>> {
   const { instances } = (await apiFetch('/mcp/instances')) as {
     instances: Array<{ id: string }>;
   };
   return instances.some((inst) => inst.id === instanceId)
-    ? unavailableResult(feature)
+    ? unavailableResult(feature, requiresPro)
     : instanceNotFoundResult(instanceId);
+}
+
+/** Shared body of the read-only tools: call the path and map 404 / 402 / API errors to tool results. */
+async function runReadTool(
+  path: string,
+  featureLabel: string,
+  requiresPro: boolean,
+  method: 'GET' | 'POST' = 'GET',
+): Promise<ToolResult> {
+  let data: unknown;
+  try {
+    data = await apiRequest(method, path);
+  } catch (err) {
+    return readToolErrorResult(err, featureLabel, requiresPro);
+  }
+  return readToolDataResult(data);
 }
 
 const INSTANCE_ID_RE = /^[a-zA-Z0-9_-]+$/;
@@ -249,8 +217,6 @@ function resolveInstanceId(overrideId?: string): string {
   }
   return id;
 }
-
-type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
 async function withTelemetry(
   toolName: string,
@@ -781,7 +747,7 @@ server.tool(
 
 server.tool(
   'get_placement_status',
-  'Get the slot placement state of a cluster: `mode` is the stored placement mode (`observe` shows load only: `get_hot_shards` then leaves out every slot-move plan, its commands and the verdicts that point at the plan of another shard, and keeps only the verdicts that say why moving slots will not help; `recommend` also shows the suggested slot moves; `approve` also proposes a slot move for each shard whose trigger fires, for an admin to approve with `approve_placement_action`; `auto` starts that slot move itself, approved by the system, when every Auto rule allows it), `effectiveMode` is the mode in force once the support verdict is applied, and `selectableModes` lists the modes an admin can pick now. `support.issues` lists every reason the cluster cannot take slot moves, in order, each with a `reason` (`not_connected`, `not_cluster`, `provider_managed` with `provider`, `per_node_connections`, `slot_stats_off`, `not_dialed`, `server_version`, `copy_only`, `command_unavailable`, `module_unsupported` when a loaded module does not declare atomic slot migration support, when `INFO modules` could not be read on a primary that owns slots, or when a slot move was refused naming a module and that refusal is still kept (a failed read or a kept refusal does not mean a blocking module is known to be loaded now). This check runs only after the server check passes, including for `copy_only`, so a `server_version` or `copy_only` reason leaves it out. A primary that owns no slots and whose modules could not be read is left out as a move target, an approval does not send a move there, and it does not add this reason, `acl`, `flag_off`, `memory_storage`, `no_sign_in`, `tier` when Auto needs an Enterprise licence, `auto_flag_off` when BETTERDB_PLACEMENT_AUTO is not `true`, `host_changed` when Auto was turned on for another host or port than this monitor connects to, so this monitor runs the cluster as Approve), a `detail` in words, and `unread: true` when the reason comes from a read that failed and may pass on its own; `support.modes` says per mode whether it is available and which reason blocks it. `balance` has the CPU per second of each shard, its `ratio` to the median shard, and `overTrigger` when it is at or over `triggerRatio` (2 by default), with `resolveRatio` (1.25 by default) as the line a move aims under. Each shard also has `sustainRatio` (its sustained load, averaged over about a third of `sustainMinutes`, to the median), `baselineRatio` (its 6-hour baseline to the median), `trigger` (`over` once the sustained load stayed over the trigger, or over `maxCpuShare`, for 90% of the last `sustainMinutes`; `under`; or `short_history` while less than 80% of that time is measured, after a primary restart or a change to the trigger settings, and once polls stop) and `warmUntil` for a shard that is warming up, null when the end is not known, and `autoWarmUntil`, the time before which Auto does not act on the shard: a whole `sustainMinutes` of samples must have been measured since the trigger started tracking it after its last reset (a primary restart, slot counters going back, or a change to the trigger settings), not counting samples taken while slots settle, and at least 80% of the last window must be measured as for `warmUntil`; it is null once a sample has recorded that much measured time, it moves on while a sample has not yet, and it is also null when it is not known, so a null `autoWarmUntil` does not mean ready while `trigger` is `short_history`; in Approve mode a firing trigger proposes a slot move (see `list_placement_actions`), in Auto it starts one when the source and every target are warm (`trigger` is not `short_history` and `autoWarmUntil` is null) and the `gate` with the Auto rules (also `coverage`, `outside_window` and `quarantined`, and half the hourly budget) allows it, in the other modes it moves no slots. It is null until the per-slot load has been sampled, and nothing is flagged while slots settle. `settings` is the placement policy of the cluster and `policyVersion` its saved version (0 until one is saved), and `pausedAt` when slot moves were paused, by an admin or by Auto itself when it found a slot migration that is not ours (null when they are not paused); `triggerRatio` sets `overTrigger` on the card, resolve ratio, the node CPU limit and the excluded shards and slots shape the suggested moves now, sustain minutes and the CPU share limit shape the trigger, `maxMigrationsPerHour`, `maxBytesPerHour`, `abortLatencyMs` and `maintenanceWindows` feed the `gate` safety checks, each step of a run also checks `slotCooldownDays` and `noReturnDays`, a finished move is verified over `verifyMinutes` with `verifyTolerance` and rolled back when it made the load worse while `autoRollback` is on, and `maxNetworkShare` is only checked and stored. `policyInvalid` is null, or lists in `problems` the stored fields that did not validate and now read as their defaults; when `exclusionsReadable` is false the excluded shards and slots could not be read, so no slot moves are suggested until an admin saves the policy again; an invalid policy also holds every slot move back with an `unknown` blocker. `recommendations` lists each slot-move plan held now, with its `sourceShardId`, `targetShardIds` and `gate`: `allowed`, the `blockers` that hold the move back (each with `kind`, `scope`, `nodeId` and `detail`) and the `warnings`, and `execution`: `available` false with `blockedBy` when the plan cannot run from the monitor at all (`flag_off`, `plan_outdated`, `server_refused`, `unsupported_server` and the like); while `effectiveMode` is `auto` the plan is first cut to the part that fits in half of the hourly budget, as Auto would run it, `targetShardIds` and the `gate` are those of that part, the `gate` is checked with the Auto rules; when no part that helps fits, `targetShardIds` stay those of the whole plan and the `gate` gets a `budget` blocker, so Auto runs none of those targets; and `autoHold` says why Auto did not start the plan on its last pass: a `reason` (`busy`, `warming` with the time `until`, `unavailable` also when a fresh read of the cluster just before the start no longer matches the plan, `no_room`, `churn`, `gate`, `stopped` for 30 minutes after an Auto move of that shard ended `aborted`, `failed` or `expired`), a `detail` in words and the time `at`, null outside Auto and when Auto held nothing back; it is empty in Observe. `connectionId` is the connection that owns the mode: a node registered under a cluster answers with its seed, and `connectionName` is its name, the one an admin types to turn on Auto. `autoOptIn` is null unless an admin turned on Auto: then it has the `userId`, `email` (null for a member), `at`, the `policyVersion` at that time, and the `host` and `port` of the cluster. `autoDrop` is null, or why the monitor last dropped Auto to Approve: a `reason` (`unsupported`, `circuit_breaker`, `policy_loosened`), a `detail` in words and the time `at`; it stays until an admin picks a mode again. This tool never moves slots, but a read can drop Auto to Approve when it finds a reason above, and then sends `placement.mode.changed`. Use to tell why no rebalance is suggested or offered, or how even the load is across shards.',
+  'Get the slot placement state of a cluster: `mode` is the stored placement mode (`observe` shows load only: `get_hot_shards` then leaves out every slot-move plan, its commands and the verdicts that point at the plan of another shard, and keeps only the verdicts that say why moving slots will not help; `recommend` also shows the suggested slot moves; `approve` also proposes a slot move for each shard whose trigger fires, for an admin to approve with `approve_placement_action`; `auto` starts that slot move itself, approved by the system, when every Auto rule allows it), `effectiveMode` is the mode in force once the support verdict is applied, and `selectableModes` lists the modes an admin can pick now. `support.issues` lists every reason the cluster cannot take slot moves, in order, each with a `reason` (`not_connected`, `not_cluster`, `provider_managed` with `provider`, `per_node_connections`, `slot_stats_off`, `not_dialed`, `server_version`, `copy_only`, `command_unavailable`, `module_unsupported` when a loaded module does not declare atomic slot migration support, when `INFO modules` could not be read on a primary that owns slots, or when a slot move was refused naming a module and that refusal is still kept (a failed read or a kept refusal does not mean a blocking module is known to be loaded now). This check runs only after the server check passes, including for `copy_only`, so a `server_version` or `copy_only` reason leaves it out. A primary that owns no slots and whose modules could not be read is left out as a move target, an approval does not send a move there, and it does not add this reason, `acl`, `flag_off`, `memory_storage`, `no_sign_in`, `tier` when Auto needs an Enterprise licence, `auto_flag_off` when BETTERDB_PLACEMENT_AUTO is not `true`, `host_changed` when Auto was turned on for another host or port than this monitor connects to, so this monitor runs the cluster as Approve), a `detail` in words, and `unread: true` when the reason comes from a read that failed and may pass on its own; `support.modes` says per mode whether it is available and which reason blocks it. `balance` has the CPU per second of each shard, its `ratio` to the median shard, and `overTrigger` when it is at or over `triggerRatio` (2 by default), with `resolveRatio` (1.25 by default) as the line a move aims under. Each shard also has `sustainRatio` (its sustained load, averaged over about a third of `sustainMinutes`, to the median), `baselineRatio` (its 6-hour baseline to the median), `trigger` (`over` once the sustained load stayed over the trigger, or over `maxCpuShare`, for 90% of the last `sustainMinutes`; `under`; or `short_history` while less than 80% of that time is measured, after a primary restart or a change to the trigger settings, and once polls stop) and `warmUntil` for a shard that is warming up, null when the end is not known, and `autoWarmUntil`, the time before which Auto does not act on the shard: a whole `sustainMinutes` of samples must have been measured since the trigger started tracking it after its last reset (a primary restart, slot counters going back, or a change to the trigger settings), not counting samples taken while slots settle, and at least 80% of the last window must be measured as for `warmUntil`; it is null once a sample has recorded that much measured time, it moves on while a sample has not yet, and it is also null when it is not known, so a null `autoWarmUntil` does not mean ready while `trigger` is `short_history`; in Approve mode a firing trigger proposes a slot move (see `list_placement_actions`), in Auto it starts one when the source and every target are warm (`trigger` is not `short_history` and `autoWarmUntil` is null) and the `gate` with the Auto rules (also `coverage`, `outside_window`, `quarantined` and `stale_clients`, and half the hourly budget) allows it, in the other modes it moves no slots. It is null until the per-slot load has been sampled, and nothing is flagged while slots settle. `settings` is the placement policy of the cluster and `policyVersion` its saved version (0 until one is saved), and `pausedAt` when slot moves were paused, by an admin or by Auto itself when it found a slot migration that is not ours (null when they are not paused); `triggerRatio` sets `overTrigger` on the card, resolve ratio, the node CPU limit and the excluded shards and slots shape the suggested moves now, sustain minutes and the CPU share limit shape the trigger, `maxMigrationsPerHour`, `maxBytesPerHour`, `abortLatencyMs` and `maintenanceWindows` feed the `gate` safety checks, each step of a run also checks `slotCooldownDays` and `noReturnDays`, a finished move is verified over `verifyMinutes` with `verifyTolerance` and rolled back when it made the load worse while `autoRollback` is on, and `maxNetworkShare` is only checked and stored. `policyInvalid` is null, or lists in `problems` the stored fields that did not validate and now read as their defaults; when `exclusionsReadable` is false the excluded shards and slots could not be read, so no slot moves are suggested until an admin saves the policy again; an invalid policy also holds every slot move back with an `unknown` blocker. `recommendations` lists each slot-move plan held now, with its `sourceShardId`, `targetShardIds` and `gate`: `allowed`, the `blockers` that hold the move back (each with `kind`, `scope`, `nodeId` and `detail`) and the `warnings`, and `execution`: `available` false with `blockedBy` when the plan cannot run from the monitor at all (`flag_off`, `plan_outdated`, `server_refused`, `unsupported_server` and the like); while `effectiveMode` is `auto` the plan is first cut to the part that fits in half of the hourly budget, as Auto would run it, `targetShardIds` and the `gate` are those of that part, the `gate` is checked with the Auto rules; when no part that helps fits, `targetShardIds` stay those of the whole plan and the `gate` gets a `budget` blocker, so Auto runs none of those targets; and `autoHold` says why Auto did not start the plan on its last pass: a `reason` (`busy`, `warming` with the time `until`, `unavailable` also when a fresh read of the cluster just before the start no longer matches the plan, `no_room`, `churn`, `gate`, `stopped` for 30 minutes after an Auto move of that shard ended `aborted`, `failed` or `expired`), a `detail` in words and the time `at`, null outside Auto and when Auto held nothing back; it is empty in Observe. `connectionId` is the connection that owns the mode: a node registered under a cluster answers with its seed, and `connectionName` is its name, the one an admin types to turn on Auto. `autoOptIn` is null unless an admin turned on Auto: then it has the `userId`, `email` (null for a member), `at`, the `policyVersion` at that time, and the `host` and `port` of the cluster. `autoDrop` is null, or why the monitor last dropped Auto to Approve: a `reason` (`unsupported`, `circuit_breaker`, `policy_loosened`), a `detail` in words and the time `at`; it stays until an admin picks a mode again. This tool never moves slots, but a read can drop Auto to Approve when it finds a reason above, and then sends `placement.mode.changed`. Use to tell why no rebalance is suggested or offered, or how even the load is across shards.',
   {
     instanceId: z.string().optional().describe('Optional instance ID override'),
   },
@@ -946,6 +912,60 @@ server.tool(
 );
 
 server.tool(
+  'get_topology_divergence',
+  'Get the last round of cluster view sampling in detail. `observers` are the nodes asked in the round and `unanswered` those of them that gave no view; a round asks only a sample of the nodes, and a node that was not asked is not in the report at all. `divergences` has each open disagreement between the views, with the two `sides` of nodes (the smaller side first) and its `disagreements`: `kind` is `slot_owner`, `failure_flags`, `membership` or `config_epoch`, `subject` the nodes it is about, `slots` the slot ranges when it is about slots, `positions` each `value` seen with the `observers` that hold it, and how many `rounds` and `since` when (ms). `partialMembership` lists nodes that only part of the cluster knows about: `node`, who knows it (`knownBy`), who does not (`notKnownBy`, each with a `status`), `ownViewMissing`, its own `disagreements`, and when there is one the `command` an operator can run on the `runOn` nodes. Disagreements explained by such a finding are listed under it and not in `divergences`, so read both lists. `confirmed` and `eventId` tell whether an anomaly event is open; an unconfirmed entry is still being counted. `seen: false` marks a finding whose event is open but that the last round no longer found. Node lists are capped at 25 and other lists at 50 entries; `totals` has the full counts of `observers`, `unanswered`, `divergences` and `partialMembership`, and a list that was cut inside an entry has its full length in a `<name>Count` field beside it. `status` is `not_sampled` before the first round or on a cluster that is not sampled, and `insufficient_views` when fewer than two nodes answered. `ok` means only that the views that answered were compared, not that the whole cluster agrees. Read-only. Use with get_topology_disagreements (the per-shard summary) when a cluster looks split or a topology_divergence or partial_membership anomaly is open.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_topology_divergence', async () => {
+      const id = resolveInstanceId(instanceId);
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/anomalies/topology-divergence`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Anomaly detection');
+        }
+        throw err;
+      }
+      if (isLicenseError(data)) {
+        return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
+      }
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+      };
+    }),
+);
+
+server.tool(
+  'get_rebalance_runs',
+  'Get the slot rebalances of the cluster an instance belongs to, newest first: the ones still running, the ones that ended in the last hour, and the ones whose rollback is open or ended in the last hour (so a move rolled back by hand long after it ended is listed too). Runs are stored as placement actions, so they are still listed after a monitor restart and from every monitor that shares the storage (with in-memory storage they are gone after a restart). Each run has `actionId`, the id of its placement action: pass it to `cancel_placement_action` (while it runs) or `rollback_placement_action` (once it ended), and find the full action with `list_placement_actions`. It also has the hot shard it moves slots off (`sourceShardId`, `sourceAddr`), its `state`, `startedAt` and `endedAt` (ms), who started it (`startedBy.userId`, null when no named person approved it; the email is not shared here and is always null) and its `jobs`, one per target shard in the order they are sent, each with slot `ranges` and `state` (planned, starting, running, succeeded, failed, cancelled, unknown), plus `jobName`, `phase` and `message` when known. `state` is running (any move planned, starting or running), rolling_back (its latest rollback is still open, started automatically or by an admin), succeeded, failed, cancelled or unknown; once a rollback ends, `state` follows how it ended. `rollback` is how the latest rollback stands: running, done, failed or blocked (absent when the run was never rolled back); for failed or blocked, `list_placement_actions` says why and whether `rollback_placement_action` can try again. `projectedRatio` is the load the hot shard was expected to have after the move, as a multiple of the cluster median; once measured, `outcome.actualRatio` is the load it really had, to compare with `outcome.projectedRatio`. `verdict` is how the move was judged once verified: pass, ineffective (it did not help as projected), inconclusive (with `outcomeUnavailable: true` and the reason in `verdictReason`: no_samples, node_unlisted or cluster_moved) or worse (no ratios; `rollbackRequested: true` once a rollback of it was requested). `outcomeUnavailable` is true when the load after the move could not be measured. The states are the ones the monitor last followed: this tool reads nothing from the cluster, advances no run, settles no rollback and writes nothing. An empty list does not prove that no slots were moved: moves started outside BetterDB (for example with valkey-cli) are not listed (use get_slot_migrations for what is moving now). Read-only: this tool does not start, cancel or roll back a run; approve_placement_action, cancel_placement_action and rollback_placement_action do. Use after a hot_shard anomaly to see whether someone already acted on it and whether it worked.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_rebalance_runs', async () => {
+      const id = resolveInstanceId(instanceId);
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/anomalies/slot-rebalance`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Anomaly detection');
+        }
+        throw err;
+      }
+      if (isLicenseError(data)) {
+        return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
+      }
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+      };
+    }),
+);
+
+server.tool(
   'get_client_activity',
   'Get time-bucketed client activity from persisted snapshots. Shows connection counts, command distribution, and buffer usage over time. Use startTime/endTime to focus on a specific incident window.',
   {
@@ -1035,6 +1055,28 @@ server.tool(
       const id = resolveInstanceId(instanceId);
       const qs = buildQuery({ limit });
       const data = await apiFetch(`/mcp/instance/${id}/cluster/slowlog${qs}`);
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+      };
+    }),
+);
+
+server.tool(
+  'get_slot_migrations',
+  'Get the slot migrations in progress on a cluster right now, asked of every primary. Returns `{ complete, migrations }`: one entry per slot for a legacy MIGRATING / IMPORTING move, or one per atomic migration job (Valkey 9+ and Redis 8.4+), each with `slot` (the first slot of a job, -1 when unknown), the source and target node ids and addresses, and `state` (`migrating` or `importing`). A job also has `jobName`, `slotRange` and `phase`; Valkey adds `lastUpdateAt` (ms) and `remainingReplBytes`, Redis adds `retries` and `lastError`. `complete` is false when some primaries could not be read or are flagged as failed, or the cluster could not be discovered: an empty `migrations` list then does NOT prove that nothing is moving. On Redis 8.4+, atomic tasks are seen only when the monitoring user may run CLUSTER MIGRATION. Finished and failed Valkey jobs are not listed; a Valkey job that failed, or a migration that is stuck, is raised as a slot_migration_stuck anomaly (see get_anomalies). Returns an error message if this instance is not running in cluster mode. Read-only. Use when a hot shard, a latency rise or error replies might be caused by slots being moved, or to check that a rebalance has finished moving.',
+  { instanceId: z.string().optional().describe('Optional instance ID override') },
+  async ({ instanceId }) =>
+    withTelemetry('get_slot_migrations', async () => {
+      const id = resolveInstanceId(instanceId);
+      let data: unknown;
+      try {
+        data = await apiFetch(`/mcp/instance/${id}/cluster/slot-migrations`);
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 404) {
+          return unavailableOrNotFoundResult(id, 'Slot migration listing', false);
+        }
+        throw err;
+      }
       return {
         content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
       };
@@ -2412,6 +2454,231 @@ server.tool(
         return { content: [{ type: 'text' as const, text: licenseErrorResult(data) }] };
       }
       return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+    }),
+);
+
+// --- Capacity & scaling ---
+
+server.tool(
+  'get_scaling_readiness',
+  'Get the current scaling readiness score (0-100) for the instance with its band (green/amber/red), the binding dimension, a one-line summary, and a per-dimension breakdown (memory, connections, CPU, throughput trend, keyspace growth). Answers "how much headroom is left before this instance needs to scale?". Pair with get_forecast for time-to-ceiling on a single metric.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_scaling_readiness', async () => {
+      const id = resolveInstanceId(instanceId);
+      return runReadTool(`/mcp/instance/${id}/scaling-readiness`, 'Scaling readiness', false);
+    }),
+);
+
+server.tool(
+  'get_scaling_readiness_history',
+  'Get stored scaling readiness scores over time (score, band, binding dimension and dimension breakdown per point). The range is split into at most maxPoints (default 150) buckets, each keeping its lowest score so dips are never dropped; the sampling field gives the stored row count. Use to see whether headroom is shrinking and which dimension became binding. Rate-limited. Requires BetterDB Pro (scalingReadinessHistory).',
+  {
+    startTime: z.number().int().min(0).optional().describe('Start time (Unix timestamp ms, default 7 days before endTime)'),
+    endTime: z.number().int().min(0).optional().describe('End time (Unix timestamp ms, default now). Range may not exceed 90 days'),
+    maxPoints: z.number().int().min(2).max(1000).optional().describe('Max points returned across all series (default 150)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ startTime, endTime, maxPoints, instanceId }) =>
+    withTelemetry('get_scaling_readiness_history', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ startTime, endTime, maxPoints });
+      return runReadTool(`/mcp/instance/${id}/scaling-readiness/history${qs}`, 'Scaling readiness history', true);
+    }),
+);
+
+server.tool(
+  'get_cache_size_estimate',
+  'Get the Cache Size Simulator snapshot: sampled dataset size estimate (total bytes with 95% CI, per-type breakdown), current memory state (used memory, maxmemory, eviction policy, total keys) and fitted daily key/byte growth. Status is "sampling" (with progress), "ready", "failed", or "none" when nothing has been sampled yet. Results are cached for 15 minutes. Poll without refresh until status is ready; refresh=true starts a SCAN + MEMORY USAGE sampling job and is limited to 10 calls/min. Use to answer "how much memory does this dataset really need?". Requires BetterDB Pro (cacheSizeSimulator).',
+  {
+    refresh: z.boolean().optional().describe('Start a fresh sampling job (default false: only read the current estimate or job status)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ refresh, instanceId }) =>
+    withTelemetry('get_cache_size_estimate', async () => {
+      const id = resolveInstanceId(instanceId);
+      return refresh === true
+        ? runReadTool(`/mcp/instance/${id}/cache-simulator/refresh`, 'Cache size simulator', true, 'POST')
+        : runReadTool(`/mcp/instance/${id}/cache-simulator`, 'Cache size simulator', true);
+    }),
+);
+
+// --- LLM KV cache (LMCache) ---
+
+server.tool(
+  'get_kv_cache_status',
+  'Get LMCache KV-cache status for the instance: whether LMCache keys were detected, the latest and recent footprint snapshots (matched LMCache keys, estimated bytes, share of used memory, no-TTL and orphan ratios, evicted keys), the footprint collection interval, and the linked vLLM/SGLang engines (scrape URLs are reduced to scheme://host/path; credentials are never returned). Start here for "is our LLM KV cache healthy?". Requires BetterDB Pro (kvCacheMonitoring).',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_kv_cache_status', async () => {
+      const id = resolveInstanceId(instanceId);
+      return runReadTool(`/mcp/instance/${id}/kv-cache/status`, 'KV cache monitoring', true);
+    }),
+);
+
+server.tool(
+  'get_kv_cache_hit_rate',
+  'Get LMCache token counters (requested vs hit tokens) and hit-rate history from linked inference engines, bucketed per engine and per model (bucket width grows with the range), plus the overall hit rate for the range. Buckets are merged into wider ones until at most maxPoints (default 150) remain across all engine/model series; token counters are summed and the hit rate recomputed per merged bucket, so no bucket is dropped. With more series than maxPoints, each series becomes one bucket and only the busiest are kept (sampling.omittedSeries counts the rest). Rate-limited. Optionally filter to one engine (id from get_kv_cache_status) or one model. Use to answer "did the KV-cache hit rate drop, and for which model?". Requires BetterDB Pro (kvCacheMonitoring).',
+  {
+    startTime: z.number().int().min(0).optional().describe('Start time (Unix timestamp ms, default 24h before endTime)'),
+    endTime: z.number().int().min(0).optional().describe('End time (Unix timestamp ms, default now). Range may not exceed 31 days'),
+    engineId: z.string().max(200).optional().describe('Restrict to one linked engine id'),
+    model: z.string().max(200).optional().describe('Restrict to one model name'),
+    maxPoints: z.number().int().min(2).max(1000).optional().describe('Max points returned across all series (default 150)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ startTime, endTime, engineId, model, maxPoints, instanceId }) =>
+    withTelemetry('get_kv_cache_hit_rate', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ startTime, endTime, engineId, model, maxPoints });
+      return runReadTool(`/mcp/instance/${id}/kv-cache/hit-rate${qs}`, 'KV cache monitoring', true);
+    }),
+);
+
+server.tool(
+  'get_kv_cache_footprint_history',
+  'Get stored LMCache footprint snapshots over time (matched KV-cache keys, estimated bytes held in Valkey, share of used memory, evicted keys, per-model footprint, primaries scanned). The snapshots are downsampled to maxPoints (default 150) with evenly spaced original snapshots, first and last kept; the sampling field says how. Rate-limited. Use to see KV-cache memory growth or eviction pressure on the Valkey side. Requires BetterDB Pro (kvCacheMonitoring).',
+  {
+    startTime: z.number().int().min(0).optional().describe('Start time (Unix timestamp ms, default 24h before endTime)'),
+    endTime: z.number().int().min(0).optional().describe('End time (Unix timestamp ms, default now). Range may not exceed 31 days'),
+    maxPoints: z.number().int().min(2).max(1000).optional().describe('Max points returned across all series (default 150)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ startTime, endTime, maxPoints, instanceId }) =>
+    withTelemetry('get_kv_cache_footprint_history', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ startTime, endTime, maxPoints });
+      return runReadTool(`/mcp/instance/${id}/kv-cache/footprint-history${qs}`, 'KV cache monitoring', true);
+    }),
+);
+
+// --- Security & fleet ---
+
+server.tool(
+  'get_cve_exposure',
+  'Get published CVEs matching the instance\'s running Valkey/Redis version(s) — per node for clusters, with version drift, nodes that could not be scanned, and whether the scan is partial — together with advisory dataset health (age, per-source status). May run and store a new scan if none is cached. Rate-limited. Use to answer "is this instance exposed to known vulnerabilities?". Works for externally monitored (OTLP-pushed) instances too.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_cve_exposure', async () => {
+      const id = resolveInstanceId(instanceId);
+      return runReadTool(`/mcp/instance/${id}/cve`, 'CVE inspection', false);
+    }),
+);
+
+server.tool(
+  'get_fleet_summary',
+  'Get a fleet-wide health overview of every registered instance: overall status, and per instance up/down state, uptime, memory used vs max, ops/sec, connected clients, replication role, last seen, and a CVE rollup. Not scoped to the selected instance. Start here when asked "how is everything doing?" before drilling into one instance.',
+  {},
+  async () =>
+    withTelemetry('get_fleet_summary', async () => {
+      return runReadTool('/mcp/fleet/summary', 'Fleet summary', false);
+    }),
+);
+
+// --- Key analytics ---
+
+server.tool(
+  'get_key_analytics_summary',
+  'Get the keyspace summary from key analytics snapshots — total patterns, keys and memory, hot/cold/stale key counts, keys expiring soon, and a per-pattern breakdown — plus the list of logical databases with stored analytics. Pass db to scope to one logical database. summary is null for a cluster member whose analytics are collected on its seed connection (query the seed instance). Companion to get_largest_keys and get_key_patterns. Requires BetterDB Pro (keyAnalytics).',
+  {
+    startTime: z.number().int().min(0).optional().describe('Start time (Unix timestamp ms)'),
+    endTime: z.number().int().min(0).optional().describe('End time (Unix timestamp ms)'),
+    db: z.number().int().min(0).optional().describe('Logical database index (default: all)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ startTime, endTime, db, instanceId }) =>
+    withTelemetry('get_key_analytics_summary', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ startTime, endTime, db });
+      return runReadTool(`/mcp/instance/${id}/key-analytics/summary${qs}`, 'Key analytics', true);
+    }),
+);
+
+server.tool(
+  'get_key_patterns',
+  'Get key-pattern snapshots from key analytics: per normalized key pattern (e.g. user:*), key count, memory (total / avg / max), keys with a TTL, keys expiring soon, and hot / cold / stale counts. Returns the latest snapshot of each logical database only (each row carries its db and timestamp; snapshotTimestamps lists them). Every pattern of those snapshots is ranked by key count before limit (max 500) is applied to the total; totalPatterns says how many there were. Optionally filter to one pattern or logical database. Use to find which key families dominate memory or lack TTLs. Requires BetterDB Pro (keyAnalytics).',
+  {
+    pattern: z.string().max(512).optional().describe('Exact pattern to filter on, as returned by this tool'),
+    db: z.number().int().min(0).optional().describe('Logical database index (default: all)'),
+    limit: z.number().int().min(1).max(500).optional().describe('Max rows in total across databases (default 50, max 500)'),
+    startTime: z.number().int().min(0).optional().describe('Start time (Unix timestamp ms)'),
+    endTime: z.number().int().min(0).optional().describe('End time (Unix timestamp ms)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ pattern, db, limit, startTime, endTime, instanceId }) =>
+    withTelemetry('get_key_patterns', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ pattern, db, limit, startTime, endTime });
+      return runReadTool(`/mcp/instance/${id}/key-analytics/patterns${qs}`, 'Key analytics', true);
+    }),
+);
+
+server.tool(
+  'get_key_pattern_trend',
+  'Get the time series for one key pattern (key count and memory over time) from key analytics snapshots, downsampled to maxPoints (default 150) with evenly spaced original points, first and last kept; the sampling field says how. Rate-limited. Use after get_key_patterns to see whether a key family is growing. Requires BetterDB Pro (keyAnalytics).',
+  {
+    pattern: z.string().min(1).max(512).describe('Pattern from get_key_patterns, e.g. user:*'),
+    startTime: z.number().int().min(0).optional().describe('Start time (Unix timestamp ms, default 7 days before endTime)'),
+    endTime: z.number().int().min(0).optional().describe('End time (Unix timestamp ms, default now). Range may not exceed 90 days'),
+    db: z.number().int().min(0).optional().describe('Logical database index (default: all)'),
+    maxPoints: z.number().int().min(2).max(1000).optional().describe('Max points returned across all series (default 150)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ pattern, startTime, endTime, db, maxPoints, instanceId }) =>
+    withTelemetry('get_key_pattern_trend', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ pattern, startTime, endTime, db, maxPoints });
+      return runReadTool(`/mcp/instance/${id}/key-analytics/patterns/trend${qs}`, 'Key analytics', true);
+    }),
+);
+
+// --- MONITOR capture sessions ---
+
+server.tool(
+  'list_capture_sessions',
+  'List recent MONITOR capture sessions on the instance (newest first): id, status, source (manual / trigger / schedule), start/end, duration, captured line and byte counts, termination reason, target node, and fan-out node count. Use to find a capture to analyze with get_capture_cross_reference.',
+  {
+    limit: z.number().int().min(1).max(100).optional().describe('Max sessions (default 20, max 100)'),
+    status: z
+      .enum(['running', 'completed', 'truncated', 'failed', 'skipped'])
+      .optional()
+      .describe('Filter by session status'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ limit, status, instanceId }) =>
+    withTelemetry('list_capture_sessions', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ limit, status });
+      return runReadTool(`/mcp/instance/${id}/monitor/sessions${qs}`, 'MONITOR capture sessions', false);
+    }),
+);
+
+server.tool(
+  'get_capture_cross_reference',
+  'Diff a MONITOR capture against the instance\'s recent history: command shapes never seen in the baseline, hot keys that entered the top 50 or changed rank, slowlog verbs whose slow rate exceeds the baseline p95, and ACL/audit activity during the capture. Reads every chunk of the capture and up to 100k slowlog rows; call once per session. Rate-limited. New command shapes are capped to the 50 most frequent (newShapesOmitted counts the rest) and EVAL/FCALL script bodies are truncated. Use to answer "what was different about traffic during this capture?". The session must belong to the selected instance.',
+  {
+    sessionId: z.string().uuid().describe('Capture session id from list_capture_sessions'),
+    baseline: z
+      .enum(['6h', '24h', '7d', 'same-hour-last-week'])
+      .optional()
+      .describe('Baseline window before the capture (default 24h)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ sessionId, baseline, instanceId }) =>
+    withTelemetry('get_capture_cross_reference', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ baseline });
+      return runReadTool(
+        `/mcp/instance/${id}/monitor/sessions/${encodeURIComponent(sessionId)}/cross-reference${qs}`,
+        'MONITOR capture sessions',
+        false,
+      );
     }),
 );
 

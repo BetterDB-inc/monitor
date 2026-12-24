@@ -1,8 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
-import type { ActionKindStatus, ActionView, InboxItem, InboxPage } from '@betterdb/shared';
+import type {
+  ActionKindStatus,
+  ActionView,
+  InboxItem,
+  InboxPage,
+  OperatorConfigPayload,
+} from '@betterdb/shared';
 import { ApiError } from '../api/client';
 
 const { api, access } = vi.hoisted(() => ({
@@ -17,13 +23,25 @@ const { api, access } = vi.hoisted(() => ({
     ignores: vi.fn(),
     ignore: vi.fn(),
     removeIgnore: vi.fn(),
+    operatorDrift: vi.fn(),
   },
-  access: { canMutate: true, licensed: true },
+  access: { canMutate: true, licensed: true, managed: false },
 }));
 
 vi.mock('../api/actions', () => ({ actionsApi: api }));
 vi.mock('../hooks/useConnection', () => ({
-  useConnection: () => ({ currentConnection: { id: 'conn-1' } }),
+  useConnection: () => ({
+    currentConnection: { id: 'conn-1' },
+    connections: [
+      {
+        id: 'conn-1',
+        ...(access.managed
+          ? { managedBy: { kind: 'hyperspike', namespace: 'drift', name: 'vk' } }
+          : {}),
+      },
+    ],
+    refreshConnections: vi.fn(),
+  }),
 }));
 vi.mock('../hooks/useLicense', () => ({
   useLicense: () => ({ hasFeature: () => access.licensed }),
@@ -128,8 +146,73 @@ function kind(overrides: Partial<ActionKindStatus> = {}): ActionKindStatus {
     selectableModes: ['observe', 'recommend', 'approve'],
     support: { issues: [], maxMode: 'approve' },
     settingsLink: null,
+    modeCeiling: 'auto',
+    autoOptIn: null,
+    autoDrop: null,
+    connectionName: 'prod',
+    connectionAddress: '10.0.0.1:6379',
+    autoPaceHold: null,
     ...overrides,
   };
+}
+
+const operatorPayload: OperatorConfigPayload = {
+  operator: 'hyperspike',
+  mode: 'add_to_cr',
+  namespace: 'drift',
+  name: 'vk',
+  directive: 'slowlog-max-len',
+  value: null,
+  candidates: [
+    { value: '256', extraConfigAfter: '', diff: '+slowlog-max-len 256' },
+    { value: '512', extraConfigAfter: '', diff: '+slowlog-max-len 512' },
+  ],
+  expected: '128',
+  drift: [
+    { pod: 'vk-1', nodeId: 'n1', address: '10.0.0.1:6379', live: '256' },
+    { pod: 'vk-2', nodeId: 'n2', address: '10.0.0.2:6379', live: '512' },
+  ],
+  nodes: ['1', '2', '3'].map((n) => ({ nodeId: `n${n}`, address: `10.0.0.${n}:6379` })),
+  applies: 'restart',
+  operatorVersion: 'v0.5.4',
+  extraConfigBefore: '',
+  previous: null,
+  reconciledBy: null,
+  patchAnyway: false,
+};
+
+// What revert() makes of a patch that added slowlog-max-len 256: the line set back to 128.
+const ROLLBACK_CANDIDATE = {
+  value: '128',
+  extraConfigAfter: 'slowlog-max-len 128\n',
+  diff: '@@ -1,1 +1,1 @@\n-slowlog-max-len 256\n+slowlog-max-len 128',
+};
+
+function operatorView(
+  payload: Partial<OperatorConfigPayload> = {},
+  overrides: Partial<ActionView> = {},
+): ActionView {
+  return view({
+    kind: 'operator_config',
+    title: 'Add slowlog-max-len to the Valkey resource',
+    nodeIds: ['n1', 'n2', 'n3'],
+    commands: [
+      {
+        nodeId: 'resource',
+        address: 'valkey drift/vk',
+        command: 'PATCH spec.extraConfig: slowlog-max-len <value picked at approval>',
+      },
+    ],
+    payload: { ...operatorPayload, ...payload },
+    ...overrides,
+  });
+}
+
+function showOnly(action: ActionView) {
+  api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+    Promise.resolve(page(params.open ? [actionItem(action)] : [])),
+  );
+  api.get.mockResolvedValue(action);
 }
 
 const page = (items: InboxItem[]): InboxPage => ({
@@ -140,13 +223,14 @@ const page = (items: InboxItem[]): InboxPage => ({
 
 function renderPage(url = '/actions') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const rendered = render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[url]}>
         <Actions />
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...rendered, client };
 }
 
 describe('Actions page', () => {
@@ -154,6 +238,7 @@ describe('Actions page', () => {
     vi.resetAllMocks();
     access.canMutate = true;
     access.licensed = true;
+    access.managed = false;
     api.kinds.mockResolvedValue([kind()]);
     api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
       Promise.resolve(params.open ? page([placementItem, actionItem(view())]) : page([])),
@@ -165,6 +250,7 @@ describe('Actions page', () => {
     api.setMode.mockResolvedValue(kind());
     api.ignores.mockResolvedValue([]);
     api.ignore.mockResolvedValue({});
+    api.operatorDrift.mockResolvedValue({ status: 'not_managed', entries: [] });
     api.removeIgnore.mockResolvedValue({ removed: true });
   });
 
@@ -291,6 +377,62 @@ describe('Actions page', () => {
         'A slot move is proposed or running on these nodes.',
       );
       expect(screen.getAllByText('Waiting to run').length).toBeGreaterThan(0);
+    });
+
+    it('says when Auto approved an action', async () => {
+      const started = view({ state: 'running', approvedAt: Date.now(), startedBy: 'auto' });
+      api.inbox.mockResolvedValue({ items: [actionItem(started)], nextCursor: null, openCount: 1 });
+      api.get.mockResolvedValue(started);
+      renderPage();
+      expect((await screen.findAllByText('Approved by Auto')).length).toBeGreaterThan(0);
+    });
+
+    it('says Auto starts a proposal of a kind in Auto', async () => {
+      api.kinds.mockResolvedValue([kind({ mode: 'auto', effectiveMode: 'auto' })]);
+      renderPage();
+      expect(await screen.findByTestId('action-auto-note')).toHaveTextContent(
+        'Auto starts this on its next check.',
+      );
+    });
+
+    it('says what holds Auto from starting a proposal', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          mode: 'auto',
+          effectiveMode: 'auto',
+          autoPaceHold: 'Another action Auto started on this cluster has not ended yet.',
+        }),
+      ]);
+      renderPage();
+      expect(await screen.findByTestId('action-auto-note')).toHaveTextContent(
+        'Auto holds this: Another action Auto started on this cluster has not ended yet.',
+      );
+    });
+
+    it('says nothing about Auto for a kind in Approve', async () => {
+      renderPage();
+      await screen.findByRole('button', { name: 'Approve' });
+      expect(screen.queryByTestId('action-auto-note')).not.toBeInTheDocument();
+    });
+
+    it('says an action Auto approved ends Blocked 10 minutes after the approval', async () => {
+      const held = view({
+        state: 'approved',
+        approvedAt: Date.now(),
+        startedBy: 'auto',
+        gate: {
+          allowed: false,
+          blockers: [{ kind: 'placement_open', detail: 'A slot move is running.' }],
+          warnings: [],
+          checkedAt: 1,
+        },
+      });
+      api.inbox.mockResolvedValue({ items: [actionItem(held)], nextCursor: null, openCount: 1 });
+      api.get.mockResolvedValue(held);
+      renderPage();
+      expect(await screen.findByTestId('action-held')).toHaveTextContent(
+        '10 minutes after Auto approved it',
+      );
     });
 
     it('loads the next page of the open inbox', async () => {
@@ -477,6 +619,204 @@ describe('Actions page', () => {
     });
   });
 
+  describe('operator_config', () => {
+    it('sends the picked value and the patch-anyway choice, naming the nodes the patch reaches', async () => {
+      showOnly(operatorView({ reconciledBy: 'Argo CD' }));
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      let dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('patches spec.extraConfig of the Valkey resource once');
+      expect(dialog).not.toHaveTextContent('stops at the first failure');
+      expect(dialog).toHaveTextContent('Patch the resource anyway is not ticked');
+      expect(
+        within(dialog).getByRole('button', { name: 'Patch the resource (reaches 3 nodes)' }),
+      ).toBeDisabled();
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      fireEvent.click(screen.getByRole('radio', { name: /512/ }));
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Patch the resource anyway' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('Patch the resource anyway is ticked');
+      fireEvent.click(
+        within(dialog).getByRole('button', { name: 'Patch the resource (reaches 3 nodes)' }),
+      );
+      await waitFor(() =>
+        expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {
+          value: '512',
+          patchAnyway: true,
+        }),
+      );
+    });
+
+    it('keeps the patch button off while patch anyway is not ticked for a managed resource', async () => {
+      showOnly(operatorView({ value: '256', reconciledBy: 'Argo CD' }));
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(
+        within(dialog).getByRole('button', { name: 'Patch the resource (reaches 3 nodes)' }),
+      ).toBeDisabled();
+      expect(dialog).toHaveTextContent('tick the box on the card');
+    });
+
+    it('lets the value be picked in the dialog and shows it in the command', async () => {
+      showOnly(operatorView());
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      expect(screen.getByTestId('action-commands')).toHaveTextContent('<value picked at approval>');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      const patch = within(dialog).getByRole('button', {
+        name: 'Patch the resource (reaches 3 nodes)',
+      });
+      expect(patch).toBeDisabled();
+      fireEvent.click(within(dialog).getByRole('radio', { name: /256/ }));
+      expect(patch).toBeEnabled();
+      expect(within(dialog).getByTestId('action-commands')).toHaveTextContent(
+        'PATCH spec.extraConfig: slowlog-max-len 256',
+      );
+      expect(within(dialog).getByTestId('operator-config-diff')).toHaveTextContent(
+        '+slowlog-max-len 256',
+      );
+      fireEvent.click(patch);
+      await waitFor(() =>
+        expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {
+          value: '256',
+          patchAnyway: false,
+        }),
+      );
+    });
+
+    it('shows the approved value in the command of an approved patch', async () => {
+      showOnly(operatorView({ value: '512' }, { state: 'approved' }));
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      expect(screen.getByTestId('action-commands')).toHaveTextContent(
+        'PATCH spec.extraConfig: slowlog-max-len 512',
+      );
+    });
+
+    it('says a patch anyway may restart every pod if the tool removes the line', async () => {
+      showOnly(operatorView({ value: '256', reconciledBy: 'Argo CD' }));
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Patch the resource anyway' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByTestId('operator-config-anyway')).toHaveTextContent(
+        'removes the line BetterDB added, the operator restarts every pod',
+      );
+    });
+
+    it('does not ask a rollback to patch anyway', async () => {
+      showOnly(
+        operatorView(
+          {
+            value: '128',
+            candidates: [ROLLBACK_CANDIDATE],
+            drift: [],
+            reconciledBy: 'Argo CD',
+            rollbackFrom: '256',
+          },
+          { revertOf: 'act:original' },
+        ),
+      );
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      expect(screen.getByTestId('operator-config')).toHaveTextContent('Sets it back on every node');
+      expect(screen.getByTestId('operator-config-diff')).toHaveTextContent('+slowlog-max-len 128');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      const note = within(dialog).getByTestId('operator-config-anyway');
+      expect(note).toHaveTextContent("This undoes BetterDB's own patch");
+      expect(note).not.toHaveTextContent('Patch the resource anyway');
+      expect(within(dialog).queryByRole('checkbox')).toBeNull();
+    });
+
+    it('sends neither a value nor patch-anyway for a revert', async () => {
+      showOnly(
+        operatorView(
+          { value: '128', candidates: [ROLLBACK_CANDIDATE], rollbackFrom: '256' },
+          { revertOf: 'act:original' },
+        ),
+      );
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Patch the resource (reaches 3 nodes)' }),
+      );
+      await waitFor(() => expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {}));
+    });
+
+    it('sets one node back with a command it reads back', async () => {
+      showOnly(
+        operatorView(
+          {
+            mode: 'revert_node',
+            value: '128',
+            candidates: [],
+            drift: [operatorPayload.drift[0]],
+            nodes: [operatorPayload.nodes[0]],
+          },
+          {
+            nodeIds: ['n1'],
+            commands: [
+              { nodeId: 'n1', address: '10.0.0.1:6379', command: 'CONFIG SET slowlog-max-len 128' },
+            ],
+          },
+        ),
+      );
+      renderPage();
+      await screen.findByText('Add slowlog-max-len to the Valkey resource');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('reads the value back');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Run on 1 node' }));
+      await waitFor(() => expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {}));
+    });
+  });
+
+  describe('on an operator-managed connection', () => {
+    beforeEach(() => {
+      access.managed = true;
+    });
+
+    it.each(['config_set', 'config_tune'] as const)(
+      'offers no CONFIG REWRITE for %s and sends no persist',
+      async (kindName) => {
+        showOnly(view({ kind: kindName }));
+        renderPage();
+        await screen.findByText('Set p to yes on every node');
+        expect(screen.queryByText(PERSIST_LABEL)).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+        const dialog = await screen.findByRole('dialog');
+        expect(dialog).toHaveTextContent('It will not write the config file.');
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Run on 2 nodes' }));
+        await waitFor(() => expect(api.approve).toHaveBeenCalledWith('conn-1', ID, {}));
+      },
+    );
+
+    it('never says a revert that carries persist runs CONFIG REWRITE', async () => {
+      showOnly(
+        view({
+          revertOf: 'act:original',
+          payload: { ...view().payload, persist: true } as ActionView['payload'],
+        }),
+      );
+      renderPage();
+      await screen.findByText('Set p to yes on every node');
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('It will not write the config file.');
+      expect(dialog).not.toHaveTextContent('CONFIG REWRITE');
+    });
+  });
+
   describe('history', () => {
     const done = view({
       state: 'succeeded',
@@ -521,6 +861,31 @@ describe('Actions page', () => {
       const detail = await screen.findByTestId('history-detail');
       expect(detail).toHaveTextContent('Not written to the config file.');
       expect(detail).toHaveTextContent('Done and verified.');
+    });
+
+    it('shows Auto as who approved an action', async () => {
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(
+          params.open
+            ? page([])
+            : page([
+                actionItem({
+                  ...done,
+                  startedBy: 'auto',
+                  approvedBy: {
+                    source: 'system',
+                    userId: 'system:actions',
+                    email: 'actions',
+                    via: 'system',
+                    tokenId: null,
+                  },
+                }),
+              ]),
+        ),
+      );
+      renderPage('/actions?tab=history');
+      expect(await screen.findByText('Approved by Auto')).toBeInTheDocument();
+      expect(screen.queryByText('actions')).toBeNull();
     });
 
     it('filters by kind', async () => {
@@ -614,6 +979,88 @@ describe('Actions page', () => {
       expect(screen.queryByRole('button', { name: 'Stop proposing this' })).toBeNull();
     });
 
+    it('says what reverting an extraConfig patch runs', async () => {
+      const reverted = {
+        ...done,
+        kind: 'operator_config' as const,
+        payload: { ...operatorPayload, value: '256', reconciledBy: 'Flux' },
+      };
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(page(params.open ? [] : [actionItem(reverted)])),
+      );
+      renderPage('/actions?tab=history');
+      fireEvent.click(await screen.findByRole('button', { name: 'Revert' }));
+      const text = await screen.findByTestId('revert-operator');
+      expect(screen.queryByTestId('revert-list')).toBeNull();
+      expect(text).toHaveTextContent('so slowlog-max-len 128 is set');
+      expect(text).toHaveTextContent("set to the operator's expected value");
+      expect(text).toHaveTextContent('every node: 3 nodes');
+      expect(text).toHaveTextContent('Restarts pods');
+      expect(text).toHaveTextContent('Flux manages this resource and may put the patch back');
+      expect(text).toHaveTextContent(
+        'It runs only while spec.extraConfig is still exactly what the patch left',
+      );
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Revert' }));
+      await waitFor(() => expect(api.revert).toHaveBeenCalledWith('conn-1', ID));
+    });
+
+    it('sets an extraConfig line back to the value it had before', async () => {
+      const reverted = {
+        ...done,
+        kind: 'operator_config' as const,
+        payload: { ...operatorPayload, value: '256', previous: '64' },
+      };
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(page(params.open ? [] : [actionItem(reverted)])),
+      );
+      renderPage('/actions?tab=history');
+      fireEvent.click(await screen.findByRole('button', { name: 'Revert' }));
+      const text = await screen.findByTestId('revert-operator');
+      expect(text).toHaveTextContent('so slowlog-max-len 64 is set');
+      expect(text).toHaveTextContent('the value the line had before');
+      expect(text).not.toHaveTextContent('manages this resource');
+    });
+
+    it('says reverting a node set back puts the drifted value back on that node', async () => {
+      const reverted = {
+        ...done,
+        kind: 'operator_config' as const,
+        payload: {
+          ...operatorPayload,
+          mode: 'revert_node' as const,
+          value: '128',
+          candidates: [],
+          drift: [operatorPayload.drift[0]],
+          nodes: [operatorPayload.nodes[0]],
+        },
+        result: {
+          verified: true,
+          warnings: [],
+          nodes: [
+            {
+              nodeId: 'n1',
+              address: '10.0.0.1:6379',
+              status: 'done' as const,
+              message: null,
+              before: '256',
+              after: '128',
+              at: 1,
+            },
+          ],
+        },
+      };
+      api.inbox.mockImplementation((_id: string, params: { open: boolean }) =>
+        Promise.resolve(page(params.open ? [] : [actionItem(reverted)])),
+      );
+      renderPage('/actions?tab=history');
+      fireEvent.click(await screen.findByRole('button', { name: 'Revert' }));
+      const text = await screen.findByTestId('revert-operator');
+      expect(text).toHaveTextContent(
+        'Sets slowlog-max-len back to 256 on vk-1 (10.0.0.1:6379) only',
+      );
+      expect(text).toHaveTextContent('The operator will report the drift again.');
+    });
+
     it('opens the tab of a deep-linked action', async () => {
       api.get.mockResolvedValue(done);
       renderPage(`/actions?id=${encodeURIComponent(ID)}`);
@@ -667,7 +1114,7 @@ describe('Actions page', () => {
       expect(within(select).queryByRole('option', { name: 'Approve' })).toBeNull();
       fireEvent.change(select, { target: { value: 'observe' } });
       await waitFor(() =>
-        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'observe'),
+        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'observe', undefined),
       );
     });
 
@@ -713,6 +1160,291 @@ describe('Actions page', () => {
       ]);
       fireEvent.click(within(failed).getByRole('button', { name: 'Retry' }));
       expect(await screen.findByTestId('ignores-config_set')).toHaveTextContent('loglevel');
+    });
+
+    it('asks for the connection name before turning on Auto, and sends it', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+          support: { issues: [], maxMode: 'auto' },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      const select = await screen.findByLabelText('Mode for Apply a recommended config change');
+      fireEvent.change(select, { target: { value: 'auto' } });
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('CONFIG SET of the value the rest of the cluster agrees on');
+      expect(dialog).toHaveTextContent('Turn on Auto: Apply a recommended config change');
+      expect(dialog).toHaveTextContent('at most 6 in an hour');
+      expect(dialog).toHaveTextContent('Auto starts it once the limit allows');
+      expect(dialog).toHaveTextContent('held back for 7 days');
+      expect(dialog).toHaveTextContent('includes the rejected nodes again');
+      expect(dialog).toHaveTextContent('Stop proposing this');
+      expect(dialog).toHaveTextContent('set it back to Approve');
+      expect(dialog).toHaveTextContent('Auto is tied to 10.0.0.1:6379');
+      const confirm = within(dialog).getByRole('button', { name: 'Turn on Auto' });
+      expect(confirm).toBeDisabled();
+      const input = within(dialog).getByLabelText('Type prod to confirm');
+      for (const nearMiss of ['Prod', 'prod ', 'pro']) {
+        fireEvent.change(input, { target: { value: nearMiss } });
+        expect(confirm).toBeDisabled();
+      }
+      fireEvent.change(input, { target: { value: 'prod' } });
+      fireEvent.click(confirm);
+      await waitFor(() =>
+        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'auto', {
+          name: 'prod',
+          address: '10.0.0.1:6379',
+        }),
+      );
+    });
+
+    it('sends the address the dialog showed, even when the connection is pointed elsewhere meanwhile', async () => {
+      const auto = {
+        selectableModes: [
+          'observe',
+          'recommend',
+          'approve',
+          'auto',
+        ] as ActionKindStatus['selectableModes'],
+        support: { issues: [], maxMode: 'auto' as const },
+      };
+      api.kinds.mockResolvedValue([kind(auto)]);
+      const { client } = renderPage('/actions?tab=settings');
+      fireEvent.change(await screen.findByLabelText('Mode for Apply a recommended config change'), {
+        target: { value: 'auto' },
+      });
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('Auto is tied to 10.0.0.1:6379');
+      api.kinds.mockResolvedValue([kind({ ...auto, connectionAddress: '10.0.0.9:6379' })]);
+      await act(() => client.refetchQueries());
+      expect(api.kinds).toHaveBeenCalledTimes(2);
+      const after = await screen.findByRole('dialog');
+      expect(after).toHaveTextContent('Auto is tied to 10.0.0.1:6379');
+      fireEvent.change(within(after).getByLabelText('Type prod to confirm'), {
+        target: { value: 'prod' },
+      });
+      fireEvent.click(within(after).getByRole('button', { name: 'Turn on Auto' }));
+      await waitFor(() =>
+        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'auto', {
+          name: 'prod',
+          address: '10.0.0.1:6379',
+        }),
+      );
+    });
+
+    it('shows why Auto was refused in the kind row', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+          support: { issues: [], maxMode: 'auto' },
+        }),
+      ]);
+      api.setMode.mockRejectedValueOnce(
+        new ApiError('Bad Request', 400, {
+          message:
+            'This connection now points at 10.0.0.9:6379, not 10.0.0.1:6379. Turn on Auto again to confirm the new address.',
+        }),
+      );
+      renderPage('/actions?tab=settings');
+      fireEvent.change(await screen.findByLabelText('Mode for Apply a recommended config change'), {
+        target: { value: 'auto' },
+      });
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.change(within(dialog).getByLabelText('Type prod to confirm'), {
+        target: { value: 'prod' },
+      });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Turn on Auto' }));
+      expect(
+        await within(screen.getByTestId('kind-config_set')).findByText(
+          /now points at 10.0.0.9:6379/,
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it('does not turn on Auto when the dialog is closed', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+          support: { issues: [], maxMode: 'auto' },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      fireEvent.change(await screen.findByLabelText('Mode for Apply a recommended config change'), {
+        target: { value: 'auto' },
+      });
+      fireEvent.click(await screen.findByRole('button', { name: 'Keep it off' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(api.setMode).not.toHaveBeenCalled();
+      expect(screen.getByLabelText('Mode for Apply a recommended config change')).toHaveValue(
+        'approve',
+      );
+    });
+
+    it('says who turned on Auto, and for which address', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          mode: 'auto',
+          effectiveMode: 'auto',
+          autoOptIn: {
+            userId: 'u1',
+            email: 'admin@example.com',
+            at: 1,
+            host: '10.0.0.1',
+            port: 6379,
+          },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      expect(await screen.findByText(/Auto turned on by admin@example.com/)).toHaveTextContent(
+        '10.0.0.1:6379',
+      );
+      expect(screen.queryByRole('button', { name: /Turn on Auto again/ })).toBeNull();
+    });
+
+    it('says when the breaker set Auto back to Approve, and that Auto can be chosen again', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+          support: { issues: [], maxMode: 'auto' },
+          autoDrop: {
+            reason: 'circuit_breaker',
+            detail: '2 actions Auto started ended Failed, Blocked or maybe sent within 24 hours.',
+            at: 1,
+          },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      const notice = await screen.findByTestId('auto-drop-config_set');
+      expect(notice).toHaveTextContent('Auto was set back to Approve');
+      expect(notice).toHaveTextContent('ended Failed');
+      expect(notice).toHaveTextContent('Choose Auto again');
+    });
+
+    it('does not say to choose Auto again when it cannot be chosen', async () => {
+      const dropped = {
+        autoDrop: {
+          reason: 'circuit_breaker' as const,
+          detail: '2 actions Auto started ended Failed.',
+          at: 1,
+        },
+      };
+      // The install flag went off after the drop: Auto is no longer offered.
+      api.kinds.mockResolvedValue([kind(dropped)]);
+      const { unmount } = renderPage('/actions?tab=settings');
+      expect(await screen.findByTestId('auto-drop-config_set')).not.toHaveTextContent(
+        'Choose Auto again',
+      );
+      unmount();
+      // A member cannot choose it either.
+      access.canMutate = false;
+      api.kinds.mockResolvedValue([
+        kind({
+          ...dropped,
+          selectableModes: ['observe', 'recommend', 'approve', 'auto'],
+          support: { issues: [], maxMode: 'auto' },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      expect(await screen.findByTestId('auto-drop-config_set')).not.toHaveTextContent(
+        'Choose Auto again',
+      );
+    });
+
+    it('offers to turn Auto on again once the connection points elsewhere', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          mode: 'auto',
+          effectiveMode: 'approve',
+          autoOptIn: { userId: 'u1', email: null, at: 1, host: '10.0.0.1', port: 6379 },
+          connectionAddress: '10.0.0.9:6379',
+          support: {
+            issues: [{ reason: 'host_changed', detail: 'Auto was turned on for 10.0.0.1:6379.' }],
+            maxMode: 'approve',
+          },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: 'Turn on Auto again for Apply a recommended config change',
+        }),
+      );
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('Turn on Auto again: Apply a recommended config change');
+      expect(dialog).toHaveTextContent('Auto is tied to 10.0.0.9:6379');
+      expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+      fireEvent.change(within(dialog).getByLabelText('Type prod to confirm'), {
+        target: { value: 'prod' },
+      });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Turn on Auto' }));
+      await waitFor(() =>
+        expect(api.setMode).toHaveBeenCalledWith('conn-1', 'config_set', 'auto', {
+          name: 'prod',
+          address: '10.0.0.9:6379',
+        }),
+      );
+    });
+
+    it('offers to turn Auto on again when it is stored without an opt-in', async () => {
+      api.kinds.mockResolvedValue([kind({ mode: 'auto', effectiveMode: 'approve' })]);
+      renderPage('/actions?tab=settings');
+      expect(
+        await screen.findByRole('button', {
+          name: 'Turn on Auto again for Apply a recommended config change',
+        }),
+      ).toBeInTheDocument();
+    });
+
+    it('offers no renewal to a member or on the slot move row', async () => {
+      const elsewhere = {
+        mode: 'auto' as const,
+        effectiveMode: 'approve' as const,
+        autoOptIn: null,
+        support: {
+          issues: [{ reason: 'host_changed' as const, detail: 'Pointed elsewhere.' }],
+          maxMode: 'approve' as const,
+        },
+      };
+      api.kinds.mockResolvedValue([
+        kind({
+          ...elsewhere,
+          kind: 'slot_move',
+          label: 'Slot move',
+          backedBy: 'placement',
+          settingsLink: '/cluster',
+        }),
+      ]);
+      const { unmount } = renderPage('/actions?tab=settings');
+      expect(await screen.findByText('Pointed elsewhere.')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Turn on Auto again/ })).toBeNull();
+      unmount();
+      access.canMutate = false;
+      api.kinds.mockResolvedValue([kind(elsewhere)]);
+      renderPage('/actions?tab=settings');
+      expect(await screen.findByText('Pointed elsewhere.')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Turn on Auto again/ })).toBeNull();
+    });
+
+    it('does not offer it again while the install keeps Auto off', async () => {
+      api.kinds.mockResolvedValue([
+        kind({
+          mode: 'auto',
+          effectiveMode: 'approve',
+          autoOptIn: { userId: 'u1', email: null, at: 1, host: '10.0.0.1', port: 6379 },
+          support: {
+            issues: [
+              { reason: 'auto_flag_off', detail: 'Auto for actions is off on this install.' },
+            ],
+            maxMode: 'approve',
+          },
+        }),
+      ]);
+      renderPage('/actions?tab=settings');
+      expect(
+        await screen.findByText('Auto for actions is off on this install.'),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Turn on Auto again/ })).toBeNull();
     });
 
     it('does not let a member change modes', async () => {

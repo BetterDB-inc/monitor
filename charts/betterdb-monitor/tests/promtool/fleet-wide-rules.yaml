@@ -1,0 +1,54 @@
+# promtool unit tests for the two fleet-wide rules, run by chart-tests.yml with
+# `promtool test rules`. Not a helm-unittest suite (no _test.yaml suffix).
+#
+# Two monitor pods behind one Service share a job but are separate scrape
+# targets (instance). Each counts only the anomalies it holds, so the
+# thresholds apply per pod and the pods are never summed together.
+rule_files:
+  - ../../files/alert-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # Two targets with 2 unresolved critical anomalies each: 4 in the job, but
+  # neither target is above 3, so nothing fires.
+  - interval: 1m
+    input_series:
+      - series: 'betterdb_anomaly_events_current{severity="critical",connection="a",job="betterdb",namespace="betterdb",instance="10.0.0.1:3001"}'
+        values: '2x20'
+      - series: 'betterdb_anomaly_events_current{severity="critical",connection="b",job="betterdb",namespace="betterdb",instance="10.0.0.2:3001"}'
+        values: '2x20'
+      - series: 'betterdb_anomaly_by_severity{severity="warning",connection="a",job="betterdb",namespace="betterdb",instance="10.0.0.1:3001"}'
+        values: '6x40'
+      - series: 'betterdb_anomaly_by_severity{severity="warning",connection="b",job="betterdb",namespace="betterdb",instance="10.0.0.2:3001"}'
+        values: '6x40'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BetterDBUnresolvedCriticalAnomalies
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: BetterDBPersistentAnomalies
+        exp_alerts: []
+
+  # One target over the threshold across its own connections fires once,
+  # labelled with that target.
+  - interval: 1m
+    input_series:
+      - series: 'betterdb_anomaly_events_current{severity="critical",connection="a",job="betterdb",namespace="betterdb",instance="10.0.0.1:3001"}'
+        values: '2x20'
+      - series: 'betterdb_anomaly_events_current{severity="critical",connection="b",job="betterdb",namespace="betterdb",instance="10.0.0.1:3001"}'
+        values: '2x20'
+      - series: 'betterdb_anomaly_events_current{severity="critical",connection="c",job="betterdb",namespace="betterdb",instance="10.0.0.2:3001"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BetterDBUnresolvedCriticalAnomalies
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: betterdb
+              job: betterdb
+              instance: 10.0.0.1:3001
+            exp_annotations:
+              summary: "Multiple unresolved critical anomalies across connections monitored by betterdb"
+              description: "4 critical anomalies remain unresolved across connections. Review and resolve to prevent alert fatigue. Check the Anomalies dashboard to see which connections are affected."

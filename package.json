@@ -1,6 +1,6 @@
 {
   "name": "betterdb-monitor",
-  "version": "0.58.0",
+  "version": "0.62.0",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -77,16 +77,17 @@
       "adm-zip": ">=0.6.1 <0.7.0",
       "fastify": ">=5.12.6 <6",
       "glob": ">=14.0.3 <15",
-      "lodash": "4.18.0",
+      "lodash": "4.18.1",
       "axios": ">=1.20.0 <2",
       "flatted": ">=3.4.2",
       "follow-redirects": ">=1.16.2 <2",
       "hono": ">=4.13.16 <5",
-      "react-router": ">=7.18.0 <8",
+      "react-router": ">=7.18.5 <8",
+      "react-router-dom": ">=7.18.5 <8",
       "shell-quote": ">=1.11.0",
       "handlebars": ">=4.7.10",
       "minimatch@<4": ">=3.1.4 <4",
-      "minimatch@>=7 <11.0.1": ">=11.0.1 <12",
+      "minimatch@>=7 <11.0.10": ">=11.0.10 <12",
       "mysql2": ">=3.23.1 <4",
       "nanoid@<3.3.18": ">=3.3.18 <4",
       "rollup": ">=4.59.0",
@@ -98,8 +99,11 @@
       "deepmerge-ts@<8": ">=8.0.0 <9",
       "defu": ">=6.1.5",
       "diff@4": ">=4.0.4 <5",
-      "dompurify": ">=3.4.17",
+      "dompurify": ">=3.5.0 <4",
       "effect": ">=3.22.1 <4",
+      "cross-spawn@7": ">=7.1.1 <8",
+      "fast-xml-parser@5": ">=5.12.1 <6",
+      "terser@5": ">=5.51.3 <6",
       "fast-uri": ">=3.1.9 <4",
       "fast-xml-builder": ">=1.1.7",
       "fflate@<0.4.9": ">=0.4.9 <0.5",
@@ -119,7 +123,7 @@
       "path-to-regexp@8": ">=8.4.0 <9",
       "picomatch@4": ">=4.0.4 <5",
       "postcss": ">=8.5.18",
-      "protobufjs": ">=7.5.8 <8",
+      "protobufjs": ">=7.6.6 <8",
       "@protobufjs/utf8": ">=1.1.1",
       "qs": ">=6.16.1",
       "seroval": ">=1.6.11 <2",
@@ -137,7 +141,9 @@
       "@vitest/mocker@4": ">=4.1.12 <5",
       "esbuild@<0.28.1": ">=0.28.1 <0.29",
       "@babel/core@7": ">=7.29.6 <8",
-      "@ai-sdk/provider-utils@4": ">=4.0.33 <5"
+      "@ai-sdk/provider-utils@4": ">=4.0.33 <5",
+      "semver@6": ">=6.3.2 <7",
+      "semver@7": ">=7.8.6 <8"
     }
   }
 }

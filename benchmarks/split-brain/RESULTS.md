@@ -24,7 +24,7 @@ All numbers are for product commit `bfbfa505`, Valkey 9.1.3, 6 nodes and a node 
 
 9. **The single-view signals are a different kind of signal, and one of them fired in a control.** The duplicate-primary signal fired in no scenario. The cluster-state signal fired in the rolling restart: each restarted primary reported its own state as fail for 2–3 s after it came back, in 30 of 30 trials (section 9). The divergence detector raised nothing there.
 
-What Stage 1 does not settle: at 6 nodes zone 1 and k=3 pick nearly the same nodes, and neither a control nor one of the three short faults had views that differed at two rounds in a row. So these recordings do not separate N = 2 from N = 5 on false positives, and they separate coverages only on the partial join. 12 and 30 nodes and a 15 s node timeout are not measured.
+What Stage 1 does not settle: at 6 nodes zone 1 and k=3 pick nearly the same nodes, and neither a control nor one of the three short faults had views that differed at two rounds in a row. So these recordings do not separate N = 2 from N = 5 on false positives, and they separate coverages only on the partial join. 12 and 30 nodes and a 15 s node timeout were measured later, in Stage 2: `results/stage2-6n-15s`, `results/stage2-12n-5s` and `results/stage2-30n-5s`.
 
 Recording quality (section 13): 12 attempts were dropped because host load crossed the limit and were recorded again; no kept trial had a p99 tick lateness over 15 ms; the shipped setting raised no event before the injection in any trial.
 
@@ -256,6 +256,8 @@ Views and events side by side. A view difference means the views of two answerin
 
 ## 7. What the first event says
 
+> Note, 2026-12-19: a slot owner dispute is now critical only when two views name different owners. One in which the other views show the slots unassigned is a warning. Checked live on Valkey 9.2.2, the node that joined while cut off showed the slots of the primaries it could not reach as unassigned, and no view named a second owner for them; a zone partition with failover disputed the slots between the old and the new primary. The "critical (of raised)" column was measured when every slot owner dispute was critical, so its partial-join rows count the disputes against unassigned that are now warnings. The recordings are needed to measure it again.
+
 N = 3. "Only after the window" counts replays whose first event came after the fault was healed.
 
 | scenario | coverage | raised | critical (of raised) | only after the window | dissenters all on the faulted side | what the first event disputes |
@@ -310,6 +312,8 @@ zone 1. Replays that raised an event inside the fault window. The time runs from
 | zone-partition | 5 | 23 s | 24 s | 0% | 0% |
 
 ## 9. Seed only: what today's single-view signals see
+
+> Note, 2026-12-18: the duplicate-primary detector is no longer in the product. One node's view never lists a slot under two primaries, so it could not fire, as the column below shows. The bench no longer replays it; a live split brain shows only across views, as the slot owner disputes of the divergence detector (sections 1 and 7). The column stays as it was measured.
 
 These are different signals from the ones above. They read only the seed node's own view: the duplicate-primary detector fires on the first poll that shows two live primaries claiming the same slot, and the cluster state signal fires when the seed's `cluster_state` goes from ok to fail. The last column is the share of seeds that did not answer 3 or more samples in a row, which the product reports as a connection problem, not as a split.
 

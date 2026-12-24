@@ -50,9 +50,9 @@ function event(
     timestamp: T0 + at,
     metricType,
     anomalyType: AnomalyType.SPIKE,
-    // A duplicate primary is critical; split_brain takes no cluster_topology event below that.
+    // split_brain takes a divergence only when it is critical: a slot owner dispute.
     severity:
-      metricType === MetricType.CLUSTER_TOPOLOGY
+      metricType === MetricType.TOPOLOGY_DIVERGENCE
         ? AnomalySeverity.CRITICAL
         : AnomalySeverity.WARNING,
     value: 1,
@@ -157,13 +157,15 @@ describe('sequence rule source scope', () => {
   });
 
   describe('cluster events filed under different connections', () => {
-    it('matches split_brain from a divergence on the reader and a duplicate primary on the seed', () => {
+    it('takes into split_brain a failover churn on the seed beside a divergence on the reader', () => {
       const events = [
         event(MetricType.TOPOLOGY_DIVERGENCE, 0, { connectionId: 'reader' }),
-        event(MetricType.CLUSTER_TOPOLOGY, MIN),
+        event(MetricType.FAILOVER_CHURN, MIN),
       ];
+      const [incident] = incidentsOf(events);
 
-      expect(patternsOf(events)).toEqual([AnomalyPattern.SPLIT_BRAIN]);
+      expect(incident.matchedPatterns).toEqual([AnomalyPattern.SPLIT_BRAIN]);
+      expect(incident.sequenceMatches[0].anomalyIds).toEqual(events.map((e) => e.id));
     });
 
     it('matches hot_shard_latency from a hot shard on the seed and a P99 rise read by the node itself', () => {
@@ -178,7 +180,7 @@ describe('sequence rule source scope', () => {
     it('takes in an optional signal from a third connection after a quiet gap', () => {
       const events = [
         event(MetricType.TOPOLOGY_DIVERGENCE, 0, { connectionId: 'reader' }),
-        event(MetricType.CLUSTER_TOPOLOGY, MIN),
+        event(MetricType.FAILOVER_CHURN, MIN),
         event(MetricType.REPLICATION_ROLE, 6 * MIN, { connectionId: 'node-b' }),
       ];
       const incidents = incidentsOf(events);
@@ -302,13 +304,26 @@ describe('sequence rule source scope', () => {
       });
     });
 
-    it('still chains split_brain across shards', () => {
+    it('still takes signals from other shards into split_brain', () => {
       const events = [
         event(MetricType.TOPOLOGY_DIVERGENCE, 0, { node: ON_A }),
-        event(MetricType.CLUSTER_TOPOLOGY, MIN, { node: ON_B }),
+        event(MetricType.FAILOVER_CHURN, MIN, { node: ON_B }),
       ];
+      const [incident] = incidentsOf(events);
 
-      expect(patternsOf(events)).toEqual([AnomalyPattern.SPLIT_BRAIN]);
+      expect(incident.sequenceMatches[0].anomalyIds).toEqual(events.map((e) => e.id));
+    });
+
+    it('does not take a signal from another cluster into split_brain', () => {
+      const events = [
+        event(MetricType.TOPOLOGY_DIVERGENCE, 0),
+        event(MetricType.FAILOVER_CHURN, MIN, { connectionId: 'elsewhere' }),
+      ];
+      const matched = incidentsOf(events).flatMap((incident) =>
+        incident.sequenceMatches.flatMap((match) => match.anomalyIds),
+      );
+
+      expect(matched).toEqual([events[0].id]);
     });
 
     describe('once the hot shard has left the event cache', () => {
@@ -348,7 +363,6 @@ describe('sequence rule source scope', () => {
   });
 
   const clusterChains: [AnomalyPattern, MetricType, MetricType][] = [
-    [AnomalyPattern.SPLIT_BRAIN, MetricType.TOPOLOGY_DIVERGENCE, MetricType.CLUSTER_TOPOLOGY],
     [AnomalyPattern.HOT_SHARD_LATENCY, MetricType.HOT_SHARD, MetricType.COMMAND_P99],
     [AnomalyPattern.MIGRATION_REDIRECTS, MetricType.SLOT_MIGRATION, MetricType.ERROR_REPLIES],
     [AnomalyPattern.MEMBERSHIP_FAILOVER, MetricType.GHOST_MEMBERSHIP, MetricType.FAILOVER_CHURN],

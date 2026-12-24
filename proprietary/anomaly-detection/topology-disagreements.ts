@@ -14,8 +14,8 @@ import {
 } from './topology-divergence';
 import type { FailureFlagViews } from './topology-divergence-monitor';
 import {
-  DIVERGENCE_SEVERITY_BY_KIND,
   SEVERITY_ORDER,
+  disagreementSeverity,
   toDivergenceNode,
   type DivergenceNode,
 } from './topology-divergence-report';
@@ -421,7 +421,7 @@ export function summarizeDisagreements(
     return {
       id: merged ? `${first.disagreement.key}+${drafts.length - 1}` : first.disagreement.key,
       kind,
-      severity: DIVERGENCE_SEVERITY_BY_KIND[kind],
+      severity: disagreementSeverity(first.disagreement),
       open: !stale || event !== undefined,
       confirmed: event !== undefined,
       resolvedByHand,

@@ -763,6 +763,23 @@ describe('ConfigSetKind drift proposals', () => {
       expect(await kind.validate(action)).toEqual([]);
     });
 
+    it('goes stale while a raise of the same parameter is open', async () => {
+      const kit = await proposed();
+      kit.storage.listActions.mockResolvedValue({
+        items: [
+          configSetAction({
+            kind: 'config_tune',
+            state: 'proposed',
+            payload: { ...(kit.action.payload as object), parameter: P } as Action['payload'],
+          }),
+        ],
+        nextCursor: null,
+      });
+      expect(await kit.kind.validate(kit.action)).toEqual([
+        { kind: 'stale', detail: `A raise of ${P} is open on this cluster.` },
+      ]);
+    });
+
     it.each<[string, (kit: Awaited<ReturnType<typeof proposed>>) => void | Action, string]>([
       [
         'the parameter is no longer on the list',

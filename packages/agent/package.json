@@ -1,6 +1,6 @@
 {
   "name": "@betterdb/agent",
-  "version": "1.9.1",
+  "version": "1.10.0",
   "license": "MIT",
   "description": "BetterDB remote monitoring agent for Valkey/Redis",
   "main": "dist/index.js",
@@ -24,7 +24,7 @@
     "@smithy/signature-v4": "^4.2.0",
     "@aws-sdk/util-format-url": "^3.667.0",
     "iovalkey": "^0.3.3",
-    "ws": "^8.21.0",
+    "ws": "^8.23.0",
     "zod": "^4.6.6"
   },
   "devDependencies": {

@@ -31,6 +31,15 @@ recognized as a cluster:
 - **Add Connection** — after a successful connection test reports cluster
   mode, the toggle appears in the dialog so you can opt in before saving.
 
+### Managed cluster-mode caches (AWS ElastiCache)
+
+Turn auto-registration on for a cluster mode enabled ElastiCache cache. Its
+Configuration endpoint resolves to any one node, which can be a replica, and
+without auto-registration Key Analytics scans only that node: the counts cover
+one shard, and on a replica every scan draws `MOVED` replies that Anomaly
+Detection then reports as `error_replies` anomalies. See
+[AWS ElastiCache](providers/aws-elasticache#known-limitations).
+
 ## Credentials and addressing
 
 Child connections reuse the seed's username, password and TLS settings —

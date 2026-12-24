@@ -1,6 +1,6 @@
 {
   "name": "api",
-  "version": "0.58.0",
+  "version": "0.62.0",
   "homepage": "https://betterdb.com",
   "private": true,
   "scripts": {
@@ -99,9 +99,9 @@
     "protobufjs": ">=7.5.8 <8",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",
-    "semver": "^7.7.4",
+    "semver": "^7.8.6",
     "ssh2": "^1.17.0",
-    "ws": "^8.21.0",
+    "ws": "^8.23.0",
     "zod": "^4.6.6"
   },
   "devDependencies": {

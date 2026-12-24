@@ -40,6 +40,9 @@ describe('toFormState', () => {
       criticalAbsolute: { enabled: false, value: '' },
       consecutiveRequired: '',
       cooldownSeconds: '',
+      minAbsoluteChange: '',
+      minRelativeChangePercent: '',
+      minStdDev: '',
     });
   });
 
@@ -244,5 +247,87 @@ describe('isDirty', () => {
   it('detects a changed field', () => {
     expect(isDirty({ ...emptyForm(), warningZScore: '2.5' }, emptyForm())).toBe(true);
     expect(isDirty(emptyForm(), emptyForm())).toBe(false);
+  });
+});
+
+describe('noise floors', () => {
+  const fragmentationWithFloors: AnomalyDetectorConfigEntry = {
+    ...fragmentation,
+    minAbsoluteChange: 0.1,
+    minRelativeChange: 0.05,
+    minStdDev: 0.02,
+  };
+
+  it('leaves floors equal to the default empty and shows overrides, relative in percent', () => {
+    expect(toFormState(fragmentationWithFloors, fragmentationWithFloors)).toMatchObject({
+      minAbsoluteChange: '',
+      minRelativeChangePercent: '',
+      minStdDev: '',
+    });
+    const form = toFormState(
+      { ...fragmentationWithFloors, minAbsoluteChange: 0, minRelativeChange: 0.07 },
+      fragmentationWithFloors,
+    );
+    expect(form.minAbsoluteChange).toBe('0');
+    expect(form.minRelativeChangePercent).toBe('7');
+  });
+
+  it('saves changed floors, converting the relative floor back to a fraction', () => {
+    const form = {
+      ...toFormState(fragmentationWithFloors, fragmentationWithFloors),
+      minAbsoluteChange: '0',
+      minRelativeChangePercent: '7',
+    };
+    expect(buildSave(form, fragmentationWithFloors, fragmentationWithFloors)).toEqual({
+      kind: 'patch',
+      entry: { minAbsoluteChange: 0, minRelativeChange: 0.07 },
+    });
+  });
+
+  it('resets when the floors are typed back to their defaults', () => {
+    const form = {
+      ...toFormState(fragmentationWithFloors, fragmentationWithFloors),
+      minRelativeChangePercent: '5',
+      minStdDev: '0.02',
+    };
+    expect(buildSave(form, fragmentationWithFloors, fragmentationWithFloors)).toEqual({
+      kind: 'reset',
+    });
+  });
+
+  it('counts a changed floor as customized', () => {
+    expect(
+      isCustomized({ ...fragmentationWithFloors, minStdDev: 0 }, fragmentationWithFloors),
+    ).toBe(true);
+  });
+
+  it('rejects negative floors and a relative floor above 1000%', () => {
+    const form = {
+      ...toFormState(fragmentationWithFloors, fragmentationWithFloors),
+      minAbsoluteChange: '-1',
+      minRelativeChangePercent: '1001',
+      minStdDev: 'abc',
+    };
+    expect(validateForm(form, fragmentationWithFloors)).toEqual({
+      minAbsoluteChange: 'Must be 0 or more',
+      minRelativeChangePercent: 'Must be between 0 and 1000',
+      minStdDev: 'Must be 0 or more',
+    });
+  });
+
+  it('summarizes whether the floors are on', () => {
+    expect(summarize(fragmentationWithFloors, fragmentationWithFloors).at(-1)).toEqual({
+      text: 'floors on',
+      customized: false,
+    });
+    const off = { ...fragmentationWithFloors, minAbsoluteChange: 0, minRelativeChange: 0, minStdDev: 0 };
+    expect(summarize(off, fragmentationWithFloors).at(-1)).toEqual({
+      text: 'floors off',
+      customized: true,
+    });
+  });
+
+  it('labels cpu_utilization in percent of one core', () => {
+    expect(METRIC_UNITS.cpu_utilization).toBe('% of one core');
   });
 });

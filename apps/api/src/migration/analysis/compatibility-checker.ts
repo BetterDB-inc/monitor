@@ -1,4 +1,4 @@
-import type { Incompatibility } from '@betterdb/shared';
+import { blocksMode, type ExecutionMode, type Incompatibility } from '@betterdb/shared';
 import type { DatabaseCapabilities } from '../../common/interfaces/database-port.interface';
 import { shouldExcludeFunctions } from '../fork-compat';
 
@@ -29,6 +29,11 @@ function semverGte(a: string, b: string): boolean {
     if (va < vb) return false;
   }
   return true; // equal
+}
+
+/** Hash Field Expiry (HEXPIRE/HPEXPIRE/HPTTL): Valkey 9.0.0+, Redis 7.4.0+. */
+export function supportsHashFieldExpiry(dbType: 'valkey' | 'redis', version: string): boolean {
+  return dbType === 'valkey' ? semverGte(version, '9.0.0') : semverGte(version, '7.4.0');
 }
 
 export function buildInstanceMeta(
@@ -166,15 +171,14 @@ export function checkCompatibility(
 
   // 2. HFE unsupported on target
   if (hfeDetected) {
-    const targetSupportsHfe =
-      target.dbType === 'valkey' && semverGte(target.version, '8.1.0');
+    const targetSupportsHfe = supportsHashFieldExpiry(target.dbType, target.version);
     if (!targetSupportsHfe) {
       issues.push({
         severity: 'blocking',
         category: 'hfe',
         title: 'Hash Field Expiry unsupported',
         detail:
-          'Source uses Hash Field Expiry (HFE). Target does not support HFE \u2014 per-field TTLs will be lost during migration. Requires Valkey 8.1+.',
+          'Source uses Hash Field Expiry (HFE) but the target does not support it, so per-field TTLs cannot be preserved. Requires Valkey 9.0+ or Redis 7.4+ on the target.',
       });
     }
   }
@@ -273,8 +277,13 @@ export function checkCompatibility(
   return issues;
 }
 
-/** Only severity==='blocking' blocks execution; warnings/info never block. */
-export function getBlockingIssues(issues: Incompatibility[] | undefined): Incompatibility[] {
-  if (!issues) return [];
-  return issues.filter(i => i.severity === 'blocking');
+/**
+ * Only severity==='blocking' blocks execution; warnings/info never block.
+ * With a mode, an issue scoped to other modes (`modes`) is left out.
+ */
+export function getBlockingIssues(
+  issues: Incompatibility[] | undefined,
+  mode?: ExecutionMode,
+): Incompatibility[] {
+  return issues ? issues.filter(i => blocksMode(i, mode)) : [];
 }

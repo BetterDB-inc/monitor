@@ -40,6 +40,9 @@ export interface ActionKindHandler {
   readonly description: string;
   readonly anonymousApprove: boolean;
   readonly gateChecks: ActionGateChecks;
+  // The highest mode this kind may run in: Auto only for a kind whose change is small, checked
+  // right before it is sent, and safe to run without a person looking.
+  readonly modeCeiling: 'approve' | 'auto';
 
   support(connectionId: string): Promise<ActionKindSupport>;
   discover(connectionId: string): Promise<ActionDraft[]>;
@@ -53,6 +56,11 @@ export interface ActionKindHandler {
   // True when a recently rejected or reverted action keeps a new draft from being proposed.
   // Without it, the same finding key or replaces decides.
   rejectionCovers?(rejected: Action, draft: ActionDraft): boolean;
+  // Why the options an admin chose can't approve this action; empty when they can.
+  approvalBlockers?(action: Action, options: ActionApproveOptions): ActionBlocker[];
+  // Whether an action of this kind that ended counts against the Auto breaker, judged with the
+  // kind's other ended actions on the connection; null leaves it to the shared rule.
+  countsAgainstAuto?(action: Action, ended: readonly Action[]): boolean | null;
   // Folds the options an admin chose at approval into the payload.
   withApproval?(action: Action, options: ActionApproveOptions): Action['payload'];
   // What "stop proposing this" switches off for good on the cluster; null when not offered.
@@ -62,4 +70,8 @@ export interface ActionKindHandler {
 
 export interface ActionApproveOptions {
   persist?: boolean;
+  // operator_config: the value picked when the drifted nodes hold more than one.
+  value?: string;
+  // operator_config: patch the custom resource although a GitOps tool may put it back.
+  patchAnyway?: boolean;
 }

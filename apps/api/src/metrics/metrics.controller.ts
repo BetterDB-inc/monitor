@@ -743,7 +743,7 @@ export class MetricsController {
     @ConnectionId() connectionId?: string,
   ): Promise<Record<string, unknown>> {
     try {
-      return await this.clusterMetricsService.getNodeInfo(nodeId);
+      return await this.clusterMetricsService.getNodeInfo(nodeId, connectionId);
     } catch (error) {
       throw new HttpException(
         `Failed to get node info: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -759,7 +759,7 @@ export class MetricsController {
   @ApiResponse({ status: 500, description: 'Failed to get cluster node stats' })
   async getClusterNodeStats(@ConnectionId() connectionId?: string): Promise<NodeStats[]> {
     try {
-      return await this.clusterMetricsService.getClusterNodeStats();
+      return await this.clusterMetricsService.getClusterNodeStats(connectionId);
     } catch (error) {
       throw new HttpException(
         `Failed to get cluster node stats: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -789,7 +789,7 @@ export class MetricsController {
         );
       }
 
-      return await this.clusterMetricsService.getClusterSlowlog(parsedLimit);
+      return await this.clusterMetricsService.getClusterSlowlog(parsedLimit, connectionId);
     } catch (error) {
       if (error instanceof HttpException) {
         throw error;
@@ -808,7 +808,7 @@ export class MetricsController {
   @ApiResponse({ status: 500, description: 'Failed to get cluster clients' })
   async getClusterClients(@ConnectionId() connectionId?: string): Promise<ClusterClientEntry[]> {
     try {
-      return await this.clusterMetricsService.getClusterClients();
+      return await this.clusterMetricsService.getClusterClients(connectionId);
     } catch (error) {
       throw new HttpException(
         `Failed to get cluster clients: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -850,7 +850,7 @@ export class MetricsController {
         );
       }
 
-      return await this.clusterMetricsService.getClusterCommandlog(parsedType, parsedLimit);
+      return await this.clusterMetricsService.getClusterCommandlog(parsedType, parsedLimit, connectionId);
     } catch (error) {
       if (error instanceof HttpException) {
         throw error;

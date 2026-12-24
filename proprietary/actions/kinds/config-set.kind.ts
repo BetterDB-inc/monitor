@@ -1,36 +1,43 @@
 import { createHash } from 'crypto';
 import { Logger } from '@nestjs/common';
-import {
-  ACTION_PROPOSAL_TTL_MS,
-  actionNodeMayHaveChanged,
-  configRevertNodes,
-} from '@betterdb/shared';
+import { ACTION_PROPOSAL_TTL_MS, OPERATOR_REFRESH_DEFAULT_SECONDS } from '@betterdb/shared';
 import type {
   Action,
   ActionBlocker,
   ActionIgnore,
   ActionKindSupport,
   ActionListParams,
-  ActionNodeResult,
   ActionPage,
+  ActionPatch,
   ActionResult,
+  ActionState,
   ActionSupportIssue,
   ConfigHazardFinding,
   ConfigSetPayload,
+  ConnectionManagedBy,
 } from '@betterdb/shared';
-import type { NodeCommandCall } from '../../anomaly-detection/anomaly.service';
-import type { SlotMoveNode, SlotMoveRead } from '../../placement/placement-runner';
+import type { SlotMoveNode } from '../../placement/placement-runner';
 import type {
   ActionApproveOptions,
   ActionDraft,
   ActionKindHandler,
   ActionRunContext,
 } from '../action-kind';
-import { ACTION_SENDING_NOTE } from '../action-kind';
 import { judgeActionSupport } from '../action-support';
 import { listAllActions } from '../list-all-actions';
 import type { ActionSupportSource } from './migration-cancel.kind';
 import { RefusedCommands, SupportCache } from './kind-support';
+import {
+  configCommandText,
+  configOrderOf,
+  configRevertDraft,
+  configValueOf,
+  plainConfigParameter,
+  readNodeConfig,
+  runConfigRollout,
+  type ConfigClusterPort,
+  type ConfigRead,
+} from './config-rollout';
 import {
   configArg,
   configServerOf,
@@ -45,6 +52,8 @@ import {
   type ConfigServer,
   type DriftGroup,
 } from './config-drift';
+
+export { configValueOf };
 
 export const CONFIG_ACTIONS_FLAG = 'BETTERDB_CONFIG_ACTIONS';
 export const CONFIG_DRIFT_WAIT_MS = 30 * 60_000;
@@ -66,14 +75,7 @@ export interface ConfigFix {
 // valkey#4201 makes the check always on with no config, so there is nothing to set.
 export const CONFIG_FIXES: readonly ConfigFix[] = [];
 
-export interface ConfigSetClusterPort {
-  readSlotMoves(connectionId: string): Promise<SlotMoveRead>;
-  callNode(
-    connectionId: string,
-    node: SlotMoveNode,
-    args: readonly string[],
-  ): Promise<NodeCommandCall>;
-}
+export type ConfigSetClusterPort = ConfigClusterPort;
 
 export interface ConfigHazardSource {
   getHazards(connectionId: string): Promise<ConfigHazardFinding[]>;
@@ -82,6 +84,34 @@ export interface ConfigHazardSource {
 export interface ConfigSetStorage {
   listActions(connectionId: string, params: ActionListParams): Promise<ActionPage>;
   listActionIgnores(connectionId: string, kind?: string): Promise<ActionIgnore[]>;
+  transitionAction?(
+    id: string,
+    from: readonly ActionState[],
+    patch: ActionPatch,
+  ): Promise<Action | null>;
+}
+
+// The Kubernetes operator a connection is run by, when one is.
+export interface ConfigSetManagedSource {
+  managedBy(connectionId: string): ConnectionManagedBy | null;
+}
+
+export const MANAGED_FIX_NOTE =
+  "A Kubernetes operator runs this Valkey. It may set this back or report it as drift, and a pod it restarts starts with its own value. BetterDB checks the value again after the operator's next drift check.";
+export const MANAGED_RECHECK_PREFIX = "Checked again after the operator's drift check:";
+
+// config_tune has no check after the operator's: its note does not promise one.
+export const MANAGED_TUNE_NOTE =
+  'A Kubernetes operator runs this Valkey. It may set this back or report it as drift, and a pod it restarts starts with its own value: add the new value to the Valkey resource to keep it.';
+
+// The operator owns valkey.conf, so on a run that changed a node the note on the config file
+// gives way to one on the operator.
+export function withManagedNote(result: ActionResult, note = MANAGED_FIX_NOTE): ActionResult {
+  if (!result.verified || !result.nodes.some((each) => each.status === 'done')) return result;
+  const warnings = result.warnings.filter(
+    (each) => !each.startsWith('Not written to the config file.'),
+  );
+  return { ...result, warnings: [...warnings, note] };
 }
 
 export interface ConfigSetDeps {
@@ -90,15 +120,11 @@ export interface ConfigSetDeps {
   support: ActionSupportSource;
   storage: ConfigSetStorage;
   fixes?: readonly ConfigFix[];
+  managed?: ConfigSetManagedSource;
   now?: () => number;
   driftWaitMs?: number;
   driftReadEveryMs?: number;
 }
-
-type ConfigRead =
-  | { status: 'value'; value: string }
-  | { status: 'absent' }
-  | { status: 'failed'; message: string };
 
 interface DriftCandidate {
   findingKey: string;
@@ -118,33 +144,6 @@ interface DriftState {
   // Read once per drift read, on the first tick that has something due.
   fixes?: Map<string, DriftFix[]>;
 }
-
-export function configValueOf(reply: unknown, parameter: string): string | null {
-  if (Array.isArray(reply)) {
-    for (let index = 0; index + 1 < reply.length; index += 2) {
-      if (String(reply[index]).toLowerCase() === parameter.toLowerCase()) {
-        return String(reply[index + 1]);
-      }
-    }
-    return null;
-  }
-  if (reply && typeof reply === 'object') {
-    const value = (reply as Record<string, unknown>)[parameter];
-    return value === undefined || value === null ? null : String(value);
-  }
-  return null;
-}
-
-function orderOf(nodes: readonly SlotMoveNode[]): Map<string, number> {
-  const sorted = [...nodes].sort(
-    (a, b) =>
-      (a.role === 'master' ? 0 : 1) - (b.role === 'master' ? 0 : 1) ||
-      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-  );
-  return new Map(sorted.map((node, index) => [node.id, index]));
-}
-
-const errorText = (call: NodeCommandCall) => ('message' in call ? call.message : '');
 
 // A proposal covers the nodes the cluster had when it was made, so the node set is part of
 // what identifies it: a changed cluster gets a new proposal that replaces the old one.
@@ -193,6 +192,7 @@ export class ConfigSetKind implements ActionKindHandler {
   readonly description =
     'Sets a config parameter on the nodes of a cluster that differ from the rest, one node at a time, and reads it back.';
   readonly anonymousApprove = false;
+  readonly modeCeiling = 'auto' as const;
   readonly gateChecks = { clusterState: true, allNodesReachable: true };
 
   private readonly fixes: readonly ConfigFix[];
@@ -240,6 +240,11 @@ export class ConfigSetKind implements ActionKindHandler {
   // A source that fails does not hide what the other found. When neither found anything the
   // failure reaches the proposer, which then leaves the open proposals as they are.
   async discover(connectionId: string): Promise<ActionDraft[]> {
+    await this.recheckManaged(connectionId).catch((err: unknown) =>
+      this.logger.warn(
+        `Could not check config fixes again on ${connectionId}: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+    );
     const sources = await Promise.allSettled([
       this.hazardDrafts(connectionId),
       this.driftDrafts(connectionId),
@@ -264,7 +269,7 @@ export class ConfigSetKind implements ActionKindHandler {
     if (fixes.length === 0) return [];
     const { nodes } = await this.deps.cluster.readSlotMoves(connectionId);
     if (nodes.length === 0) return [];
-    const order = orderOf(nodes);
+    const order = configOrderOf(nodes);
     const sorted = [...nodes].sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
     const drafts: ActionDraft[] = [];
     for (const fix of fixes) {
@@ -294,7 +299,7 @@ export class ConfigSetKind implements ActionKindHandler {
           .map((node) => ({
             nodeId: node.nodeId,
             address: node.address,
-            command: `CONFIG SET ${fix.parameter} ${fix.target}`,
+            command: configCommandText(plainConfigParameter(fix.parameter).setArgs(fix.target)),
           })),
         payload,
       });
@@ -337,7 +342,13 @@ export class ConfigSetKind implements ActionKindHandler {
     const drafts: ActionDraft[] = [];
     for (const candidate of wanted) {
       if (await this.taken(connectionId, candidate.findingKey, readAt, now)) continue;
-      drafts.push(this.driftDraft(candidate, this.changedBackAt(candidate, fixes)));
+      drafts.push(
+        this.driftDraft(
+          candidate,
+          this.changedBackAt(candidate, fixes),
+          this.deps.managed?.managedBy(connectionId) != null,
+        ),
+      );
     }
     return drafts;
   }
@@ -378,7 +389,7 @@ export class ConfigSetKind implements ActionKindHandler {
     const rows = driftParametersFor(server);
     if (rows.length === 0) return [];
     const names = rows.map((row) => driftNameFor(row, server));
-    const order = orderOf(nodes);
+    const order = configOrderOf(nodes);
     const sorted = [...nodes].sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
     const calls = await Promise.all(
       sorted.map((node) =>
@@ -476,7 +487,11 @@ export class ConfigSetKind implements ActionKindHandler {
     return at;
   }
 
-  private driftDraft(candidate: DriftCandidate, fixedAt: number | undefined): ActionDraft {
+  private driftDraft(
+    candidate: DriftCandidate,
+    fixedAt: number | undefined,
+    managed = false,
+  ): ActionDraft {
     const { parameter, target, odd } = candidate;
     const addresses = odd.map((node) => node.address);
     const byValue = new Map<string, string[]>();
@@ -495,6 +510,7 @@ export class ConfigSetKind implements ActionKindHandler {
         : [
             `This was set on ${new Date(fixedAt).toISOString().slice(0, 10)} and has changed back, usually because the node restarted with its old config file.`,
           ]),
+      ...(managed ? [MANAGED_FIX_NOTE] : []),
     ].join(' ');
     const where = addresses.length > 2 ? `${addresses.length} nodes` : listOf(addresses);
     return {
@@ -505,7 +521,7 @@ export class ConfigSetKind implements ActionKindHandler {
       commands: odd.map((node) => ({
         nodeId: node.nodeId,
         address: node.address,
-        command: `CONFIG SET ${parameter} ${configArg(target)}`,
+        command: configCommandText(plainConfigParameter(parameter).setArgs(target)),
       })),
       payload: {
         source: 'drift',
@@ -518,15 +534,12 @@ export class ConfigSetKind implements ActionKindHandler {
     };
   }
 
-  private async readConfig(
+  private readConfig(
     connectionId: string,
     node: SlotMoveNode,
     parameter: string,
   ): Promise<ConfigRead> {
-    const call = await this.deps.cluster.callNode(connectionId, node, ['CONFIG', 'GET', parameter]);
-    if (call.status !== 'replied') return { status: 'failed', message: errorText(call) };
-    const value = configValueOf(call.reply, parameter);
-    return value === null ? { status: 'absent' } : { status: 'value', value };
+    return readNodeConfig(this.deps.cluster, connectionId, node, plainConfigParameter(parameter));
   }
 
   private async readValue(
@@ -595,6 +608,19 @@ export class ConfigSetKind implements ActionKindHandler {
     }
     if (ignores.some((each) => each.key === row.name)) {
       return stale(`Proposals for ${row.name} are switched off on this cluster.`);
+    }
+    // A raise of the same parameter is open: the two would set it to different values.
+    try {
+      const { items } = await this.deps.storage.listActions(action.connectionId, {
+        kinds: ['config_tune'],
+        states: ['proposed', 'approved', 'running'],
+        limit: 50,
+      });
+      if (items.some((each) => (each.payload as { parameter?: string }).parameter === parameter)) {
+        return stale(`A raise of ${parameter} is open on this cluster.`);
+      }
+    } catch {
+      return unknown('Could not read the open config actions.');
     }
     let nodes: SlotMoveNode[];
     try {
@@ -717,226 +743,109 @@ export class ConfigSetKind implements ActionKindHandler {
 
   withApproval(action: Action, options: ActionApproveOptions): ConfigSetPayload {
     const payload = action.payload as ConfigSetPayload;
+    // CONFIG REWRITE is never run where an operator owns valkey.conf.
+    if (this.deps.managed?.managedBy(action.connectionId)) return { ...payload, persist: false };
     return options.persist === undefined ? payload : { ...payload, persist: options.persist };
+  }
+
+  // A fix on a node of an operator-run Valkey can be undone by the operator or a restart.
+  // One operator refresh and a minute after it ended, each node it changed is read again and
+  // compared with the value approved, not with the other nodes, which a revert of every node
+  // at once would leave in agreement.
+  private async recheckManaged(connectionId: string): Promise<void> {
+    const ref = this.deps.managed?.managedBy(connectionId);
+    const transition = this.deps.storage.transitionAction?.bind(this.deps.storage);
+    if (!ref || !transition) return;
+    const now = this.now();
+    const waitMs = (ref.refreshSeconds ?? OPERATOR_REFRESH_DEFAULT_SECONDS) * 1000 + 60_000;
+    // Checked within a day of when the check is due, however long the operator's interval.
+    const window = waitMs + 24 * 60 * 60_000;
+    const items = await listAllActions(this.deps.storage, connectionId, {
+      kinds: [this.kind],
+      states: ['succeeded'],
+      createdFrom: now - ACTION_PROPOSAL_TTL_MS - window,
+    });
+    const due = items.filter(
+      (action) =>
+        action.endedAt !== null &&
+        action.endedAt <= now - waitMs &&
+        action.endedAt > now - window &&
+        // A fix undone through BetterDB holds the old value on purpose.
+        action.revertedBy === null &&
+        action.result !== null &&
+        !action.result.warnings.some((each) => each.startsWith(MANAGED_RECHECK_PREFIX)),
+    );
+    if (due.length === 0) return;
+    const { nodes } = await this.deps.cluster.readSlotMoves(connectionId);
+    for (const action of due) {
+      const payload = action.payload as ConfigSetPayload;
+      const result = action.result as ActionResult;
+      const lost: string[] = [];
+      let unread = false;
+      let checked = 0;
+      for (const entry of result.nodes.filter((each) => each.status === 'done')) {
+        const node = nodes.find((each) => each.id === entry.nodeId);
+        // A node that left the cluster has nothing left to check.
+        if (!node) continue;
+        const value = await this.readValue(connectionId, node, payload.parameter);
+        // A node that cannot be read now is tried again on a later pass, not reported as lost.
+        if (value === null) {
+          unread = true;
+          break;
+        }
+        checked += 1;
+        const target = this.targetOf(payload, entry.nodeId);
+        if (value !== target) lost.push(`${entry.address} has ${value}, not ${target}`);
+      }
+      // Nothing read, such as when every node it changed has left, is not a check.
+      if (unread || checked === 0) continue;
+      const line =
+        lost.length === 0
+          ? `${MANAGED_RECHECK_PREFIX} every node still has the value set.`
+          : `${MANAGED_RECHECK_PREFIX} ${lost.join('; ')}. The operator or a restart set it back.`;
+      await transition(action.id, ['succeeded'], {
+        state: 'succeeded',
+        result: { ...result, warnings: [...result.warnings, line] },
+      });
+    }
   }
 
   async execute(action: Action, context: ActionRunContext): Promise<ActionResult> {
     const payload = action.payload as ConfigSetPayload;
-    const results: ActionNodeResult[] = [];
-    const warnings: string[] = [];
-    const record = async (result: ActionNodeResult) => {
-      const at = results.findIndex((each) => each.nodeId === result.nodeId);
-      if (at === -1) results.push(result);
-      else results[at] = result;
-      await context.note(result);
-    };
-    const nodes = (await this.deps.cluster.readSlotMoves(action.connectionId)).nodes;
-    const order = orderOf(nodes);
-    const planned = [...payload.nodes].sort(
-      (a, b) =>
-        (order.get(a.nodeId) ?? Number.MAX_SAFE_INTEGER) -
-          (order.get(b.nodeId) ?? Number.MAX_SAFE_INTEGER) ||
-        (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0),
+    const managed = this.deps.managed?.managedBy(action.connectionId) != null;
+    const result = await runConfigRollout(
+      {
+        cluster: this.deps.cluster,
+        refused: this.refused,
+        onRefused: () => this.supportCache.clear(action.connectionId),
+      },
+      action.connectionId,
+      {
+        parameter: plainConfigParameter(payload.parameter),
+        nodes: payload.nodes,
+        targetOf: (nodeId) => this.targetOf(payload, nodeId),
+        // A revert or a drift fix sets each node from the value recorded for it, so a node that
+        // holds another value now is left alone and the others still run.
+        mode:
+          payload.targets !== undefined
+            ? 'revert'
+            : sourceOf(payload) === 'drift'
+              ? 'per_node'
+              : 'all',
+        persist: payload.persist === true && !managed,
+        undoneWritten: (nodeId) => payload.undoneWritten?.[nodeId],
+      },
+      context,
     );
-    const done: SlotMoveNode[] = [];
-    // A revert or a drift fix sets each node from the value recorded for it, so a node that
-    // holds another value now is left alone and the others still run.
-    const perNode = payload.targets !== undefined || sourceOf(payload) === 'drift';
-    for (const entry of planned) {
-      const target = this.targetOf(payload, entry.nodeId);
-      const result = (
-        status: ActionNodeResult['status'],
-        message: string | null,
-        before: string | null,
-        after: string | null,
-      ): ActionNodeResult => ({
-        nodeId: entry.nodeId,
-        address: entry.address,
-        status,
-        message,
-        before,
-        after,
-        at: context.now(),
-      });
-      const node = nodes.find((each) => each.id === entry.nodeId);
-      if (!node) {
-        await record(
-          result('not_sent', 'The node is no longer in the cluster; nothing was sent.', null, null),
-        );
-        if (perNode) continue;
-        break;
-      }
-      const read = await this.readConfig(action.connectionId, node, payload.parameter);
-      if (read.status === 'failed') {
-        await record(
-          result(
-            'not_sent',
-            `Could not read ${payload.parameter} (${read.message}); nothing was sent.`,
-            null,
-            null,
-          ),
-        );
-        break;
-      }
-      if (read.status === 'absent') {
-        await record(
-          result(
-            'not_sent',
-            `The node has no parameter ${payload.parameter}; nothing was sent.`,
-            null,
-            null,
-          ),
-        );
-        if (perNode) continue;
-        break;
-      }
-      const before = read.value;
-      if (before === target) {
-        await record(result('skipped', null, before, before));
-        continue;
-      }
-      if (perNode && before !== entry.current) {
-        await record(
-          result(
-            'failed',
-            payload.targets
-              ? `The value is ${before} now, not ${entry.current ?? 'the value this action set'}; it changed since, so it was not set back.`
-              : `The value is ${before} now, not ${entry.current ?? 'the value proposed'}; it changed since this was proposed, so it was not changed.`,
-            before,
-            before,
-          ),
-        );
-        continue;
-      }
-      await record(result('maybe_sent', ACTION_SENDING_NOTE, before, null));
-      // Read again after the note is stored, so a change made while it was written is not
-      // overwritten. The read and the set are still two commands.
-      const recheck = await this.readConfig(action.connectionId, node, payload.parameter);
-      if (recheck.status === 'value' && recheck.value === target) {
-        await record(result('skipped', null, target, target));
-        continue;
-      }
-      if (recheck.status !== 'value' || recheck.value !== before) {
-        await record(
-          result(
-            'not_sent',
-            recheck.status === 'failed'
-              ? `Could not read ${payload.parameter} again (${recheck.message}); nothing was sent.`
-              : `The value changed to ${recheck.status === 'value' ? recheck.value : 'no value'} while the change was being recorded; nothing was sent.`,
-            before,
-            recheck.status === 'value' ? recheck.value : null,
-          ),
-        );
-        if (perNode && recheck.status !== 'failed') continue;
-        break;
-      }
-      const set = await this.deps.cluster.callNode(action.connectionId, node, [
-        'CONFIG',
-        'SET',
-        payload.parameter,
-        target,
-      ]);
-      if (set.status !== 'replied') {
-        if (set.status === 'reply_error') {
-          this.refused.note(action.connectionId, 'CONFIG SET', set.message);
-          this.supportCache.clear(action.connectionId);
-        }
-        const status = set.status === 'reply_error' ? 'failed' : set.status;
-        await record(
-          result(status, set.message, before, set.status === 'reply_error' ? before : null),
-        );
-        break;
-      }
-      const check = await this.deps.cluster.callNode(action.connectionId, node, [
-        'CONFIG',
-        'GET',
-        payload.parameter,
-      ]);
-      const after =
-        check.status === 'replied' ? configValueOf(check.reply, payload.parameter) : null;
-      if (after !== target) {
-        await record(
-          result(
-            'failed',
-            check.status !== 'replied'
-              ? `Could not read the value back (${errorText(check)}).`
-              : after === before
-                ? 'The value did not change.'
-                : `The server stores ${after ?? 'no value'} for ${target}, so the change could not be confirmed.`,
-            before,
-            after,
-          ),
-        );
-        break;
-      }
-      await record(result('done', null, before, after));
-      done.push(node);
-    }
-    const verified =
-      results.length === planned.length &&
-      results.every((each) => each.status === 'done' || each.status === 'skipped');
-    if (verified && done.length > 0) {
-      if (payload.persist) {
-        for (const node of done) {
-          const rewrite = await this.deps.cluster.callNode(action.connectionId, node, [
-            'CONFIG',
-            'REWRITE',
-          ]);
-          if (rewrite.status !== 'replied') {
-            warnings.push(
-              `Not written to the config file on ${node.address}: ${errorText(rewrite)}. The change will be lost when that node restarts.`,
-            );
-          }
-        }
-      } else {
-        warnings.push(
-          'Not written to the config file. The change will be lost on restart unless you also set it in your configuration.',
-        );
-      }
-    }
-    const changed = results.filter((each) => each.status === 'done');
-    const unsure = results.filter(
-      (each) => each.status !== 'done' && actionNodeMayHaveChanged(each),
-    );
-    if (unsure.length > 0) {
-      warnings.push(
-        `${unsure
-          .map((each) => each.address)
-          .join(
-            ', ',
-          )} may have been changed too: the command was sent and the new value could not be read back. Revert sets it back if it was.`,
-      );
-    }
-    if (!verified && changed.length > 0) {
-      // A per-node run goes on past a node it leaves alone, so it may not have stopped.
-      const stopped = results.length < planned.length;
-      warnings.push(
-        `${stopped ? 'The run stopped before every node was set' : 'Not every node was set'}, so nothing was written to the config file. The change on ${changed
-          .map((each) => each.address)
-          .join(
-            ', ',
-          )} will be lost when ${changed.length === 1 ? 'that node restarts' : 'those nodes restart'}.`,
-      );
-    }
-    return { nodes: results, verified, warnings };
+    return managed ? withManagedNote(result) : result;
   }
 
   revert(action: Action): ActionDraft | null {
     const payload = action.payload as ConfigSetPayload;
-    const restore = configRevertNodes(action);
-    if (restore.length === 0) return null;
-    const targets = Object.fromEntries(restore.map((node) => [node.nodeId, node.before as string]));
-    return {
-      findingKey: `revert:${action.id}`,
-      title: `Revert ${payload.parameter} to its previous value`,
-      reason: `Undoes action ${action.id}.`,
-      nodeIds: restore.map((node) => node.nodeId),
-      commands: restore.map((node) => ({
-        nodeId: node.nodeId,
-        address: node.address,
-        command: `CONFIG SET ${payload.parameter} ${configArg(node.before as string)}`,
-      })),
-      payload: {
+    return configRevertDraft(
+      action,
+      plainConfigParameter(payload.parameter),
+      (restore, targets, undoneWritten) => ({
         source: sourceOf(payload),
         ...(payload.hazardId !== undefined ? { hazardId: payload.hazardId } : {}),
         parameter: payload.parameter,
@@ -948,7 +857,8 @@ export class ConfigSetKind implements ActionKindHandler {
           current: node.after ?? this.targetOf(payload, node.nodeId),
         })),
         targets,
-      },
-    };
+        ...(undoneWritten ? { undoneWritten } : {}),
+      }),
+    );
   }
 }

@@ -2,6 +2,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
+import Database from 'better-sqlite3';
+import type { CaptureCounterSnapshots } from '@betterdb/shared';
 import { MemoryAdapter } from '../memory.adapter';
 import { SqliteAdapter } from '../sqlite.adapter';
 import { StoredCaptureSession } from '../../../common/interfaces/storage-port.interface';
@@ -133,6 +135,67 @@ describe.each([
     });
   });
 
+  describe('counterSnapshots', () => {
+    const SINGLE: CaptureCounterSnapshots = {
+      version: 1,
+      nodes: [
+        {
+          start: { capturedAt: 1_700_000_000_000, counters: { total_commands_processed: 10 } },
+          end: { capturedAt: 1_700_000_005_000, counters: { total_commands_processed: 30 } },
+        },
+      ],
+    };
+    const FAN_OUT: CaptureCounterSnapshots = {
+      version: 1,
+      nodes: [
+        {
+          nodeId: 'A',
+          address: 'h1:6379',
+          start: { capturedAt: 1, counters: { evicted_keys: 0 } },
+          end: { capturedAt: 2, counters: { evicted_keys: 3 } },
+        },
+        { nodeId: 'B', address: 'h2:6379', start: null, end: null, startError: 'timeout', endError: 'no_end_sample' },
+      ],
+    };
+
+    it('round-trips counterSnapshots through save/get', async () => {
+      for (const counterSnapshots of [SINGLE, FAN_OUT]) {
+        const session = makeSession({ counterSnapshots });
+        await storage.saveCaptureSession(session, CONNECTION_ID);
+        expect((await storage.getCaptureSession(session.id))?.counterSnapshots).toEqual(
+          counterSnapshots,
+        );
+      }
+    });
+
+    it('updateCaptureSession writes counterSnapshots and leaves other fields intact', async () => {
+      const session = makeSession({ status: 'running', endedAt: undefined, lineCount: 7 });
+      await storage.saveCaptureSession(session, CONNECTION_ID);
+
+      await storage.updateCaptureSession(session.id, {
+        status: 'completed',
+        counterSnapshots: FAN_OUT,
+      });
+
+      const fetched = await storage.getCaptureSession(session.id);
+      expect(fetched?.counterSnapshots).toEqual(FAN_OUT);
+      expect(fetched).toMatchObject({ status: 'completed', lineCount: 7, byteCap: session.byteCap });
+    });
+
+    it('reads sessions without counterSnapshots back as undefined', async () => {
+      const session = makeSession();
+      await storage.saveCaptureSession(session, CONNECTION_ID);
+      expect((await storage.getCaptureSession(session.id))?.counterSnapshots).toBeUndefined();
+    });
+
+    it('carries counterSnapshots on getCaptureSessions list rows', async () => {
+      const session = makeSession({ counterSnapshots: SINGLE });
+      await storage.saveCaptureSession(session, CONNECTION_ID);
+      const rows = await storage.getCaptureSessions({ connectionId: CONNECTION_ID });
+      expect(rows[0].counterSnapshots).toEqual(SINGLE);
+    });
+  });
+
   it('updateCaptureSession returns false for an unknown id', async () => {
     expect(await storage.updateCaptureSession(randomUUID(), { status: 'completed' })).toBe(false);
   });
@@ -173,6 +236,69 @@ describe.each([
       expect(updated).toBe(false);
       expect((await storage.getCaptureTrigger(stored.id))?.status).toBe('cancelled');
     });
+  });
+
+  it('getCaptureChunkStats returns max last_ts and writer-equivalent totals per node', async () => {
+    const session = makeSession({ status: 'running' });
+    await storage.saveCaptureSession(session, CONNECTION_ID);
+    expect(await storage.getCaptureChunkStats(session.id)).toBeNull();
+
+    // A 2-line chunk 'ab\ncd' is 5 bytes; the writer counts (2+1)+(2+1) = 6.
+    const two = { sessionId: session.id, bytes: Buffer.from('ab\ncd'), lineCount: 2 };
+    const one = { sessionId: session.id, bytes: Buffer.from('xyz'), lineCount: 1 };
+    await storage.saveCaptureChunk({ ...two, chunkIndex: 0, firstTs: 1, lastTs: 10, nodeId: 'a' });
+    await storage.saveCaptureChunk({ ...one, chunkIndex: 1, firstTs: 11, lastTs: 30, nodeId: 'a' });
+    await storage.saveCaptureChunk({ ...one, chunkIndex: 2, firstTs: 2, lastTs: 20, nodeId: 'b' });
+
+    expect(await storage.getCaptureChunkStats(session.id)).toEqual({
+      lastTs: 30,
+      byteCount: 6 + 4 + 4,
+      lineCount: 4,
+      byNode: {
+        a: { lastTs: 30, byteCount: 10, lineCount: 3 },
+        b: { lastTs: 20, byteCount: 4, lineCount: 1 },
+      },
+    });
+  });
+
+  it('getCaptureChunkStats counts chunks without a node id in the overall totals only', async () => {
+    const session = makeSession({ status: 'running' });
+    await storage.saveCaptureSession(session, CONNECTION_ID);
+    await storage.saveCaptureChunk({
+      sessionId: session.id,
+      chunkIndex: 0,
+      bytes: Buffer.from('x'),
+      lineCount: 1,
+      firstTs: 1,
+      lastTs: 50,
+    });
+    expect(await storage.getCaptureChunkStats(session.id)).toEqual({
+      lastTs: 50,
+      byteCount: 2,
+      lineCount: 1,
+      byNode: {},
+    });
+  });
+
+  it('updateCaptureSession with ifStatus only writes while the status matches', async () => {
+    const session = makeSession({ status: 'running' });
+    await storage.saveCaptureSession(session, CONNECTION_ID);
+
+    await storage.updateCaptureSession(session.id, { status: 'completed', endedAt: 900 });
+    const applied = await storage.updateCaptureSession(
+      session.id,
+      { status: 'failed', terminationReason: 'api_restart' },
+      { ifStatus: 'running' },
+    );
+
+    expect(applied).toBe(false);
+    expect(await storage.getCaptureSession(session.id)).toMatchObject({
+      status: 'completed',
+      endedAt: 900,
+    });
+    expect(
+      await storage.updateCaptureSession(session.id, { lineCount: 3 }, { ifStatus: 'completed' }),
+    ).toBe(true);
   });
 
   it('saveCaptureChunk + getCaptureChunks round-trip preserves bytes and order', async () => {
@@ -336,5 +462,141 @@ describe.each([
       expect(await storage.getScheduledCapture(disabled.id)).toBeNull();
       expect(await storage.getScheduledCapture(enabled.id)).not.toBeNull();
     });
+  });
+});
+
+describe('Capture session storage (SqliteAdapter counter_snapshots column)', () => {
+  const files: string[] = [];
+
+  function tempDb(): string {
+    const filepath = path.join(os.tmpdir(), `capture-sessions-counters-${randomUUID()}.db`);
+    files.push(filepath);
+    return filepath;
+  }
+
+  afterEach(() => {
+    for (const file of files.splice(0)) {
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    }
+  });
+
+  it('migrates a legacy capture_sessions table', async () => {
+    const filepath = tempDb();
+    const raw = new Database(filepath);
+    raw.exec(`
+      CREATE TABLE capture_sessions (
+        id TEXT PRIMARY KEY,
+        connection_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('running','completed','truncated','failed','skipped')),
+        source TEXT NOT NULL CHECK (source IN ('manual','trigger','schedule')),
+        trigger_id TEXT,
+        schedule_id TEXT,
+        requested_by TEXT,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        duration_ms INTEGER,
+        byte_count INTEGER NOT NULL DEFAULT 0,
+        line_count INTEGER NOT NULL DEFAULT 0,
+        byte_cap INTEGER NOT NULL,
+        line_cap INTEGER NOT NULL,
+        termination_reason TEXT,
+        target_node TEXT,
+        node_segments TEXT,
+        created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000)
+      );
+    `);
+    raw
+      .prepare(
+        `INSERT INTO capture_sessions (id, connection_id, status, source, started_at, byte_cap, line_cap)
+         VALUES ('legacy', ?, 'completed', 'manual', 1700000000000, 1000, 1000)`,
+      )
+      .run(CONNECTION_ID);
+    raw.close();
+
+    const storage = new SqliteAdapter({ filepath });
+    await storage.initialize();
+    try {
+      const db = (storage as unknown as { db: Database.Database }).db;
+      const cols = db.prepare('PRAGMA table_info(capture_sessions)').all() as { name: string }[];
+      expect(cols.map((c) => c.name)).toContain('counter_snapshots');
+
+      const legacy = await storage.getCaptureSession('legacy');
+      expect(legacy).not.toBeNull();
+      expect(legacy?.counterSnapshots).toBeUndefined();
+    } finally {
+      await storage.close();
+    }
+  });
+
+  it('fails initialization when the counter_snapshots ALTER fails', async () => {
+    const filepath = tempDb();
+    const raw = new Database(filepath);
+    raw.exec(`
+      CREATE TABLE capture_sessions (
+        id TEXT PRIMARY KEY,
+        connection_id TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('running','completed','truncated','failed','skipped')),
+        source TEXT NOT NULL CHECK (source IN ('manual','trigger','schedule')),
+        trigger_id TEXT,
+        schedule_id TEXT,
+        requested_by TEXT,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        duration_ms INTEGER,
+        byte_count INTEGER NOT NULL DEFAULT 0,
+        line_count INTEGER NOT NULL DEFAULT 0,
+        byte_cap INTEGER NOT NULL,
+        line_cap INTEGER NOT NULL,
+        termination_reason TEXT,
+        target_node TEXT,
+        node_segments TEXT,
+        created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000)
+      );
+    `);
+    raw.close();
+
+    const originalPrepare = Database.prototype.prepare;
+    const prepareSpy = jest
+      .spyOn(Database.prototype, 'prepare')
+      .mockImplementation(function (this: Database.Database, source: string) {
+        if (source.includes('ADD COLUMN counter_snapshots')) {
+          throw new Error('disk I/O error');
+        }
+        return originalPrepare.call(this, source);
+      } as typeof Database.prototype.prepare);
+    try {
+      const storage = new SqliteAdapter({ filepath });
+      try {
+        await expect(storage.initialize()).rejects.toThrow('disk I/O error');
+      } finally {
+        // initialize() failed midway; release the file handle so the temp db can be removed.
+        (storage as unknown as { db?: Database.Database }).db?.close();
+      }
+    } finally {
+      prepareSpy.mockRestore();
+    }
+  });
+
+  // A fresh database (no capture_sessions table before createSchema) is exercised by every
+  // other test in this file, which all start from tempDb().
+
+  it('decodes a corrupted counter_snapshots value to undefined', async () => {
+    const storage = new SqliteAdapter({ filepath: tempDb() });
+    await storage.initialize();
+    try {
+      const session = makeSession({
+        counterSnapshots: { version: 1, nodes: [{ start: null, end: null }] },
+      });
+      await storage.saveCaptureSession(session, CONNECTION_ID);
+      (storage as unknown as { db: Database.Database }).db
+        .prepare(`UPDATE capture_sessions SET counter_snapshots = '{bad'`)
+        .run();
+
+      const fetched = await storage.getCaptureSession(session.id);
+      expect(fetched).not.toBeNull();
+      expect(fetched?.counterSnapshots).toBeUndefined();
+    } finally {
+      await storage.close();
+    }
   });
 });

@@ -26,6 +26,16 @@ const sourceAddrOf = (action: PlacementAction) =>
     (shard) => shard.shardId === action.sourceShardId,
   )?.nodeAddr ?? action.sourceShardId;
 
+/** The address of the node a step exports from: in a rollback that is not the action's source. */
+export function stepSourceAddrOf(action: PlacementAction, step: PlacementStep): string {
+  const plan = action.plan as RebalancePlan | null;
+  return (
+    plan?.projection?.find((shard) => shard.shardId === step.sourceNodeId)?.nodeAddr ??
+    plan?.moves?.find((move) => move.targetShardId === step.sourceNodeId)?.targetAddr ??
+    step.sourceNodeId
+  );
+}
+
 function stillMoved(
   step: PlacementStep,
   ownerOf: (slot: number) => string | undefined,

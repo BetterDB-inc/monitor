@@ -21,6 +21,7 @@ import type {
   TopologyMembershipOrigin,
   TopologyKind,
   TopologyRole,
+  AgentIdentity,
 } from '@betterdb/shared';
 
 /**
@@ -164,6 +165,15 @@ export class ConnectionCapabilitiesDto implements ConnectionCapabilities {
 
   @ApiPropertyOptional({ description: 'Whether cluster mode is enabled on this server', example: false })
   clusterEnabled?: boolean;
+
+  @ApiPropertyOptional({ description: 'Whether the connection is a Sentinel', example: false })
+  isSentinel?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Whether the connection goes through valkey-proxy, which presents a cluster as one server',
+    example: false,
+  })
+  isProxy?: boolean;
 }
 
 /**
@@ -190,6 +200,54 @@ export class TopologyMembershipDto implements TopologyMembership {
 
   @ApiPropertyOptional({ description: 'Retirement timestamp (Unix ms), set when the node is no longer part of the topology', example: 1704067200000 })
   retiredAt?: number;
+}
+
+/**
+ * DTO for the platform identity a multi-target agent (OpenEverest) reported for a connection
+ */
+export class AgentIdentityDto implements AgentIdentity {
+  @ApiProperty({ description: 'Platform the agent runs on', enum: ['openeverest'], example: 'openeverest' })
+  platform: 'openeverest';
+
+  @ApiPropertyOptional({ description: 'Kubernetes cluster id (the kube-system namespace UID)', example: '9336879f-70a0-49ff-8b7d-c52428770aa1' })
+  clusterId?: string;
+
+  @ApiProperty({ description: 'OpenEverest cluster name', example: 'main' })
+  cluster: string;
+
+  @ApiProperty({ description: 'Kubernetes namespace of the instance', example: 'databases' })
+  namespace: string;
+
+  @ApiProperty({ description: 'OpenEverest instance name', example: 'orders' })
+  instance: string;
+
+  @ApiProperty({ description: 'Stable node key within the instance (cluster node id, or host:port when standalone)', example: 'e5a1c0b7d2f4' })
+  node: string;
+
+  @ApiPropertyOptional({ description: 'Pod name of the node', example: 'valkey-orders-0-0-0' })
+  nodeName?: string;
+
+  @ApiPropertyOptional({ description: 'Role of the node when the agent last connected', enum: ['primary', 'replica'], example: 'primary' })
+  role?: 'primary' | 'replica';
+}
+
+export class ConnectionManagedByDto {
+  @ApiProperty({ description: 'The operator that runs this Valkey', enum: ['hyperspike'], example: 'hyperspike' })
+  kind: 'hyperspike';
+
+  @ApiProperty({ description: 'Kubernetes namespace of the Valkey resource', example: 'valkey' })
+  namespace: string;
+
+  @ApiProperty({ description: 'Name of the hyperspike.io/v1 Valkey resource', example: 'cache' })
+  name: string;
+
+  @ApiPropertyOptional({
+    description: 'How often the operator checks the nodes for drift (its nodeStatusRefresh), in seconds; BetterDB cannot read it. 300 when not set',
+    minimum: 1,
+    maximum: 86400,
+    example: 300,
+  })
+  refreshSeconds?: number;
 }
 
 /**
@@ -257,6 +315,9 @@ export class ConnectionStatusDto implements ConnectionStatus {
   @ApiPropertyOptional({ description: 'Cluster membership details when this connection was registered as a cluster node', type: TopologyMembershipDto })
   membership?: TopologyMembership;
 
+  @ApiPropertyOptional({ description: 'Platform identity reported by a multi-target agent (OpenEverest); absent on other connections', type: AgentIdentityDto })
+  agentIdentity?: AgentIdentity;
+
   @ApiPropertyOptional({
     description: 'Availability zone per node address (host:port), used where the server reports none; a cluster member carries the map of its seed',
     type: 'object',
@@ -264,6 +325,12 @@ export class ConnectionStatusDto implements ConnectionStatus {
     example: { '10.0.0.1:7001': 'us-east-1a' },
   })
   nodeAvailabilityZones?: Record<string, string>;
+
+  @ApiPropertyOptional({
+    description: 'The Kubernetes operator resource that runs this Valkey; a cluster member carries the setting of its seed',
+    type: ConnectionManagedByDto,
+  })
+  managedBy?: ConnectionManagedByDto;
 }
 
 /**
@@ -455,6 +522,17 @@ export class SetNodeAvailabilityZonesDto {
   })
   @IsObject()
   zones: Record<string, string>;
+}
+
+export class SetManagedByDto {
+  @ApiProperty({
+    description: 'The Kubernetes operator resource that runs this Valkey; null clears it',
+    nullable: true,
+    type: ConnectionManagedByDto,
+  })
+  @ValidateIf((_, value) => value !== null)
+  @IsObject()
+  managedBy: ConnectionManagedByDto | null;
 }
 
 /**

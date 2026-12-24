@@ -19,6 +19,7 @@ import {
   type PlacementActionCompletedData,
   type PlacementActionRolledBackData,
   type PlacementModeChangedData,
+  type ActionAutoDroppedData,
   type ScalingReadinessLowData,
   type ScaleRecommendationClearedWebhookData,
   type ScaleRecommendationWebhookData,
@@ -76,10 +77,11 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
 
   /**
    * Dispatch slowlog threshold event (PRO+)
-   * Called when slowlog count exceeds threshold
+   * `slowlogCount` is the number of new slow log entries in the last `windowSeconds`.
    */
   async dispatchSlowlogThreshold(data: {
     slowlogCount: number;
+    windowSeconds: number;
     threshold: number;
     timestamp: number;
     instance: { host: string; port: number };
@@ -98,8 +100,9 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
       true, // isAbove
       (threshold) => ({
         slowlogCount: data.slowlogCount,
+        windowSeconds: data.windowSeconds,
         threshold,
-        message: `Slowlog count (${data.slowlogCount}) exceeds threshold (${threshold})`,
+        message: `${data.slowlogCount} new slow log entries in the last ${data.windowSeconds / 60} minutes (threshold ${threshold})`,
         timestamp: data.timestamp,
         instance: data.instance,
       }),
@@ -525,6 +528,7 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
         currentVersion: data.currentVersion,
         commands: data.commands,
         topologyRefreshCorrelated: data.topologyRefreshCorrelated,
+        basis: data.basis ?? 'cumulative',
         prefetchBatchMaxSize: data.prefetchBatchMaxSize ?? null,
         runbook: data.runbook,
         message: data.message,
@@ -647,6 +651,20 @@ export class WebhookEventsProService implements OnModuleInit, IWebhookEventsProS
     await this.webhookDispatcher.dispatchEvent(
       WebhookEventType.PLACEMENT_MODE_CHANGED,
       { ...payload, metricType: 'placement_mode' },
+      connectionId,
+    );
+  }
+
+  async dispatchActionAutoDropped(data: ActionAutoDroppedData): Promise<void> {
+    if (!this.isEnabled()) {
+      this.logger.debug('Action Auto drop event skipped - requires PRO license');
+      return;
+    }
+
+    const { connectionId, ...payload } = data;
+    await this.webhookDispatcher.dispatchEvent(
+      WebhookEventType.ACTION_AUTO_DROPPED,
+      { ...payload, metricType: 'action_mode' },
       connectionId,
     );
   }

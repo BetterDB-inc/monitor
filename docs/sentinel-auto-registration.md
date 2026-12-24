@@ -48,6 +48,14 @@ only sent when the tested connection is actually a Sentinel — changing the
 host afterwards and re-testing against a non-Sentinel target clears them
 before the connection is saved.
 
+For the connection configured from the environment (`DB_HOST` pointing at a
+Sentinel), set `DB_NODE_USERNAME` and `DB_NODE_PASSWORD` instead. They follow
+the same rules, with one difference: an unset `DB_NODE_USERNAME` falls back to
+`DB_USERNAME`, but node fan-out never sends `DB_PASSWORD`, the Sentinel's own
+password, to the data nodes. An empty `DB_NODE_USERNAME` means no username.
+Changing them takes effect
+on the next restart, for the seed and the nodes it registered.
+
 Leaving the node username blank means "inherit the seed username". To
 connect to the data nodes without a username (the `default` user, password
 only) while Sentinel itself uses a username, tick **Connect to data nodes

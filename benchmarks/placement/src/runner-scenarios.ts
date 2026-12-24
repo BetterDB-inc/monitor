@@ -3,6 +3,7 @@ import {
   PLACEMENT_TERMINAL_STATES,
   autoBudgetOf,
   type PlacementAction,
+  type PlacementBlocker,
   type PlacementGateResult,
   type PlacementSettings,
   type PlacementStep,
@@ -16,6 +17,7 @@ import {
   type PortOptions,
   PlacementWorld,
   type SentCommand,
+  USEC_PER_REQUEST,
 } from './executor';
 import { type LoadModel, evenShards } from './model';
 import { churnSlots, rebalancePolicyOf, rebalanceShards } from './glue';
@@ -224,6 +226,7 @@ function addRunner(
             action.id,
             step.bytesEstimated,
             purposeOf(action),
+            [{ targetShardId: step.targetNodeId, ranges: step.ranges }],
           ),
     async () => ({
       settings: created.world.settings,
@@ -425,6 +428,7 @@ function overlapping(cluster: EmulatedCluster): number {
 interface Answer {
   status: RebalanceRunResult['status'];
   blockedBy?: string;
+  blockers?: PlacementBlocker[];
   sourceShardId?: string;
 }
 
@@ -492,9 +496,12 @@ async function clickRun(
     version: 1,
     ...(withPing ? { pingBaseline } : {}),
   });
-  return answer.status === 'blocked'
-    ? { status: answer.status, blockedBy: answer.blockedBy }
-    : { status: answer.status };
+  if (answer.status !== 'blocked') return { status: answer.status };
+  return {
+    status: answer.status,
+    blockedBy: answer.blockedBy,
+    ...(answer.blockedBy === 'gate' ? { blockers: answer.blockers } : {}),
+  };
 }
 
 async function finish(
@@ -1151,6 +1158,99 @@ export async function runB5(
   );
 }
 
+const B5C_STALE_SHARE = 0.3;
+const B5C_REFRESH_MS = 10_000;
+
+export type B5cVariant = 'stale' | 'refreshing';
+
+/** B5c: the B1 move with overhead, clients keep sending a share of the moved slots' requests to the source as MOVED. */
+export async function runB5c(
+  variant: B5cVariant,
+  mode: BenchMode = 'approve',
+): Promise<ScenarioResult> {
+  const { created, runner, source, plan } = await startB1(mode, B1_OVERHEAD_USEC);
+  const { cluster } = created.world;
+  const firstTarget = plan?.moves[0]?.targetShardId ?? '';
+  const stale = variant === 'stale';
+  let movedRate = 0;
+  for (const move of plan?.moves ?? []) {
+    for (const [start, end] of move.ranges) {
+      for (let slot = start; slot <= end; slot++) {
+        cluster.staleClients(slot, source, B5C_STALE_SHARE, stale ? null : B5C_REFRESH_MS);
+        movedRate += (cluster.slotCpuOf([[slot, slot]]) / USEC_PER_REQUEST) * B5C_STALE_SHARE;
+        if (stale) cluster.keepCpuOn(slot, source);
+      }
+    }
+  }
+  await runFor(created, 30);
+  const all = await actionsOf(created.store);
+  const moved = original(all);
+  const rollback = all.find(({ action }) => action.kind === 'rollback');
+  const verdict = verdictOf(moved?.action);
+  const row = verdict?.redirects?.find((each) => each.nodeId === source);
+  const gate = await created.world.gate(runner, source, [firstTarget], 1, undefined, 0, 'auto');
+  const checks = [
+    check(
+      'the move finished and was verified',
+      (moved?.steps ?? []).length > 0 &&
+        (moved?.steps ?? []).every((step) => step.state === 'done'),
+      `steps ${moved?.steps.map((step) => step.state).join('/') ?? 'none'}`,
+    ),
+  ];
+  if (stale) {
+    checks.push(
+      check(
+        'the verdict is ineffective and nothing is rolled back',
+        verdict?.verdict === 'ineffective' &&
+          moved?.action.state === 'ineffective' &&
+          rollback === undefined,
+        `${verdictText(moved?.action)}; rollback ${rollback ? rollback.action.state : 'none'}`,
+      ),
+      check(
+        'the source row is sustained at about the stale share of the moved slots requests',
+        verdict?.explanation === 'stale_slot_maps' &&
+          row?.sustained === true &&
+          Math.abs(row.movedPerSecond - movedRate) <= 0.1 * movedRate,
+        row
+          ? `${Math.round(row.movedPerSecond)} MOVED/s against ${Math.round(movedRate)} expected, ${(row.shareOfRequests * 100).toFixed(1)}% of the source requests`
+          : 'no redirect row for the source',
+      ),
+      check(
+        'the Auto gate holds the next move as stale_clients',
+        gate.blockers.some((each) => each.kind === 'stale_clients'),
+        `auto gate ${gate.blockers.map((each) => each.kind).join(', ') || 'allowed'}`,
+      ),
+    );
+  } else {
+    checks.push(
+      check(
+        'the verdict is pass, as without redirects',
+        verdict?.verdict === 'pass' && moved?.action.state === 'succeeded',
+        verdictText(moved?.action),
+      ),
+      check(
+        'no row is sustained and there is no explanation',
+        verdict?.explanation === undefined &&
+          (verdict?.redirects ?? []).every((each) => !each.sustained),
+        `explanation ${verdict?.explanation ?? 'none'}; ${row ? `${Math.round(row.movedPerSecond)} MOVED/s above its own rate` : 'no row'}`,
+      ),
+      check(
+        'the Auto gate does not hold the next move for stale clients',
+        !gate.blockers.some((each) => each.kind === 'stale_clients'),
+        `auto gate ${gate.blockers.map((each) => each.kind).join(', ') || 'allowed'}`,
+      ),
+    );
+  }
+  return finish(
+    created,
+    'B5c',
+    stale
+      ? `the B1 move with overhead; ${B5C_STALE_SHARE * 100}% of the moved slots' requests keep going to the source as MOVED`
+      : 'the same with clients that refresh after the first MOVED (a burst in the first 10 s)',
+    checks,
+  );
+}
+
 const B10_SHARDS = 8;
 
 export async function runB10(mode: BenchMode = 'approve'): Promise<ScenarioResult> {
@@ -1455,12 +1555,218 @@ export async function runB12Disjoint(): Promise<ScenarioResult> {
   ]);
 }
 
+const B14_SETTINGS: PlacementSettings = {
+  ...DEFAULT_PLACEMENT_SETTINGS,
+  maxBytesPerHour: 16 * 1024 * MIB,
+};
+const B14_LIMIT = { hardBytes: 256 * MIB, softBytes: 64 * MIB, softSeconds: 60 };
+const B14_RAISED = { hardBytes: 1024 * MIB, softBytes: 1024 * MIB, softSeconds: 60 };
+const B14_SNAPSHOT_BYTES_PER_SECOND = 16 * MIB;
+
+/** 200 hot slots of 30 MiB each, taking 200 KiB/s of writes each: a step of 44 slots is 1.2 GiB at 8.6 MiB/s. */
+export function b14Model(): LoadModel {
+  const shards = evenShards(6);
+  return {
+    shards,
+    baseCpuUsecPerSlot: 50,
+    baseBytesPerSlot: 400,
+    keysPerSlot: 50,
+    hotSlots: Array.from({ length: 200 }, (_, each) => ({
+      slot: shards[0].slots[0] + 100 + each,
+      cpuUsecPerSecond: 3_000,
+      keyCount: 3_750,
+      writeBytesPerSecond: 200 * 1024,
+    })),
+  };
+}
+
+export type B14Variant = 'overrun' | 'raised' | 'timed';
+
+const B14_VARIANTS: Record<B14Variant, string> = {
+  overrun:
+    'a hot shard whose moving slots take 8.6 MiB/s of writes; 256/64/60 limits; no step timed yet',
+  raised: 'the same, after the limit is raised to 1 GiB',
+  timed: 'a timed rate on the cluster and a step whose forecast passes the hard limit',
+};
+
+async function startB14(limit: typeof B14_LIMIT) {
+  const model = b14Model();
+  const created = await bench(model, B14_SETTINGS);
+  created.world.cluster.enableExport({
+    limit,
+    snapshotBytesPerSecond: B14_SNAPSHOT_BYTES_PER_SECOND,
+  });
+  const entry = addRunner(created, { name: 'a' });
+  await warm(created);
+  const source = model.shards[0].nodeId;
+  // The first read of the write stream: a rate needs a second one.
+  created.world.cluster.replicationRateOf(source);
+  const plan = await created.world.planFor(entry.runner, source);
+  const moves = (plan?.moves ?? []).map(({ targetShardId, ranges }) => ({ targetShardId, ranges }));
+  return { created, ...entry, source, plan, moves };
+}
+
+const exportKinds = (gate: PlacementGateResult) =>
+  [...gate.blockers, ...gate.warnings]
+    .filter((each) => each.kind.startsWith('export_buffer'))
+    .map((each) => each.kind);
+
+export async function runB14(variant: B14Variant): Promise<ScenarioResult> {
+  const live = await startB14(variant === 'timed' ? B14_RAISED : B14_LIMIT);
+  const { created, runner, source, plan, moves } = live;
+  const { cluster } = created.world;
+  const planGate = await created.world.gate(
+    runner,
+    source,
+    moves.map((move) => move.targetShardId),
+    moves.length,
+    undefined,
+    0,
+    'approve',
+    moves,
+  );
+  const first = await clickRun(created, live, 'conn-a', source, B14_SETTINGS);
+  const bytes = plan ? cluster.bytesOf(plan.moves[0].ranges) : 0;
+  const writes = plan ? cluster.writesOf(plan.moves[0].ranges) : 0;
+  const sentBefore = () => migrations(created.world.sent).length;
+
+  if (variant === 'timed') {
+    await runFor(created, 30, async () => {
+      const [stored] = await actionsOf(created.store);
+      return stored?.steps[0]?.state === 'done';
+    });
+    const [timed] = await actionsOf(created.store);
+    cluster.setExportLimit(B14_LIMIT);
+    const sentAtLowering = sentBefore();
+    await runFor(created, 6);
+    const [after] = await actionsOf(created.store);
+    const step = after?.steps[0];
+    const held = after?.action.gateDecisions.at(-1);
+    const heldBlockers = held?.result.blockers ?? [];
+    cluster.serveReadsOnly();
+    const reads = await created.world.gate(
+      runner,
+      source,
+      moves.map((move) => move.targetShardId),
+      moves.length,
+      undefined,
+      0,
+      'approve',
+      moves,
+    );
+    return result('B14', B14_VARIANTS[variant], [
+      check(
+        'ingress that is all reads, with a still write stream, holds nothing',
+        !reads.blockers.some((each) => each.kind === 'export_buffer'),
+        `blockers ${reads.blockers.map((each) => each.kind).join(', ') || 'none'}`,
+      ),
+      check(
+        'the first step finishes under the raised limit and its snapshot is timed',
+        first?.status === 'started' &&
+          step?.state === 'done' &&
+          (timed?.steps[0]?.job?.snapshotMs ?? 0) >= 10_000,
+        `step 0 ${step?.state ?? 'missing'}, snapshot ${step?.job?.snapshotMs ?? 'untimed'} ms for ${(bytes / MIB).toFixed(0)} MiB`,
+      ),
+      check(
+        'the next step is held as export_buffer on the measured rate',
+        after?.steps[1]?.state === 'planned' &&
+          heldBlockers.some(
+            (each) =>
+              each.kind === 'export_buffer' && each.detail.includes('(measured on this cluster)'),
+          ),
+        `step 1 ${after?.steps[1]?.state ?? 'missing'}; blockers ${heldBlockers.map((each) => each.kind).join(', ') || 'none'}`,
+      ),
+      check(
+        'no MIGRATESLOTS is sent once the limit is lowered',
+        sentBefore() === sentAtLowering,
+        `${sentBefore()} sent in all, ${sentAtLowering} before the limit was lowered`,
+      ),
+    ]);
+  }
+
+  await runFor(created, 4);
+  const [failed] = await actionsOf(created.store);
+  const step = failed?.steps[0];
+  const overrun = step?.job?.exportOverrun;
+  const sentAfterFailure = sentBefore();
+  await runFor(created, 4);
+  const again = await clickRun(created, live, 'conn-a', source, B14_SETTINGS);
+  const heldBy = again?.blockers ?? [];
+  const checks: Check[] = [
+    check(
+      'the plan carries an export_buffer_estimate warning and no export_buffer blocker',
+      planGate.warnings.some((each) => each.kind === 'export_buffer_estimate') &&
+        !planGate.blockers.some((each) => each.kind === 'export_buffer'),
+      `${(bytes / MIB).toFixed(0)} MiB at ${(writes / MIB).toFixed(1)} MiB/s of writes; gate ${exportKinds(planGate).join(', ') || 'silent'}`,
+    ),
+    check(
+      'the first step fails and the action ends failed naming the export buffer from the counter',
+      first?.status === 'started' &&
+        failed?.action.state === 'failed' &&
+        overrun?.evidence === 'counter' &&
+        (failed.action.message ?? '').includes('Connection lost to target') &&
+        (failed.action.message ?? '').includes('client_output_buffer_limit_disconnections') &&
+        (failed.action.message ?? '').includes('counts every client class'),
+      `action ${failed?.action.state ?? 'missing'}, evidence ${overrun?.evidence ?? 'none'}: ${failed?.action.message ?? 'no message'}`,
+    ),
+    check(
+      'the peak buffer seen is kept on the step and no further step is sent',
+      (step?.job?.exportPeakBytes ?? 0) > 0 && sentAfterFailure === 1,
+      `peak ${((step?.job?.exportPeakBytes ?? 0) / MIB).toFixed(0)} MiB; ${sentAfterFailure} MIGRATESLOTS sent`,
+    ),
+    check(
+      'the next proposal off that source is held as export_buffer',
+      heldBy.some((each) => each.kind === 'export_buffer') && sentBefore() === 1,
+      `answer ${again?.status ?? 'none'}; blockers ${heldBy.map((each) => each.kind).join(', ') || 'none'}; ${sentBefore()} sent`,
+    ),
+  ];
+  if (variant === 'raised') {
+    cluster.setExportLimit(B14_RAISED);
+    const retried = await clickRun(created, live, 'conn-a', source, B14_SETTINGS);
+    await runFor(created, 20);
+    const all = await actionsOf(created.store);
+    const second = all.find(({ action }) => action.id !== failed?.action.id);
+    const timedStep = second?.steps[0];
+    cluster.setExportLimit(B14_LIMIT);
+    const measured = await created.world.gate(
+      runner,
+      source,
+      moves.map((move) => move.targetShardId),
+      moves.length,
+      undefined,
+      0,
+      'approve',
+      moves,
+    );
+    checks.push(
+      check(
+        'the hold lifts and the move completes',
+        retried?.status === 'started' &&
+          (second?.steps ?? []).length > 0 &&
+          (second?.steps ?? []).every((each) => each.state === 'done'),
+        `retry ${retried?.status ?? 'none'}; steps ${(second?.steps ?? []).map((each) => each.state).join(', ') || 'none'}`,
+      ),
+      check(
+        'the snapshot is timed and the next forecast is measured',
+        (timedStep?.job?.snapshotMs ?? 0) >= 10_000 &&
+          measured.blockers.some(
+            (each) =>
+              each.kind === 'export_buffer' && each.detail.includes('(measured on this cluster)'),
+          ),
+        `snapshot ${timedStep?.job?.snapshotMs ?? 'untimed'} ms; blockers ${measured.blockers.map((each) => each.kind).join(', ') || 'none'}`,
+      ),
+    );
+  }
+  return result('B14', B14_VARIANTS[variant], checks);
+}
+
 export async function runRunnerScenarios(mode: BenchMode = 'approve'): Promise<ScenarioResult[]> {
   const results: ScenarioResult[] = [];
   for (const variant of Object.keys(B1_VARIANTS) as B1Variant[]) {
     results.push(await runB1(variant, mode));
   }
   results.push(await runB5('worse', mode), await runB5('ineffective', mode));
+  results.push(await runB5c('stale', mode), await runB5c('refreshing', mode));
   for (const variant of Object.keys(B6_VARIANTS) as B6Variant[]) {
     results.push(await runB6(variant, mode));
   }
@@ -1472,5 +1778,10 @@ export async function runRunnerScenarios(mode: BenchMode = 'approve'): Promise<S
     await runB11('send_reply', mode),
     await runB12(mode),
   );
+  if (mode === 'approve') {
+    for (const variant of Object.keys(B14_VARIANTS) as B14Variant[]) {
+      results.push(await runB14(variant));
+    }
+  }
   return results;
 }

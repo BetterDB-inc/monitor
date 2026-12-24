@@ -2,13 +2,7 @@ import {
   RAISE_REPL_BACKLOG_RECOMMENDATION,
   RESYNC_ESCALATION_WINDOW_MS,
 } from './recovery-amplification-detector';
-import { PARTIAL_MEMBERSHIP_MIN_AGE_MS } from './partial-membership';
 import { registerSequenceRule } from './sequence-rules';
-import {
-  TOPOLOGY_DIVERGENCE_DEFAULTS,
-  TOPOLOGY_DIVERGENCE_MEMBERSHIP_MIN_AGE_MS,
-  TOPOLOGY_DIVERGENCE_NODE_TIMEOUT_FALLBACK_MS,
-} from './topology-divergence-monitor';
 import { AnomalyPattern, AnomalySeverity, MetricType } from './types';
 
 const MIN = 60_000;
@@ -19,30 +13,6 @@ export const RESHARD_DIVERGENCE_PRESSURE_MAX_SPAN_MS = 15 * MIN;
 export const RETRY_STORM_MAX_SPAN_MS = 10 * MIN;
 export const BACKLOG_EXHAUSTION_MAX_SPAN_MS = 30 * MIN;
 export const SPLIT_BRAIN_MAX_SPAN_MS = 15 * MIN;
-
-/**
- * Longest minimum age a disagreement waits before it is raised. failure_flags waits for
- * cluster-node-timeout, taken here at its default. #755 adds role divergence (120s): add its
- * constant to this list when it lands.
- */
-const DISAGREEMENT_MAX_MIN_AGE_MS = Math.max(
-  TOPOLOGY_DIVERGENCE_MEMBERSHIP_MIN_AGE_MS,
-  PARTIAL_MEMBERSHIP_MIN_AGE_MS,
-  TOPOLOGY_DIVERGENCE_NODE_TIMEOUT_FALLBACK_MS,
-);
-/** Room for the poll that raises the duplicate primary and the poll that confirms the disagreement. */
-const SPLIT_BRAIN_LEAD_MARGIN_MS = MIN;
-
-/**
- * How long before the disagreement a duplicate primary may be stamped: it is raised on the first
- * poll that sees it, while a disagreement is raised only once confirmed (its minimum age, after
- * minRounds rounds of the divergence poll).
- */
-export const SPLIT_BRAIN_TOPOLOGY_LEAD_MS =
-  DISAGREEMENT_MAX_MIN_AGE_MS +
-  TOPOLOGY_DIVERGENCE_DEFAULTS.minRounds * TOPOLOGY_DIVERGENCE_DEFAULTS.intervalMs +
-  SPLIT_BRAIN_LEAD_MARGIN_MS;
-
 export const HOT_SHARD_LATENCY_MAX_SPAN_MS = 15 * MIN;
 export const HOT_SHARD_LATENCY_LEAD_MS = 10 * MIN;
 export const MIGRATION_REDIRECTS_MAX_SPAN_MS = 15 * MIN;
@@ -166,26 +136,38 @@ registerSequenceRule({
 
 registerSequenceRule({
   pattern: AnomalyPattern.SPLIT_BRAIN,
-  steps: [
-    [MetricType.TOPOLOGY_DIVERGENCE, MetricType.PARTIAL_MEMBERSHIP],
-    [MetricType.CLUSTER_TOPOLOGY],
+  // One step. In the split-brain benchmark (benchmarks/split-brain) the partitions disputed failure
+  // flags, config epochs and slot owners but never membership, so a membership step would never be
+  // met. A role change is seen only on the connection whose node changed role, and a planned
+  // failover raises one too, so neither is required.
+  steps: [[MetricType.TOPOLOGY_DIVERGENCE]],
+  optionalMetrics: [
+    MetricType.PARTIAL_MEMBERSHIP,
+    MetricType.REPLICATION_ROLE,
+    MetricType.FAILOVER_CHURN,
+    MetricType.ERROR_REPLIES,
   ],
-  optionalMetrics: [MetricType.REPLICATION_ROLE, MetricType.FAILOVER_CHURN, MetricType.ERROR_REPLIES],
   directions: { [MetricType.ERROR_REPLIES]: 'rise' },
-  // A stuck replica is also a cluster_topology event, as a warning. A duplicate primary is critical.
-  minSeverity: { [MetricType.CLUSTER_TOPOLOGY]: AnomalySeverity.CRITICAL },
+  // Only a critical divergence counts: one in which views name two different owners for some slots
+  // (disagreementSeverity). A dispute in which some views show the slots unassigned is a warning: those
+  // views come from a node that cannot reach the owner, such as one that joined while cut off from part
+  // of the cluster, and no second primary claims the slots. Membership, failure flag and config epoch
+  // disputes are warnings.
+  // cluster_topology is no step: one node's view never lists a slot under two primaries, and the
+  // stuck replica and the empty primary beside its shard's owner (valkey#2261) it raises are
+  // warnings with no data at risk.
+  minSeverity: { [MetricType.TOPOLOGY_DIVERGENCE]: AnomalySeverity.CRITICAL },
   maxSpanMs: SPLIT_BRAIN_MAX_SPAN_MS,
-  // A duplicate primary is raised on the first poll that sees it, a disagreement only once confirmed.
-  leadMs: { 1: SPLIT_BRAIN_TOPOLOGY_LEAD_MS },
   // The two rules give opposite CLUSTER FORGET advice, so one incident never lists both.
   supersedesInIncident: [AnomalyPattern.MEMBERSHIP_FAILOVER],
   diagnosis:
-    'Nodes disagreed on who is in the cluster, and two primaries claimed the same slots. ' +
-    'Writes accepted by the primary that loses will be dropped when the cluster converges.',
+    'Nodes disagreed on which node owns some slots: some views named one owner, others another. ' +
+    'No single node shows a split brain; it shows only as views that disagree. Usually a primary was cut off, the rest of the cluster promoted its replica, and the old primary still claims the slots. ' +
+    'While cut off it can take writes from clients that still reach it. On Valkey 9.2 it steps down within about a second of hearing from the cluster again, and the writes it took since the split are dropped.',
   recommendations: [
     'Check the network between the nodes on each side of the disagreement before you touch the cluster',
-    'Compare the configEpoch of the two primaries: the lower one is the stale side',
-    'Stop writes to the stale primary or fail it over by hand; do not run CLUSTER FORGET until both sides agree',
+    'Compare the configEpoch of the two primaries: the lower one is the stale side, and the writes it took since the split are dropped when it hears from the cluster again',
+    'Stop writes to the stale primary until it rejoins as a replica; do not run CLUSTER FORGET until both sides agree',
   ],
 });
 

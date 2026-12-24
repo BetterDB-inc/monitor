@@ -36,6 +36,17 @@ SUBMODULE_EXCLUSIONS: dict[str, str] = {
 }
 
 
+# Names two children declare as separate objects that are still safe to flatten,
+# each with a reason. The facade root keeps ``betterdb_agent_cache``'s, the
+# first child in ``CHILDREN`` to declare it.
+INTERCHANGEABLE: dict[str, str] = {
+    "DEFAULT_COST_TABLE": "the same generated price data in both caches; a dict, "
+    "so no except or isinstance depends on which one you get",
+    "BlockHints": "a TypedDict with the same key and value type in both caches; "
+    "it cannot be used with isinstance and type-checks structurally",
+}
+
+
 def _child_exports() -> dict[str, list[str]]:
     exports = {}
     for ns, module in CHILDREN.items():
@@ -61,7 +72,11 @@ def _declaration_sites() -> dict[str, dict[int, list[str]]]:
 
 
 def _ambiguous() -> set[str]:
-    return {name for name, objects in _declaration_sites().items() if len(objects) > 1}
+    return {
+        name
+        for name, objects in _declaration_sites().items()
+        if len(objects) > 1 and name not in INTERCHANGEABLE
+    }
 
 
 def test_exposes_all_five_namespaces() -> None:

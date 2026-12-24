@@ -16,6 +16,9 @@ on:
       - 'proprietary/**'
       - 'apps/web/**'
       - 'docs/minimum-acl.md'
+      # Read by apps/api/src/prometheus/observability-assets.spec.ts
+      - 'deploy/observability/**'
+      - 'docs/alertmanager-rules.yml'
       - 'pnpm-lock.yaml'
       - 'package.json'
       - 'pnpm-workspace.yaml'
@@ -130,6 +133,7 @@ jobs:
 
     env:
       VALKEY_URL: redis://localhost:6379
+      BETTERDB_ALLOW_VALKEY_URL: '1'
 
     steps:
       - uses: actions/checkout@v4

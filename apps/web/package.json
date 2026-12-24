@@ -1,6 +1,6 @@
 {
   "name": "web",
-  "version": "0.58.0",
+  "version": "0.62.0",
   "homepage": "https://betterdb.com",
   "private": true,
   "type": "module",
@@ -57,7 +57,7 @@
     "tailwindcss": "^4.2.2",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.57.2",
-    "vite": "^8.1.6",
+    "vite": "^8.1.7",
     "vitest": "^4.1.11"
   }
 }

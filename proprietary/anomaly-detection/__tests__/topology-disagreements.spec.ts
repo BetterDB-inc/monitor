@@ -525,6 +525,25 @@ describe('summarizeDisagreements', () => {
     expect(summary.disagreements[0].text).toBe(
       'Slot 10: unassigned in 2 views, owned by s001p.internal:6379 in 1 view.',
     );
+    expect(summary.disagreements[0].severity).toBe(AnomalySeverity.WARNING);
+  });
+
+  it('rates a slot owner line critical when two named owners stand beside the unassigned views', () => {
+    const dispute = tracked({
+      key: 'slot_owner:s000p|s001p|unassigned',
+      kind: 'slot_owner',
+      subjectIds: ['s000p', 's001p'],
+      slots: [[10, 10]],
+      positions: [
+        { value: 's000p', observers: ['s000p'] },
+        { value: 's001p', observers: ['s001p'] },
+        { value: 'unassigned', observers: ['s002p'] },
+      ],
+    });
+
+    const [line] = summarizeDisagreements(round(cluster(3), { disagreements: [dispute] }), noEvent).disagreements;
+
+    expect(line.severity).toBe(AnomalySeverity.CRITICAL);
   });
 
   it('shortens a long list of slot ranges in the text', () => {

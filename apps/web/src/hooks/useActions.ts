@@ -8,8 +8,9 @@ import {
   type ActionMode,
   type ActionView,
   type InboxPage,
+  type OperatorDriftView,
 } from '@betterdb/shared';
-import { actionsApi } from '../api/actions';
+import { actionsApi, type ApproveOptions } from '../api/actions';
 import { useLicense } from './useLicense';
 
 export const ACTIONS_FAST_POLL_MS = 10_000;
@@ -24,6 +25,10 @@ export const actionsInboxKey = (connectionId: string | undefined) => [
 export const actionKindsKey = (connectionId: string | undefined) => ['action-kinds', connectionId];
 export const actionIgnoresKey = (connectionId: string | undefined) => [
   'action-ignores',
+  connectionId,
+];
+export const operatorDriftKey = (connectionId: string | undefined) => [
+  'operator-drift',
   connectionId,
 ];
 export const actionKey = (connectionId: string | undefined, id: string | null) => [
@@ -119,6 +124,18 @@ export function useActionIgnores(connectionId: string | undefined, enabled = tru
   });
 }
 
+// The operator's drift: read with GET every 30 seconds on every licensed connection. One no
+// operator runs answers not_managed, and the panel shows nothing for it.
+export function useOperatorDrift(connectionId: string | undefined, enabled = true) {
+  const active = useLicensed() && enabled && !!connectionId;
+  return useQuery<OperatorDriftView, Error>({
+    queryKey: operatorDriftKey(connectionId),
+    queryFn: ({ signal }) => actionsApi.operatorDrift(connectionId as string, signal),
+    enabled: active,
+    refetchInterval: 30_000,
+  });
+}
+
 export function useActionView(
   connectionId: string | undefined,
   id: string | null,
@@ -150,9 +167,8 @@ export function useActionMutations(connectionId: string | undefined) {
     ]);
   };
   const settled = () => settledFor(connectionId);
-  const approve = useMutation<Action, Error, { id: string; persist?: boolean }>({
-    mutationFn: ({ id, persist }) =>
-      actionsApi.approve(connectionId as string, id, persist === undefined ? {} : { persist }),
+  const approve = useMutation<Action, Error, { id: string } & ApproveOptions>({
+    mutationFn: ({ id, ...options }) => actionsApi.approve(connectionId as string, id, options),
     onSettled: settled,
   });
   const reject = useMutation<Action, Error, { id: string; reason?: string; ignore?: boolean }>({
@@ -181,9 +197,15 @@ export function useActionMutations(connectionId: string | undefined) {
   const setMode = useMutation<
     ActionKindStatus,
     Error,
-    { connectionId: string; kind: ActionKind; mode: ActionMode }
+    {
+      connectionId: string;
+      kind: ActionKind;
+      mode: ActionMode;
+      confirm?: { name: string; address: string };
+    }
   >({
-    mutationFn: ({ connectionId: target, kind, mode }) => actionsApi.setMode(target, kind, mode),
+    mutationFn: ({ connectionId: target, kind, mode, confirm }) =>
+      actionsApi.setMode(target, kind, mode, confirm),
     onSettled: (_data, _error, variables) => settledFor(variables.connectionId),
   });
   return { approve, reject, revert, setMode, ignore, removeIgnore };

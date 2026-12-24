@@ -20,8 +20,8 @@ What it checks:
   full keyspace.
 - **TTL distribution** — Groups keys into buckets (no expiry, <1 h, <24 h,
   <7 d, >7 d).
-- **Hash Field Expiry (HFE)** — Detects per-field TTLs on Valkey 8.1+ via
-  `HEXPIRETIME`. Skipped on Redis or older Valkey.
+- **Hash Field Expiry (HFE)** — Detects per-field TTLs on Valkey 9.0+ / Redis 7.4+
+  via `HEXPIRETIME`. Skipped on servers without HFE.
 - **Compatibility** — Produces a list of incompatibilities with severity levels
   (`blocking`, `warning`, `info`). See [Compatibility checks](#compatibility-checks).
 - **Command distribution** — Top commands by frequency from `COMMANDLOG` (Valkey
@@ -269,17 +269,57 @@ Analysis detects the following incompatibilities:
 | `cluster_topology` | blocking | Cluster source, standalone target |
 | `cluster_topology` | warning | Standalone source, cluster target (keys will be resharded) |
 | `type_direction` | blocking | Valkey source, Redis target (Valkey-specific features may be lost) |
-| `hfe` | blocking | Hash Field Expiry detected on source, target does not support it |
+| `hfe` | blocking | Hash Field Expiry detected on source, target does not support it (needs Valkey 9.0+ or Redis 7.4+) |
 | `modules` | blocking | Source uses a module not present on target (one entry per module) |
 | `multi_db` | blocking | Source uses multiple databases and target is a cluster (clusters only support db0) |
 | `multi_db` | warning | Source uses multiple databases, target is standalone but may not be configured for it |
 | `maxmemory_policy` | warning | Eviction policy differs between source and target |
 | `acl` | warning | Source has custom ACL users that do not exist on target |
 | `persistence` | info | Persistence configuration differs |
+| `capacity` | blocking | A target master cannot evict (`noeviction`; or `volatile-*` with no TTL keys in the source, and either none on the master or the source share alone exceeds `maxmemory` by >10%) and its share of the source exceeds the room it would have after emptying the target by more than 10% |
+| `capacity` | warning | A non-evicting master's share fits only once the target is emptied (`emptyDbBeforeSync` or `FLUSHALL`); or is within 10% of the room after emptying (too close to call); or the master evicts (`allkeys-*`, `volatile-*` with TTL keys); or it fits with under 10% headroom; or a blocker whose source size is only the source's `used_memory` (`MEMORY USAGE` unavailable) |
+| `capacity` | info | The capacity and key-overlap checks could not run (for example NOPERM on `INFO`, or an unreachable master) |
+| `key_overlap` | warning | Sampled source keys (up to 200, spread across source nodes) already exist in the target's db0 (command mode overwrites them; RedisShake modes stop with `BUSYKEY` unless the target is flushed first) |
+| `key_overlap` | warning | **Target keys outside db0 (RedisShake modes):** RedisShake copies every db into the same db index on the target, and `emptyDbBeforeSync` runs `FLUSHALL`. When the target holds keys outside db0, analysis warns for the RedisShake modes, names each db and its key count, and says whether the source uses the same db (keys that already exist there stop RedisShake with `BUSYKEY`). Command mode writes only db0 and is not affected. These dbs are counted, not sampled, so this is always a warning |
+| `key_overlap` | info | The target's db0 already holds keys and none of the sampled source keys collide; or no source keys were sampled; or the overlap check could not run (e.g. `EXISTS` denied) |
 
-Blocking incompatibilities are advisory — the execution endpoint does not
-currently enforce them. A future release will reject execution when blocking
-incompatibilities exist.
+The capacity check runs per target master. The source size is the analysis
+estimate (sampled `MEMORY USAGE` scaled to the key count) restricted to db0's
+share of the source's keys, since command mode copies db0. When a standalone
+source also has keys outside db0, the check runs a second time for the
+RedisShake modes, which copy every db, sized by the source's
+`used_memory_dataset` and its TTL keys in every db. Each of those results is
+labelled "(command mode)" or "(RedisShake modes)" and only blocks execution in
+the modes it names. The execution page counts blockers for the mode you select,
+and the analysis verdict notes which modes a scoped blocker leaves free. Each master's share
+of it is weighted by the hash slots it owns, or split equally when the slot map
+is unavailable, and compared with the master's free memory: `maxmemory -
+(used_memory - mem_not_counted_for_evict)`, the figure Valkey uses to decide
+when to evict or reject writes. Each master is judged by its own
+`maxmemory-policy`; masters without `maxmemory` are skipped, while capped
+masters in the same cluster are still checked.
+
+- **Overriding a blocker:** when the selected mode has blocking issues, the confirm dialog lists them and asks for a reason; starting sends `force` and `forceReason`, which the server records. Without blockers for that mode nothing changes.
+- **Non-default source db:** if the source connection selects a db other than db0 (standalone), analysis samples that db while command mode copies db0, so the capacity and key-overlap checks are skipped with an info item.
+- **Cluster estimates:** each master's share assumes keys are spread evenly across its hash slots; hash tags can put more data on one shard. If the slot map can't be matched to the masters, an equal split is assumed and the finding says so. Masters that can't be read are listed, and capacity is checked on the rest.
+- **Unknown eviction policy:** a master that doesn't report `maxmemory_policy` (some proxies and managed services) is never blocked on capacity by itself; its findings are warnings. Another master with a known non-evicting policy that overflows still blocks.
+- **Command mode empties db0 only:** command mode only needs db0 emptied (`FLUSHDB`), so data in the target's other dbs is not counted as freed for it. When that changes the verdict, capacity is reported separately for command mode and the RedisShake modes (whose `emptyDbBeforeSync` runs `FLUSHALL`).
+- **Sampled overlap:** up to 200 db0 source keys are checked. That reliably detects an overlap rate above about 1.5%; lower rates can still exist, and RedisShake stops at the first `BUSYKEY`.
+
+A master that cannot evict is also judged against the room it would have after
+emptying the target: `emptyDbBeforeSync` runs `FLUSHALL` on every master, which
+frees `used_memory_dataset` in every db, never the baseline. If the share fits there, the analysis warns to empty the target first;
+it blocks only when the share exceeds that room by more than 10%, because the
+source size is a sampled estimate. When sampling is unavailable the source's
+`used_memory` is used instead, which includes buffers and overhead, so it
+produces a warning rather than a block. The analysis reports the master with the
+least room and how many masters were flagged. Slot weighting assumes keys are
+spread evenly across slots, so heavy hash tags or a few very large keys can
+still overload one shard; leave headroom in that case.
+
+Execution is refused while the latest analysis for the pair has blocking
+incompatibilities that apply to the requested mode, unless the request sets
+`force: true` with a `forceReason`.
 
 ## Limitations
 
@@ -336,10 +376,15 @@ connection strings) containing control characters (`\x00–\x08`, `\x0b`, `\x0c`
 
 ### Hash Field Expiry (HFE)
 
-Valkey 8.1+ supports per-field TTLs within a hash. Analysis detects HFE usage
-via `HEXPIRETIME`, but **command-mode migration does not transfer per-field
-expirations**. Only the overall key-level TTL is preserved. If the target does
-not support HFE, analysis flags this as a blocking incompatibility.
+Valkey 9.0+ and Redis 7.4+ support per-field TTLs within a hash. Analysis detects HFE usage via `HEXPIRETIME` on a sample of hashes; if the target does not support HFE, analysis flags a blocking incompatibility, so execution is rejected unless forced (see [Compatibility checks](#compatibility-checks)).
+
+**Command mode** copies per-field TTLs: for each page of fields it reads `HPTTL` on the source, then writes the fields (`HSET`) and their remaining time (`HPEXPIRE`) to the temporary key in one `MULTI`, before the key is renamed into place. Fields and their TTLs therefore land together, including on the direct-write path for keys with no usable hash tag, and the final key never exists without its field TTLs. In cluster mode the HFE commands are sent in the same batch as a command the client can route (`HLEN` on the source, `HSET` on the target), so they reach the node that owns the key's slot. Fields that had already been copied from an earlier page and have since expired are removed with `HDEL`. Fields that have expired by the time they are read are not written. A hash whose fields all expire during the copy is counted as transferred, like a string that expires mid-copy; it is not written to the target and is not a `SKIP`. If the rename then finds no key, the hash counts as expired only when every field written had a TTL; otherwise the key fails and is logged as `SKIP`.
+
+If the target cannot store field TTLs (no HFE support), hashes that have them fail (logged as `SKIP`) and the job shows a notice listing them. When the migration was forced past the blocking `hfe` issue, those hashes are copied without their field TTLs instead (the fields will not expire), and the job shows a notice with the number of field TTLs dropped. Forcing past any other blocking issue does not do this: unless `hfe` is among the bypassed issues, those hashes still fail. These notices are recorded even when the run is cancelled or fails part-way. If the source user may not run `HPTTL`, hashes are copied without field TTLs and the job shows a notice.
+
+On a source with HFE support, reading `HPTTL` costs one extra round trip per page of fields, even for hashes with no field TTLs. On a source without HFE it is probed once per run and costs nothing afterwards.
+
+Validation compares, for hashes of up to 100 fields, whether each field has a TTL on both sides. The check is skipped, and never fails validation, for larger hashes and when either side cannot run `HPTTL` (no HFE support, or the user is denied it with `NOPERM`).
 
 ### Streams and consumer groups
 

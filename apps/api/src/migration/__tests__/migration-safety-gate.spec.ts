@@ -176,6 +176,49 @@ describe('migration safety gate regressions', () => {
     expect(found!.id).toBe('a-target');
   });
 
+  it('a blocker scoped to the RedisShake modes does not stop command mode', async () => {
+    const now = Date.now();
+    const analysis = {
+      findLatestCompletedAnalysis: () => ({
+        id: 'a-scoped',
+        status: 'completed',
+        progress: 100,
+        createdAt: now - 1000,
+        completedAt: now,
+        incompatibilities: [
+          {
+            severity: 'blocking',
+            category: 'capacity',
+            title: 'Target does not have enough memory (RedisShake modes)',
+            detail: 'd',
+            modes: ['redis_shake', 'redis_shake_sync'],
+          },
+        ],
+      }),
+    };
+    type Ctor = ConstructorParameters<typeof MigrationExecutionService>;
+    const svc = new MigrationExecutionService(
+      mockRegistry() as unknown as Ctor[0],
+      analysis as unknown as Ctor[1],
+      fakeEndpointResolver(),
+    );
+
+    const blocked: unknown = await svc
+      .startExecution({ sourceConnectionId: 'conn-1', targetConnectionId: 'conn-2', mode: 'redis_shake_sync' })
+      .catch((e: unknown) => e);
+    expect(blocked).toBeInstanceOf(BadRequestException);
+    expect(((blocked as BadRequestException).getResponse() as { code: string }).code).toBe(
+      'BLOCKING_INCOMPATIBILITIES',
+    );
+
+    const allowed = await svc.startExecution({
+      sourceConnectionId: 'conn-1',
+      targetConnectionId: 'conn-2',
+      mode: 'command',
+    });
+    expect(allowed.status).toBe('pending');
+  });
+
   it('P1-2 stale file verdict surfaces ANALYSIS_STALE (not silent pass)', async () => {
     const staleAt = Date.now() - 25 * 3600 * 1000;
     const svc = new MigrationExecutionService(
@@ -197,5 +240,50 @@ describe('migration safety gate regressions', () => {
       .catch(e => e);
     expect(err).toBeInstanceOf(BadRequestException);
     expect((err.getResponse() as any).code).toBe('ANALYSIS_STALE');
+  });
+
+  describe('dropping hash field TTLs on a forced run', () => {
+    function svcWithBlockers(categories: string[]) {
+      const now = Date.now();
+      return new MigrationExecutionService(
+        mockRegistry() as any,
+        {
+          findLatestCompletedAnalysis: () => ({
+            id: 'a-forced',
+            status: 'completed',
+            progress: 100,
+            createdAt: now - 1000,
+            completedAt: now,
+            incompatibilities: categories.map(category => ({
+              severity: 'blocking', category, title: category, detail: 'x',
+            })),
+          }),
+        } as any,
+        fakeEndpointResolver(),
+      );
+    }
+
+    async function workerOptsFor(categories: string[]) {
+      const { runCommandMigration } = require('../execution/command-migration-worker');
+      await svcWithBlockers(categories).startExecution({
+        sourceConnectionId: 'conn-1',
+        targetConnectionId: 'conn-2',
+        mode: 'command',
+        force: true,
+        forceReason: 'test',
+      } as any);
+      for (let i = 0; i < 50 && runCommandMigration.mock.calls.length === 0; i++) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      return runCommandMigration.mock.calls[0][0];
+    }
+
+    it('drops them only when the forced blockers include hfe', async () => {
+      expect((await workerOptsFor(['modules', 'hfe'])).dropFieldTtls).toBe(true);
+    });
+
+    it('keeps failing those hashes when the run was forced past an unrelated blocker', async () => {
+      expect((await workerOptsFor(['modules'])).dropFieldTtls).toBe(false);
+    });
   });
 });

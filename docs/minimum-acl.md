@@ -116,6 +116,42 @@ The `migration_cancel` action on the [Actions page](actions.md) sends `CLUSTER C
 +cluster|cancelslotmigrations
 ```
 
+### Actions: forget a ghost node
+
+The `node_forget` action on the [Actions page](actions.md) reads `CLUSTER NODES` on every node of the cluster, reads `cluster-blacklist-ttl` with `CONFIG GET` on the nodes it sends to, and sends `CLUSTER FORGET` to the nodes that still list a ghost node id, only with `BETTERDB_TOPOLOGY_ACTIONS=true`. The base rule set above already has `+cluster|nodes` and `+config|get`:
+
+```
++cluster|nodes +config|get +cluster|forget
+```
+
+### Actions: clear stale slot flags on a replica
+
+The `slot_state_reset` action on the [Actions page](actions.md) reads `CLUSTER NODES` and `INFO` (the server version and the replication link) on a replica and its primary, and the slot migrations of the cluster, and sends `CLUSTER SETSLOT <slot> STABLE` to the primary, which passes it on to the replica, only with `BETTERDB_TOPOLOGY_ACTIONS=true`. The base rule set above already has `+cluster|nodes` and the migration reads:
+
+```
++cluster|nodes +cluster|setslot +info
+```
+
+### Actions: demote an empty primary
+
+The `primary_demote` action on the [Actions page](actions.md#demote-an-empty-primary) reads `CLUSTER NODES` on a primary with no slots and on the primary that owns its shard's slots, `CLUSTER SHARDS` on the owner, `INFO keyspace` and `INFO replication` on the empty node, and the slot migrations of the cluster, and sends `CLUSTER REPLICATE <owner-id>` to the empty node, only with `BETTERDB_TOPOLOGY_ACTIONS=true`. The base rule set above already has `+cluster|nodes`, `+cluster|shards`, `+info` and the migration reads:
+
+```
++cluster|nodes +cluster|shards +info +cluster|replicate
+```
+
+On Redis 8.4+, add the [Redis slot migrations](#redis-slot-migrations) rule too. Without it, BetterDB can't see a migration started with `CLUSTER MIGRATION IMPORT`, and can propose and run the action while one moves the owner's slots.
+
+### Actions: retry a failed snapshot
+
+The `bgsave_retry` action on the [Actions page](actions.md#retry-a-failed-snapshot) reads `INFO` and `CONFIG GET stop-writes-on-bgsave-error` and `CONFIG GET save` on a primary whose last snapshot failed, the same and `CONFIG GET replica-ignore-disk-write-errors` on each replica it lists, and `CLUSTER MYID` on each node it sends to in cluster mode, and sends `BGSAVE` to the primary or to a replica of it whose snapshot failed too, only with `BETTERDB_PERSISTENCE_ACTIONS=true`. The base rule set above already has `+info`, `+config|get` and `+cluster|myid`:
+
+```
++info +config|get +cluster|myid +bgsave
+```
+
+Without `+config|get` the action still runs, but takes writes as refused and cannot tell when the server would try a snapshot by itself.
+
 ### Actions: apply a recommended config change
 
 The `config_set` action on the [Actions page](actions.md) reads a short list of parameters with `CONFIG GET` and the server version with `INFO server` on every node of the cluster, and sends `CONFIG SET` only to the nodes that differ from the rest, and `CONFIG REWRITE` when you tick **Also run CONFIG REWRITE**, only with `BETTERDB_CONFIG_ACTIONS=true`. The base rule set above already has `+config|get` and `+info`; add them if your user was made without them:
@@ -125,6 +161,22 @@ The `config_set` action on the [Actions page](actions.md) reads a short list of 
 ```
 
 ACLs can't limit `CONFIG SET` to one parameter. This grant lets the BetterDB user change any setting on the server; BetterDB itself only sets the parameters listed on the [Actions page](actions.md#apply-a-recommended-config-change). Leave out `+config|rewrite` if you never tick **Also run CONFIG REWRITE**.
+
+### Actions: raise a limit a detector names
+
+The `config_tune` action reads `client-output-buffer-limit`, `commandlog-reply-larger-than` or `maxclients` with `CONFIG GET`, the server version and the memory of each primary with `INFO`, and sends `CONFIG SET` with the raised value to every node, and `CONFIG REWRITE` when you tick **Also run CONFIG REWRITE**, only with `BETTERDB_CONFIG_ACTIONS=true`. It needs the same rules as a config change:
+
+```
++info +config|get +config|set +config|rewrite
+```
+
+### Actions: fix drift the Valkey operator reports
+
+The `operator_config` action on the [Actions page](actions.md#fix-drift-the-valkey-operator-reports) reads the drifted directive with `CONFIG GET` and each node's `run_id` with `INFO server` on the nodes of a cluster the hyperspike valkey-operator runs, and sends `CONFIG SET` to one drifted node when you approve **Set the node back**, only with `BETTERDB_CONFIG_ACTIONS=true`. It never runs `CONFIG REWRITE`: the operator owns the config file. **Add it to the resource** sends nothing to the nodes; it patches the Valkey resource through Kubernetes, which needs `get` and `patch` on that resource from the Helm chart's `hyperspikeOperator` values.
+
+```
++info +config|get +config|set
+```
 
 ### Migration analysis
 
@@ -172,7 +224,11 @@ Apart from `ACL LOG RESET` (see above) and `SENTINEL CONFIG SET` (see [Sentinel]
 | `UNLINK` | Bulk delete **Execute** |
 | `CLUSTER MIGRATESLOTS`, `CLUSTER CANCELSLOTMIGRATIONS` | **Run this plan** and **Cancel** on a suggested slot rebalance, only with `BETTERDB_SLOT_MIGRATION=true` (see [Running a plan](anomaly-detection.md#running-a-plan)) |
 | `CLUSTER CANCELSLOTMIGRATIONS` | Approving a **Cancel a stuck slot migration** action, only with `BETTERDB_SLOT_MIGRATION=true` (see [Actions](actions.md)) |
+| `CLUSTER FORGET` | Approving a **Forget a ghost node** action, only with `BETTERDB_TOPOLOGY_ACTIONS=true` (see [Actions](actions.md#forget-a-ghost-node)) |
+| `CLUSTER REPLICATE` | Approving a **Demote an empty primary** action, only with `BETTERDB_TOPOLOGY_ACTIONS=true` (see [Actions](actions.md#demote-an-empty-primary)) |
+| `BGSAVE` | Approving a **Retry a failed snapshot** action, only with `BETTERDB_PERSISTENCE_ACTIONS=true` (see [Actions](actions.md#retry-a-failed-snapshot)) |
 | `CONFIG SET`, `CONFIG REWRITE` | Approving or reverting an **Apply a recommended config change** action, only with `BETTERDB_CONFIG_ACTIONS=true` (see [Actions](actions.md)). `CONFIG REWRITE` only when you ask for the file to be written |
+| `CONFIG SET` | Approving or reverting **Set the node back** on a **Fix drift the Valkey operator reports** action, only with `BETTERDB_CONFIG_ACTIONS=true` (see [Actions](actions.md#fix-drift-the-valkey-operator-reports)) |
 | `HSET`, `LPUSH`, `LTRIM`, `DEL` on cache keys | Approving a semantic-cache or agent-cache proposal. `LTRIM` caps the tuning history; without it the history list keeps growing. |
 | `DEL` on memory keys | Approving an agent memory forget proposal |
 | Anything you type | The CLI terminal. Safe mode blocks dangerous commands unless `BETTERDB_UNSAFE_CLI=true`. |

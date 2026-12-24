@@ -12,6 +12,7 @@ import {
 import { parseActivityRetentionDays } from '../activity/activity-config';
 import { isCloudModeValue } from '../common/utils/cloud-mode';
 import { isNegativeEnvValue } from '../common/utils/env-bool';
+import { DEFAULT_MAX_BYTE_CAP, DEFAULT_MAX_LINE_CAP } from '../monitor/capture-limits';
 import { parseAllowedCidrs, parseAllowedHosts } from '../common/utils/outbound-url-guard';
 import { DEFAULT_AUTH_BROKER_URL, isTrueFlag, normalizeOptionalUrl } from './env-normalize';
 
@@ -49,6 +50,56 @@ const topNEnv = (max: number, def: number) =>
       .catch(def),
   );
 
+type BootstrapOwnerEnv = {
+  AUTH_BOOTSTRAP_EMAIL?: string;
+  AUTH_BOOTSTRAP_EMAIL_FILE?: string;
+  AUTH_BOOTSTRAP_PASSWORD?: string;
+  AUTH_BOOTSTRAP_PASSWORD_FILE?: string;
+  AUTH_BOOTSTRAP_NAME?: string;
+  WORKSPACE_DISABLED: boolean;
+  CLOUD_MODE?: string;
+};
+
+// The bootstrap owner is all or nothing, each secret comes from one form
+// only, and it needs the self-hosted workspace that has users at all. The
+// _FILE contents are read later (auth/bootstrap-owner.ts); empty means unset,
+// as readEnvOrFile treats it.
+function checkBootstrapOwner(data: BootstrapOwnerEnv, ctx: z.RefinementCtx): void {
+  const issue = (message: string, path: string) => {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: [path] });
+  };
+  for (const name of ['AUTH_BOOTSTRAP_EMAIL', 'AUTH_BOOTSTRAP_PASSWORD'] as const) {
+    if (data[name] && data[`${name}_FILE`]) {
+      issue(`Set either ${name} or ${name}_FILE, not both`, name);
+    }
+  }
+  const hasEmail = Boolean(data.AUTH_BOOTSTRAP_EMAIL || data.AUTH_BOOTSTRAP_EMAIL_FILE);
+  const hasPassword = Boolean(data.AUTH_BOOTSTRAP_PASSWORD || data.AUTH_BOOTSTRAP_PASSWORD_FILE);
+  if (hasEmail === false && hasPassword === false && !data.AUTH_BOOTSTRAP_NAME) {
+    return;
+  }
+  if (hasEmail === false || hasPassword === false) {
+    issue(
+      'The bootstrap owner needs both an email (AUTH_BOOTSTRAP_EMAIL or AUTH_BOOTSTRAP_EMAIL_FILE) and a password (AUTH_BOOTSTRAP_PASSWORD or AUTH_BOOTSTRAP_PASSWORD_FILE)',
+      'AUTH_BOOTSTRAP_EMAIL',
+    );
+    return;
+  }
+  if (isCloudModeValue(data.CLOUD_MODE)) {
+    issue(
+      'AUTH_BOOTSTRAP_* cannot be used with CLOUD_MODE, where the hosted service manages users',
+      'AUTH_BOOTSTRAP_EMAIL',
+    );
+    return;
+  }
+  if (data.WORKSPACE_DISABLED) {
+    issue(
+      'AUTH_BOOTSTRAP_* cannot be used with WORKSPACE_DISABLED=true, which turns off sign-in and users',
+      'AUTH_BOOTSTRAP_EMAIL',
+    );
+  }
+}
+
 // A comma-separated allowlist validated with the parser the runtime uses, so a
 // typo fails startup instead of becoming an empty or over-broad list.
 const allowlistEnv = (parse: (raw: string) => unknown) =>
@@ -62,6 +113,27 @@ const allowlistEnv = (parse: (raw: string) => unknown) =>
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: (error as Error).message });
       }
     });
+
+// Monitor capture limits. Exported so the capture service and reconciler parse
+// these exactly as boot validation does (e.g. `1e8` is 100000000, not 1).
+export const monitorMaxByteCapSchema = z.coerce
+  .number()
+  .int()
+  .min(1)
+  .default(DEFAULT_MAX_BYTE_CAP);
+export const monitorMaxLineCapSchema = z.coerce
+  .number()
+  .int()
+  .min(1)
+  .default(DEFAULT_MAX_LINE_CAP);
+/**
+ * Unset/blank → undefined, meaning "decide from STORAGE_TYPE" (see
+ * resolveReconcileOnStartup); otherwise false for false/0/no/off, else true.
+ */
+export const monitorCaptureReconcileOnStartupSchema = z
+  .string()
+  .optional()
+  .transform((v) => (v === undefined || v.trim() === '' ? undefined : !isNegativeEnvValue(v)));
 
 /**
  * Environment variable validation schema
@@ -98,6 +170,12 @@ export const envSchema = z
     DB_PORT: z.coerce.number().int().min(1).max(65535).default(6379),
     DB_USERNAME: z.string().default('default'),
     DB_PASSWORD: z.string().default(''),
+    // Data-node credentials for a Sentinel DB_HOST: the primaries and replicas
+    // it monitors (auto-registered children and anomaly node fan-out) log in
+    // with these instead of DB_USERNAME/DB_PASSWORD. An empty DB_NODE_USERNAME
+    // means no username (the `default` user, password only).
+    DB_NODE_USERNAME: z.string().optional(),
+    DB_NODE_PASSWORD: z.string().optional(),
     DB_TYPE: z.enum(['valkey', 'redis', 'auto']).default('auto'),
     // Connect to the monitored database over TLS (managed providers such as
     // Aiven or ElastiCache Serverless). isTrueFlag trims whitespace.
@@ -203,6 +281,13 @@ export const envSchema = z
     AUTH_BROKER_PUBLIC_KEY: z.string().optional(),
     AUTH_BROKER_KEY_ID: z.string().optional(),
     TRUST_PROXY: z.string().optional(),
+    // Seeds the workspace owner at startup when there are no users yet
+    // (auth/bootstrap-owner.ts). The secrets may come from a mounted file.
+    AUTH_BOOTSTRAP_EMAIL: z.string().optional(),
+    AUTH_BOOTSTRAP_EMAIL_FILE: z.string().optional(),
+    AUTH_BOOTSTRAP_PASSWORD: z.string().optional(),
+    AUTH_BOOTSTRAP_PASSWORD_FILE: z.string().optional(),
+    AUTH_BOOTSTRAP_NAME: z.string().optional(),
 
     // Anomaly detection
     ANOMALY_DETECTION_ENABLED: z
@@ -212,6 +297,13 @@ export const envSchema = z
     ANOMALY_POLL_INTERVAL_MS: z.coerce.number().int().min(100).default(1000),
     ANOMALY_CACHE_TTL_MS: z.coerce.number().int().min(1000).default(3600000),
     ANOMALY_PROMETHEUS_INTERVAL_MS: z.coerce.number().int().min(1000).default(30000),
+    ANOMALY_FLEET_WINDOW_MS: z.coerce.number().int().min(0).default(10000),
+    ANOMALY_FLEET_MIN_FRACTION: z.coerce.number().gt(0).max(1).default(0.5),
+    ANOMALY_FLEET_MIN_NODES: z.coerce.number().int().min(2).default(3),
+    ANOMALY_FLEET_HOLD_MS: z.coerce.number().int().min(0).default(300000),
+    ANOMALY_OUTAGE_GROUP_WINDOW_MS: z.coerce.number().int().min(0).max(2_147_483_647).default(10000),
+    ANOMALY_OUTAGE_GROUP_MIN_NODES: z.coerce.number().int().min(2).default(2),
+    ANOMALY_OUTAGE_GROUP_MAX_HOLD_MS: z.coerce.number().int().min(0).default(86400000),
     ANOMALY_TOPOLOGY_DIVERGENCE_ENABLED: z
       .string()
       .default('true')
@@ -294,6 +386,24 @@ export const envSchema = z
       .transform((v) => v === 'true')
       .describe('Allow admins to approve recommended config changes on the Actions page'),
 
+    BETTERDB_TOPOLOGY_ACTIONS: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to approve changes to cluster membership on the Actions page'),
+
+    BETTERDB_PERSISTENCE_ACTIONS: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to approve retrying a failed snapshot on the Actions page'),
+
+    BETTERDB_ACTIONS_AUTO: z
+      .string()
+      .default('false')
+      .transform((v) => v === 'true')
+      .describe('Allow admins to turn on Auto for kinds of action on an Enterprise licence'),
+
     // Version check configuration
     VERSION_CHECK_INTERVAL_MS: z.coerce.number().int().min(60000).default(3600000),
 
@@ -332,6 +442,13 @@ export const envSchema = z
     MONITOR_PERSISTENCE_STALL_SEC: z.coerce.number().int().min(1).default(60),
     MONITOR_PERSISTENCE_WARN_SEC: z.coerce.number().int().min(1).default(120),
     MONITOR_PERSISTENCE_CRIT_SEC: z.coerce.number().int().min(1).default(600),
+
+    // Capture session limits. Reconcile-on-startup fails capture rows left
+    // 'running' by a previous process (default: on for sqlite/memory, off for
+    // shared storage); the max caps bound manual captures.
+    MONITOR_CAPTURE_RECONCILE_ON_STARTUP: monitorCaptureReconcileOnStartupSchema,
+    MONITOR_MAX_BYTE_CAP: monitorMaxByteCapSchema,
+    MONITOR_MAX_LINE_CAP: monitorMaxLineCapSchema,
 
     // Sentinel loop-stall / TILT RTT-proxy thresholds (valkey-sentinel-tilt-repro).
     // Defaults bracket the 2000ms sentinel_tilt_trigger: warn well below it so the
@@ -531,6 +648,8 @@ export const envSchema = z
         });
       }
     }
+
+    checkBootstrapOwner(data, ctx);
 
     if (
       data.AI_ENABLED &&

@@ -25,6 +25,11 @@ export interface AnomalyEvent {
   connectionId?: string;
   persisted?: boolean;
   node?: ServedClusterNodeRef;
+  fleetEpisodeId?: string;
+  clusterWide?: boolean;
+  affectedConnections?: number;
+  scopeConnections?: number;
+  fleetJoinedLate?: boolean;
 }
 
 export interface CorrelatedAnomalyGroup {
@@ -254,6 +259,7 @@ export type RebalanceRunState =
   | 'unknown';
 
 export interface RebalanceRun {
+  actionId?: string;
   sourceShardId: string;
   sourceAddr: string;
   startedBy: { userId: string | null; email: string | null };

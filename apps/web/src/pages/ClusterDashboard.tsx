@@ -162,6 +162,23 @@ export function ClusterDashboard() {
     return node?.address || nodeId.substring(0, 12);
   };
 
+  // Checked first: the cluster state can still be the previous connection's
+  // right after switching to a proxy.
+  if (currentConnection?.capabilities?.isProxy) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold">Cluster Overview</h1>
+        </div>
+        <EmptyState
+          icon={Server}
+          title="Connected through valkey-proxy"
+          description="valkey-proxy presents the cluster as one server, so the cluster views aren't available through it. Add one of the cluster's nodes as a connection to see them."
+        />
+      </div>
+    );
+  }
+
   if (isLoading) {
     return (
       <div className="space-y-6">
