@@ -176,6 +176,7 @@ describe('detectFailureDomainRisks', () => {
         state: 'read',
         risks: [],
         zonesKnown: false,
+        covered: [],
       });
     });
     it('says the zones were known when every node has one', () => {
@@ -343,6 +344,91 @@ describe('detectFailureDomainRisks', () => {
       'b2',
       'a2',
     ]);
+  });
+
+  it('looks past the best failover when it would block the only complete plan', () => {
+    // Three primaries on h1, so two have to leave. a2 wins on its own, but it fills h2, the
+    // only host b could move to. a3 and b2 together fix h1, and z1 with it.
+    const nodes = cluster(
+      ['a', 'h1', 'master', 'z1'],
+      ['b', 'h1', 'master', 'z1'],
+      ['c', 'h1', 'master', 'z2'],
+      ['a2', 'h2', 'a', 'z3'],
+      ['a3', 'h3', 'a', 'z1'],
+      ['b2', 'h2', 'b', 'z3'],
+    );
+    const read = detectFailureDomainRisks(nodes);
+    if (read.state !== 'read') throw new Error('undecided');
+    const [risk, ...others] = read.risks;
+    expect(others).toEqual([]);
+    expect(risk).toMatchObject({
+      kind: 'quorum',
+      level: 'host',
+      domain: 'h1',
+      failoversSuffice: true,
+    });
+    expect(risk.kind === 'quorum' && risk.failovers.map(({ replica }) => replica.id)).toEqual([
+      'b2',
+      'a3',
+    ]);
+    expect(read.covered).toEqual([{ signature: 'quorum|zone|z1', by: ['quorum|host|h1'] }]);
+  });
+
+  it('counts a primary that is down towards the majority', () => {
+    // Six primaries own slots and p6 is down, so a failover needs 4 of the 5 left: a host may
+    // hold only one, and losing H1 with two would leave 3.
+    const nodes = cluster(
+      ['p1', 'H1', 'master'],
+      ['p2', 'H1', 'master'],
+      ['p3', 'H2', 'master'],
+      ['p4', 'H3', 'master'],
+      ['p5', 'H4', 'master'],
+      ['p6', 'H5', 'master'],
+      ['r1', 'H6', 'p1'],
+      ['r3', 'H5', 'p3'],
+    );
+    nodes[5] = { ...nodes[5], flags: ['master', 'fail'] };
+    const [risk, ...others] = risks(nodes);
+    expect(others).toEqual([]);
+    expect(risk).toMatchObject({
+      kind: 'quorum',
+      domain: 'H1',
+      voters: 6,
+      votesNeeded: 4,
+      down: 1,
+      failovers: [{ replica: { id: 'r1' }, primary: { id: 'p1' } }],
+      failoversSuffice: true,
+    });
+    expect(describeFailureDomainRisk(risk)).toContain(
+      'the 3 left, with 1 more down, could not elect replacements: a failover needs 4 votes.',
+    );
+  });
+
+  it('does not judge the zones of a cluster that is all on loopback', () => {
+    const nodes = cluster(
+      ['a', '127.0.0.1', 'master', 'z1'],
+      ['b', '127.0.0.1', 'master', 'z1'],
+      ['c', '127.0.0.1', 'master', 'z2'],
+      ['a2', '127.0.0.1', 'a', 'z3'],
+    );
+    expect(risks(nodes)).toEqual([]);
+  });
+
+  it('says where a new replica has to go when both hosts and zones are judged', () => {
+    // The replica of a is on an empty host, but in z2, which already holds c.
+    const nodes = cluster(
+      ['a', 'H1', 'master', 'z1'],
+      ['b', 'H1', 'master', 'z1'],
+      ['c', 'H2', 'master', 'z2'],
+      ['a2', 'H3', 'a', 'z2'],
+      ['c2', 'H4', 'c', 'z3'],
+    );
+    const [host] = risks(nodes);
+    expect(host).toMatchObject({ kind: 'quorum', level: 'host', failovers: [], within: 'zone' });
+    expect(describeFailureDomainRisk(host)).toContain(
+      'No replica of a primary there can take over without crowding another host or zone, so add ' +
+        'one on a host and in a zone that each have room for another primary.',
+    );
   });
 
   it('keeps the signature of a shard through a failover inside its host', () => {

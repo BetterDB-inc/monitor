@@ -39067,6 +39067,56 @@ describe('AnomalyService', () => {
           expect(hostEvents()).toHaveLength(1);
           expect(hostEvents()[0].resolved).toBe(false);
         });
+
+        it('does not raise a dismissed host warning again until the zones are read', async () => {
+          await pollAll();
+          await pollAfter(10 * MINUTE);
+          const [dismissed] = hostEvents();
+          expect(await service.resolveAnomaly(dismissed.id)).toBe(true);
+
+          shardsFail = true;
+          await pollAfter(MINUTE);
+          expect(hostEvents().filter((e) => !e.resolved)).toEqual([]);
+
+          shardsFail = false;
+          await pollAfter(MINUTE);
+          const raised = hostEvents().filter((e) => !e.resolved);
+          expect(raised).toHaveLength(1);
+          expect(raised[0].message).toContain('Run CLUSTER FAILOVER on 10.0.0.4:6379');
+          expect(raised[0].message).not.toContain('10.0.0.5');
+        });
+
+        it('starts the clock of a host layout that first shows while the zones are unread', async () => {
+          topology = HEALTHY;
+          await pollAll();
+          topology = LAYOUT;
+          shardsFail = true;
+          await pollAfter(MINUTE);
+          await pollAfter(9 * MINUTE);
+          expect(hostEvents()).toEqual([]);
+
+          shardsFail = false;
+          await pollAfter(MINUTE);
+          expect(hostEvents().filter((e) => !e.resolved)).toHaveLength(1);
+        });
+
+        it('raises the warning again with new advice when the layout changes under it', async () => {
+          await pollAll();
+          await pollAfter(10 * MINUTE);
+          const [first] = hostEvents();
+          expect(first.message).toContain('Run CLUSTER FAILOVER on 10.0.0.4:6379');
+
+          // The replica on .4 goes away: no replica of A or B can take over without crowding.
+          topology = LAYOUT.filter((node) => node.id !== 'replicaA3zzz');
+          await pollAfter(MINUTE);
+
+          const events = hostEvents();
+          expect(events).toHaveLength(2);
+          expect(events.find((e) => e.id === first.id)?.resolved).toBe(true);
+          const open = events.filter((e) => !e.resolved);
+          expect(open).toHaveLength(1);
+          expect(open[0].message).toContain('No replica of a primary there can take over');
+        });
       });
 
       describe('with two connections added by hand', () => {

@@ -46,6 +46,10 @@ export interface QuorumRisk {
   failovers: FailureDomainFailover[];
   /** False when promoting the replicas in `failovers` is not enough. */
   failoversSuffice: boolean;
+  /** Primaries that own slots but are down: they count towards the majority, with no vote. */
+  down?: number;
+  /** The other level the advice was also kept within, when it is judged. */
+  within?: FailureDomainLevel;
 }
 
 export interface ShardRisk {
@@ -72,6 +76,12 @@ export type FailureDomainRead =
       risks: FailureDomainRisk[];
       /** False when a node had no zone, so nothing was decided about zones on this read. */
       zonesKnown: boolean;
+      /**
+       * Zone findings left out because a host finding says the same and its advice fixes the
+       * zone too, each with the signatures of the host findings that cover it. A zone warning
+       * that is already open should stay open until one of those is shown.
+       */
+      covered: Array<{ signature: string; by: string[] }>;
     };
 
 const UNSETTLED = ['fail?', 'handshake'];
@@ -122,11 +132,12 @@ const votesNeededOf = (voters: number) => Math.floor(voters / 2) + 1;
 /**
  * The most primaries one domain of `level` can hold and still leave a majority when it is lost,
  * or undefined when the level is not judged or its domains cannot be laid out to survive it.
+ * `size` counts every primary that owns slots, `up` only those that can vote.
  */
-function limitOf(level: Level | undefined, voters: number): number | undefined {
+function limitOf(level: Level | undefined, size: number, up: number): number | undefined {
   if (!level) return undefined;
-  const most = voters - votesNeededOf(voters);
-  return level.domains.size * most < voters ? undefined : most;
+  const most = up - votesNeededOf(size);
+  return most < 1 || level.domains.size * most < up ? undefined : most;
 }
 
 function primariesPer(level: Level, voters: readonly ClusterNode[]): Map<string, number> {
@@ -138,21 +149,34 @@ function primariesPer(level: Level, voters: readonly ClusterNode[]): Map<string,
   return counts;
 }
 
+interface Move {
+  primary: ClusterNode;
+  replica: ClusterNode;
+}
+
+/** How many partial plans the search for a complete one may look at for one domain. */
+const PLAN_SEARCH_BUDGET = 5000;
+
 /**
  * Quorum risks at `own`. The advice is checked against `other` too, the zones for a host
  * finding and the hosts for a zone finding: a promotion never takes the other level past its
  * limit, and one that takes a primary out of a crowded domain of the other level comes first.
+ *
+ * `size` is every primary that owns slots, also one that is down: it still counts towards the
+ * majority a failover needs. `voters` are the ones that are up, which are the ones a lost
+ * domain can take with it and the ones that can be moved.
  */
 function quorumRisks(
   own: Level,
   other: Level | undefined,
+  size: number,
   voters: readonly ClusterNode[],
   replicasOf: ReadonlyMap<string, ClusterNode[]>,
 ): QuorumRisk[] {
-  const votesNeeded = votesNeededOf(voters.length);
-  const most = limitOf(own, voters.length);
+  const votesNeeded = votesNeededOf(size);
+  const most = limitOf(own, size, voters.length);
   if (most === undefined) return [];
-  const otherMost = limitOf(other, voters.length);
+  const otherMost = limitOf(other, size, voters.length);
   const cross = other && otherMost !== undefined ? { level: other, most: otherMost } : undefined;
   const counts = primariesPer(own, voters);
   const otherCounts = cross ? primariesPer(cross.level, voters) : new Map<string, number>();
@@ -164,22 +188,32 @@ function quorumRisks(
     const into = cross.level.domainOf(replica);
     return into === cross.level.domainOf(primary) || otherCount(into) < cross.most;
   };
-  const relievesOther = (replica: ClusterNode, primary: ClusterNode) => {
+  const relievesOther = ({ replica, primary }: Move) => {
     if (!cross) return false;
     const from = cross.level.domainOf(primary);
     return cross.level.domainOf(replica) !== from && otherCount(from) > cross.most;
+  };
+  const shift = ({ primary, replica }: Move, by: 1 | -1) => {
+    const from = own.domainOf(primary);
+    const into = own.domainOf(replica);
+    counts.set(from, count(from) - by);
+    counts.set(into, count(into) + by);
+    if (!cross) return;
+    const otherFrom = cross.level.domainOf(primary);
+    const otherInto = cross.level.domainOf(replica);
+    if (otherFrom === otherInto) return;
+    otherCounts.set(otherFrom, otherCount(otherFrom) - by);
+    otherCounts.set(otherInto, otherCount(otherInto) + by);
   };
   const risks: QuorumRisk[] = [];
   for (const domain of [...own.domains].sort(compare)) {
     const primaries = voters.filter((voter) => own.domainOf(voter) === domain);
     if (primaries.length <= most) continue;
-    const failovers: FailureDomainFailover[] = [];
-    const moved = new Set<string>();
-    while (count(domain) > most) {
-      // Every replica of every primary still here competes, so a promotion that also takes a
-      // primary out of a crowded domain of the other level wins over one that does not.
-      const [best] = primaries
-        .filter((primary) => !moved.has(primary.id))
+    // Every replica of every primary still here competes, so a promotion that also takes a
+    // primary out of a crowded domain of the other level wins over one that does not.
+    const candidates = (moved: readonly Move[]): Move[] =>
+      primaries
+        .filter((primary) => !moved.some((move) => move.primary.id === primary.id))
         .flatMap((primary) =>
           (replicasOf.get(primary.id) ?? [])
             .filter(
@@ -192,38 +226,58 @@ function quorumRisks(
         )
         .sort(
           (a, b) =>
-            Number(relievesOther(b.replica, b.primary)) - Number(relievesOther(a.replica, a.primary)) ||
+            Number(relievesOther(b)) - Number(relievesOther(a)) ||
             count(own.domainOf(a.replica)) - count(own.domainOf(b.replica)) ||
             (cross
-              ? otherCount(cross.level.domainOf(a.replica)) - otherCount(cross.level.domainOf(b.replica))
+              ? otherCount(cross.level.domainOf(a.replica)) -
+                otherCount(cross.level.domainOf(b.replica))
               : 0) ||
             compare(a.primary.id, b.primary.id) ||
             compare(a.replica.id, b.replica.id),
         );
-      if (!best) break;
-      const { primary, replica } = best;
-      moved.add(primary.id);
-      failovers.push({ replica: named(replica), primary: named(primary) });
-      counts.set(domain, count(domain) - 1);
-      counts.set(own.domainOf(replica), count(own.domainOf(replica)) + 1);
-      if (cross) {
-        const from = cross.level.domainOf(primary);
-        const into = cross.level.domainOf(replica);
-        if (from !== into) {
-          otherCounts.set(from, otherCount(from) - 1);
-          otherCounts.set(into, otherCount(into) + 1);
-        }
+    // The best move first, as long as the moves after it can still complete the plan: one
+    // promotion can fill the only host or zone that another primary could have moved to.
+    let budget = PLAN_SEARCH_BUDGET;
+    const complete = (moved: Move[]): Move[] | undefined => {
+      if (count(domain) <= most) return moved;
+      if (budget-- <= 0) return undefined;
+      for (const move of candidates(moved)) {
+        shift(move, 1);
+        const found = complete([...moved, move]);
+        shift(move, -1);
+        if (found) return found;
       }
+      return undefined;
+    };
+    let plan = complete([]);
+    if (!plan) {
+      // No set of promotions is enough: name the ones that help, best first.
+      plan = [];
+      for (
+        let next = candidates(plan)[0];
+        next && count(domain) > most;
+        next = candidates(plan)[0]
+      ) {
+        shift(next, 1);
+        plan.push(next);
+      }
+      plan.forEach((move) => shift(move, -1));
     }
+    plan.forEach((move) => shift(move, 1));
     risks.push({
       kind: 'quorum',
       level: own.level,
       domain,
       primaries: primaries.map(named),
-      voters: voters.length,
+      voters: size,
       votesNeeded,
-      failovers,
+      failovers: plan.map(({ replica, primary }) => ({
+        replica: named(replica),
+        primary: named(primary),
+      })),
       failoversSuffice: count(domain) <= most,
+      ...(size > voters.length ? { down: size - voters.length } : {}),
+      ...(cross ? { within: cross.level.level } : {}),
     });
   }
   return risks;
@@ -256,26 +310,34 @@ function shardRisks(
 export function detectFailureDomainRisks(listed: readonly ClusterNode[]): FailureDomainRead {
   if (listed.some((node) => flagged(node, UNSETTLED))) return { state: 'undecided' };
   const nodes = listed.filter((node) => !flagged(node, ABSENT));
-  const voters = nodes
-    .filter((node) => node.flags.includes('master') && node.slots.length > 0)
-    .sort((a, b) => compare(a.id, b.id));
+  const ownsSlots = (node: ClusterNode) => node.flags.includes('master') && node.slots.length > 0;
+  // A primary that is down still owns its slots, so it still counts towards the majority a
+  // failover needs, although it has no vote to give.
+  const size = listed.filter((node) => ownsSlots(node) && !node.flags.includes('noaddr')).length;
+  const voters = nodes.filter(ownsSlots).sort((a, b) => compare(a.id, b.id));
   const replicasOf = new Map<string, ClusterNode[]>();
   for (const node of [...nodes].sort((a, b) => compare(a.id, b.id))) {
     if (node.flags.includes('master')) continue;
     replicasOf.set(node.master, [...(replicasOf.get(node.master) ?? []), node]);
   }
-  // Loopback addresses are a cluster on one developer machine.
+  // Loopback addresses are a cluster on one developer machine: its hosts are not judged, and
+  // neither are its zones when every node is on loopback, whatever the zone map says.
   const hosts = nodes.some((node) => isLoopback(hostOf(node)))
     ? undefined
     : levelOf('host', hostOf, nodes);
+  const allLoopback = nodes.length > 0 && nodes.every((node) => isLoopback(hostOf(node)));
   // A node without a zone could be anywhere, so the zones are judged only when every node has one.
   const zonesKnown = nodes.every((node) => node.availabilityZone);
-  const zones = zonesKnown
-    ? levelOf('zone', (node) => node.availabilityZone as string, nodes)
-    : undefined;
+  const zones =
+    zonesKnown && !allLoopback
+      ? levelOf('zone', (node) => node.availabilityZone as string, nodes)
+      : undefined;
   const risksAt = (own: Level | undefined, other: Level | undefined): FailureDomainRisk[] =>
     own
-      ? [...quorumRisks(own, other, voters, replicasOf), ...shardRisks(own, voters, replicasOf)]
+      ? [
+          ...quorumRisks(own, other, size, voters, replicasOf),
+          ...shardRisks(own, voters, replicasOf),
+        ]
       : [];
   const byHost = risksAt(hosts, zones);
   const byZone = risksAt(zones, hosts);
@@ -283,17 +345,18 @@ export function detectFailureDomainRisks(listed: readonly ClusterNode[]): Failur
   // A host is in a zone: what a lost host takes down, its zone takes down too. A zone finding is
   // left out only when a host finding already says it and its advice fixes the zone as well.
   const zoneOf = new Map(nodes.map((node) => [node.id, node.availabilityZone]));
-  const zoneMost = limitOf(zones, voters.length);
+  const zoneMost = limitOf(zones, size, voters.length);
   const hostQuorum = byHost.filter((risk): risk is QuorumRisk => risk.kind === 'quorum');
-  const covered = (risk: FailureDomainRisk): boolean => {
+  /** The host findings that stand in for a zone finding, or none. */
+  const coveringHosts = (risk: FailureDomainRisk): FailureDomainRisk[] => {
     if (risk.kind === 'shard') {
-      return byHost.some((host) => host.kind === 'shard' && host.primary.id === risk.primary.id);
+      return byHost.filter((host) => host.kind === 'shard' && host.primary.id === risk.primary.id);
     }
-    if (zoneMost === undefined) return false;
+    if (zoneMost === undefined) return [];
     const inZone = hostQuorum.filter((host) =>
       host.primaries.some((primary) => zoneOf.get(primary.id) === risk.domain),
     );
-    if (inZone.length === 0) return false;
+    if (inZone.length === 0) return [];
     const advice = hostQuorum.flatMap((host) => host.failovers);
     const leaving = advice.filter(
       ({ primary, replica }) =>
@@ -303,8 +366,9 @@ export function detectFailureDomainRisks(listed: readonly ClusterNode[]): Failur
       ({ primary, replica }) =>
         zoneOf.get(primary.id) !== risk.domain && zoneOf.get(replica.id) === risk.domain,
     ).length;
-    return risk.primaries.length - leaving + arriving <= zoneMost;
+    return risk.primaries.length - leaving + arriving <= zoneMost ? inZone : [];
   };
+  const coverage = byZone.map((risk) => ({ risk, by: coveringHosts(risk) }));
   const zoneShards = new Set(
     byZone
       .filter((risk): risk is ShardRisk => risk.kind === 'shard')
@@ -318,8 +382,14 @@ export function detectFailureDomainRisks(listed: readonly ClusterNode[]): Failur
   );
   return {
     state: 'read',
-    risks: [...hostRisks, ...byZone.filter((risk) => !covered(risk))],
+    risks: [...hostRisks, ...coverage.filter(({ by }) => by.length === 0).map(({ risk }) => risk)],
     zonesKnown,
+    covered: coverage
+      .filter(({ by }) => by.length > 0)
+      .map(({ risk, by }) => ({
+        signature: failureDomainSignature(risk),
+        by: by.map(failureDomainSignature),
+      })),
   };
 }
 
@@ -341,6 +411,8 @@ function joined(parts: readonly string[]): string {
   return `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
 }
 
+const placeOn = (level: FailureDomainLevel) => (level === 'host' ? 'on a host' : 'in a zone');
+
 const slotText = (slots: readonly number[][]) =>
   slots.map(([from, to]) => (from === to ? String(from) : `${from}-${to}`)).join(', ');
 
@@ -355,19 +427,32 @@ export function describeFailureDomainRisk(risk: FailureDomainRisk): string {
       `Give the shard a replica on another ${risk.spreadTo ?? risk.level}.`
     );
   }
-  const left = risk.voters - risk.primaries.length;
+  const down = risk.down ?? 0;
+  const left = risk.voters - risk.primaries.length - down;
+  const leftText = down > 0 ? `the ${left} left, with ${down} more down,` : `the ${left} left`;
+  // With both levels judged, a replica has to be where its promotion fits both: on a host with
+  // room for another primary and in a zone with room for another primary.
+  const where2 = risk.within
+    ? `${placeOn(risk.level)} and ${placeOn(risk.within)} that each have room for another primary`
+    : undefined;
+  const none = where2
+    ? `No replica of a primary there can take over without crowding another host or zone, so add one ${where2}.`
+    : `No primary there has a replica on a ${risk.level} with room for another primary, so add one.`;
+  const rest = where2
+    ? `, and add a replica ${where2} for the rest.`
+    : `, and add a replica on another ${risk.level} for the rest.`;
   const advice =
     risk.failovers.length === 0
-      ? `No primary there has a replica on a ${risk.level} with room for another primary, so add one.`
+      ? none
       : `Run CLUSTER FAILOVER on ${joined(
           risk.failovers.map(
             ({ replica, primary }) => `${replica.address} (replica of ${primary.address})`,
           ),
-        )}${risk.failoversSuffice ? ' to spread them.' : `, and add a replica on another ${risk.level} for the rest.`}`;
+        )}${risk.failoversSuffice ? ' to spread them.' : rest}`;
   return (
     `WARNING: Losing ${where} would take the whole cluster down. It runs ${risk.primaries.length} of the ` +
     `${risk.voters} primaries (${joined(risk.primaries.map((primary) => primary.address))}), and ` +
-    `the ${left} left could not elect replacements: a failover needs ${risk.votesNeeded} votes. ` +
+    `${leftText} could not elect replacements: a failover needs ${risk.votesNeeded} votes. ` +
     `A layout like this is usually left behind by a failover. ${advice}`
   );
 }
