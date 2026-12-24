@@ -79,6 +79,7 @@ import {
   RecoveryProbe,
   incidentStartOf,
   signalKey,
+  SIGNAL_PER_DEDUPE_KEY_METRICS,
   mergeRuleSteps,
   shardIdentity,
 } from './incident-timeline';
@@ -312,6 +313,13 @@ import {
 } from './auth-failure-detector';
 import { detectLaggingPromotion, ReplPeer } from './lagging-promotion-detector';
 import { detectHostnameStaleness, hostnameStalenessSignature } from './hostname-staleness-detector';
+import {
+  describeFailureDomainRisk,
+  detectFailureDomainRisks,
+  failureDomainLevelOf,
+  failureDomainSignature,
+  type FailureDomainRisk,
+} from './failure-domain-detector';
 import {
   detectReplicaSlotState,
   needsOwnLineOfAnotherNode,
@@ -1261,6 +1269,18 @@ export class AnomalyService
   // cluster-announce-hostname) doesn't alert, `active` dedupes once the gate
   // has fired.
   private hostnameStalenessFirstSeen = new Map<string, Map<string, number>>();
+  private readonly failureDomainEnabled: boolean;
+  private failureDomainFirstSeen = new Map<string, Map<string, number>>();
+  private activeFailureDomains = new Map<string, Set<string>>();
+  private failureDomainEventIds = new Map<string, Map<string, string>>();
+  /** Per cluster scope: event id → the connection the event is filed under. */
+  private failureDomainEventOwners = new Map<string, Map<string, string>>();
+  /** Per cluster scope: event id → the message the event was raised with, to see its advice change. */
+  private failureDomainEventMessages = new Map<string, Map<string, string>>();
+  /** Per cluster scope: the connections whose open events were read from storage since the monitor started. */
+  private failureDomainAdopted = new Map<string, Set<string>>();
+  /** Per cluster scope: true once a read gave every node a zone. */
+  private failureDomainZonesSeen = new Map<string, boolean>();
   private activeHostnameStaleness = new Map<string, Set<string>>();
   // Ghost-membership (valkey#1757) state, same discipline as stuck-replica:
   // `firstSeen` gates on persistence so a transient re-MEET/handshake window
@@ -1706,6 +1726,9 @@ export class AnomalyService
 
     const divergence = TOPOLOGY_DIVERGENCE_DEFAULTS;
     const divergenceEnabled = this.configService.get<string | boolean>('ANOMALY_TOPOLOGY_DIVERGENCE_ENABLED');
+    this.failureDomainEnabled = !isNegativeEnvValue(
+      String(this.configService.get<string | boolean>('ANOMALY_FAILURE_DOMAIN_ENABLED') ?? true),
+    );
     this.topologyDivergenceSettings = {
       enabled: !isNegativeEnvValue(String(divergenceEnabled ?? true)),
       nodesPerZone: Math.max(1, this.numberEnv('ANOMALY_TOPOLOGY_DIVERGENCE_NODES_PER_ZONE', divergence.nodesPerZone)),
@@ -2879,6 +2902,7 @@ export class AnomalyService
           this.forgetMembershipHistoryOfAnotherReader(scope, ctx.connectionId);
           await this.detectForgetRejoin(filed, scope, timestamp, nodes);
           await this.detectFailoverChurn(filed, scope, timestamp, nodes);
+          await this.detectFailureDomains(filed, scope, timestamp, nodes, shards);
         }
         const asksReplicas = this.asksReplicasForOwnLine(ctx.connectionId);
         const slotEventsKnown = !asksReplicas || !readsForCluster || (await this.loadClusterSlotEvents(ctx));
@@ -10703,6 +10727,193 @@ export class AnomalyService
   }
 
   /**
+   * How long a layout must last before it is reported. A rolling restart fails every primary
+   * over once and leaves such layouts on the way; one that is still there 10 minutes later is
+   * the one the cluster was left in.
+   */
+  private static readonly FAILURE_DOMAIN_MIN_PERSIST_MS = 10 * 60_000;
+
+  /** One host or zone whose loss would take the cluster, or every copy of a shard, with it. */
+  private async detectFailureDomains(
+    ctx: ConnectionContext,
+    scope: string,
+    timestamp: number,
+    nodes: ClusterNode[],
+    shards: ClusterShard[] | undefined,
+  ): Promise<void> {
+    if (!this.failureDomainEnabled) return;
+    try {
+      const read = detectFailureDomainRisks(
+        withConfiguredZones(
+          withShardMetadata(nodes, shards),
+          this.connectionRegistry.getNodeAvailabilityZones(ctx.connectionId),
+        ),
+      );
+      // A node is failing or joining. What is open stays open and the clocks keep running.
+      if (read.state === 'undecided') return;
+      await this.adoptFailureDomainEvents(ctx.connectionId, scope);
+      // CLUSTER SHARDS failed and the zone map does not cover every node: nothing is known about
+      // the zones on this poll. Their findings are an observation gap, not a recovery, so the
+      // open zone events stay open and their clocks keep running until the zones are read again.
+      const zonesUnread = !read.zonesKnown && shards === undefined;
+      if (read.zonesKnown) this.failureDomainZonesSeen.set(scope, true);
+      // Without the zones a host finding's advice skips the zone check, and could promote a
+      // replica into a zone it would then crowd. When the zones were known before, a host event
+      // that is not open yet waits for them, and its clock keeps running; open ones stay open.
+      // The hold applies where the gate would raise a warning, new or again after a dismissal, so
+      // a host clock still starts and runs while it holds, and an open warning stays open.
+      const holdNewHosts = zonesUnread && this.failureDomainZonesSeen.get(scope) === true;
+      const owners = this.connectionClaims(this.failureDomainEventOwners, scope, () => new Map<string, string>());
+      const messages = this.connectionClaims(this.failureDomainEventMessages, scope, () => new Map<string, string>());
+      const eventIds = this.connectionClaims(this.failureDomainEventIds, scope, () => new Map<string, string>());
+      // A zone finding that a host finding now stands in for stays open until that host warning
+      // is shown, so the cluster is never left without either.
+      const shownHosts = new Set(this.liveScopeState(eventIds).keys());
+      const waitingForHost = new Set(
+        read.covered
+          .filter(({ by }) => !by.some((host) => shownHosts.has(host)))
+          .map(({ signature }) => signature),
+      );
+      // The advice of an open warning follows the layout: when a complete read gives other
+      // advice, the warning is closed and raised again with it on this poll, keeping its clock.
+      if (!zonesUnread) await this.replaceStaleFailureDomainAdvice(scope, read.risks, eventIds, messages);
+      await this.applyTopologyPersistenceGate<FailureDomainRisk>({
+        ctx,
+        timestamp,
+        findings: read.risks,
+        signatureOf: failureDomainSignature,
+        scope,
+        firstSeenByConn: this.failureDomainFirstSeen,
+        activeByConn: this.activeFailureDomains,
+        eventIdsByConn: this.failureDomainEventIds,
+        isConfirmed: (risk) => !(holdNewHosts && risk.level === 'host'),
+        preserveSignature: (signature) =>
+          waitingForHost.has(signature) || (zonesUnread && failureDomainLevelOf(signature) === 'zone'),
+        // The connection the event was filed under, which a reader handoff does not change.
+        ownerOf: (eventId) => this.liveScopeState(owners).get(eventId) ?? ctx.connectionId,
+        minPersistMs: AnomalyService.FAILURE_DOMAIN_MIN_PERSIST_MS,
+        metricType: MetricType.FAILURE_DOMAIN_RISK,
+        buildEvent: (risk, signature) => {
+          const id = randomUUID();
+          const message = describeFailureDomainRisk(risk);
+          this.liveScopeState(owners).set(id, ctx.connectionId);
+          this.liveScopeState(messages).set(id, message);
+          return {
+            id,
+            timestamp,
+            metricType: MetricType.FAILURE_DOMAIN_RISK,
+            anomalyType: AnomalyType.SPIKE,
+            severity: AnomalySeverity.WARNING,
+            value: risk.kind === 'quorum' ? risk.primaries.length : risk.replicas.length + 1,
+            baseline: 0,
+            zScore: 0,
+            stdDev: 0,
+            threshold: risk.kind === 'quorum' ? risk.voters - risk.votesNeeded : 0,
+            message,
+            resolved: false,
+            connectionId: ctx.connectionId,
+            dedupeKey: signature,
+            ...(risk.kind === 'shard'
+              ? { nodeSubject: { nodeId: risk.primary.id, address: risk.primary.address } }
+              : {}),
+          };
+        },
+      });
+      this.forgetFailureDomainOwners(scope);
+    } catch (err) {
+      this.logger.debug(
+        `Failed to check the failure domains of ${ctx.connectionName}: ${err instanceof Error ? err.message : err}`,
+      );
+    }
+  }
+
+  /**
+   * Takes over the events a previous run of the monitor left open, so a layout that is still
+   * there is not raised twice and one that is gone is closed. Throws while storage does not
+   * answer; the check then waits for the next poll.
+   */
+  private async adoptFailureDomainEvents(connectionId: string, scope: string): Promise<void> {
+    // Every connection of the cluster: a manually added connection files under itself, so a
+    // previous run may have filed the open events under a connection that is not reading now.
+    // A connection is read once, also when it turns out to belong to the cluster only later.
+    const adopted = this.liveScopeState(this.connectionClaims(this.failureDomainAdopted, scope, () => new Set<string>()));
+    const members = [
+      connectionId,
+      ...(this.clusterIdentity?.clusterConnectionIds(connectionId) ?? []).filter((id) => id !== connectionId),
+    ].filter((member) => !adopted.has(member));
+    if (members.length === 0) return;
+    const open: Array<StoredAnomalyEvent & { filedUnder: string }> = [];
+    for (const member of members) {
+      const events = await this.readOpenEvents(member, MetricType.FAILURE_DOMAIN_RISK);
+      open.push(...events.map((event) => ({ ...event, filedUnder: event.connectionId ?? member })));
+    }
+    const eventIds = this.connectionClaims(this.failureDomainEventIds, scope, () => new Map<string, string>());
+    const firstSeen = this.connectionClaims(this.failureDomainFirstSeen, scope, () => new Map<string, number>());
+    const owners = this.connectionClaims(this.failureDomainEventOwners, scope, () => new Map<string, string>());
+    const messages = this.connectionClaims(this.failureDomainEventMessages, scope, () => new Map<string, string>());
+    const seen = new Set<string>();
+    for (const event of [...open].sort((a, b) => b.timestamp - a.timestamp)) {
+      if (seen.has(event.id)) continue;
+      seen.add(event.id);
+      if ([...eventIds.values()].includes(event.id)) continue;
+      if (event.dedupeKey === undefined || eventIds.has(event.dedupeKey)) {
+        this.closeLater(event.id);
+        continue;
+      }
+      eventIds.set(event.dedupeKey, event.id);
+      firstSeen.set(event.dedupeKey, event.timestamp);
+      owners.set(event.id, event.filedUnder);
+      if (event.message) messages.set(event.id, event.message);
+    }
+    members.forEach((member) => adopted.add(member));
+  }
+
+  /** Drops the owners and messages of events this scope no longer tracks. */
+  private forgetFailureDomainOwners(scope: string): void {
+    const tracked = new Set(
+      this.liveScopeState(this.failureDomainEventIds.get(scope) ?? new Map<string, string>()).values(),
+    );
+    for (const byEvent of [this.failureDomainEventOwners, this.failureDomainEventMessages]) {
+      const stored = byEvent.get(scope);
+      if (!stored) continue;
+      const live = this.liveScopeState(stored);
+      for (const eventId of [...live.keys()]) {
+        if (!tracked.has(eventId)) live.delete(eventId);
+      }
+    }
+  }
+
+  /**
+   * Closes an open warning whose advice no longer matches the layout, so the gate raises it again
+   * on this poll with the advice of this read. Its clock is kept, so it does not wait 10 minutes.
+   * A warning whose close does not go through yet stays as it is and is tried on the next poll.
+   */
+  private async replaceStaleFailureDomainAdvice(
+    scope: string,
+    risks: readonly FailureDomainRisk[],
+    eventIds: Map<string, string>,
+    messages: Map<string, string>,
+  ): Promise<void> {
+    const tracked = this.liveScopeState(eventIds);
+    const known = this.liveScopeState(messages);
+    for (const risk of risks) {
+      const signature = failureDomainSignature(risk);
+      const id = tracked.get(signature);
+      const shown = id === undefined ? undefined : known.get(id);
+      if (id === undefined || shown === undefined || shown === describeFailureDomainRisk(risk)) continue;
+      let outcome: 'resolved' | 'retry' | 'gone' = 'retry';
+      try {
+        outcome = await this.resolveAnomalyOutcome(id);
+      } catch {
+        outcome = 'retry';
+      }
+      if (outcome === 'retry' || tracked.get(signature) !== id) continue;
+      tracked.delete(signature);
+      this.liveScopeState(this.activeFailureDomains.get(scope) ?? new Set<string>()).delete(signature);
+    }
+  }
+
+  /**
    * How long a ghost membership (valkey#1757) must persist before it is alerted,
    * to exclude the transient re-MEET/handshake window of a normal node join or
    * failover where an endpoint may briefly carry two ids. A real ghost — an old
@@ -12543,10 +12754,13 @@ export class AnomalyService
 
   private moveClusterScope(from: string, to: string): void {
     this.clusterScopeMoves += 1;
-    const kept = this.replicaSlotEventIds.get(to);
-    for (const [signature, id] of this.replicaSlotEventIds.get(from) ?? []) {
-      const keptId = kept?.get(signature);
-      if (keptId !== undefined && keptId !== id) this.closeLater(id);
+    // Two scopes that each raised a warning for one signature keep one: close the other.
+    for (const eventIdsByScope of [this.replicaSlotEventIds, this.failureDomainEventIds]) {
+      const kept = eventIdsByScope.get(to);
+      for (const [signature, id] of eventIdsByScope.get(from) ?? []) {
+        const keptId = kept?.get(signature);
+        if (keptId !== undefined && keptId !== id) this.closeLater(id);
+      }
     }
     for (const firstSeen of this.clusterFirstSeenState()) {
       const keptSeen = firstSeen.get(to);
@@ -12620,6 +12834,13 @@ export class AnomalyService
       this.activeStuckReplicas,
       this.hostnameStalenessFirstSeen,
       this.activeHostnameStaleness,
+      this.failureDomainFirstSeen,
+      this.activeFailureDomains,
+      this.failureDomainEventIds,
+      this.failureDomainEventOwners,
+      this.failureDomainEventMessages,
+      this.failureDomainAdopted,
+      this.failureDomainZonesSeen,
       this.ghostMemberFirstSeen,
       this.activeGhostMembers,
       this.ghostMemberFindings,
@@ -12643,6 +12864,7 @@ export class AnomalyService
       this.emptyShardPrimaryFirstSeen,
       this.stuckReplicaFirstSeen,
       this.hostnameStalenessFirstSeen,
+      this.failureDomainFirstSeen,
       this.ghostMemberFirstSeen,
       this.replicaSlotFirstSeen,
     ];
@@ -13694,6 +13916,9 @@ export class AnomalyService
       connectionId: signal.connectionId,
       nodeAddr: signal.nodeAddr || null,
       ...(POINT_IN_TIME_METRICS.has(signal.metricType) ? { commands: signal.commands ?? [] } : {}),
+      ...(SIGNAL_PER_DEDUPE_KEY_METRICS.has(signal.metricType) && signal.dedupeKey !== undefined
+        ? { dedupeKeys: [signal.dedupeKey] }
+        : {}),
       order: 'asc',
       limit: 1,
     });
@@ -17121,6 +17346,7 @@ export class AnomalyService
       ...(this.hotShardEventIds.get(connectionId)?.values() ?? []),
       ...this.allTopologyEventStores.flatMap((store) => [...(store.eventIds.get(connectionId)?.values() ?? [])]),
       ...slotKeys.flatMap((key) => [...(this.replicaSlotEventIds.get(key)?.values() ?? [])]),
+      ...slotKeys.flatMap((key) => [...(this.failureDomainEventIds.get(key)?.values() ?? [])]),
       ...(this.slotMigrationEventIds.get(connectionId)?.values() ?? []),
       ...(this.stuckSlotMigrationEventIds.get(connectionId)?.values() ?? []),
       ...slotKeys.flatMap((key) => this.legacyReplicaSlotEvents.get(key) ?? []).map((e) => e.id),

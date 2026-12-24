@@ -6,6 +6,7 @@ import {
   matchSequence,
   mergeRuleSteps,
   reachesStep,
+  signalKey,
   toTimelineEntry,
 } from '../incident-timeline';
 import { SequenceRule } from '../sequence-rules';
@@ -1780,5 +1781,36 @@ describe('toTimelineEntry', () => {
 
   it('carries no node for an event without one', () => {
     expect(toTimelineEntry(event())).not.toHaveProperty('node');
+  });
+});
+
+describe('signalKey for failure domain warnings', () => {
+  const warning = (id: string, dedupeKey: string): AnomalyEvent => ({
+    id,
+    timestamp: 1_000,
+    metricType: MetricType.FAILURE_DOMAIN_RISK,
+    anomalyType: AnomalyType.SPIKE,
+    severity: AnomalySeverity.WARNING,
+    value: 2,
+    baseline: 0,
+    stdDev: 0,
+    zScore: 0,
+    threshold: 1,
+    message: 'warning',
+    resolved: false,
+    connectionId: 'conn-1',
+    dedupeKey,
+  });
+
+  it('tells two hosts apart, so each warning recovers on its own', () => {
+    expect(signalKey(warning('a', 'quorum|host|10.0.0.1'))).not.toBe(
+      signalKey(warning('b', 'quorum|host|10.0.0.2')),
+    );
+  });
+
+  it('groups firings of the same layout', () => {
+    expect(signalKey(warning('a', 'quorum|host|10.0.0.1'))).toBe(
+      signalKey(warning('b', 'quorum|host|10.0.0.1')),
+    );
   });
 });
