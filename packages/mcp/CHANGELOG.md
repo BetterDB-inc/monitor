@@ -5,6 +5,24 @@ All notable changes to `@betterdb/mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-24
+
+Needs a BetterDB Monitor with the matching `/mcp/instance/:id/actions` routes;
+older monitors answer the new tools with "unavailable".
+
+### Added
+
+- **3 read-only tools for the Actions inbox** *(Pro)*:
+  - `get_actions_inbox`: every proposed, running and ended change from every
+    pipeline (native actions, slot moves, cache proposals, scaling
+    recommendations), filtered by open or ended and by kind, paged. The
+    monitor caps how much it reads from each source (500 items), so the oldest
+    ended ones can be missing.
+  - `get_action`: one native action with its result per node and, while it is
+    proposed or approved, a fresh safety gate.
+  - `get_action_kinds`: the mode, support, Auto opt-in and Auto drop of each
+    kind.
+
 ## [1.9.0] - 2026-12-15
 
 Needs a BetterDB Monitor with the matching `/mcp` routes for the new tools;
