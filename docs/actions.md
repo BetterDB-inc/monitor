@@ -360,3 +360,5 @@ All routes take the `x-connection-id` header. Changes need the admin role.
 | `POST /actions/:id/revert` | | `{ original, revert }`. `403` when the revert waits for a check, `409` when the action can't be reverted |
 
 Action ids start with `act:`; encode the colon in URLs (`act%3A...`).
+
+**MCP.** Agents read the same data through `@betterdb/mcp` 1.10.0 or later: `get_actions_inbox` (`GET /mcp/instance/:id/actions/inbox`), `get_action` (`GET /mcp/instance/:id/actions/:actionId`) and `get_action_kinds` (`GET /mcp/instance/:id/actions/kinds`). Emails are shown only to an admin's token. The tools are read-only: approving, rejecting and reverting stay in the web app and the `/actions` API.

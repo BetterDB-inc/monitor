@@ -1,5 +1,7 @@
-import { Module } from '@nestjs/common';
+import { Logger, Module } from '@nestjs/common';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
+import { AgentTokenGuard } from '@app/common/guards/agent-token.guard';
+import { createAgentTokenProviders } from '@app/common/guards/agent-token-providers';
 import { StorageModule } from '@app/storage/storage.module';
 import { ActivityModule } from '@app/activity/activity.module';
 import { HealthModule } from '@app/health/health.module';
@@ -10,6 +12,7 @@ import { ACTION_KINDS_REGISTRY, type ActionKindHandler } from './action-kind';
 import { ActionSupportReader } from './action-support';
 import { ActionsService } from './actions.service';
 import { ActionsController } from './actions.controller';
+import { McpActionsController } from './mcp-actions.controller';
 import { ActionRunnerService } from './action-runner.service';
 import { ActionProposerService } from './action-proposer.service';
 import { MigrationCancelKind } from './kinds/migration-cancel.kind';
@@ -23,9 +26,13 @@ import { OperatorConfigKind } from './kinds/operator-config.kind';
 import { InClusterKubeClient } from './operators/kube-client';
 import { OPERATOR_DRIFT, OperatorDriftService } from './operators/operator-drift.service';
 
+const tokenProviders = createAgentTokenProviders(new Logger('ActionsModule'), () => {
+  return require('../agent/agent-tokens.service');
+});
+
 @Module({
   imports: [StorageModule, ActivityModule, HealthModule, AnomalyModule],
-  controllers: [ActionsController],
+  controllers: [ActionsController, McpActionsController],
   providers: [
     ActionSupportReader,
     { provide: InClusterKubeClient, useFactory: () => new InClusterKubeClient() },
@@ -76,6 +83,8 @@ import { OPERATOR_DRIFT, OperatorDriftService } from './operators/operator-drift
     ActionsService,
     ActionRunnerService,
     ActionProposerService,
+    AgentTokenGuard,
+    ...tokenProviders,
   ],
   exports: [ActionsService],
 })
