@@ -8,6 +8,8 @@ import * as http from 'http';
 // OpenEverest mode makes (Instances, Secrets, one ConfigMap) fit here.
 
 const SA_DIR = '/var/run/secrets/kubernetes.io/serviceaccount';
+// GET/POST/PUT/PATCH give up after this long without an answer; a watch has no such limit.
+export const KUBE_TIMEOUT_MS = 10_000;
 
 export interface KubeObject {
   apiVersion?: string;
@@ -51,6 +53,8 @@ export interface KubeClientOptions {
   ca?: string | Buffer;
   /** Namespace the client runs in. */
   namespace: string;
+  /** Non-watch requests fail after this many ms without an answer (default KUBE_TIMEOUT_MS). */
+  timeoutMs?: number;
 }
 
 /** A host for use in a URL: an IPv6 literal gets its brackets. */
@@ -64,9 +68,13 @@ export class KubeClient {
 
   constructor(private readonly options: KubeClientOptions) {
     this.base = new URL(options.server);
-    this.agent = this.base.protocol === 'https:'
-      ? new https.Agent({ ca: options.ca, keepAlive: true })
-      : new http.Agent({ keepAlive: true });
+    // rejectUnauthorized is set outright: NODE_TLS_REJECT_UNAUTHORIZED=0, which some installs set
+    // for another TLS service in the pod, would otherwise send the ServiceAccount token, which can
+    // read the connection Secrets, to any server at the API's address.
+    this.agent =
+      this.base.protocol === 'https:'
+        ? new https.Agent({ ca: options.ca, keepAlive: true, rejectUnauthorized: true })
+        : new http.Agent({ keepAlive: true });
   }
 
   /** The pod's ServiceAccount, mounted by Kubernetes at the usual path. */
@@ -99,17 +107,20 @@ export class KubeClient {
     body?: unknown,
     headers: Record<string, string> = {},
     signal?: AbortSignal,
+    timeoutMs?: number,
   ): Promise<http.IncomingMessage> {
     const url = new URL(path, this.base);
     const lib = url.protocol === 'https:' ? https : http;
     const payload = body === undefined ? undefined : JSON.stringify(body);
     return new Promise((resolve, reject) => {
+      let answer: http.IncomingMessage | undefined;
       const req = lib.request(
         url,
         {
           method,
           agent: this.agent,
           signal,
+          ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
           headers: {
             Authorization: `Bearer ${this.token()}`,
             Accept: 'application/json',
@@ -117,8 +128,21 @@ export class KubeClient {
             ...headers,
           },
         },
-        resolve,
+        (res) => {
+          answer = res;
+          resolve(res);
+        },
       );
+      if (timeoutMs !== undefined) {
+        const seconds = Math.round(timeoutMs / 1000);
+        // An answer that stops halfway is destroyed itself: through the request, its reader would
+        // only see "aborted".
+        req.on('timeout', () =>
+          (answer ?? req).destroy(
+            new Error(`Kubernetes API: no answer within ${seconds}s on ${method} ${url.pathname}`),
+          ),
+        );
+      }
       req.on('error', reject);
       if (payload !== undefined) req.write(payload);
       req.end();
@@ -126,7 +150,8 @@ export class KubeClient {
   }
 
   private async json<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, signal?: AbortSignal): Promise<T> {
-    const res = await this.request(method, path, body, headers, signal);
+    const timeoutMs = this.options.timeoutMs ?? KUBE_TIMEOUT_MS;
+    const res = await this.request(method, path, body, headers, signal, timeoutMs);
     const text = await readBody(res);
     const status = res.statusCode ?? 0;
     if (status < 200 || status >= 300) throw new KubeApiError(status, path, text);
@@ -164,6 +189,7 @@ export class KubeClient {
     const sep = path.includes('?') ? '&' : '?';
     const rv = resourceVersion ? `&resourceVersion=${encodeURIComponent(resourceVersion)}` : '';
     const url = `${path}${sep}watch=true&allowWatchBookmarks=true${rv}`;
+    // No idle timeout: a quiet watch sends nothing for minutes, and the server ends it itself.
     const res = await this.request('GET', url, undefined, {}, signal);
     const status = res.statusCode ?? 0;
     if (status !== 200) {
