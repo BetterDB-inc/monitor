@@ -8,6 +8,7 @@ import {
   type PendingInterrupt,
 } from '@betterdb/shared';
 import type { PresetDefinition } from './types';
+import { storedCheckpoint, storedWrite } from './langgraph-serde';
 import {
   chatRole,
   fail,
@@ -24,6 +25,8 @@ const SESSION_MARKER = ':session:';
 const CHECKPOINT_MARKER = ':checkpoint:';
 const LATEST_SUFFIX = ':__checkpoint_latest';
 const WRITES_MARKER = ':writes:';
+// The Python saver keeps the fields of a subgraph under `ns:{url-encoded checkpoint_ns}|`.
+const SUBGRAPH_FIELD = /^(.*):ns:[^:|]+\|(?:__checkpoint_latest|checkpoint:[^:]*|writes:[^:]*)$/s;
 const MESSAGES_CHANNEL = 'messages';
 const INTERRUPT_CHANNEL = '__interrupt__';
 const RESUME_CHANNEL = '__resume__';
@@ -106,10 +109,11 @@ function parseWritten(entry: unknown): ParsedMessage {
 function parseCheckpoint(value: unknown): ParsedMessage[] {
   if (typeof value !== 'string') return fail('Expected a string value');
   const doc = parseJson(value);
-  if (!isRecord(doc) || !isRecord(doc.checkpoint) || !isRecord(doc.checkpoint.channel_values)) {
+  const checkpoint = isRecord(doc) ? storedCheckpoint(doc) : null;
+  if (!isRecord(checkpoint) || !isRecord(checkpoint.channel_values)) {
     return fail('Value is not a checkpoint');
   }
-  const messages = doc.checkpoint.channel_values.messages;
+  const messages = checkpoint.channel_values.messages;
   if (messages === undefined) return [];
   if (!Array.isArray(messages)) return fail('Checkpoint messages are not a list');
   return messages.map(parseMessage);
@@ -123,7 +127,7 @@ interface WriteKey {
 }
 
 type KeyParts =
-  | { threadId: string; kind: 'latest' | 'field' }
+  | { threadId: string; kind: 'latest' | 'field' | 'subgraph' }
   | { threadId: string; kind: 'checkpoint'; checkpointId: string }
   | { threadId: string; kind: 'write'; write: WriteKey };
 
@@ -145,6 +149,8 @@ function writeOf(tail: string): WriteKey | null {
 }
 
 function partsOf(rest: string): KeyParts | null {
+  const subgraph = SUBGRAPH_FIELD.exec(rest);
+  if (subgraph) return { threadId: subgraph[1], kind: 'subgraph' };
   if (rest.endsWith(LATEST_SUFFIX)) {
     return { threadId: rest.slice(0, -LATEST_SUFFIX.length), kind: 'latest' };
   }
@@ -221,7 +227,7 @@ const defaultPattern = (prefix: string) =>
   `${escapeGlob(prefix.replace(/:+$/, ''))}${SESSION_MARKER}*`;
 
 function parseWrite(value: string): ParsedMessage[] {
-  const written = parseJson(value);
+  const written = storedWrite(parseJson(value));
   return (Array.isArray(written) ? written : [written]).map(parseWritten);
 }
 
@@ -231,7 +237,7 @@ interface RaisedInterrupt {
 }
 
 function interruptsOf(value: string): RaisedInterrupt[] {
-  const written = parseJson(value);
+  const written = storedWrite(parseJson(value));
   return (Array.isArray(written) ? written : [written]).map((entry) =>
     isRecord(entry)
       ? {
@@ -291,6 +297,7 @@ export function createAgentCachePreset(pattern?: string): PresetDefinition {
     const newestId = newestCheckpointId(entries);
     return entries
       .filter(({ key, parts }) => {
+        if (parts?.kind === 'subgraph') return false;
         if (isCheckpoint(parts)) return key === newest;
         if (parts?.kind !== 'write') return true;
         return parts.write.checkpointId === newestId;
