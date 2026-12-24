@@ -13,6 +13,8 @@ interface FakeNode {
   migrating: Map<number, string>;
   keys: Map<string, string>;
   down: boolean;
+  /** Down, but the others only suspect it so far (`fail?`) and still list it as the owner. */
+  suspected?: boolean;
 }
 
 const mockNodes = new Map<string, FakeNode>();
@@ -21,6 +23,10 @@ const mockOpened: string[] = [];
 const mockScans: string[] = [];
 let mockOnScan: (host: string, cursor: string) => void = () => undefined;
 let mockOnDbsize: (host: string) => void = () => undefined;
+/** Runs before a CLUSTER command is answered; it may throw the reply. */
+let mockOnCluster: (host: string, command: string) => void = () => undefined;
+/** Runs after COUNTKEYSINSLOT has counted, before the next command. */
+let mockAfterCount: (host: string, slot: number) => void = () => undefined;
 let mockTypeError: ((host: string, key: string) => string | undefined) | undefined;
 
 const mockSlot = (key: string) => calculateSlot(key);
@@ -32,7 +38,7 @@ const mockNodesRaw = (asked: string) =>
       const flags = [
         ...(node.host === asked ? ['myself'] : []),
         node.role,
-        ...(node.down ? ['fail'] : []),
+        ...(node.down ? [node.suspected ? 'fail?' : 'fail'] : []),
       ].join(',');
       const own = [...node.slots].sort((a, b) => a - b).map(String);
       const open =
@@ -81,8 +87,13 @@ jest.mock('iovalkey', () => {
       disconnect: jest.fn(),
       call: async (...args: string[]) => {
         if (node().down) throw new Error('Connection is closed.');
+        mockOnCluster(opts.host, args[1]);
         const inSlot = () => [...node().keys.keys()].filter((key) => mockSlot(key) === Number(args[2]));
-        if (args[1] === 'COUNTKEYSINSLOT') return inSlot().length;
+        if (args[1] === 'COUNTKEYSINSLOT') {
+          const counted = inSlot().length;
+          mockAfterCount(opts.host, Number(args[2]));
+          return counted;
+        }
         if (args[1] === 'GETKEYSINSLOT') return inSlot().slice(0, Number(args[3]));
         return mockNodesRaw(opts.host);
       },
@@ -208,6 +219,8 @@ beforeEach(() => {
   mockScans.length = 0;
   mockOnScan = () => undefined;
   mockOnDbsize = () => undefined;
+  mockOnCluster = () => undefined;
+  mockAfterCount = () => undefined;
   mockTypeError = undefined;
   for (const host of ['a', 'b', 'c']) addNode(host);
   for (const [index, key] of KEYS.entries()) {
@@ -356,6 +369,100 @@ describe('a command-mode copy while the source cluster changes', () => {
     });
     expect(mockTarget.size).toBe(24);
     expect(job).toMatchObject({ keysTransferred: 24, keysSkipped: 0, progress: 100 });
+  });
+
+  it.each([
+    ['had keys', 'key:2'],
+    ['was empty', 'empty'],
+  ])('copies a key written to a slot that %s after the catch-up counted it', async (_slot, tag) => {
+    const job = makeJob();
+    const slot = mockSlot(tag);
+    const written = `{${tag}}:written`;
+    nodeOf('c').slots.add(slot);
+    during('b', () => moveSlots('c', 'a', [slot]));
+    mockAfterCount = (host, counted) => {
+      if (host === 'a' && counted === slot) nodeOf('a').keys.set(written, 'new');
+    };
+    await run(job);
+    expect(mockTarget.get(written)).toBe('new');
+    expect(mockTarget.size).toBe(25);
+    expect(job).toMatchObject({ keysTransferred: 25, keysSkipped: 0, progress: 100 });
+  });
+
+  const runWaiting = (job: ExecutionJob, catchUpWaitMs: number, failoverWaitMs: number) =>
+    runCommandMigration({
+      sourceConfig: source,
+      targetConfig: target,
+      sourceIsCluster: true,
+      targetIsCluster: false,
+      job,
+      maxLogLines: 200,
+      catchUpWaitMs,
+      failoverWaitMs,
+    });
+
+  it('reads a promoted replica again when its first reads fail after the catch-up reads', async () => {
+    const job = makeJob();
+    let refusals = 0;
+    during('c', () => {
+      nodeOf('c').down = true;
+      setTimeout(() => failOver('c', 'c2'), 150);
+    });
+    mockOnCluster = (host) => {
+      if (host === 'c2' && refusals++ < 2) throw new Error('LOADING dataset in memory');
+    };
+    await runWaiting(job, 1, 10_000);
+    expect(refusals).toBeGreaterThan(2);
+    expect(mockTarget.size).toBe(24);
+    expect(job).toMatchObject({ keysTransferred: 24, keysSkipped: 0, progress: 100 });
+  });
+
+  it('stops retrying a promoted replica that never answers when the failover wait is over', async () => {
+    const job = makeJob();
+    during('c', () => {
+      failOver('c', 'c2');
+      nodeOf('c').down = true;
+      nodeOf('c2').down = true;
+    });
+    await expect(runWaiting(job, 1, 100)).rejects.toThrow('kept moving or could not be read');
+  });
+
+  it('counts the failover wait from the end of the catch-up reads, not from the failure', async () => {
+    const job = makeJob();
+    // The catch-up reads alone wait 620 ms, longer than the whole failover wait.
+    during('c', () => {
+      nodeOf('c').down = true;
+      setTimeout(() => failOver('c', 'c2'), 800);
+    });
+    await runWaiting(job, 20, 500);
+    expect(mockTarget.size).toBe(24);
+    expect(job.progress).toBe(100);
+  });
+
+  it('reads an owner that appears only at the look that would end the job', async () => {
+    const job = makeJob();
+    let looks = 0;
+    during('c', () => {
+      nodeOf('c').down = true;
+      // Two looks per catch-up read; the 11th is the one after the fifth read.
+      mockOnCluster = (host) => {
+        if (host === 'a' && ++looks === 11) failOver('c', 'c2');
+      };
+    });
+    await runWaiting(job, 0, 0);
+    expect(mockTarget.size).toBe(24);
+    expect(job.progress).toBe(100);
+  });
+
+  it('waits for the failover of a primary that is down but only suspected so far', async () => {
+    const job = makeJob();
+    during('c', () => {
+      Object.assign(nodeOf('c'), { down: true, suspected: true });
+      setTimeout(() => failOver('c', 'c2'), 150);
+    });
+    await runWaiting(job, 1, 10_000);
+    expect(mockTarget.size).toBe(24);
+    expect(job.progress).toBe(100);
   });
 
   it('fails when a primary dies without a replica before its scan starts', async () => {

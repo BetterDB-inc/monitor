@@ -413,8 +413,9 @@ the node that owns them now (with `CLUSTER GETKEYSINSLOT`, or a SCAN of that nod
 when an ACL rule refuses it), up to 5 times with a growing wait in between, and the
 job says so in a notice. A slot one node has already copied is not copied again
 when a node read later serves it. A source node that dies is treated the same way
-once its replica takes over; while slots have no live owner, the job waits up to
-twice the source's `cluster-node-timeout` for a replica to take over. Each key is
+once its replica takes over. When those reads are used up and slots had no live
+owner, or one that refused connections, the job waits for a replica and retries
+its reads for up to twice the source's `cluster-node-timeout` more. Each key is
 counted once in the totals, however often its slot was read.
 
 When slots cannot be confirmed (a slot left half migrated by a stopped

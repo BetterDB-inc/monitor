@@ -44,9 +44,9 @@ export interface CommandMigrationOptions {
   maxLogLines: number;
   catchUpWaitMs?: number;
   /**
-   * How long slots that no live primary owns are waited for, after the catch-up reads
-   * are used up, before the job fails. Defaults to twice the source's `cluster-node-timeout`,
-   * the time a replica needs to take over.
+   * How long slots that had no live primary are still waited for and read again, counted
+   * from when the catch-up reads are used up, before the job fails. Defaults to twice the
+   * source's `cluster-node-timeout`, the time a replica needs to take over.
    */
   failoverWaitMs?: number;
 }
@@ -365,20 +365,39 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
 
       const copiedAgain = new Set<number>();
       const firstWait = opts.catchUpWaitMs ?? CATCH_UP_WAIT_MS;
-      let failoverWait = opts.failoverWaitMs;
-      // When the slots with no live owner were first seen, while a replica may still take over.
-      let ownerlessSince: number | undefined;
+      // Slots seen without a live owner, or whose owner refused a connection. Until they are
+      // read, a replica may still be taking over, or loading, after the catch-up reads.
+      const failingOver = new Set<number>();
+      // The slots that had no live owner at the last look.
+      let ownerless = new Set<number>();
+      const lookForOwners = (slots: ReadonlySet<number>, owners: ReadonlyMap<number, SourceNodeAddress>) => {
+        ownerless = new Set([...slots].filter((slot) => !owners.has(slot)));
+        for (const slot of ownerless) failingOver.add(slot);
+      };
+      // Set once the catch-up reads are used up, so their waits do not eat into it.
+      let failoverDeadline: number | undefined;
+      let lastReadGiven = false;
       for (let attempt = 1; ; attempt++) {
         if (isCancelled(job)) return;
         const owners = await currentOwners();
         const missing = coverage.uncovered(new Set([...expected, ...owners.keys()]));
         if (missing.size === 0) break;
-        const ownerless = [...missing].some((slot) => !owners.has(slot));
-        ownerlessSince = ownerless ? (ownerlessSince ?? Date.now()) : undefined;
+        const ownerAppeared = [...missing].some((slot) => ownerless.has(slot) && owners.has(slot));
+        lookForOwners(missing, owners);
         if (attempt > MAX_CATCH_UPS) {
-          if (ownerless) failoverWait ??= 2 * (await nodeTimeoutOf(sourceNodes));
-          const awaitingFailover = ownerless && Date.now() - ownerlessSince! < failoverWait!;
-          if (!awaitingFailover) {
+          let retry = false;
+          if ([...missing].some((slot) => failingOver.has(slot))) {
+            failoverDeadline ??=
+              Date.now() + (opts.failoverWaitMs ?? 2 * (await nodeTimeoutOf(sourceNodes)));
+            retry = Date.now() < failoverDeadline;
+            // An owner that appeared since the last look has not been read at all. It gets one
+            // read even past the deadline, once, so slots that keep flapping still end the job.
+            if (!retry && ownerAppeared && !lastReadGiven) {
+              lastReadGiven = true;
+              retry = true;
+            }
+          }
+          if (!retry) {
             throw new Error(
               `${slotsText(missing.size)} kept moving or could not be read, so keys of ` +
               `${slotRangesText(missing)} may be missing on the target. Wait until the source cluster ` +
@@ -389,18 +408,21 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
         }
         log(job, maxLogLines,
           `${slotsText(missing.size)} changed owner during the copy (${slotRangesText(missing)}); ` +
-          (ownerless
+          (ownerless.size > 0
             ? 'some have no live owner yet, waiting for a replica to take over'
             : 'reading them from the node that owns them now'));
+        const wait = Math.min(firstWait * 2 ** (attempt - 1), firstWait * MAX_CATCH_UP_WAIT_FACTOR);
         await waitUnlessCancelled(
           job,
-          Math.min(firstWait * 2 ** (attempt - 1), firstWait * MAX_CATCH_UP_WAIT_FACTOR),
+          failoverDeadline === undefined ? wait : Math.min(wait, failoverDeadline - Date.now()),
         );
         if (isCancelled(job)) return;
 
         for (const slot of missing) copiedAgain.add(slot);
 
-        for (const owner of ownersOf(missing, await currentOwners())) {
+        const readFrom = await currentOwners();
+        lookForOwners(missing, readFrom);
+        for (const owner of ownersOf(missing, readFrom)) {
           const name = nodeName(owner.host, owner.port);
           try {
             const node = sourceNodes.find((known) => known.name === name) ?? (await openSourceNode(owner));
@@ -408,6 +430,8 @@ export async function runCommandMigration(opts: CommandMigrationOptions): Promis
           } catch (err: unknown) {
             lastNodeError = `${name}: ${messageOf(err)}`;
             log(job, maxLogLines, `Could not connect to ${lastNodeError}`);
+            // Down, but not marked failed yet: its replica takes over only after that.
+            for (const slot of missing) if (readFrom.get(slot) === owner) failingOver.add(slot);
           }
         }
       }
@@ -478,6 +502,10 @@ async function servedBy(client: Valkey): Promise<Set<number>> {
  * The keys of a node, page by page. With `wanted`, only the keys of those slots, read slot
  * by slot with CLUSTER GETKEYSINSLOT, or with a SCAN of the whole node when the source
  * refuses that command (an ACL rule).
+ *
+ * GETKEYSINSLOT returns at most as many keys as it is asked for, so its reply is all of the
+ * slot only when it is shorter than that. COUNTKEYSINSLOT is just the first guess: a key
+ * written after it would otherwise push another one out of the reply.
  */
 async function* keyPages(client: Valkey, wanted: ReadonlySet<number> | null): AsyncGenerator<string[]> {
   let left = wanted;
@@ -487,10 +515,13 @@ async function* keyPages(client: Valkey, wanted: ReadonlySet<number> | null): As
     let keys: string[];
     for (; index < slots.length; index++) {
       try {
-        const count = Number(await client.call('CLUSTER', 'COUNTKEYSINSLOT', String(slots[index])));
-        keys = count > 0
-          ? ((await client.call('CLUSTER', 'GETKEYSINSLOT', String(slots[index]), String(count))) as string[])
-          : [];
+        const slot = String(slots[index]);
+        let limit = Number(await client.call('CLUSTER', 'COUNTKEYSINSLOT', slot)) + 1;
+        for (;;) {
+          keys = (await client.call('CLUSTER', 'GETKEYSINSLOT', slot, String(limit))) as string[];
+          if (keys.length < limit) break;
+          limit *= 2;
+        }
       } catch (err) {
         if (client.status !== 'ready') throw err;
         break;
