@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Fixed
+
+- **OpenAI Agents SDK 0.30 support** (`betterdb_agent_cache.adapters.openai_agents`).
+  `CachedModel` forwards the new `Model.get_live_input_mode()` and
+  `Model.with_turn_decision()` to the wrapped model; before, the SDK defaults hid
+  the wrapped model's own. It does not report dispatch (`_reports_dispatch()` is
+  always false), so the runner charges each turn up front, also on a cache hit.
+- Responses that do not end the turn (`end_turn=False`, a `checkpoint_reason`, or
+  a terminal event the SDK rejected) are no longer stored. A cache hit lost that
+  decision and ended the run with the progress message as its final output.
+
 ## [0.14.0] - 2026-12-18
 
 ### Added
