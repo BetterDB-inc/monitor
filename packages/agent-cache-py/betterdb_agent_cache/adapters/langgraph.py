@@ -5,9 +5,17 @@ session tier. Works on vanilla Valkey 7+ — no modules, no RedisJSON, no
 RediSearch required.
 
 Storage layout in the session tier:
-  ``{name}:session:{thread_id}:checkpoint:{checkpoint_id}`` = JSON(CheckpointTuple)
-  ``{name}:session:{thread_id}:__checkpoint_latest``        = JSON(latest CheckpointTuple)
-  ``{name}:session:{thread_id}:writes:{ckpt_id}|{task_id}|{channel}|{idx}`` = JSON(value)
+  ``{name}:session:{thread_id}:checkpoint:{checkpoint_id}`` = JSON envelope
+  ``{name}:session:{thread_id}:__checkpoint_latest``        = JSON envelope (latest)
+  ``{name}:session:{thread_id}:writes:{ckpt_id}|{task_id}|{channel}|{idx}`` = JSON envelope
+
+A subgraph has its own ``checkpoint_ns``; its fields carry an ``ns:{quoted ns}|`` prefix, so
+a subgraph never overwrites its parent's checkpoints. The root graph's fields have no prefix.
+
+Checkpoints, metadata and writes go through the saver's ``serde`` (LangGraph's
+``JsonPlusSerializer`` by default), base64-encoded inside the JSON envelope, so messages,
+Pydantic models, dataclasses, interrupts, bytes and datetimes come back as they were stored.
+Fields written by older versions hold plain JSON and are still read.
 
 Known limitations:
   - The general ``alist()`` path loads all checkpoint data for a thread before
@@ -24,61 +32,40 @@ Usage::
 """
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
-from collections import ChainMap
-from typing import TYPE_CHECKING, Any, AsyncIterator, Optional
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Optional
 from urllib.parse import quote, unquote
 
 
-def _make_serializable(obj: Any) -> Any:
-    """Recursively convert to JSON-safe types.
-
-    - ChainMap → dict
-    - Unserializable leaf values are dropped (returns sentinel and caller skips them)
-    """
-    if isinstance(obj, ChainMap):
-        return _make_serializable(dict(obj))
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            converted = _make_serializable(v)
-            if converted is not _SKIP:
-                out[k] = converted
-        return out
-    if isinstance(obj, (list, tuple)):
-        return [v for v in (_make_serializable(i) for i in obj) if v is not _SKIP]
-    try:
-        json.dumps(obj)
-        return obj
-    except (TypeError, ValueError):
-        return _SKIP
+def _thread_and_ns(config: Any) -> tuple[str, str]:
+    configurable = (config or {}).get("configurable") or {}
+    return configurable.get("thread_id") or "", configurable.get("checkpoint_ns") or ""
 
 
-_SKIP = object()  # sentinel for values that cannot be serialised
-
-
-def _clean_config(config: Any) -> dict:
-    """Return a storable copy of a LangGraph RunnableConfig.
-
-    Strips internal ``__pregel_*`` keys from ``configurable`` — these hold
-    non-serialisable runtime objects (Runtime, callbacks, etc.) that must not
-    be persisted.
-    """
-    if not isinstance(config, dict):
-        return {}
-    configurable = dict(config.get("configurable") or {})
-    for key in list(configurable):
-        if key.startswith("__pregel_"):
-            del configurable[key]
-    return {**{k: v for k, v in config.items() if k != "configurable"},
-            "configurable": configurable}
+def _stored_config(thread_id: str, ns: str, checkpoint_id: str | None) -> dict[str, Any]:
+    """The identifying part of a RunnableConfig: all a checkpoint needs to be found again."""
+    return {
+        "configurable": {
+            "thread_id": thread_id,
+            "checkpoint_ns": ns,
+            "checkpoint_id": checkpoint_id,
+        }
+    }
 
 try:
-    from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
+    from langgraph.checkpoint.base import (
+        WRITES_IDX_MAP,
+        BaseCheckpointSaver,
+        CheckpointTuple,
+    )
     from langchain_core.runnables import RunnableConfig
     _LANGGRAPH_AVAILABLE = True
 except ImportError:
     _LANGGRAPH_AVAILABLE = False
+    WRITES_IDX_MAP = {}  # type: ignore[assignment]
     BaseCheckpointSaver = object  # type: ignore[assignment,misc]
     CheckpointTuple = Any  # type: ignore[misc,assignment]
     RunnableConfig = Any  # type: ignore[misc,assignment]
@@ -89,6 +76,31 @@ if TYPE_CHECKING:
     from ..agent_cache import AgentCache
 
 _LATEST_FIELD = "__checkpoint_latest"
+_NS_FIELD_PREFIX = "ns:"
+# Marks a field written through the serde. Fields without it are plain JSON from older versions.
+_ENVELOPE_VERSION = 2
+
+
+def _ns_prefix(ns: str) -> str:
+    return f"{_NS_FIELD_PREFIX}{quote(ns, safe='')}|" if ns else ""
+
+
+def _split_ns(field: str) -> tuple[str, str]:
+    """Split a stored field into its checkpoint_ns and the rest."""
+    if not field.startswith(_NS_FIELD_PREFIX):
+        return "", field
+    encoded, _, rest = field[len(_NS_FIELD_PREFIX):].partition("|")
+    return unquote(encoded), rest
+
+
+def _checkpoint_ref(data: dict[str, Any]) -> tuple[str, str, str]:
+    """(checkpoint_ns, checkpoint_id, ts) of a stored checkpoint, in either format."""
+    configurable = (data.get("config") or {}).get("configurable") or {}
+    ns = configurable.get("checkpoint_ns") or ""
+    if data.get("v") == _ENVELOPE_VERSION:
+        return ns, configurable.get("checkpoint_id") or "", data.get("ts") or ""
+    checkpoint = data.get("checkpoint") or {}
+    return ns, checkpoint.get("id") or "", checkpoint.get("ts") or ""
 
 
 class BetterDBSaver(BaseCheckpointSaver):
@@ -103,35 +115,68 @@ class BetterDBSaver(BaseCheckpointSaver):
         super().__init__()
         self._cache = cache
 
+    # ── Serialisation ─────────────────────────────────────────────────────
+
+    def _encode(self, value: Any) -> dict[str, str]:
+        type_, payload = self.serde.dumps_typed(value)
+        return {"type": type_, "data": base64.b64encode(payload).decode("ascii")}
+
+    def _decode(self, value: dict[str, str]) -> Any:
+        return self.serde.loads_typed((value["type"], base64.b64decode(value["data"])))
+
+    def _decode_write(self, raw: str) -> tuple[str, Any]:
+        stored = json.loads(raw)
+        if isinstance(stored, dict) and stored.get("v") == _ENVELOPE_VERSION:
+            return stored["task_path"], self._decode(stored["value"])
+        return "", stored
+
+    def _to_tuple(
+        self, thread_id: str, data: dict[str, Any], write_fields: dict[str, str]
+    ) -> CheckpointTuple:
+        ns, checkpoint_id, _ = _checkpoint_ref(data)
+        pending = _extract_pending_writes(write_fields, checkpoint_id, self._decode_write)
+        if data.get("v") == _ENVELOPE_VERSION:
+            checkpoint, metadata = self._decode(data["checkpoint"]), self._decode(data["metadata"])
+        else:
+            checkpoint, metadata = data.get("checkpoint"), data.get("metadata")
+        return CheckpointTuple(
+            config=_stored_config(thread_id, ns, checkpoint_id),  # type: ignore[arg-type]
+            checkpoint=checkpoint,  # type: ignore[arg-type]
+            metadata=metadata,  # type: ignore[arg-type]
+            parent_config=data.get("parent_config"),
+            pending_writes=pending,
+        )
+
     # ── Read ──────────────────────────────────────────────────────────────
 
     async def aget_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:
-        thread_id: str = (config.get("configurable") or {}).get("thread_id", "")
+        thread_id, ns = _thread_and_ns(config)
         if not thread_id:
             return None
 
+        prefix = _ns_prefix(ns)
         checkpoint_id: str | None = (config.get("configurable") or {}).get("checkpoint_id")
         field = f"checkpoint:{checkpoint_id}" if checkpoint_id else _LATEST_FIELD
 
-        data = await self._cache.session.get(thread_id, field)
-        if not data:
+        data = _parse(await self._cache.session.get(thread_id, prefix + field))
+        if checkpoint_id is None and data is not None and _checkpoint_ref(data)[0] != ns:
+            # Older versions let a subgraph overwrite the root graph's latest pointer. The root
+            # checkpoints themselves are intact, so take the newest of them.
+            data = await self._newest_legacy_root(thread_id)
+        if data is None or _checkpoint_ref(data)[0] != ns:
             return None
 
-        try:
-            tuple_data: dict[str, Any] = json.loads(data)
-        except (json.JSONDecodeError, ValueError):
-            return None
+        resolved_id = _checkpoint_ref(data)[1]
+        write_fields = await self._cache.session.scan_fields_by_prefix(
+            thread_id, f"{prefix}writes:{quote(resolved_id, safe='')}|"
+        )
+        return self._to_tuple(thread_id, data, _strip_prefix(write_fields, prefix))
 
-        resolved_id = checkpoint_id or (tuple_data.get("checkpoint") or {}).get("id")
-        if resolved_id:
-            write_fields = await self._cache.session.scan_fields_by_prefix(
-                thread_id, f"writes:{quote(resolved_id, safe='')}|"
-            )
-            pending = _extract_pending_writes(write_fields, resolved_id)
-            if pending:
-                tuple_data["pending_writes"] = pending
-
-        return _dict_to_tuple(tuple_data)
+    async def _newest_legacy_root(self, thread_id: str) -> Optional[dict[str, Any]]:
+        fields = await self._cache.session.scan_fields_by_prefix(thread_id, "checkpoint:")
+        parsed = [data for data in map(_parse, fields.values()) if data is not None]
+        roots = [data for data in parsed if _checkpoint_ref(data)[0] == ""]
+        return max(roots, key=_sort_key, default=None)
 
     async def alist(  # type: ignore[override]
         self,
@@ -141,95 +186,55 @@ class BetterDBSaver(BaseCheckpointSaver):
         before: Optional[RunnableConfig] = None,
         limit: Optional[int] = None,
     ) -> AsyncIterator[CheckpointTuple]:
-        async for item in self._alist_impl(config, filter=filter, before=before, limit=limit):
-            yield item
-
-    async def _alist_impl(
-        self,
-        config: Optional[RunnableConfig],
-        *,
-        filter: Optional[dict[str, Any]] = None,
-        before: Optional[RunnableConfig] = None,
-        limit: Optional[int] = None,
-    ) -> AsyncIterator[CheckpointTuple]:  # type: ignore[override]
-        thread_id: str = ((config or {}).get("configurable") or {}).get("thread_id", "")
+        thread_id, _ = _thread_and_ns(config)
         if not thread_id:
             return
+        configurable = (config or {}).get("configurable") or {}
+        # As in LangGraph's own savers, no checkpoint_ns means every namespace of the thread.
+        wanted_ns: str | None = configurable.get("checkpoint_ns")
+        wanted_id: str | None = configurable.get("checkpoint_id")
 
-        # Fast path: limit=1, no before filter, no metadata filter → read the latest pointer directly
-        if limit == 1 and not before and not filter:
-            latest = await self._cache.session.get(thread_id, _LATEST_FIELD)
-            if latest:
-                try:
-                    td: dict[str, Any] = json.loads(latest)
-                    ckpt_id = (td.get("checkpoint") or {}).get("id")
-                    if ckpt_id:
-                        write_fields = await self._cache.session.scan_fields_by_prefix(
-                            thread_id, f"writes:{quote(ckpt_id, safe='')}|"
-                        )
-                        pending = _extract_pending_writes(write_fields, ckpt_id)
-                        if pending:
-                            td["pending_writes"] = pending
-                    yield _dict_to_tuple(td)
-                except (json.JSONDecodeError, ValueError):
-                    pass
+        # Fast path: the latest checkpoint of the namespace (the root graph's when none is
+        # given), without loading the thread.
+        if limit == 1 and not before and not filter and wanted_id is None:
+            latest = await self.aget_tuple(config)  # type: ignore[arg-type]
+            if latest is not None:
+                yield latest
             return
 
-        # General path: load all fields, partition into checkpoints and writes
-        all_fields = await self._cache.session.get_all(thread_id)
-        write_map: dict[str, str] = {}
+        # General path: load all fields, partition into checkpoints and writes by namespace
+        writes_by_ns: dict[str, dict[str, str]] = {}
         checkpoints: list[dict[str, Any]] = []
+        for field, value in (await self._cache.session.get_all(thread_id)).items():
+            ns, name = _split_ns(field)
+            if name.startswith("writes:"):
+                writes_by_ns.setdefault(ns, {})[name] = value
+            elif name.startswith("checkpoint:"):
+                data = _parse(value)
+                if data is not None:
+                    checkpoints.append(data)
+        checkpoints.sort(key=_sort_key, reverse=True)
 
-        for field_name, value in all_fields.items():
-            if field_name.startswith("writes:"):
-                write_map[field_name] = value
-            elif field_name.startswith("checkpoint:"):
-                try:
-                    checkpoints.append(json.loads(value))
-                except (json.JSONDecodeError, ValueError):
-                    pass
-
-        # Attach pending writes
-        for td in checkpoints:
-            ckpt_id = (td.get("checkpoint") or {}).get("id")
-            if ckpt_id:
-                pending = _extract_pending_writes(write_map, ckpt_id)
-                if pending:
-                    td["pending_writes"] = pending
-
-        # Sort by timestamp descending
-        def _ts_key(td: dict[str, Any]) -> tuple[int, str]:
-            ts: str = (td.get("checkpoint") or {}).get("ts", "")
-            try:
-                from datetime import datetime, timezone
-                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                return (1, dt.isoformat())
-            except (ValueError, AttributeError):
-                return (0, ts)
-
-        checkpoints.sort(key=_ts_key, reverse=True)
-
-        # Apply before filter
         before_id: str | None = ((before or {}).get("configurable") or {}).get("checkpoint_id")
-        if before_id and not any((td.get("checkpoint") or {}).get("id") == before_id for td in checkpoints):
-            return
+        if before_id:
+            index = next((i for i, d in enumerate(checkpoints) if _checkpoint_ref(d)[1] == before_id), None)
+            if index is None:
+                return
+            checkpoints = checkpoints[index + 1:]
 
-        started = before_id is None
         yielded = 0
-
-        for td in checkpoints:
-            if not started:
-                if (td.get("checkpoint") or {}).get("id") == before_id:
-                    started = True
-                continue
+        for data in checkpoints:
             if limit is not None and yielded >= limit:
                 break
-            # Apply metadata filter if provided
-            if filter:
-                meta = td.get("metadata") or {}
-                if not all(meta.get(k) == v for k, v in filter.items()):
-                    continue
-            yield _dict_to_tuple(td)
+            ns, checkpoint_id, _ = _checkpoint_ref(data)
+            if wanted_ns is not None and ns != wanted_ns:
+                continue
+            if wanted_id is not None and checkpoint_id != wanted_id:
+                continue
+            item = self._to_tuple(thread_id, data, writes_by_ns.get(ns, {}))
+            if filter and any((item.metadata or {}).get(k) != v for k, v in filter.items()):
+                continue
+            yield item
             yielded += 1
 
     # ── Write ─────────────────────────────────────────────────────────────
@@ -241,53 +246,59 @@ class BetterDBSaver(BaseCheckpointSaver):
         metadata: Any,
         new_versions: Any,
     ) -> RunnableConfig:
-        thread_id = (config.get("configurable") or {}).get("thread_id")
+        thread_id, ns = _thread_and_ns(config)
         if not thread_id:
             raise AgentCacheUsageError("aput() requires config['configurable']['thread_id']")
 
-        checkpoint_id = checkpoint.get("id") if isinstance(checkpoint, dict) else getattr(checkpoint, "id", None)
-        parent_config = _clean_config(config)
-        parent_checkpoint_id = (parent_config.get("configurable") or {}).get("checkpoint_id")
-        clean = _clean_config(config)
-        clean.setdefault("configurable", {})["checkpoint_id"] = checkpoint_id
-        stored = {
-            "config": clean,
-            "checkpoint": checkpoint,
-            "metadata": metadata,
-            "parent_config": parent_config if parent_checkpoint_id else None,
-        }
-        serialised = json.dumps(_make_serializable(stored))
+        checkpoint_id = checkpoint["id"]
+        parent_id = (config.get("configurable") or {}).get("checkpoint_id")
+        stored = json.dumps({
+            "v": _ENVELOPE_VERSION,
+            "config": _stored_config(thread_id, ns, checkpoint_id),
+            "parent_config": _stored_config(thread_id, ns, parent_id) if parent_id else None,
+            "ts": checkpoint.get("ts"),
+            "checkpoint": self._encode(checkpoint),
+            "metadata": self._encode(metadata),
+        })
 
-        await self._cache.session.set(thread_id, f"checkpoint:{checkpoint_id}", serialised)
-        await self._cache.session.set(thread_id, _LATEST_FIELD, serialised)
+        # The checkpoint first, so the latest pointer never names one that is not there.
+        prefix = _ns_prefix(ns)
+        await self._cache.session.set(thread_id, f"{prefix}checkpoint:{checkpoint_id}", stored)
+        await self._cache.session.set(thread_id, f"{prefix}{_LATEST_FIELD}", stored)
 
         return {
             **config,
-            "configurable": {**(config.get("configurable") or {}), "checkpoint_id": checkpoint_id},
-        }  # return original (with runtime objects) so LangGraph can continue using it
+            "configurable": {
+                **(config.get("configurable") or {}),
+                "checkpoint_ns": ns,
+                "checkpoint_id": checkpoint_id,
+            },
+        }  # keeps the runtime objects LangGraph put in the config
 
     async def aput_writes(
         self,
         config: RunnableConfig,
         writes: list[tuple[str, Any]],
         task_id: str,
+        task_path: str = "",
     ) -> None:
-        thread_id = (config.get("configurable") or {}).get("thread_id")
+        thread_id, ns = _thread_and_ns(config)
         checkpoint_id = (config.get("configurable") or {}).get("checkpoint_id")
         if not thread_id or not checkpoint_id:
             raise AgentCacheUsageError(
                 "aput_writes() requires both thread_id and checkpoint_id in config['configurable']"
             )
 
-        encoded_ckpt = quote(checkpoint_id, safe="")
-        encoded_task = quote(task_id, safe="")
-        import asyncio
-
+        base = f"{_ns_prefix(ns)}writes:{quote(checkpoint_id, safe='')}|{quote(task_id, safe='')}"
         await asyncio.gather(*(
             self._cache.session.set(
                 thread_id,
-                f"writes:{encoded_ckpt}|{encoded_task}|{quote(channel, safe='')}|{i}",
-                json.dumps(_make_serializable(value)),
+                f"{base}|{quote(channel, safe='')}|{WRITES_IDX_MAP.get(channel, i)}",
+                json.dumps({
+                    "v": _ENVELOPE_VERSION,
+                    "task_path": task_path,
+                    "value": self._encode(value),
+                }),
             )
             for i, (channel, value) in enumerate(writes)
         ))
@@ -314,48 +325,62 @@ class BetterDBSaver(BaseCheckpointSaver):
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+def _parse(raw: str | None) -> Optional[dict[str, Any]]:
+    """A stored checkpoint, or None when it is absent or not a JSON object."""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _sort_key(data: dict[str, Any]) -> tuple[int, str, str]:
+    """Orders by timestamp, then id; an unreadable timestamp sorts as the oldest."""
+    _, checkpoint_id, ts = _checkpoint_ref(data)
+    try:
+        return 1, datetime.fromisoformat(ts.replace("Z", "+00:00")).isoformat(), checkpoint_id
+    except (ValueError, AttributeError):
+        return 0, str(ts), checkpoint_id
+
+
+def _strip_prefix(fields: dict[str, str], prefix: str) -> dict[str, str]:
+    return {field.removeprefix(prefix): value for field, value in fields.items()}
+
+
+def _decode_plain_write(raw: str) -> tuple[str, Any]:
+    return "", json.loads(raw)
+
+
 def _extract_pending_writes(
     all_fields: dict[str, str],
     checkpoint_id: str,
+    decode: Callable[[str], tuple[str, Any]] = _decode_plain_write,
 ) -> list[tuple[str, str, Any]]:
     """Reconstruct pending writes from session fields.
 
     Key format: writes:{encoded_ckpt_id}|{encoded_task_id}|{encoded_channel}|{idx}
     All components are URL-encoded; literal ``|`` inside values appears as ``%7C``.
+
+    Ordered by (task_path, task_id, idx), the order a live run applies them in.
     """
     prefix = f"writes:{quote(checkpoint_id, safe='')}|"
-    items: list[tuple[int, tuple[str, str, Any]]] = []
+    items: list[tuple[tuple[str, str, int], tuple[str, str, Any]]] = []
 
     for field, raw_value in all_fields.items():
         if not field.startswith(prefix):
             continue
-        rest = field[len(prefix):]
-        parts = rest.split("|")
+        parts = field[len(prefix):].split("|")
         if len(parts) != 3:
             continue
-        task_id = unquote(parts[0])
-        channel = unquote(parts[1])
+        task_id, channel = unquote(parts[0]), unquote(parts[1])
         try:
             idx = int(parts[2])
-            value = json.loads(raw_value)
-            items.append((idx, (task_id, channel, value)))
-        except (ValueError, json.JSONDecodeError):
-            pass
+            task_path, value = decode(raw_value)
+        except ValueError:
+            continue
+        items.append(((task_path, task_id, idx), (task_id, channel, value)))
 
-    items.sort(key=lambda x: x[0])
+    items.sort(key=lambda item: item[0])
     return [write for _, write in items]
-
-
-def _dict_to_tuple(data: dict[str, Any]) -> Any:
-    """Convert a stored dict back to a CheckpointTuple."""
-    try:
-        return CheckpointTuple(
-            config=data.get("config"),
-            checkpoint=data.get("checkpoint"),
-            metadata=data.get("metadata"),
-            parent_config=data.get("parent_config"),
-            pending_writes=data.get("pending_writes"),
-        )
-    except Exception:
-        # Fallback: return as-is if CheckpointTuple constructor doesn't match
-        return data

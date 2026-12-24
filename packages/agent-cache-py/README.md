@@ -65,7 +65,7 @@ Session fields are stored as individual Valkey keys (`{name}:session:{threadId}:
 
 ### Plain JSON strings vs RedisJSON for LangGraph checkpoints
 
-The LangGraph adapter stores checkpoints as plain JSON strings via `SET`/`GET`, not via RedisJSON path operations. This is the decision that makes the adapter work on vanilla Valkey 7+ and every managed service without module configuration. The trade-off is that `list()` with filtering requires SCAN + parse instead of indexed queries. For typical checkpoint volumes (hundreds to low thousands per thread), this is fast enough.
+The LangGraph adapter stores each checkpoint as one JSON string via `SET`/`GET`, not via RedisJSON path operations. State inside it is encoded with LangGraph's own serializer, so messages, Pydantic models and dataclasses come back as they were stored. This is the decision that makes the adapter work on vanilla Valkey 7+ and every managed service without module configuration. The trade-off is that `list()` with filtering requires SCAN + parse instead of indexed queries. For typical checkpoint volumes (hundreds to low thousands per thread), this is fast enough.
 
 ### Counter-based stats vs event streams
 
