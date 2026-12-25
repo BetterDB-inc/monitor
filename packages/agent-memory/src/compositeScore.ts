@@ -14,6 +14,9 @@ export interface CompositeScoreParams {
 
 /** True half-life decay: 1 at age 0, 0.5 at one halfLifeSeconds, approaching 0 beyond. */
 export function recencyDecay(ageSeconds: number, halfLifeSeconds: number): number {
+  if (ageSeconds <= 0) {
+    return 1;
+  }
   return Math.exp((-Math.LN2 * ageSeconds) / halfLifeSeconds);
 }
 

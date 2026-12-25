@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { compositeScore } from '../compositeScore';
+import { compositeScore, recencyDecay } from '../compositeScore';
 
 const W = { similarity: 0.6, recency: 0.25, importance: 0.15 };
 const HALF = 604800; // 7 days
@@ -68,5 +68,29 @@ describe('compositeScore', () => {
     const high = compositeScore({ ...base, importance: 0.9 });
     const low = compositeScore({ ...base, importance: 0.1 });
     expect(high).toBeGreaterThan(low);
+  });
+
+  it('clamps recencyDecay to 1 for negative ageSeconds (clock skew)', () => {
+    expect(recencyDecay(-HALF, HALF)).toBe(1);
+    expect(recencyDecay(-HALF * 1000, HALF)).toBe(1);
+  });
+
+  it('keeps compositeScore bounded and prevents skewed items from beating exact matches', () => {
+    const skewed = compositeScore({
+      similarity: 0.2,
+      importance: 0.5,
+      ageSeconds: -HALF * 10,
+      weights: W,
+      halfLifeSeconds: HALF,
+    });
+    const exact = compositeScore({
+      similarity: 1.0,
+      importance: 0.5,
+      ageSeconds: 0,
+      weights: W,
+      halfLifeSeconds: HALF,
+    });
+    expect(skewed).toBeLessThanOrEqual(1);
+    expect(exact).toBeGreaterThan(skewed);
   });
 });
