@@ -14640,7 +14640,14 @@ export class AnomalyService
       rolledBack?.trigger === 'verdict'
         ? (rollback ?? (action.rolledBackBy === null ? null : action))
         : action;
-    const { moves, slots } = movedBy ? placementMovesOf(movedBy) : { moves: [], slots: 0 };
+    // A guard stop says how far the move got when the runner passed its steps;
+    // without them (the start event was never raised) it reports the plan.
+    const reached =
+      rolledBack?.trigger === 'guard' && stoppedSteps && stoppedSteps.length > 0
+        ? stoppedMovesOf(stoppedSteps)
+        : null;
+    const { moves, slots } =
+      reached ?? (movedBy ? placementMovesOf(movedBy) : { moves: [], slots: 0 });
     const off = `the slot move off ${sourceAddr ?? action.sourceShardId}`;
     const shared = {
       sourceShardId: action.sourceShardId,
@@ -14668,11 +14675,15 @@ export class AnomalyService
     }
     if (!rolledBack) return;
     const why = action.message === null ? '' : `: ${action.message}`;
+    const stoppedAt = reached
+      ? `${off} after moving ${reached.slotsMoved} of ${reached.slots} slots (${reached.stepsText})`
+      : off;
     this.webhookEventsProService
       ?.dispatchPlacementActionRolledBack({
         ...rolledBack,
         ...shared,
-        message: ROLLED_BACK_SENTENCE[rolledBack.state](off, why),
+        ...(reached ? { slotsMoved: reached.slotsMoved } : {}),
+        message: ROLLED_BACK_SENTENCE[rolledBack.state](stoppedAt, why),
       })
       .catch((err) => {
         this.logger.error('Failed to dispatch placement.action.rolled_back webhook', err);
@@ -18012,20 +18023,15 @@ function stoppedOutcomeOf(step: PlacementStep): string {
   return step.startedAt !== null ? 'cancelled' : 'not sent';
 }
 
-function placementStoppedOf(
-  action: PlacementAction,
-  stoppedSteps: readonly PlacementStep[] | undefined,
-): Omit<PlacementActionStoppedData, 'timestamp' | 'instance' | 'connectionId' | 'node'> | null {
-  if (!stoppedSteps || stoppedSteps.length === 0 || action.kind === 'rollback') return null;
-  if (action.state !== 'failed' && action.state !== 'aborted' && action.state !== 'expired') {
-    return null;
-  }
-  // Every step finished: the move did not stop partway, it ended during
-  // verification (for example when its connection was removed).
-  if (stoppedSteps.every((step) => step.state === 'done')) return null;
-  const state = action.state;
-  const { sourceAddr } = placementMovesOf(action);
-  const ordered = [...stoppedSteps].sort((a, b) => a.index - b.index);
+// The steps of a move that ended partway, in order, each with the state it ended
+// in, and how many of the plan's slots moved.
+function stoppedMovesOf(steps: readonly PlacementStep[]): {
+  moves: PlacementActionStoppedData['moves'];
+  slots: number;
+  slotsMoved: number;
+  stepsText: string;
+} {
+  const ordered = [...steps].sort((a, b) => a.index - b.index);
   const moves = ordered.map((step) => ({
     targetShardId: step.targetShardId,
     targetAddr: step.targetAddr,
@@ -18040,6 +18046,23 @@ function placementStoppedOf(
   const stepsText = ordered
     .map((step, index) => `${moves[index].slots} to ${step.targetAddr} ${stoppedOutcomeOf(step)}`)
     .join(', ');
+  return { moves, slots, slotsMoved, stepsText };
+}
+
+function placementStoppedOf(
+  action: PlacementAction,
+  stoppedSteps: readonly PlacementStep[] | undefined,
+): Omit<PlacementActionStoppedData, 'timestamp' | 'instance' | 'connectionId' | 'node'> | null {
+  if (!stoppedSteps || stoppedSteps.length === 0 || action.kind === 'rollback') return null;
+  if (action.state !== 'failed' && action.state !== 'aborted' && action.state !== 'expired') {
+    return null;
+  }
+  // Every step finished: the move did not stop partway, it ended during
+  // verification (for example when its connection was removed).
+  if (stoppedSteps.every((step) => step.state === 'done')) return null;
+  const state = action.state;
+  const { sourceAddr } = placementMovesOf(action);
+  const { moves, slots, slotsMoved, stepsText } = stoppedMovesOf(stoppedSteps);
   const reason =
     action.message && action.message !== PLACEMENT_CANCELLED ? ` ${action.message}` : '';
   return {

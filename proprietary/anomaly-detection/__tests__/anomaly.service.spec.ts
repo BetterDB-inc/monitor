@@ -40990,7 +40990,50 @@ describe('AnomalyService', () => {
 
         expect(stopped()).toEqual([]);
         expect(webhookEventsProService.dispatchPlacementActionRolledBack).toHaveBeenCalledWith(
-          expect.objectContaining({ actionId: 'action-1', trigger: 'guard' }),
+          expect.objectContaining({
+            actionId: 'action-1',
+            trigger: 'guard',
+            state: 'aborted',
+            moves: [
+              { targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10, state: 'done' },
+              {
+                targetShardId: 'c0000000',
+                targetAddr: '10.0.0.3:6379',
+                slots: 12,
+                state: 'cancelled',
+              },
+            ],
+            slots: 22,
+            slotsMoved: 10,
+            message:
+              'Stopped the slot move off 10.0.0.1:6379 after moving 10 of 22 slots (10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 cancelled): The PING of 10.0.0.2:6379 is over 50 ms.',
+          }),
+        );
+      });
+
+      it('reports the plan for a guard abort that comes without steps', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'aborted',
+            message: 'The PING of 10.0.0.2:6379 is over 50 ms.',
+            gateDecisions: [
+              {
+                at: 1,
+                stepIndex: 0,
+                result: { allowed: false, blockers: [], warnings: [] },
+                tripped: true,
+              },
+            ],
+          }),
+        );
+
+        const [sent] = (
+          webhookEventsProService.dispatchPlacementActionRolledBack as jest.Mock
+        ).mock.calls.map(([data]) => data);
+        expect(sent).not.toHaveProperty('slotsMoved');
+        expect(sent.moves.every((move: { state?: string }) => move.state === undefined)).toBe(true);
+        expect(sent.message).toBe(
+          'Stopped the slot move off 10.0.0.1:6379: The PING of 10.0.0.2:6379 is over 50 ms.',
         );
       });
 
