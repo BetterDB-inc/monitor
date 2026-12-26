@@ -55,6 +55,7 @@ export const EVENT_SEVERITY: Readonly<Record<WebhookEventType, IncidentSeverity>
   [WebhookEventType.PLACEMENT_ACTION_PROPOSED]: 'info',
   [WebhookEventType.PLACEMENT_ACTION_COMPLETED]: 'info',
   [WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK]: 'warning',
+  [WebhookEventType.PLACEMENT_ACTION_STOPPED]: 'warning',
   [WebhookEventType.PLACEMENT_MODE_CHANGED]: 'info',
   [WebhookEventType.SCALE_RECOMMENDED]: 'warning',
   [WebhookEventType.SCALE_RECOMMENDATION_CLEARED]: 'info',
