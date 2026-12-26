@@ -62,6 +62,7 @@ def test_breaks_ties_by_importance() -> None:
 def test_clamps_recency_decay_for_negative_age_seconds() -> None:
     assert recency_decay(-HALF, HALF) == 1.0
     assert recency_decay(-HALF * 1000, HALF) == 1.0
+    assert recency_decay(-HALF * 2000, HALF) == 1.0
 
 
 def test_composite_score_bounded_with_negative_age_seconds() -> None:

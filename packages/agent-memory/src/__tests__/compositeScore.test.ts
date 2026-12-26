@@ -73,6 +73,7 @@ describe('compositeScore', () => {
   it('clamps recencyDecay to 1 for negative ageSeconds (clock skew)', () => {
     expect(recencyDecay(-HALF, HALF)).toBe(1);
     expect(recencyDecay(-HALF * 1000, HALF)).toBe(1);
+    expect(recencyDecay(-HALF * 2000, HALF)).toBe(1);
   });
 
   it('keeps compositeScore bounded and prevents skewed items from beating exact matches', () => {
