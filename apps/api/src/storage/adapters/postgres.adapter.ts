@@ -5775,6 +5775,18 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       whereParams.push(expect.rolledBackBy);
       where.push(`rolled_back_by IS NOT DISTINCT FROM $${params.length + whereParams.length}`);
     }
+    const stepStates = expect.stepStates;
+    if (stepStates !== undefined) {
+      whereParams.push(stepStates.length);
+      where.push(
+        `(SELECT COUNT(*) FROM placement_steps s WHERE s.action_id = placement_actions.id) = $${params.length + whereParams.length}`,
+      );
+      whereParams.push([...stepStates]);
+      where.push(
+        `NOT EXISTS (SELECT 1 FROM placement_steps s WHERE s.action_id = placement_actions.id
+          AND s.step_index::text || ':' || s.state <> ALL($${params.length + whereParams.length}::text[]))`,
+      );
+    }
     const approving = patch.state === 'approved';
     if (approving) {
       whereParams.push(PLACEMENT_OPEN_STATES.filter((state) => state !== 'proposed'));
@@ -5791,6 +5803,14 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           await client.query(
             `SELECT pg_advisory_xact_lock(hashtext('betterdb.placement-auto:' || current_schema() || ':' || connection_id))
              FROM placement_actions WHERE id = $1`,
+            [id],
+          );
+        }
+        if (stepStates !== undefined) {
+          // A step written meanwhile waits, so the steps checked below are the ones
+          // this write commits with.
+          await client.query(
+            'SELECT 1 FROM placement_steps WHERE action_id = $1 ORDER BY step_index FOR UPDATE',
             [id],
           );
         }

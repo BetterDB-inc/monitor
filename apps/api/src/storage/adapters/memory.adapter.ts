@@ -2138,7 +2138,9 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
         current.gateDecisions.length !== expect.gateDecisions) ||
       (expect.anomalyEventIds !== undefined &&
         current.anomalyEventIds.length !== expect.anomalyEventIds) ||
-      (expect.rolledBackBy !== undefined && current.rolledBackBy !== expect.rolledBackBy)
+      (expect.rolledBackBy !== undefined && current.rolledBackBy !== expect.rolledBackBy) ||
+      (expect.stepStates !== undefined &&
+        !sameStepStates(this.placementSteps.get(id) ?? [], expect.stepStates))
     ) {
       return null;
     }
@@ -3868,4 +3870,10 @@ export class MemoryAdapter implements StoragePort, RawDatabaseHandleProvider {
   }
 }
 
-
+function sameStepStates(
+  steps: ReadonlyArray<{ index: number; state: string }>,
+  expected: readonly string[],
+): boolean {
+  const stored = new Set(steps.map((step) => `${step.index}:${step.state}`));
+  return stored.size === expected.length && expected.every((each) => stored.has(each));
+}

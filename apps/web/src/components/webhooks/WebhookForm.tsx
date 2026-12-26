@@ -81,6 +81,7 @@ const EVENT_LABELS: Record<WebhookEventType, string> = {
   'placement.action.started': 'Placement Action Started',
   'placement.action.completed': 'Placement Action Verified',
   'placement.action.rolled_back': 'Placement Action Rolled Back',
+  'placement.action.stopped': 'Placement Action Stopped',
   'placement.mode.changed': 'Placement Mode Changed',
   'action.auto.dropped': 'Action Auto Dropped',
   'scale.recommended': 'Scaling Recommended',

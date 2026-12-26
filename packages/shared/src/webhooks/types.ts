@@ -43,6 +43,7 @@ export enum WebhookEventType {
   PLACEMENT_ACTION_PROPOSED = 'placement.action.proposed',
   PLACEMENT_ACTION_COMPLETED = 'placement.action.completed',
   PLACEMENT_ACTION_ROLLED_BACK = 'placement.action.rolled_back',
+  PLACEMENT_ACTION_STOPPED = 'placement.action.stopped',
   PLACEMENT_MODE_CHANGED = 'placement.mode.changed',
   ACTION_AUTO_DROPPED = 'action.auto.dropped',
   SCALE_RECOMMENDED = 'scale.recommended',
@@ -96,6 +97,7 @@ export const PRO_EVENTS: WebhookEventType[] = [
   WebhookEventType.PLACEMENT_ACTION_PROPOSED,
   WebhookEventType.PLACEMENT_ACTION_COMPLETED,
   WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK,
+  WebhookEventType.PLACEMENT_ACTION_STOPPED,
   WebhookEventType.PLACEMENT_MODE_CHANGED,
   WebhookEventType.ACTION_AUTO_DROPPED,
   WebhookEventType.SCALE_RECOMMENDED,
@@ -131,6 +133,7 @@ import type {
   PlacementApprover,
   PlacementMode,
   PlacementModeChangeReason,
+  PlacementStepState,
   PlacementRedirectNode,
   PlacementVerdictKind,
   PlacementWorseNode,
@@ -179,6 +182,7 @@ export const WEBHOOK_EVENT_TIERS: Record<WebhookEventType, Tier> = {
   [WebhookEventType.PLACEMENT_ACTION_PROPOSED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_COMPLETED]: Tier.pro,
   [WebhookEventType.PLACEMENT_ACTION_ROLLED_BACK]: Tier.pro,
+  [WebhookEventType.PLACEMENT_ACTION_STOPPED]: Tier.pro,
   [WebhookEventType.PLACEMENT_MODE_CHANGED]: Tier.pro,
   [WebhookEventType.ACTION_AUTO_DROPPED]: Tier.pro,
   [WebhookEventType.SCALE_RECOMMENDED]: Tier.pro,
@@ -536,6 +540,39 @@ export interface PlacementActionRolledBackData {
   node?: ServedClusterNodeRef;
 }
 
+/**
+ * A slot move that raised its placement_action event (so sent at least one step)
+ * and then ended without finishing every step: a step failed, the server refused
+ * a later step or the connection was removed (`failed`), an admin cancelled it
+ * (`aborted`), or it ran out of time (`expired`). A guard abort sends
+ * `placement.action.rolled_back` with `trigger: 'guard'` instead. `slotsMoved`
+ * sums the steps that finished.
+ */
+export interface PlacementActionStoppedData {
+  actionId: string;
+  kind: PlacementActionKind;
+  mode: PlacementMode;
+  approvedBy: PlacementApprover['source'] | null;
+  state: 'failed' | 'aborted' | 'expired';
+  reason: string | null;
+  sourceShardId: string;
+  moves: Array<{
+    targetShardId: string;
+    targetAddr: string;
+    slots: number;
+    state: PlacementStepState;
+    message?: string;
+  }>;
+  slots: number;
+  slotsMoved: number;
+  message: string;
+  startedAt: number | null;
+  timestamp: number;
+  instance: WebhookInstanceInfo;
+  connectionId?: string;
+  node?: ServedClusterNodeRef;
+}
+
 export interface PlacementModeChangedData {
   connectionId: string;
   from: PlacementMode;
@@ -705,6 +742,8 @@ export interface IWebhookEventsProService {
   dispatchPlacementActionCompleted(data: PlacementActionCompletedData): Promise<void>;
 
   dispatchPlacementActionRolledBack(data: PlacementActionRolledBackData): Promise<void>;
+
+  dispatchPlacementActionStopped(data: PlacementActionStoppedData): Promise<void>;
 
   dispatchPlacementModeChanged(data: PlacementModeChangedData): Promise<void>;
 

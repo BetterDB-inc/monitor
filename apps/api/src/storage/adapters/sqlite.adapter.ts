@@ -5871,6 +5871,16 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       where.push('rolled_back_by IS ?');
       whereParams.push(expect.rolledBackBy);
     }
+    if (expect.stepStates !== undefined) {
+      const states = expect.stepStates;
+      where.push('(SELECT COUNT(*) FROM placement_steps s WHERE s.action_id = placement_actions.id) = ?');
+      whereParams.push(states.length);
+      where.push(
+        `NOT EXISTS (SELECT 1 FROM placement_steps s WHERE s.action_id = placement_actions.id
+          AND (s.step_index || ':' || s.state) NOT IN (${states.length === 0 ? "''" : states.map(() => '?').join(', ')}))`,
+      );
+      whereParams.push(...states);
+    }
     if (patch.state === 'approved') {
       const running = PLACEMENT_OPEN_STATES.filter((state) => state !== 'proposed');
       where.push(

@@ -343,6 +343,38 @@ describe.each([
     expect(written).toMatchObject({ gateDecisions: [decision], anomalyEventIds: ['e1'] });
   });
 
+  it('writes an action only while its steps are in the expected states', async () => {
+    await storage.createPlacementAction(action('a1', { state: 'approved' }), [
+      step('a1', 0, { state: 'done' }),
+      step('a1', 1, { state: 'running' }),
+    ]);
+    await storage.updatePlacementStep('a1', 1, ['running'], { state: 'done' });
+    expect(
+      await storage.transitionPlacementAction(
+        'a1',
+        ['approved'],
+        { state: 'failed' },
+        { stepStates: ['0:done', '1:running'] },
+      ),
+    ).toBeNull();
+    expect(
+      await storage.transitionPlacementAction(
+        'a1',
+        ['approved'],
+        { state: 'failed' },
+        { stepStates: ['0:done'] },
+      ),
+    ).toBeNull();
+    expect(
+      await storage.transitionPlacementAction(
+        'a1',
+        ['approved'],
+        { state: 'failed' },
+        { stepStates: ['1:done', '0:done'] },
+      ),
+    ).toMatchObject({ state: 'failed' });
+  });
+
   it('writes an action only while it still links the expected rollback', async () => {
     await storage.createPlacementAction(
       action('a1', { state: 'rollback_blocked', rolledBackBy: 'r2' }),

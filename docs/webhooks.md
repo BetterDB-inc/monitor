@@ -89,6 +89,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
 | `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
+| `placement.action.stopped` | Slot move stopped before it finished | A slot move that raised its `placement_action` event failed, was cancelled by an admin or expired with some of its steps not done, so some of its slots may not have moved |
 | `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster or paused it in Auto, Auto paused itself, or the monitor dropped Auto to Approve |
 | `action.auto.dropped` | Auto dropped for a kind of action | The monitor set a kind of action on the Actions page from Auto back to Approve |
 | `scale.recommended` | Scaling recommended | A cluster's [scaling recommendation](scaling-recommendation) to add shards or remove one opened, or its target shard count moved past any target it had |
@@ -276,7 +277,7 @@ Which alerts carry it:
 | `failover.started`, `failover.completed` | The node that changed role, with the role it changed to |
 | `data.loss.detected` | The node that was read |
 | `retry_amplification.detected` | The primary the finding was read on |
-| `placement.action.started` | The hot shard the action moves slots off |
+| `placement.action.started`, `placement.action.stopped` | The hot shard the action moves slots off |
 | `replication.divergence`, `replication.recovered` | The replica in `replica`, not the primary in `instance`. `replication.recovered` names the node stored on the divergence event it closes, so both name the same node and role when the replica's address was reused or its role changed in between. This holds while BetterDB still has that event in memory (the recent events and incidents of the connection) and for an event a restart left open. For an older event it names the node at the replica's address in the current cluster view, with `role` `unknown` when that view is old |
 
 `node` is left out on a standalone or Sentinel connection, and when the node cannot be found in the cluster view. `replication.lag`, `cluster.failover`, `cluster.demoted.writes` and `cluster.bus.corruption` do not carry it yet.
@@ -861,6 +862,42 @@ Fires when a rollback ends and when the guard stops a slot move. `actionId` is t
   "slots": 10,
   "message": "Rolled back the slot move off 10.0.0.1:6379.",
   "timestamp": 1735691100000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.stopped (Pro)
+
+Fires when a slot move that raised its [`placement_action`](./anomaly-detection.md#placement_action) event ends before every step finished, so the cluster may be left with only some of the slots moved. `state` says how it ended:
+
+- `failed`: a step failed, the server refused a later step, the monitor could not find the step's job, or the connection was removed.
+- `aborted`: an admin cancelled it. A move the guard stopped is sent as [`placement.action.rolled_back`](#placementactionrolled_back-pro) with `trigger` `guard` instead, not as this event.
+- `expired`: a later step was held back for 30 minutes and no step had finished.
+
+`reason` is the action's message. `moves` lists every step in order, with its target, its slots and the state it ended in: `done` moved, `failed` failed, `cancelled` was cancelled or never sent, `running` was still running when the action ended (when its connection was removed), so its slots may still move, and `sending` was being sent when the action ended, so it may or may not have reached the server. For both, read who owns the step's slots (`CLUSTER SHARDS` or `CLUSTER NODES`) as well as `CLUSTER GETSLOTMIGRATIONS` on the hot shard: a short migration can finish before any read lists its job, so a job missing from that list does not mean its slots did not move. A failed step's `message` is the server's or the job's text. `slotsMoved` sums the `done` steps and is also `value`; `slots` is what the plan meant to move. `node` names the hot shard's node, resolved when the event is sent.
+
+It is sent once per action, by the monitor whose write ended it, also when several monitors share the storage. That monitor reads the saved `placement_action` event to tell that the move started, so this holds when another monitor sent the first step, or restarted after it. `moves` holds the steps as they were stored when the action ended: the write that ends the action applies only while the steps are as that monitor read them, so a step another monitor finished just before the end is `done`, and a step written after the end is reported as the end left it. It follows the same `placement_action` event as `placement.action.started`, so it normally comes after it. When the first save of that event failed and the action ended before a later save, `placement.action.started` is not sent (see above) and this event can arrive without it. A move whose first step the server refused, or that was never started, sends neither. A move whose every step finished is verified instead and sends `placement.action.completed`. If its connection is removed while it is verified, the action ends `failed` and neither this event nor `placement.action.completed` is sent. A move that ran out of time with some steps done is verified too, not stopped. A rollback never sends this event. When the connection was removed before the action ended, `data.instance` is the hot shard's address from the plan, while the top-level `instance` of the webhook falls back to the monitor's own source address, since the connection is gone; read the hot shard from `data.instance`.
+
+```json
+{
+  "metricType": "placement_action",
+  "value": 10,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "kind": "spread",
+  "mode": "approve",
+  "approvedBy": "ui",
+  "state": "failed",
+  "reason": "ERR Target node is busy",
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10, "state": "done" },
+    { "targetShardId": "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c", "targetAddr": "10.0.0.3:6379", "slots": 12, "state": "failed", "message": "ERR Target node is busy" }
+  ],
+  "slots": 22,
+  "slotsMoved": 10,
+  "message": "Slot move off 10.0.0.1:6379 failed after moving 10 of 22 slots: 10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 failed. ERR Target node is busy",
+  "startedAt": 1735689600000,
+  "timestamp": 1735689900000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }
 ```

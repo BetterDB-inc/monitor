@@ -837,6 +837,10 @@ export class EmulatedPort implements SlotMovePort {
     this.resolved.push(action.id);
   }
 
+  async placementStartSaved(action: PlacementAction): Promise<boolean> {
+    return this.events.some((event) => event.actionId === action.id);
+  }
+
   async placementActionOutcome(): Promise<void> {}
 
   async pingNode(_connectionId: string, nodeId: string, timeoutMs: number): Promise<number | null> {
