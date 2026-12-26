@@ -144,6 +144,7 @@ export const SEMCONV_RULES: Readonly<Record<string, SemconvRule>> = {
   betterdb_memory_used_rss_bytes: gauge('valkey.memory.rss', 'By'),
   betterdb_memory_used_peak_bytes: gauge('valkey.memory.peak', 'By'),
   betterdb_memory_max_bytes: gauge('valkey.maxmemory', 'By'),
+  betterdb_memory_fullest_shard_used_ratio: gauge('valkey.memory.fullest_shard.utilization', '1'),
   betterdb_memory_fragmentation_ratio: gauge('valkey.memory.fragmentation_ratio', '1'),
   betterdb_cpu_sys_seconds_total: described(
     CPU_TIME,

@@ -22,6 +22,7 @@ export const VITALS_METRICS: ReadonlySet<string> = new Set([
   'betterdb_memory_used_rss_bytes',
   'betterdb_memory_used_peak_bytes',
   'betterdb_memory_max_bytes',
+  'betterdb_memory_fullest_shard_used_ratio',
   'betterdb_memory_fragmentation_ratio',
   'betterdb_memory_fragmentation_bytes',
   'betterdb_connections_received_total',
