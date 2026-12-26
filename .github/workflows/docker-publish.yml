@@ -253,3 +253,17 @@ jobs:
       HELM_GPG_PRIVATE_KEY: ${{ secrets.HELM_GPG_PRIVATE_KEY }}
       HELM_GPG_PASSPHRASE: ${{ secrets.HELM_GPG_PASSPHRASE }}
       HELM_GPG_KEY: ${{ secrets.HELM_GPG_KEY }}
+
+  # Mirror the release (both images + a Marketplace-pointed chart) into the
+  # ECR Public premium repos behind the AWS Marketplace listing. Skipped until
+  # the AWS_ECR_PUBLIC_ALIAS repo variable is set.
+  publish-aws-marketplace:
+    needs: [version, merge-with-ai, merge-without-ai]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/aws-marketplace-publish.yml
+    with:
+      ref: ${{ github.ref }}
+      version: ${{ needs.version.outputs.version }}
