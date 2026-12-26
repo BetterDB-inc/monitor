@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from betterdb_agent_memory.composite_score import composite_score
+from betterdb_agent_memory.composite_score import composite_score, recency_decay
 from betterdb_agent_memory.types import RecallWeights
 
 W = RecallWeights(similarity=0.6, recency=0.25, importance=0.15)
@@ -57,3 +57,27 @@ def test_breaks_ties_by_importance() -> None:
         similarity=0.5, importance=0.1, age_seconds=0, weights=W, half_life_seconds=HALF
     )
     assert high > low
+
+
+def test_clamps_recency_decay_for_negative_age_seconds() -> None:
+    assert recency_decay(-HALF, HALF) == 1.0
+    assert recency_decay(-HALF * 1000, HALF) == 1.0
+
+
+def test_composite_score_bounded_with_negative_age_seconds() -> None:
+    skewed = composite_score(
+        similarity=0.2,
+        importance=0.5,
+        age_seconds=-HALF * 10,
+        weights=W,
+        half_life_seconds=HALF,
+    )
+    exact = composite_score(
+        similarity=1.0,
+        importance=0.5,
+        age_seconds=0,
+        weights=W,
+        half_life_seconds=HALF,
+    )
+    assert skewed <= 1.0
+    assert exact > skewed
