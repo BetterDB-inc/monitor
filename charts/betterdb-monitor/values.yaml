@@ -251,6 +251,23 @@ hyperspikeOperator:
   #  - namespace: valkey
   #    name: my-valkey
 
+# Lets BetterDB read the memory limit of the pods the Valkey nodes it monitors
+# run in. Valkey reports the host's RAM also in a container, so without this
+# the fork memory check (see docs/anomaly-detection.md) is judged against the
+# host's RAM. The chart gives BetterDB a ServiceAccount and a Role with get and
+# list on pods, nothing else: in the release namespace by default, in each
+# namespace listed, or in every namespace with a ClusterRole. A node that is
+# not a pod where BetterDB may look keeps the host's RAM. Installing a Role
+# needs the right to create RBAC objects: set enabled to false where the
+# installer has none.
+podMemoryLimits:
+  enabled: true
+  # Read pods in every namespace. Takes the place of `namespaces`.
+  clusterWide: false
+  # Namespaces to read pods in. Empty means the release namespace.
+  namespaces: []
+  #  - valkey
+
 podAnnotations: {}
 podLabels: {}
 

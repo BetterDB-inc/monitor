@@ -54,6 +54,9 @@ The full annotated reference is [values.yaml](values.yaml). The ones that matter
 | `persistence.enabled` | `false` | PVC at `/app/data` for license state (see below). |
 | `hyperspikeOperator.enabled` | `false` | Lets BetterDB read the config drift the hyperspike valkey-operator reports and patch `spec.extraConfig` once an admin approves. Creates a ServiceAccount and, per namespace listed, a Role with `get` and `patch` on the listed Valkey resources only. RBAC cannot limit `patch` to one field, so the ServiceAccount could change any part of those resources; BetterDB only ever patches `spec.extraConfig`. See [docs/actions.md](../../docs/actions.md#fix-drift-the-valkey-operator-reports). |
 | `hyperspikeOperator.valkeys` | `[]` | The Valkey resources BetterDB may read and patch, each `{namespace, name}`. Also needs `BETTERDB_CONFIG_ACTIONS=true` in `extraEnv` and `storage.type=postgres`. |
+| `podMemoryLimits.enabled` | `true` | Lets BetterDB read the memory limit of the pods the Valkey nodes it monitors run in, so the fork memory check is judged against the container's limit and not the host's RAM. Creates a ServiceAccount and a Role with `get` and `list` on pods only. Set `false` where the installer may not create RBAC objects; BetterDB then keeps the host's RAM. |
+| `podMemoryLimits.namespaces` | `[]` | Namespaces to read pods in, one Role each. Empty means the release namespace. |
+| `podMemoryLimits.clusterWide` | `false` | Read pods in every namespace, with a ClusterRole. Takes the place of `namespaces`. |
 | `license.key` | `""` | Online Pro/Enterprise license key. |
 | `license.offline.existingSecret` | `""` | Secret with an offline `.jwt` token for air-gapped installs. |
 | `license.offline.existingSecretKey` | `license.jwt` | Key within that Secret; also the mounted filename. Must match the Secret's key. |

@@ -1,0 +1,247 @@
+suite: pod memory limit access
+templates:
+  - templates/pod-reader-rbac.yaml
+  - templates/serviceaccount.yaml
+  - templates/deployment.yaml
+tests:
+  - it: grants get and list on pods in the release namespace by default
+    release:
+      namespace: betterdb
+    template: templates/pod-reader-rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: Role
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: betterdb
+        documentIndex: 0
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["get", "list"]
+        documentIndex: 0
+      - isKind:
+          of: RoleBinding
+        documentIndex: 1
+      - equal:
+          path: metadata.namespace
+          value: betterdb
+        documentIndex: 1
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: RELEASE-NAME-betterdb-monitor-betterdb-pods
+        documentIndex: 1
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: RELEASE-NAME-betterdb-monitor
+              namespace: betterdb
+        documentIndex: 1
+
+  - it: runs the pod as the ServiceAccount, and leaves the namespace to BetterDB, by default
+    asserts:
+      - isKind:
+          of: ServiceAccount
+        template: templates/serviceaccount.yaml
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: RELEASE-NAME-betterdb-monitor
+        template: templates/deployment.yaml
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_MEMORY_LIMIT_NAMESPACES
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_MEMORY_LIMIT_LOOKUP
+          any: true
+        template: templates/deployment.yaml
+
+  - it: grants it in each namespace listed, once, and not in the release namespace
+    release:
+      namespace: betterdb
+    set:
+      podMemoryLimits.namespaces: [valkey, cache, valkey]
+    asserts:
+      - hasDocuments:
+          count: 4
+        template: templates/pod-reader-rbac.yaml
+      - equal:
+          path: metadata.namespace
+          value: cache
+        documentIndex: 0
+        template: templates/pod-reader-rbac.yaml
+      - equal:
+          path: metadata.namespace
+          value: cache
+        documentIndex: 1
+        template: templates/pod-reader-rbac.yaml
+      - isKind:
+          of: Role
+        documentIndex: 2
+        template: templates/pod-reader-rbac.yaml
+      - equal:
+          path: metadata.namespace
+          value: valkey
+        documentIndex: 2
+        template: templates/pod-reader-rbac.yaml
+      - equal:
+          path: subjects[0].namespace
+          value: betterdb
+        documentIndex: 3
+        template: templates/pod-reader-rbac.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_MEMORY_LIMIT_NAMESPACES
+            value: cache,valkey
+        template: templates/deployment.yaml
+
+  - it: grants it in every namespace with a ClusterRole
+    release:
+      namespace: betterdb
+    set:
+      podMemoryLimits.clusterWide: true
+      podMemoryLimits.namespaces: [valkey]
+    asserts:
+      - hasDocuments:
+          count: 2
+        template: templates/pod-reader-rbac.yaml
+      - isKind:
+          of: ClusterRole
+        documentIndex: 0
+        template: templates/pod-reader-rbac.yaml
+      - notExists:
+          path: metadata.namespace
+        documentIndex: 0
+        template: templates/pod-reader-rbac.yaml
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["pods"]
+              verbs: ["get", "list"]
+        documentIndex: 0
+        template: templates/pod-reader-rbac.yaml
+      - isKind:
+          of: ClusterRoleBinding
+        documentIndex: 1
+        template: templates/pod-reader-rbac.yaml
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: RELEASE-NAME-betterdb-monitor-betterdb-pods
+        documentIndex: 1
+        template: templates/pod-reader-rbac.yaml
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: RELEASE-NAME-betterdb-monitor
+              namespace: betterdb
+        documentIndex: 1
+        template: templates/pod-reader-rbac.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_MEMORY_LIMIT_NAMESPACES
+            value: "*"
+        template: templates/deployment.yaml
+
+  - it: creates nothing and tells BetterDB not to look when turned off
+    set:
+      podMemoryLimits.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/pod-reader-rbac.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/serviceaccount.yaml
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_MEMORY_LIMIT_LOOKUP
+            value: "false"
+        template: templates/deployment.yaml
+
+  - it: keeps a release from before the podMemoryLimits block without access (--reuse-values)
+    set:
+      podMemoryLimits: null
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/pod-reader-rbac.yaml
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_MEMORY_LIMIT_LOOKUP
+            value: "false"
+        template: templates/deployment.yaml
+
+  - it: shares the ServiceAccount with the hyperspike operator access
+    set:
+      hyperspikeOperator.enabled: true
+      hyperspikeOperator.valkeys:
+        - { namespace: drift, name: vk }
+    template: templates/serviceaccount.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  - it: quotes a namespace that looks like a number
+    set:
+      podMemoryLimits.namespaces: ["123"]
+    release:
+      namespace: "1e3"
+    template: templates/pod-reader-rbac.yaml
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: "123"
+        documentIndex: 0
+      - equal:
+          path: subjects[0].namespace
+          value: "1e3"
+        documentIndex: 1
+
+  - it: names the Role after the release namespace, so two releases of one name do not collide
+    release:
+      name: betterdb
+      namespace: staging
+    set:
+      podMemoryLimits.clusterWide: true
+    template: templates/pod-reader-rbac.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: betterdb-betterdb-monitor-staging-pods
+        documentIndex: 0
+      - equal:
+          path: roleRef.name
+          value: betterdb-betterdb-monitor-staging-pods
+        documentIndex: 1

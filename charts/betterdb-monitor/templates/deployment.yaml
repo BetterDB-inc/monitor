@@ -43,7 +43,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      {{- if (.Values.hyperspikeOperator | default dict).enabled }}
+      {{- if include "betterdb-monitor.serviceAccount.enabled" . }}
       serviceAccountName: {{ include "betterdb-monitor.fullname" . }}
       automountServiceAccountToken: true
       {{- end }}
@@ -131,6 +131,16 @@ spec:
             {{- with $webhooks.allowedPrivateHosts }}
             - name: WEBHOOK_ALLOWED_PRIVATE_HOSTS
               value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if not (include "betterdb-monitor.podMemoryLimits.enabled" .) }}
+            - name: POD_MEMORY_LIMIT_LOOKUP
+              value: "false"
+            {{- else if .Values.podMemoryLimits.clusterWide }}
+            - name: POD_MEMORY_LIMIT_NAMESPACES
+              value: "*"
+            {{- else if .Values.podMemoryLimits.namespaces }}
+            - name: POD_MEMORY_LIMIT_NAMESPACES
+              value: {{ include "betterdb-monitor.podMemoryLimits.namespaces" . | quote }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}

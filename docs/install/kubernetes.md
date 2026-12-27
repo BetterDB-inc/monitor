@@ -163,6 +163,29 @@ one's, and each dashboard's "Scrape job" picker already covers every release.
 See the [chart README](https://github.com/BetterDB-inc/monitor/tree/master/charts/betterdb-monitor#prometheus-operator--kube-prometheus-stack)
 for the token Secret and dashboard folder details.
 
+## Memory limits of the monitored pods
+
+Valkey reports the host's RAM as `total_system_memory`, also in a container, so
+the memory limit that gets a Valkey pod killed has to be read from the pod. The
+chart gives BetterDB a ServiceAccount and a Role with `get` and `list` on pods,
+and nothing else, in the release namespace. BetterDB finds the pod of a
+monitored node by its IP and reads the memory limit of the container that
+exposes the node's port.
+
+```yaml
+podMemoryLimits:
+  enabled: true
+  namespaces: [valkey, cache]   # where the Valkey pods run; empty = the release namespace
+  # clusterWide: true           # or every namespace, with a ClusterRole
+```
+
+Installing it needs the right to create Roles (a ClusterRole for
+`clusterWide`). Where the installer has none, set `podMemoryLimits.enabled`
+to `false`. A node that is not a pod where BetterDB may look, a pod without a
+memory limit, and a node reached through a load balancer or NodePort keep the
+host's RAM. A release upgraded with `--reuse-values` from a chart before this
+block keeps no access until `podMemoryLimits.enabled=true` is set.
+
 ## Upgrade the helm chart
 
 ```bash

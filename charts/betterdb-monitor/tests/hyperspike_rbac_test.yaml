@@ -1,13 +1,22 @@
 suite: hyperspike operator access
 templates:
   - templates/hyperspike-rbac.yaml
+  - templates/serviceaccount.yaml
   - templates/deployment.yaml
 tests:
-  - it: creates nothing and leaves the pod's ServiceAccount alone by default
+  - it: creates nothing by default
     asserts:
       - hasDocuments:
           count: 0
         template: templates/hyperspike-rbac.yaml
+
+  - it: leaves the pod's ServiceAccount alone when pod memory limits are off too
+    set:
+      podMemoryLimits.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/serviceaccount.yaml
       - notExists:
           path: spec.template.spec.serviceAccountName
         template: templates/deployment.yaml
@@ -30,7 +39,7 @@ tests:
     template: templates/hyperspike-rbac.yaml
     asserts:
       - hasDocuments:
-          count: 5
+          count: 4
       - isKind:
           of: Role
         documentIndex: 0
@@ -61,27 +70,34 @@ tests:
               name: RELEASE-NAME-betterdb-monitor
               namespace: NAMESPACE
         documentIndex: 1
-      - isKind:
-          of: ServiceAccount
-        documentIndex: 4
 
   - it: runs the pod as the ServiceAccount with its token mounted
     set:
+      podMemoryLimits.enabled: false
       hyperspikeOperator.enabled: true
       hyperspikeOperator.valkeys:
         - { namespace: drift, name: vk }
-    template: templates/deployment.yaml
     asserts:
+      - isKind:
+          of: ServiceAccount
+        template: templates/serviceaccount.yaml
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-betterdb-monitor
+        template: templates/serviceaccount.yaml
       - equal:
           path: spec.template.spec.serviceAccountName
           value: RELEASE-NAME-betterdb-monitor
+        template: templates/deployment.yaml
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: true
+        template: templates/deployment.yaml
 
   - it: renders values from a release before the hyperspikeOperator block (--reuse-values)
     set:
       hyperspikeOperator: null
+      podMemoryLimits: null
     asserts:
       - hasDocuments:
           count: 0
