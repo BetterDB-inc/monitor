@@ -289,24 +289,145 @@ describe('observeResyncEscalation', () => {
       });
     });
 
-    it.each(['wait_bgsave', 'send_bulk'])('emits when the replica enters %s', (syncState) => {
-      const state = createResyncEscalationState();
-      observeResyncEscalation(state, back(T0), counters(), 40);
-      observeResyncEscalation(state, gone(T0 + 1000), counters(), null);
+    it.each(['wait_bgsave', 'send_bulk', 'bg_transfer', 'rdb_transmitted'])(
+      'emits when the replica enters %s',
+      (syncState) => {
+        const state = createResyncEscalationState();
+        observeResyncEscalation(state, back(T0), counters(), 40);
+        observeResyncEscalation(state, gone(T0 + 1000), counters(), null);
 
-      const [escalation] = observeResyncEscalation(
+        const [escalation] = observeResyncEscalation(
+          state,
+          at(T0 + 3000, line(REPLICA_A, syncState)),
+          counters(),
+          null,
+        );
+
+        expect(escalation).toMatchObject({
+          addr: REPLICA_A,
+          syncState,
+          disconnectedForMs: 2000,
+          coverageSec: 40,
+        });
+      },
+    );
+
+    describe('a dual-channel sync', () => {
+      // The lines a Valkey 9.1 primary gave for one replica: its RDB channel, then both
+      // channels, then the main channel alone while the replica loads.
+      const rdbChannel = (timestamp: number) => at(timestamp, line(REPLICA_A, 'wait_bgsave'));
+      const bothChannels = (timestamp: number, ...others: ReplicationStreamSample['replicas']) =>
+        at(timestamp, line(REPLICA_A, 'wait_bgsave'), line(REPLICA_A, 'bg_transfer'), ...others);
+      const loading = (timestamp: number, ...others: ReplicationStreamSample['replicas']) =>
+        at(timestamp, line(REPLICA_A, 'bg_transfer'), ...others);
+
+      it('emits once across the channels and the polls', () => {
+        const state = createResyncEscalationState();
+        observeResyncEscalation(state, at(T0, line(REPLICA_A, 'online')), counters(), 40);
+        observeResyncEscalation(state, at(T0 + 1000), counters(), null);
+
+        const polls = [
+          rdbChannel(T0 + 2000),
+          bothChannels(T0 + 3000),
+          loading(T0 + 4000),
+          loading(T0 + 2 * RESYNC_ESCALATION_WINDOW_MS),
+          at(T0 + 2 * RESYNC_ESCALATION_WINDOW_MS + 1000, line(REPLICA_A, 'online')),
+        ].map((poll) => observeResyncEscalation(state, poll, counters(1, 1, 1), null));
+
+        expect(polls.map((escalations) => escalations.length)).toEqual([1, 0, 0, 0, 0]);
+      });
+
+      it.each([
+        ['the RDB channel first', ['wait_bgsave', 'bg_transfer']],
+        ['the main channel first', ['bg_transfer', 'wait_bgsave']],
+        ['the RDB channel done', ['rdb_transmitted', 'bg_transfer']],
+      ])('emits once when both channels are first read together, %s', (_, states) => {
+        const state = createResyncEscalationState();
+        observeResyncEscalation(state, at(T0, line(REPLICA_A, 'online')), counters(), 40);
+        observeResyncEscalation(state, at(T0 + 1000), counters(), null);
+
+        const both = at(T0 + 2000, ...states.map((s) => line(REPLICA_A, s)));
+
+        expect(observeResyncEscalation(state, both, counters(1), null)).toHaveLength(1);
+        expect(state.attributedFullSyncs).toBe(2);
+      });
+
+      it('emits when the first state read is the main channel, past the escalation window', () => {
+        const state = createResyncEscalationState();
+        observeResyncEscalation(state, at(T0, line(REPLICA_A, 'online')), counters(), 40);
+        observeResyncEscalation(state, at(T0 + 1000), counters(), null);
+
+        expect(observeResyncEscalation(state, loading(T0 + 2000), counters(1), null)).toHaveLength(
+          1,
+        );
+        const late = T0 + 2 * RESYNC_ESCALATION_WINDOW_MS;
+        expect(observeResyncEscalation(state, loading(late), counters(1), null)).toEqual([]);
+        expect(
+          observeResyncEscalation(
+            state,
+            at(late + 1000, line(REPLICA_A, 'online')),
+            counters(1),
+            40,
+          ),
+        ).toEqual([]);
+      });
+
+      it('counts the sync once, so another replica keeps its own full sync', () => {
+        const state = createResyncEscalationState();
+        const online = at(T0, line(REPLICA_A, 'online'), line(REPLICA_B, 'online'));
+        observeResyncEscalation(state, online, counters(), 40);
+        observeResyncEscalation(state, at(T0 + 1000), counters(), null);
+        observeResyncEscalation(state, rdbChannel(T0 + 2000), counters(1), null);
+        observeResyncEscalation(state, bothChannels(T0 + 3000), counters(1), null);
+        observeResyncEscalation(state, loading(T0 + 4000), counters(1), null);
+        observeResyncEscalation(state, at(T0 + 5000, line(REPLICA_A, 'online')), counters(1), null);
+
+        const b = observeResyncEscalation(
+          state,
+          at(T0 + 6000, line(REPLICA_A, 'online'), line(REPLICA_B, 'online')),
+          counters(2),
+          null,
+        );
+
+        expect(b).toMatchObject([{ addr: REPLICA_B, fullSyncs: 1 }]);
+      });
+    });
+
+    it('leaves a failed partial sync to the replica that had it, next to a forced full sync', () => {
+      const state = createResyncEscalationState();
+      const online = at(T0, line(REPLICA_A, 'online'), line(REPLICA_B, 'online'));
+      observeResyncEscalation(state, online, counters(), 40);
+      observeResyncEscalation(state, at(T0 + 1000), counters(), null);
+      observeResyncEscalation(
         state,
-        at(T0 + 3000, line(REPLICA_A, syncState)),
-        counters(),
+        at(T0 + 2000, line(REPLICA_B, 'wait_bgsave')),
+        counters(1),
         null,
       );
 
-      expect(escalation).toMatchObject({
-        addr: REPLICA_A,
-        syncState,
-        disconnectedForMs: 2000,
-        coverageSec: 40,
-      });
+      const a = observeResyncEscalation(
+        state,
+        at(T0 + 3000, line(REPLICA_A, 'online'), line(REPLICA_B, 'send_bulk')),
+        counters(2, 0, 1),
+        null,
+      );
+
+      expect(a).toMatchObject([{ addr: REPLICA_A, fullSyncs: 1, partialSyncErrors: 1 }]);
+    });
+
+    it('takes one failed partial sync for each replica seen syncing', () => {
+      const state = createResyncEscalationState();
+      const online = at(T0, line(REPLICA_A, 'online'), line(REPLICA_B, 'online'));
+      observeResyncEscalation(state, online, counters(), 40);
+      observeResyncEscalation(state, at(T0 + 1000), counters(), null);
+      observeResyncEscalation(
+        state,
+        at(T0 + 2000, line(REPLICA_A, 'wait_bgsave'), line(REPLICA_B, 'wait_bgsave')),
+        counters(2, 0, 1),
+        null,
+      );
+
+      expect(state.attributedPartialErrors).toBe(1);
     });
 
     it('reports a resync that outlasts the escalation window', () => {
