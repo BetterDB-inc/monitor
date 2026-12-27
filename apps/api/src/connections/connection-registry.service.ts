@@ -1889,8 +1889,8 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   /**
    * The memory limit known for the node at `nodeAddr`, read through this connection, before
    * the host's RAM is considered: the connection's own setting, else its seed's, else
-   * DB_MEMORY_LIMIT_BYTES when either is the connection from the environment, else what a
-   * platform reports. Null when none is known.
+   * DB_MEMORY_LIMIT_BYTES when either is the connection from the environment, else what the
+   * connection's agent or a platform reports. Null when none is known.
    */
   knownMemoryLimit(id: string, nodeAddr: string): KnownMemoryLimit | null {
     const config = this.configs.get(id);
@@ -1902,6 +1902,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         : undefined;
     const explicit = config.memoryLimitBytes ?? seed.memoryLimitBytes ?? fromEnv;
     if (explicit) return { bytes: explicit, basis: 'explicit' };
+    // The limit of the node's pod, which the agent that reaches it read from Kubernetes.
+    const reported = normalizeMemoryLimitBytes(config.agentIdentity?.memoryLimitBytes);
+    if (reported !== null) return { bytes: reported, basis: 'platform' };
     for (const source of this.memoryLimitSources) {
       const bytes = normalizeMemoryLimitBytes(source.limitBytes(id, nodeAddr));
       if (bytes !== null) return { bytes, basis: 'platform' };

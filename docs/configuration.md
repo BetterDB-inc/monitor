@@ -89,7 +89,7 @@ curl -b cookies.txt -c cookies.txt -X PATCH http://localhost:3001/api/connection
 
 The limit belongs to the connection it is set on. A node that a cluster or Sentinel connection registered by itself, and a node read through it, uses that connection's limit until it is given one of its own, so one value on the seed covers a cluster whose nodes all have the same limit.
 
-The limit used is, in this order: the one set on the connection (or its seed, or `DB_MEMORY_LIMIT_BYTES`), the one a platform that runs the node reports, and the host's RAM. No platform reports one in this release. A limit above the host's RAM is not used, since the RAM runs out first. Every `fork_memory_risk` event names what it was judged against.
+The limit used is, in this order: the one set on the connection (or its seed, or `DB_MEMORY_LIMIT_BYTES`), the one a platform that runs the node reports, and the host's RAM. The OpenEverest plugin reports the limit of each node's pod, from agent 1.11.0 (see [OpenEverest](install/openeverest.md)). A limit above the host's RAM is not used, since the RAM runs out first. Every `fork_memory_risk` event names what it was judged against.
 
 When no limit is known and `maxmemory` is set to a quarter of the host's RAM or less, the dashboard shows a **Configuration advisory** saying that the check is judged against the host's memory. A dedicated host is rarely given four times its `maxmemory`, and a container sits on a node with many times its share, but it is a guess: a small cache on a large host reads the same, and a container with no `maxmemory` is not noticed. Setting the limit clears the advisory; on a host that is not a container, set it to the host's RAM. The advisory is for the connection's own node only.
 
