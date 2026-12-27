@@ -2,7 +2,7 @@ suite: rbac
 templates:
   - templates/rbac.yaml
 tests:
-  - it: grants cluster-wide read on instances and secrets by default, and nothing else cluster-wide
+  - it: grants cluster-wide read on instances, secrets and pods by default, and nothing else cluster-wide
     documentIndex: 0
     asserts:
       - isKind:
@@ -23,9 +23,27 @@ tests:
           path: rules[2]
           value:
             apiGroups: [""]
+            resources: [pods]
+            verbs: [get, list]
+      - equal:
+          path: rules[3]
+          value:
+            apiGroups: [""]
             resources: [namespaces]
             resourceNames: [kube-system]
             verbs: [get]
+      - lengthEqual:
+          path: rules
+          count: 4
+
+  - it: leaves pods out when rbac.readPods is off
+    documentIndex: 0
+    set:
+      rbac.readPods: false
+    asserts:
+      - equal:
+          path: rules[2].resources
+          value: [namespaces]
       - lengthEqual:
           path: rules
           count: 3
@@ -51,6 +69,9 @@ tests:
       - notContains:
           path: rules[1].verbs
           content: delete
+      - equal:
+          path: rules[2].verbs
+          value: [get, list]
       - notContains:
           path: rules[0].apiGroups
           content: valkey.io
@@ -151,6 +172,17 @@ tests:
       - equal:
           path: rules[0].resources
           value: [instances]
+        documentIndex: 0
+      - equal:
+          path: rules[2]
+          value:
+            apiGroups: [""]
+            resources: [pods]
+            verbs: [get, list]
+        documentIndex: 0
+      - lengthEqual:
+          path: rules
+          count: 3
         documentIndex: 0
       - isKind:
           of: RoleBinding

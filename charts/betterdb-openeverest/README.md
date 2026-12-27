@@ -10,8 +10,8 @@ The chart installs:
   `providers: [valkey]` and a `settingsPanel` for the BetterDB URL and agent token;
 - one Deployment of `betterdb/agent` in `openeverest` mode: the plugin backend behind
   OpenEverest's plugin proxy, plus one agent connection per Valkey node of every enabled instance;
-- a Service, a ServiceAccount, a ClusterRole/Role set that reads Instances and connection Secrets
-  (never writes a database CR), and optionally a settings Secret.
+- a Service, a ServiceAccount, a ClusterRole/Role set that reads Instances, connection Secrets
+  and pods (never writes a database CR), and optionally a settings Secret.
 
 Needs BetterDB Cloud or a self-hosted Monitor 0.57.0 or later. Full guide:
 [docs.betterdb.com/install/openeverest](https://docs.betterdb.com/install/openeverest).
@@ -56,7 +56,8 @@ and every write on these connections. No pod is restarted and no database CR is 
 | `betterdb.existingCaSecret.name` / `.key` | `""` / `ca.crt` | Existing Secret holding that bundle instead of `betterdb.ca`. |
 | `betterdb.caFile` | `""` | Path to a CA bundle already mounted via `extraVolumes`; ignored when `betterdb.ca` is set. |
 | `betterdb.existingFingerprintSecret` | `""` | Secret with `key` (32+ random bytes, base64) to tag redacted secrets with, instead of the chart-generated one. Needed with `helm template`/GitOps. |
-| `watchNamespaces` | `[]` | Namespaces whose Instances and Secrets the plugin may read. Empty: cluster-wide. |
+| `watchNamespaces` | `[]` | Namespaces whose Instances, Secrets and pods the plugin may read. Empty: cluster-wide. |
+| `rbac.readPods` | `true` | Let the plugin read (get, list) pods there, for the memory limit of each Valkey node's pod. Valkey reports the host's RAM, not its container's limit. `false`: nodes are monitored without a limit. |
 | `openeverest.apiUrl` | `""` | OpenEverest API for the authorization check; empty uses the in-cluster default. |
 | `openeverest.clusterName` | `main` | OpenEverest's name for this Kubernetes cluster. |
 | `plugin.name` | `betterdb` | Plugin CR name; cluster-scoped, one install per OpenEverest. |

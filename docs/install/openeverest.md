@@ -106,8 +106,8 @@ The Monitor's ingress must pass WebSocket upgrades on `/api/agent/ws`; see the
 
 ### Limiting what the plugin can read
 
-By default the plugin's ServiceAccount may read Instances and Secrets cluster-wide (the same model
-as OpenEverest's user-management plugin). To narrow it:
+By default the plugin's ServiceAccount may read Instances, Secrets and pods cluster-wide (the same
+model as OpenEverest's user-management plugin). To narrow it:
 
 ```bash
 --set 'watchNamespaces={databases,staging}'
@@ -115,6 +115,15 @@ as OpenEverest's user-management plugin). To narrow it:
 
 This replaces the cluster-wide ClusterRole with a Role in each listed namespace; instances
 elsewhere cannot be enabled.
+
+Pods are read only for their memory limit (see [Permissions](#permissions)). A pod's spec can hold
+values you may not want read, such as inline environment variables, so the read can be turned off:
+
+```bash
+--set rbac.readPods=false
+```
+
+The nodes are still monitored, without a memory limit.
 
 ## Permissions
 
@@ -133,6 +142,7 @@ plugin for every POST/PUT reaching the backend.
 |---|---|---|---|
 | cluster-wide or `watchNamespaces` | `instances.core.openeverest.io` | get, list, watch | Follow `status.connectionSecretRef`; drop instances that are deleted. |
 | cluster-wide or `watchNamespaces` | `secrets` | get, list, watch | Read each enabled instance's connection Secret and re-read it on rotation. |
+| cluster-wide or `watchNamespaces` | `pods` | get, list | Read the memory limit of each Valkey node's pod (the limit of the container that serves the node's port, or the pod's own) and send it to BetterDB with the node. Valkey reports the host's RAM as `total_system_memory`, not its container's limit. Listed once per rediscovery, in the namespaces of enabled instances only; off with `rbac.readPods=false`. |
 | cluster-wide | `namespaces` (`kube-system` only) | get | Take the namespace UID as a stable cluster id. |
 | plugin namespace | its targets ConfigMap | get, list, watch, update, patch (+ create, which cannot be scoped by name) | Remember which instances are enabled. |
 | plugin namespace | its settings Secret | get, list, watch | Read the BetterDB URL and token. Helm writes this Secret (`betterdb.url`/`betterdb.token`, or your own `betterdb.existingSecret`); the plugin never does. |
