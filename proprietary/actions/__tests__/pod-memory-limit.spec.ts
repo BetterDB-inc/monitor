@@ -8,6 +8,7 @@ import {
   POD_LIMIT_RETRY_MS,
   POD_LIMIT_TTL_MS,
   PodMemoryLimitService,
+  podMemoryLimitSource,
   limitAmong,
   parseMemoryQuantity,
   podLimitFor,
@@ -591,5 +592,54 @@ describe('PodMemoryLimitService', () => {
         "Could not resolve valkey.example, so its pod's memory limit is not read: getaddrinfo ENOTFOUND valkey.example",
       ]);
     });
+  });
+});
+
+describe('podMemoryLimitSource', () => {
+  const limit = { bytes: 768 * MI, namespace: 'db', pod: 'valkey-0', container: 'valkey' };
+  const source = (config: object | null, ...read: unknown[]) => {
+    const peek = jest.fn().mockReturnValue(read.length > 0 ? read[0] : limit);
+    return { peek, source: podMemoryLimitSource({ peek }, () => config as never) };
+  };
+
+  it('gives the limit of the pod at the node address', () => {
+    const { peek, source: pods } = source({ host: '10.244.1.1', port: 6379 });
+
+    expect(pods.limitBytes('a', `${IP}:6379`)).toBe(768 * MI);
+    expect(peek).toHaveBeenCalledWith(IP, 6379);
+  });
+
+  it('splits an IPv6 address at its last colon', () => {
+    const { peek, source: pods } = source({ host: 'fd00::1', port: 6379 });
+
+    pods.limitBytes('a', 'fd00::7:6379');
+
+    expect(peek).toHaveBeenCalledWith('fd00::7', 6379);
+  });
+
+  it.each([null, undefined])('gives none while the pod read gave %s', (read) => {
+    expect(source({ host: 'valkey', port: 6379 }, read).source.limitBytes('a', `${IP}:6379`)).toBe(
+      null,
+    );
+  });
+
+  it.each([
+    ['is not known', null],
+    ['goes through an agent', { host: 'agent', port: 0 }],
+    ['is pushed from outside', { host: 'valkey', port: 6379, connectionType: 'external' }],
+    ['goes through an SSH tunnel', { host: 'valkey', port: 6379, sshTunnel: { host: 'bastion' } }],
+  ])('does not look when the connection %s', (_, config) => {
+    const { peek, source: pods } = source(config);
+
+    expect(pods.limitBytes('a', `${IP}:6379`)).toBeNull();
+    expect(peek).not.toHaveBeenCalled();
+  });
+
+  it('gives none for an address without a port', () => {
+    const { peek, source: pods } = source({ host: 'valkey', port: 6379 });
+
+    expect(pods.limitBytes('a', 'valkey')).toBeNull();
+    expect(pods.limitBytes('a', 'valkey:x')).toBeNull();
+    expect(peek).not.toHaveBeenCalled();
   });
 });

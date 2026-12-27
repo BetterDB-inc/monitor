@@ -1,6 +1,9 @@
 import { promises as dns } from 'dns';
 import { isIP } from 'net';
 import { Logger } from '@nestjs/common';
+import type { DatabaseConnectionConfig } from '@betterdb/shared';
+import { dialsDataNodes } from '@app/connections/data-node-reach';
+import type { MemoryLimitSource } from '@app/connections/memory-limit';
 import {
   InClusterKubeClient,
   KubeApiError,
@@ -346,4 +349,25 @@ export class PodMemoryLimitService {
     // read is not known to be none.
     return { ok: ok || limit !== null, limit };
   }
+}
+
+/**
+ * The pod lookup as a source of the limit a connection's memory checks divide by. Only for a
+ * connection BetterDB dials itself: a node behind an agent has an address in another network,
+ * where the same IP may be another pod here. Asked on every poll, so it never waits.
+ */
+export function podMemoryLimitSource(
+  pods: Pick<PodMemoryLimitService, 'peek'>,
+  configOf: (connectionId: string) => DatabaseConnectionConfig | null,
+): MemoryLimitSource {
+  return {
+    limitBytes(connectionId, nodeAddr) {
+      const config = configOf(connectionId);
+      if (!config || !dialsDataNodes(config) || config.sshTunnel) return null;
+      const at = nodeAddr.lastIndexOf(':');
+      const port = Number(nodeAddr.slice(at + 1));
+      if (at <= 0 || !Number.isInteger(port)) return null;
+      return pods.peek(nodeAddr.slice(0, at), port)?.bytes ?? null;
+    },
+  };
 }
