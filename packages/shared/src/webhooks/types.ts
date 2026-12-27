@@ -603,8 +603,21 @@ export interface PlacementActionRolledBackData {
   trigger: 'verdict' | 'admin' | 'guard';
   worse: PlacementWorseNode[];
   sourceShardId: string;
-  moves: Array<{ targetShardId: string; targetAddr: string; slots: number }>;
+  /**
+   * For a guard stop of a move that raised its placement_action event, every step
+   * in order with the `state` it ended in (and the job's `message`, if any), as in
+   * placement.action.stopped. Otherwise the ranges moved, without a state.
+   */
+  moves: Array<{
+    targetShardId: string;
+    targetAddr: string;
+    slots: number;
+    state?: PlacementStepState;
+    message?: string;
+  }>;
   slots: number;
+  /** Set with the step states: the slots of the steps that finished. */
+  slotsMoved?: number;
   message: string;
   timestamp: number;
   instance: WebhookInstanceInfo;
@@ -617,7 +630,8 @@ export interface PlacementActionRolledBackData {
  * and then ended without finishing every step: a step failed, the server refused
  * a later step or the connection was removed (`failed`), an admin cancelled it
  * (`aborted`), or it ran out of time (`expired`). A guard abort sends
- * `placement.action.rolled_back` with `trigger: 'guard'` instead. `slotsMoved`
+ * `placement.action.rolled_back` with `trigger: 'guard'` and the same steps
+ * instead. `slotsMoved`
  * sums the steps that finished.
  */
 export interface PlacementActionStoppedData {
