@@ -5,7 +5,11 @@ import {
   type ActionNodeResult,
 } from '@betterdb/shared';
 import type { ActivityService } from '@app/activity/activity.service';
-import { ACTION_END_ATTEMPTS, ActionRunnerService } from '../action-runner.service';
+import {
+  ACTION_END_ATTEMPTS,
+  ACTION_SHUTDOWN_WAIT_MS,
+  ActionRunnerService,
+} from '../action-runner.service';
 import { newAction } from '../actions.service';
 import { ACTION_SENDING_NOTE, type ActionRunContext } from '../action-kind';
 import { draft, kit, type Kit } from './action-test-kit';
@@ -581,5 +585,122 @@ describe('ActionRunnerService', () => {
     );
     await runner(k).tick();
     expect((await k.storage.getAction(action.id))?.state).toBe('failed');
+  });
+
+  describe('shutdown', () => {
+    const verified = { nodes: [node('done')], verified: true, warnings: [] };
+    const deferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    };
+    const flush = async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('waits for the running action to end before it stops', async () => {
+      const k = await kit();
+      const action = await approved(k);
+      const gate = deferred<typeof verified>();
+      const entered = deferred<void>();
+      k.handlers[0].execute.mockImplementation(() => {
+        entered.resolve();
+        return gate.promise;
+      });
+      const run = runner(k);
+      const ticking = run.tick();
+      await entered.promise;
+      let stopped = false;
+      const destroy = run.onModuleDestroy().then(() => {
+        stopped = true;
+      });
+      await flush();
+      expect(stopped).toBe(false);
+      gate.resolve(verified);
+      await destroy;
+      await ticking;
+      expect((await k.storage.getAction(action.id))?.state).toBe('succeeded');
+      expect(activityNames(k)).toEqual([
+        ['action.start', 'system:actions'],
+        ['action.end', 'system:actions'],
+      ]);
+    });
+
+    it('starts no approved action once stopping', async () => {
+      const k = await kit();
+      const first = await approved(k, 'config:a', 1);
+      const second = await approved(k, 'config:b', 2);
+      const gate = deferred<typeof verified>();
+      const entered = deferred<void>();
+      k.handlers[0].execute.mockImplementation(() => {
+        entered.resolve();
+        return gate.promise;
+      });
+      const run = runner(k);
+      void run.tick();
+      await entered.promise;
+      const destroy = run.onModuleDestroy();
+      gate.resolve(verified);
+      await destroy;
+      await run.tick();
+      expect((await k.storage.getAction(first.id))?.state).toBe('succeeded');
+      expect((await k.storage.getAction(second.id))?.state).toBe('approved');
+      expect(k.handlers[0].execute).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not start the next tick after destroy', async () => {
+      const k = await kit();
+      const action = await approved(k);
+      const run = runner(k);
+      await run.onModuleDestroy();
+      await run.tick();
+      expect(k.handlers[0].execute).not.toHaveBeenCalled();
+      expect((await k.storage.getAction(action.id))?.state).toBe('approved');
+    });
+
+    it('gives up after ACTION_SHUTDOWN_WAIT_MS and leaves the run to recovery', async () => {
+      const k = await kit();
+      const action = await approved(k);
+      const entered = deferred<void>();
+      k.handlers[0].execute.mockImplementation(() => {
+        entered.resolve();
+        return new Promise(() => undefined);
+      });
+      const run = runner(k);
+      const warn = jest.spyOn(run['logger'], 'warn').mockImplementation(() => undefined);
+      void run.tick();
+      await entered.promise;
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      const destroy = run.onModuleDestroy();
+      await jest.advanceTimersByTimeAsync(ACTION_SHUTDOWN_WAIT_MS);
+      await destroy;
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(action.id));
+      expect((await k.storage.getAction(action.id))?.state).toBe('running');
+    });
+
+    it('passes stopping() to the kind', async () => {
+      const k = await kit();
+      await approved(k);
+      const gate = deferred<typeof verified>();
+      const entered = deferred<ActionRunContext>();
+      k.handlers[0].execute.mockImplementation((_action: Action, context: ActionRunContext) => {
+        entered.resolve(context);
+        return gate.promise;
+      });
+      const run = runner(k);
+      void run.tick();
+      const context = await entered.promise;
+      expect(context.stopping?.()).toBe(false);
+      const destroy = run.onModuleDestroy();
+      expect(context.stopping?.()).toBe(true);
+      gate.resolve(verified);
+      await destroy;
+    });
   });
 });
