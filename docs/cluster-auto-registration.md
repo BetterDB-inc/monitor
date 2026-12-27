@@ -231,6 +231,21 @@ child is scanned on its own. The sample size applies per primary. Without
 auto-registration a cluster connection still scans only the node it is
 connected to.
 
+The AI cache and agent memory panels are on the seed too. The registry
+(`__betterdb:caches`), each instance's heartbeat and its stats keys hash to
+different slots, so they live on different primaries: the seed reads each
+key on the primary that owns its slot, follows `MOVED`, and during a slot
+move answers `ASK` with `ASKING` on the target. The instances and their
+history are stored once, under the seed. A child connection lists no AI
+instances and takes no samples; history a child stored before this stays
+under that child and is not moved to the seed. This does not need
+auto-registration: the seed opens its own connections to the other
+primaries, with the seed's credentials. A cluster reached through an agent
+cannot open them and reads only the keys on the node the agent is attached
+to. When the registry sits on a node the seed could not read, the API log
+says so once, since that is not the same as no instance being registered.
+Vector index sizes (`FT.INFO`) are still read on the seed's own node.
+
 ## See also
 
 [Sentinel Node Auto-Registration](sentinel-auto-registration.md) covers

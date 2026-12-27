@@ -7,7 +7,7 @@ import {
   type AiInstanceMarker,
 } from '@betterdb/shared';
 import { ConnectionRegistry } from '../connections/connection-registry.service';
-import type { DatabasePort } from '../common/interfaces/database-port.interface';
+import { AiKeyRouter, redirectOf, type KeyReader } from './ai-key-router.service';
 
 const KNOWN_KINDS: ReadonlySet<string> = new Set<AiInstanceKind>([
   'agent_cache',
@@ -27,33 +27,45 @@ const KNOWN_KINDS: ReadonlySet<string> = new Set<AiInstanceKind>([
 @Injectable()
 export class DiscoveryReaderService {
   private readonly logger = new Logger(DiscoveryReaderService.name);
-  // Clients already told that the registry key lives on another cluster node.
-  private readonly redirectNoticed = new WeakSet<DatabasePort>();
+  // Readers already told that the registry key could not be reached on its cluster node.
+  private readonly redirectNoticed = new WeakSet<KeyReader>();
 
-  constructor(private readonly registry: ConnectionRegistry) {}
+  constructor(
+    private readonly registry: ConnectionRegistry,
+    private readonly keys: AiKeyRouter,
+  ) {}
 
-  /** Discover all AI instances registered on the given connection. */
+  /**
+   * Discover all AI instances registered on the given connection. On a
+   * cluster each key is read on the primary that owns its slot; a member a
+   * cluster seed registered has none of its own, as the seed reads them.
+   */
   async discover(connectionId?: string): Promise<AiInstance[]> {
+    if (this.keys.ownedBySeed(connectionId)) return [];
     const client = this.registry.get(connectionId);
-    return this.discoverWithClient(client);
+    return this.discoverWithClient(this.keys.readerFor(connectionId, client));
   }
 
-  /** Same as discover(), but against an explicit client (used by the poller). */
-  async discoverWithClient(client: DatabasePort): Promise<AiInstance[]> {
+  /** Same as discover(), but against an explicit reader (used by the poller). */
+  async discoverWithClient(client: KeyReader): Promise<AiInstance[]> {
     let fields: Record<string, string>;
     try {
       const raw = await client.call('HGETALL', [REGISTRY_KEY]);
       fields = parseHashReply(raw);
+      // Read again: a later redirect that is not followed is news once more.
+      this.redirectNoticed.delete(client);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      // On a cluster seed the registry key hashes to whichever node owns its
-      // slot; this client is attached to one node and does not follow
-      // redirects. Say so once instead of warning on every poll.
-      if (/^(MOVED|ASK) /.test(message)) {
+      // The registry key hashes to whichever cluster node owns its slot. A
+      // redirect that still reaches here was not followed: the connection
+      // cannot dial that node (it goes through an agent), or the node is not
+      // in the topology read. That is not an empty registry, so say so, once
+      // instead of on every poll.
+      if (redirectOf(err)) {
         if (!this.redirectNoticed.has(client)) {
           this.redirectNoticed.add(client);
           this.logger.log(
-            `Discovery registry lives on another cluster node (${message}); AI instance discovery is skipped for this connection`,
+            `Discovery registry lives on a cluster node this connection could not read (${message}); AI instances are not discovered, which is not the same as none being registered`,
           );
         }
         return [];
@@ -87,7 +99,7 @@ export class DiscoveryReaderService {
   }
 
   private async readHeartbeat(
-    client: DatabasePort,
+    client: KeyReader,
     field: string,
   ): Promise<string | null> {
     try {

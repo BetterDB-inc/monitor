@@ -76,6 +76,12 @@ The AI cache and agent memory panels, and cache proposals. BetterDB reads the `_
 %R~__betterdb:* %R~*:__* +get +hget +hgetall +lrange +zrange +zrangebyscore
 ```
 
+On a cluster these keys live on different primaries, and the seed connection reads each one on the primary that owns its slot, so the user needs the same rules on every primary. Add `+asking` there for the reads to keep working while a slot is being moved:
+
+```
++asking
+```
+
 ### ACL auditing
 
 ACL drift detection, config-change webhooks, and the "default user" config hazard check. Config-change webhooks read the ACL user list first, so without this add-on they don't report config setting changes either. `ACL LIST` returns password hashes for every user. Leave this out if that is a concern.

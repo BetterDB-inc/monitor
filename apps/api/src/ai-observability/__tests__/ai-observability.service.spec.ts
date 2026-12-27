@@ -3,6 +3,7 @@ import type { AiInstance } from '@betterdb/shared';
 import type { DiscoveryReaderService } from '../discovery-reader.service';
 import type { ConnectionRegistry } from '../../connections/connection-registry.service';
 import type { StoragePort } from '../../common/interfaces/storage-port.interface';
+import type { AiKeyRouter, KeyReader } from '../ai-key-router.service';
 
 type Saved = Omit<import('@betterdb/shared').StoredAiCacheSample, 'id' | 'connectionId'>[];
 
@@ -11,6 +12,8 @@ function makeService(opts: {
   call: (cmd: string, args: string[]) => unknown;
   hasVectorSearch?: boolean;
   indexInfo?: { numDocs: number; memorySizeMb: number };
+  ownedBySeed?: boolean;
+  reader?: KeyReader;
 }) {
   const saved: Saved[] = [];
   const storage = {
@@ -31,12 +34,19 @@ function makeService(opts: {
   const registry = { get: jest.fn(() => client) } as unknown as ConnectionRegistry;
   const discovery = {
     discoverWithClient: jest.fn(async () => opts.instances),
+    discover: jest.fn(async () => opts.instances),
   } as unknown as DiscoveryReaderService;
+  // Outside cluster mode the router hands the connection's own client back.
+  const keys = {
+    ownedBySeed: jest.fn(() => opts.ownedBySeed ?? false),
+    readerFor: jest.fn(() => opts.reader ?? client),
+    forget: jest.fn(),
+  } as unknown as AiKeyRouter;
 
   const retentionPolicy = { getSampleRetentionMs: () => 7 * 24 * 60 * 60 * 1000 } as any;
-  const svc = new AiObservabilityService(registry, storage, discovery, retentionPolicy);
+  const svc = new AiObservabilityService(registry, storage, discovery, retentionPolicy, keys);
   const ctx = { connectionId: 'c1', connectionName: 'c1', client, host: 'h', port: 6379 } as any;
-  return { svc, ctx, saved, storage };
+  return { svc, ctx, saved, storage, discovery, keys };
 }
 
 const agentCache: AiInstance = {
@@ -48,6 +58,9 @@ const agentCache: AiInstance = {
   statsKey: 'app:__stats',
   alive: true,
 };
+
+const poll = (svc: AiObservabilityService, ctx: unknown) =>
+  (svc as unknown as { pollConnection(ctx: unknown): Promise<void> }).pollConnection(ctx);
 
 describe('AiObservabilityService.pollConnection', () => {
   it('aggregates agent_cache llm+tool counters and saves a sample', async () => {
@@ -177,6 +190,45 @@ describe('AiObservabilityService.pollConnection', () => {
     await (svc as any).pollConnection(ctx);
     expect(storage.saveAiCacheSamples).not.toHaveBeenCalled();
     // Prune runs before the early return, so removed libraries' samples still age out.
+    expect(storage.pruneOldAiCacheSamples).toHaveBeenCalledTimes(1);
+    if (prev !== undefined) process.env.CLOUD_MODE = prev;
+  });
+
+  it('reads the stats key through the cluster reader, not the node the connection is attached to', async () => {
+    const reader = {
+      call: jest.fn(async () => ['llm:hits', '7', 'llm:misses', '3']),
+    };
+    const { svc, ctx, saved, keys } = makeService({
+      instances: [agentCache],
+      call: () => {
+        throw new Error('MOVED 14057 10.0.0.3:6379');
+      },
+      reader,
+    });
+
+    await poll(svc, ctx);
+
+    expect(keys.readerFor).toHaveBeenCalledWith('c1', ctx.client);
+    expect(reader.call).toHaveBeenCalledWith('HGETALL', ['app:__stats']);
+    expect(saved).toHaveLength(1);
+    expect(saved[0][0].hits).toBe(7);
+    expect(saved[0][0].misses).toBe(3);
+  });
+
+  it('polls nothing on a member its cluster seed samples, but still prunes locally', async () => {
+    const prev = process.env.CLOUD_MODE;
+    delete process.env.CLOUD_MODE;
+    const call = jest.fn(() => ['llm:hits', '7']);
+    const { svc, ctx, storage, discovery } = makeService({
+      instances: [agentCache],
+      call,
+      ownedBySeed: true,
+    });
+    (svc as unknown as { lastPruneAt: number }).lastPruneAt = 0; // deferred first interval elapsed
+    await poll(svc, ctx);
+    expect(discovery.discoverWithClient).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
+    expect(storage.saveAiCacheSamples).not.toHaveBeenCalled();
     expect(storage.pruneOldAiCacheSamples).toHaveBeenCalledTimes(1);
     if (prev !== undefined) process.env.CLOUD_MODE = prev;
   });

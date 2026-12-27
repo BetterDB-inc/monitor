@@ -532,6 +532,8 @@ Every public method emits an OTel span. Spans require an OpenTelemetry SDK to be
 
 Connect [BetterDB Monitor](https://github.com/BetterDB-inc/monitor) to the same Valkey instance and it will automatically detect the agent cache stats hash and surface hit rates, cost savings, and per-tool effectiveness in the dashboard.
 
+On a Valkey cluster, connect Monitor to any node: it reads the registry, heartbeat and stats keys on the primaries that own their slots and shows the cache under that connection.
+
 ### Discovery markers
 
 Starting in `0.5.0`, each `AgentCache` registers itself in a shared `__betterdb:caches` hash on the Valkey instance so Monitor (and other tooling) can enumerate caches without configuration. A 60s-TTL heartbeat is refreshed every 30s, and the registry metadata is re-written on each heartbeat so newly-added tool policies (via `cache.tool.setPolicy(...)`) become visible within 30s. `shutdown()` removes the heartbeat immediately. No sensitive data is ever written — only cache metadata (type, prefix, version, capabilities, tier TTL defaults, tool names with policies).
