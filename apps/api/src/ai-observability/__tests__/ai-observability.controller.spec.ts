@@ -28,11 +28,25 @@ describe('AiObservabilityController', () => {
         latest: null,
       },
     ];
-    const ctrl = makeController({ getInstances: jest.fn(async () => instances) });
+    const ctrl = makeController({
+      getInstances: jest.fn(async () => instances),
+      shownOn: jest.fn(() => null),
+    });
 
     const res = await ctrl.getInstances('c1');
 
+    expect(res).toEqual({ instances });
     expect(res.instances).toBe(instances);
+  });
+
+  it('names the seed connection for a cluster member, which lists none', async () => {
+    const shownOn = { connectionId: 'seed', name: 'prod cluster' };
+    const ctrl = makeController({
+      getInstances: jest.fn(async () => []),
+      shownOn: jest.fn(() => shownOn),
+    });
+
+    await expect(ctrl.getInstances('member')).resolves.toEqual({ instances: [], shownOn });
   });
 
   it('defaults history window to 24h and clamps invalid input', async () => {

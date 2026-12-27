@@ -82,6 +82,12 @@ On a cluster these keys live on different primaries, and the seed connection rea
 +asking
 ```
 
+When the seed connection uses a database other than 0, the reads on the other primaries switch to it inside a transaction, which also needs:
+
+```
++select +multi +exec
+```
+
 ### ACL auditing
 
 ACL drift detection, config-change webhooks, and the "default user" config hazard check. Config-change webhooks read the ACL user list first, so without this add-on they don't report config setting changes either. `ACL LIST` returns password hashes for every user. Leave this out if that is a concern.

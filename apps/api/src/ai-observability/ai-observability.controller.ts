@@ -28,10 +28,15 @@ export class AiObservabilityController {
   @ApiHeader({ name: 'x-connection-id', required: false, description: 'Connection ID to target' })
   async getInstances(
     @ConnectionId() connectionId?: string,
-  ): Promise<{ instances: AiInstanceWithSample[] }> {
+  ): Promise<{
+    instances: AiInstanceWithSample[];
+    shownOn?: { connectionId: string; name: string };
+  }> {
     try {
       const instances = await this.service.getInstances(connectionId);
-      return { instances };
+      // A cluster member lists none: its seed reads them for the cluster.
+      const shownOn = this.service.shownOn(connectionId);
+      return shownOn ? { instances, shownOn } : { instances };
     } catch (error) {
       throw this.mapError(error, 'Failed to list AI instances');
     }

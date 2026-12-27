@@ -16,6 +16,7 @@ import { RetentionPolicyService } from '../retention/retention-policy.service';
 import { isCloudMode } from '../common/utils/cloud-mode';
 import { DiscoveryReaderService } from './discovery-reader.service';
 import { AiKeyRouter, type KeyReader } from './ai-key-router.service';
+import { readAiIndex } from './cluster-index-info';
 
 /** An instance plus its most recent polled sample (for the API). */
 export interface AiInstanceWithSample {
@@ -92,7 +93,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
 
     for (const inst of instances) {
       try {
-        const sample = await this.sampleInstance(ctx.client, reader, inst, now);
+        const sample = await this.sampleInstance(ctx.connectionId, ctx.client, reader, inst, now);
         if (sample) samples.push(sample);
       } catch (err) {
         this.logger.debug(
@@ -132,6 +133,11 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
         `Local otel_spans prune failed: ${err instanceof Error ? err.message : err}`,
       );
     }
+  }
+
+  /** The seed connection that shows this cluster member's instances, or null. */
+  shownOn(connectionId?: string): { connectionId: string; name: string } | null {
+    return this.keys.seedOf(connectionId ?? this.connectionRegistry.getDefaultId() ?? undefined);
   }
 
   /** Public: discovered instances + latest stored sample, for the controller. */
@@ -190,6 +196,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
   // --- per-kind sampling ---
 
   private async sampleInstance(
+    connectionId: string,
     client: DatabasePort,
     keys: KeyReader,
     inst: AiInstance,
@@ -228,7 +235,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
       const cfg = await this.readHash(keys, `${inst.name}:__config`);
       threshold = 'threshold' in cfg ? num(cfg['threshold']) : null;
       extra = { similarity: await this.readSimilarityWindow(keys, `${inst.name}:__similarity_window`) };
-      const idx = await this.readIndex(client, inst.indexName);
+      const idx = await this.readIndex(connectionId, client, inst.indexName);
       items = idx.items;
       indexBytes = idx.indexBytes;
     } else if (inst.kind === 'agent_memory') {
@@ -236,11 +243,11 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
       evictions = num(s['evictions']);
       const cfg = await this.readHash(keys, `${inst.name}:__mem_config`);
       threshold = 'recall.threshold' in cfg ? num(cfg['recall.threshold']) : null;
-      const idx = await this.readIndex(client, inst.indexName ?? `${inst.name}:mem:idx`);
+      const idx = await this.readIndex(connectionId, client, inst.indexName ?? `${inst.name}:mem:idx`);
       items = idx.items;
       indexBytes = idx.indexBytes;
     } else if (inst.kind === 'retrieval') {
-      const idx = await this.readIndex(client, inst.indexName ?? `${inst.name}:idx`);
+      const idx = await this.readIndex(connectionId, client, inst.indexName ?? `${inst.name}:idx`);
       items = idx.items;
       indexBytes = idx.indexBytes;
     }
@@ -267,7 +274,9 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
     };
   }
 
+  // On a Valkey cluster the index is in parts, one on each primary: their sum.
   private async readIndex(
+    connectionId: string,
     client: DatabasePort,
     indexName?: string,
   ): Promise<{ items: number | null; indexBytes: number | null }> {
@@ -275,7 +284,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
       return { items: null, indexBytes: null };
     }
     try {
-      const info = await client.getVectorIndexInfo(indexName);
+      const info = await readAiIndex(this.keys, connectionId, client, indexName);
       return {
         items: info.numDocs ?? null,
         indexBytes: info.memorySizeMb != null ? Math.round(info.memorySizeMb * 1024 * 1024) : null,

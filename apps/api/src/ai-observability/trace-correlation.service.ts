@@ -3,6 +3,8 @@ import type { SpanCorrelation, StoredOtelSpan } from '@betterdb/shared';
 import { StoragePort } from '../common/interfaces/storage-port.interface';
 import { ConnectionRegistry } from '../connections/connection-registry.service';
 import type { DatabasePort } from '../common/interfaces/database-port.interface';
+import { AiKeyRouter, type KeyReader } from './ai-key-router.service';
+import { readAiIndex } from './cluster-index-info';
 
 /**
  * The differentiator: joins a trace's BetterDB cache/memory spans with the live
@@ -11,7 +13,8 @@ import type { DatabasePort } from '../common/interfaces/database-port.interface'
  * trace tool cannot do.
  *
  * Caveat: assumes the currently-connected Valkey is the same instance the app
- * used. If not, key lookups will read a different dataset.
+ * used. If not, key lookups will read a different dataset. On a cluster each
+ * key is read on the primary that owns its slot.
  */
 @Injectable()
 export class TraceCorrelationService {
@@ -20,11 +23,15 @@ export class TraceCorrelationService {
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
     private readonly registry: ConnectionRegistry,
+    private readonly keys: AiKeyRouter,
   ) {}
 
   async correlateTrace(traceId: string, connectionId?: string): Promise<SpanCorrelation[]> {
     const spans = await this.storage.getOtelTraceSpans(traceId);
     const client = this.registry.get(connectionId);
+    const reader = this.keys.readerFor(connectionId, client);
+    const indexState = (indexName: string) =>
+      readIndexState(this.keys, connectionId, client, indexName);
     const out: SpanCorrelation[] = [];
 
     for (const span of spans) {
@@ -46,7 +53,14 @@ export class TraceCorrelationService {
       if (!cacheKey && !instanceName) continue;
 
       try {
-        const correlation = await this.correlateSpan(client, span, cacheKey, instanceName, reportedHit);
+        const correlation = await this.correlateSpan(
+          reader,
+          indexState,
+          span,
+          cacheKey,
+          instanceName,
+          reportedHit,
+        );
         out.push(correlation);
       } catch (err) {
         this.logger.debug(
@@ -58,7 +72,8 @@ export class TraceCorrelationService {
   }
 
   private async correlateSpan(
-    client: DatabasePort,
+    client: KeyReader,
+    indexStateOf: (indexName: string) => Promise<string | null>,
     span: StoredOtelSpan,
     cacheKey: string | null,
     instanceName: string | null,
@@ -78,10 +93,10 @@ export class TraceCorrelationService {
     if (instanceName) {
       if (span.scopeName === '@betterdb/semantic-cache') {
         threshold = await readThreshold(client, `${instanceName}:__config`, 'threshold');
-        indexState = await readIndexState(client, `${instanceName}:idx`);
+        indexState = await indexStateOf(`${instanceName}:idx`);
       } else if (span.scopeName === '@betterdb/agent-memory') {
         threshold = await readThreshold(client, `${instanceName}:__mem_config`, 'recall.threshold');
-        indexState = await readIndexState(client, `${instanceName}:mem:idx`);
+        indexState = await indexStateOf(`${instanceName}:mem:idx`);
       }
     }
 
@@ -139,7 +154,7 @@ function explain(s: {
 }
 
 async function readThreshold(
-  client: DatabasePort,
+  client: KeyReader,
   key: string,
   field: string,
 ): Promise<number | null> {
@@ -153,10 +168,15 @@ async function readThreshold(
   }
 }
 
-async function readIndexState(client: DatabasePort, indexName: string): Promise<string | null> {
+async function readIndexState(
+  keys: AiKeyRouter,
+  connectionId: string | undefined,
+  client: DatabasePort,
+  indexName: string,
+): Promise<string | null> {
   try {
     if (!client.getCapabilities().hasVectorSearch) return null;
-    const info = await client.getVectorIndexInfo(indexName);
+    const info = await readAiIndex(keys, connectionId, client, indexName);
     return info.indexingState ?? null;
   } catch {
     return null;

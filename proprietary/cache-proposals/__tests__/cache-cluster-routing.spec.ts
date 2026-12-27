@@ -1,0 +1,148 @@
+import calculateSlot from 'cluster-key-slot';
+import { REGISTRY_KEY, heartbeatKeyFor } from '@betterdb/shared';
+import { AiKeyRouter } from '@app/ai-observability/ai-key-router.service';
+import type { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import type {
+  ClusterDiscoveryService,
+  DiscoveredNode,
+} from '@app/cluster/cluster-discovery.service';
+import { McpMemoryService } from '@app/mcp/memory/mcp-memory.service';
+import { CacheResolverService } from '../cache-resolver.service';
+import { CacheReadonlyService } from '../cache-readonly.service';
+import { CacheProposalService } from '../cache-proposal.service';
+
+// A cache whose registry, heartbeat and stats keys are on three primaries,
+// read through a seed (n1) that owns only the heartbeat's slot.
+const NAME = 'betterdb-repro-6';
+const RANGES: Record<string, [number, number]> = {
+  n1: [0, 5460],
+  n2: [5461, 10922],
+  n3: [10923, 16383],
+};
+const ownerOf = (key: string) =>
+  Object.keys(RANGES).find((id) => {
+    const slot = calculateSlot(key);
+    return slot >= RANGES[id][0] && slot <= RANGES[id][1];
+  }) as string;
+
+function makeCluster(data: Record<string, unknown>) {
+  const calls: Array<{ node: string; command: string; key: string }> = [];
+  const raw = (node: string) => ({
+    options: { db: 0 },
+    call: async (command: string, key: string) => {
+      calls.push({ node, command, key });
+      if (ownerOf(key) !== node) throw new Error(`MOVED ${calculateSlot(key)} 10.0.0.9:6379`);
+      return data[key] ?? null;
+    },
+  });
+  const own = raw('n1');
+  const seed = {
+    call: (command: string, args: string[]) => own.call(command, args[0]),
+    getClient: () => own,
+    getCapabilities: () => ({ clusterEnabled: true }),
+  };
+  const registry = {
+    get: () => seed,
+    getConfig: () => ({ id: 'seed', name: 'seed', host: '10.0.0.1' }),
+    getDefaultId: () => 'seed',
+  } as unknown as ConnectionRegistry;
+  const nodes = Object.keys(RANGES).map((id) => ({
+    id,
+    address: `10.0.0.${id.slice(1)}:6379@16379`,
+    role: 'master',
+    slots: [RANGES[id]],
+    flags: id === 'n1' ? ['myself', 'master'] : ['master'],
+  })) as unknown as DiscoveredNode[];
+  const clusterDiscovery = {
+    discoverNodes: async () => nodes,
+    forgetTopology: () => undefined,
+    getNodeConnection: async (id: string) => raw(id),
+  } as unknown as ClusterDiscoveryService;
+  return { keys: new AiKeyRouter(registry, clusterDiscovery), calls };
+}
+
+const marker = (type: string) =>
+  JSON.stringify({
+    type,
+    prefix: NAME,
+    version: '1',
+    protocol_version: 1,
+    stats_key: `${NAME}:__stats`,
+  });
+
+describe('cache and memory reads on a cluster', () => {
+  it('places the keys on three primaries', () => {
+    expect([REGISTRY_KEY, heartbeatKeyFor(NAME), `${NAME}:__stats`].map(ownerOf)).toEqual([
+      'n2',
+      'n1',
+      'n3',
+    ]);
+  });
+
+  it('resolves a cache as live through a seed that owns neither its registry nor its stats', async () => {
+    const { keys, calls } = makeCluster({
+      [REGISTRY_KEY]: marker('agent_cache'),
+      [heartbeatKeyFor(NAME)]: '2026-12-22T00:00:00.000Z',
+    });
+    const resolver = new CacheResolverService(keys);
+
+    const cache = await resolver.resolveCacheByName('seed', NAME);
+
+    expect(cache).toMatchObject({ name: NAME, type: 'agent_cache', live: true });
+    expect(calls.map((c) => `${c.node} ${c.command}`)).toEqual(['n2 HGET', 'n1 GET']);
+  });
+
+  it('lists the caches with their stats', async () => {
+    const { keys } = makeCluster({
+      [REGISTRY_KEY]: [NAME, marker('agent_cache')],
+      [heartbeatKeyFor(NAME)]: '2026-12-22T00:00:00.000Z',
+      [`${NAME}:__stats`]: ['llm:hits', '7', 'llm:misses', '3'],
+    });
+    const service = new CacheReadonlyService(
+      keys,
+      new CacheResolverService(keys),
+      {} as never,
+      {} as never,
+    );
+
+    const [entry] = await service.listCaches('seed');
+
+    expect(entry).toMatchObject({ name: NAME, status: 'live', total_ops: 10, hit_rate: 0.7 });
+  });
+
+  it('reads the threshold a proposal starts from', async () => {
+    const { keys, calls } = makeCluster({ [`${NAME}:__config`]: ['threshold', '0.12'] });
+    const service = new CacheProposalService(
+      {} as never,
+      {} as never,
+      undefined,
+      {} as ConnectionRegistry,
+      keys,
+    );
+    const read = (
+      service as unknown as {
+        readCurrentThreshold(
+          id: string,
+          cache: { prefix: string },
+          category: null,
+        ): Promise<number>;
+      }
+    ).readCurrentThreshold('seed', { prefix: NAME }, null);
+
+    await expect(read).resolves.toBe(0.12);
+    expect(calls).toEqual([
+      { node: ownerOf(`${NAME}:__config`), command: 'HGETALL', key: `${NAME}:__config` },
+    ]);
+  });
+
+  it('lists the memory stores from the registry', async () => {
+    const { keys, calls } = makeCluster({
+      [REGISTRY_KEY]: [`${NAME}:mem`, marker('agent_memory')],
+    });
+
+    const stores = await new McpMemoryService(keys).discoverStores('seed');
+
+    expect(stores.map((store) => store.name)).toEqual([NAME]);
+    expect(calls).toEqual([{ node: 'n2', command: 'HGETALL', key: REGISTRY_KEY }]);
+  });
+});

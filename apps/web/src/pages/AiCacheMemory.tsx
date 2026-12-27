@@ -12,7 +12,11 @@ import { usePolling } from '../hooks/usePolling';
 import { useConnection } from '../hooks/useConnection';
 import { Card, CardHeader, CardTitle, CardContent } from '../components/ui/card';
 import { EmptyState } from '../components/ui/empty-state';
-import { aiObservabilityApi, type AiInstanceWithSample } from '../api/aiObservability';
+import {
+  aiObservabilityApi,
+  type AiInstanceWithSample,
+  type AiInstancesResponse,
+} from '../api/aiObservability';
 import type { AiInstanceKind, StoredAiCacheSample } from '@betterdb/shared';
 
 const INSTANCES_POLL_MS = 10_000;
@@ -236,12 +240,13 @@ export function AiCacheMemory() {
   const [rangeHours, setRangeHours] = useState<number>(24);
   const rangeLabel = RANGES.find((r) => r.hours === rangeHours)?.label ?? '24h';
 
-  const { data, loading, error } = usePolling<AiInstanceWithSample[]>({
+  const { data, loading, error } = usePolling<AiInstancesResponse>({
     fetcher: () => aiObservabilityApi.getInstances(),
     interval: INSTANCES_POLL_MS,
     refetchKey: currentConnection?.id,
   });
-  const instances = data ?? [];
+  const instances = data?.instances ?? [];
+  const shownOn = data?.shownOn;
   const isLoading = loading;
 
   const selectedRow =
@@ -269,7 +274,20 @@ export function AiCacheMemory() {
         <div className="text-sm text-muted-foreground">Scanning for AI caches &amp; memory…</div>
       )}
 
-      {!error && !isLoading && instances.length === 0 && (
+      {!error && !isLoading && instances.length === 0 && shownOn && (
+        <EmptyState
+          title={`AI caches and memory stores of this cluster are shown on ${shownOn.name}`}
+          description={
+            <>
+              This connection is a node of a cluster. The connection the cluster was added with
+              reads the caches and memory stores for all of its nodes, so switch to{' '}
+              <strong>{shownOn.name}</strong> to see them.
+            </>
+          }
+        />
+      )}
+
+      {!error && !isLoading && instances.length === 0 && !shownOn && (
         <EmptyState
           title="No BetterDB AI caches or memory stores found on this connection"
           description={

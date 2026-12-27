@@ -1,6 +1,7 @@
 import { CacheReadonlyService } from '../cache-readonly.service';
 import { CacheResolverService, type ResolvedCache } from '../cache-resolver.service';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { ownClientKeys } from '@app/ai-observability/__tests__/own-client-keys';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import { CacheNotFoundError, InvalidCacheTypeError } from '../errors';
 import { randomUUID } from 'crypto';
@@ -91,7 +92,7 @@ const buildService = async (): Promise<{
   const registry = new StubRegistry(client);
   const license = new StubLicenseService();
   const service = new CacheReadonlyService(
-    registry as unknown as ConnectionRegistry,
+    ownClientKeys(registry as unknown as ConnectionRegistry),
     resolver as unknown as CacheResolverService,
     storage,
     license as unknown as import('@proprietary/licenses').LicenseService,

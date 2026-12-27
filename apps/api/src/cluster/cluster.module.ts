@@ -5,6 +5,7 @@ import { ClusterMetricsService } from './cluster-metrics.service';
 import { ClusterNodeConnectController } from './cluster-node-connect.controller';
 import { ClusterNodeConnectService } from './cluster-node-connect.service';
 import { ShardLoadService } from './shard-load.service';
+import { AiKeyRouter } from '../ai-observability/ai-key-router.service';
 
 @Module({
   controllers: [ClusterNodeConnectController],
@@ -14,9 +15,11 @@ import { ShardLoadService } from './shard-load.service';
     ClusterMetricsService,
     ShardLoadService,
     ClusterNodeConnectService,
+    AiKeyRouter,
   ],
   exports: [
     ClusterDiscoveryService,
+    AiKeyRouter,
     ClusterIdentityService,
     ClusterMetricsService,
     ShardLoadService,

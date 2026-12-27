@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import type { StoredCacheProposal } from '@betterdb/shared';
 import { SEMANTIC_CACHE } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
-import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { AiKeyRouter } from '@app/ai-observability/ai-key-router.service';
 import { CacheResolverService } from './cache-resolver.service';
 import type { TuningMetricsSnapshot } from './cache-readonly.types';
 import { computeMetricsFromSimilarityWindow } from './similarity-metrics.utils';
@@ -56,7 +56,7 @@ export class CacheOutcomeEvaluator implements OnModuleInit, OnModuleDestroy {
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
-    private readonly registry: ConnectionRegistry,
+    private readonly keys: AiKeyRouter,
     private readonly resolver: CacheResolverService,
   ) {}
 
@@ -144,7 +144,7 @@ export class CacheOutcomeEvaluator implements OnModuleInit, OnModuleDestroy {
     // Read the tuning history to get the "before" snapshot
     let client: any;
     try {
-      client = this.registry.get(proposal.connection_id).getClient();
+      client = this.keys.clientFor(proposal.connection_id);
     } catch {
       return null;  // Connection no longer active
     }

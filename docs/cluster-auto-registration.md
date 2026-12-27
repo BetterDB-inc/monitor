@@ -237,14 +237,29 @@ different slots, so they live on different primaries: the seed reads each
 key on the primary that owns its slot, follows `MOVED`, and during a slot
 move answers `ASK` with `ASKING` on the target. The instances and their
 history are stored once, under the seed. A child connection lists no AI
-instances and takes no samples; history a child stored before this stays
-under that child and is not moved to the seed. This does not need
+instances and takes no samples, and its panel names the seed that shows
+them; history a child stored before this stays under that child and is not
+moved to the seed. This does not need
 auto-registration: the seed opens its own connections to the other
 primaries, with the seed's credentials. A cluster reached through an agent
 cannot open them and reads only the keys on the node the agent is attached
 to. When the registry sits on a node the seed could not read, the API log
 says so once, since that is not the same as no instance being registered.
-Vector index sizes (`FT.INFO`) are still read on the seed's own node.
+
+Cache proposals, the MCP cache and memory tools and trace correlation read
+their keys the same way, on any connection of the cluster. The other
+primaries are read in the seed's database: when that is not database 0,
+each read there runs as `MULTI`, `SELECT`, the read, `SELECT 0`, `EXEC`, so
+the shared connection is back in database 0 whatever the read answers.
+
+On Valkey a search index is in parts, one on each primary for the keys in
+its slots, so an instance's item count and index size are the sum of
+`FT.INFO` over the primaries that have the index, and none is shown when a
+primary could not be read. Without the search module's coordinator
+(`--use-coordinator`) an index exists only on the nodes it was created on,
+and a search (the memory tools' list and recall) answers for the seed's own
+node alone. On Redis any node answers `FT.INFO` for the cluster, so it is
+read once.
 
 ## See also
 

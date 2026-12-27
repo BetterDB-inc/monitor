@@ -2,6 +2,8 @@ import { TraceCorrelationService } from '../trace-correlation.service';
 import type { StoragePort } from '../../common/interfaces/storage-port.interface';
 import type { ConnectionRegistry } from '../../connections/connection-registry.service';
 import type { StoredOtelSpan } from '@betterdb/shared';
+import { AiKeyRouter } from '../ai-key-router.service';
+import type { ClusterDiscoveryService } from '../../cluster/cluster-discovery.service';
 
 function span(o: Partial<StoredOtelSpan>): StoredOtelSpan {
   return {
@@ -34,7 +36,8 @@ function makeSvc(spans: StoredOtelSpan[], call: (cmd: string, args: string[]) =>
     getVectorIndexInfo: async () => ({ indexingState: 'ready' }),
   };
   const registry = { get: jest.fn(() => client) } as unknown as ConnectionRegistry;
-  return new TraceCorrelationService(storage, registry);
+  const keys = new AiKeyRouter(registry, {} as ClusterDiscoveryService);
+  return new TraceCorrelationService(storage, registry, keys);
 }
 
 describe('TraceCorrelationService.correlateTrace', () => {
