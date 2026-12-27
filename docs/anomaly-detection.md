@@ -830,6 +830,7 @@ Default noise floors (see [Spike/Drop Detection](#3-spikedrop-detection)):
 **Source**: `INFO memory.allocator_frag_ratio` (fallback: `INFO memory.mem_fragmentation_ratio`)
 **Config**: Custom thresholds (WARNING: 1.5, CRITICAL: 2.0, 5 consecutive, 120s cooldown)
 **Note**: `allocator_frag_ratio` isolates true allocator fragmentation, whereas `mem_fragmentation_ratio` (RSS / used_memory) is skewed by swap and OS-level memory management, leading to false positives. Older Redis versions that don't expose `allocator_frag_ratio` fall back to `mem_fragmentation_ratio` automatically.
+**Per node, for Actions**: separately from this spike detector, a jemalloc node whose `allocator_frag_ratio` is at 1.5 or more and `allocator_frag_bytes` at 256 MiB or more is held per node, the connection's own and the primaries the fan-out reads, from the first such read until a read under either threshold, or 10 minutes without a read. After 30 minutes it is what [Active defragmentation](actions.md#raise-a-limit-a-detector-names) turns `activedefrag` on for. The byte floor keeps small nodes out: defrag leaves less than 100 MB alone.
 
 ### replication_role
 **What it measures**: Replication role of the node (master=1, replica=0)
