@@ -9,8 +9,11 @@ import {
   type SemanticThresholdAdjustPayload,
   type StoredCacheProposal,
 } from '@betterdb/shared';
-import type Valkey from 'iovalkey';
-import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import {
+  AiKeyRouter,
+  type AiKeyWriter,
+  type PrimaryCommands,
+} from '@app/ai-observability/ai-key-router.service';
 import { CacheResolverService, type ResolvedCache } from './cache-resolver.service';
 import { ApplyFailedError } from './errors';
 import type { TuningMetricsSnapshot } from './cache-readonly.types';
@@ -31,7 +34,7 @@ export class CacheApplyDispatcher {
   private readonly logger = new Logger(CacheApplyDispatcher.name);
 
   constructor(
-    private readonly registry: ConnectionRegistry,
+    private readonly keys: AiKeyRouter,
     private readonly resolver: CacheResolverService,
   ) {}
 
@@ -55,8 +58,8 @@ export class CacheApplyDispatcher {
       );
     }
 
-    const adapter = this.registry.get(proposal.connection_id);
-    const client = adapter.getClient() as Valkey;
+    // On a cluster each write goes to the primary that owns its key.
+    const client = this.keys.writerFor(proposal.connection_id);
     const startedAt = Date.now();
 
     if (proposal.cache_type === SEMANTIC_CACHE && proposal.proposal_type === 'threshold_adjust') {
@@ -85,6 +88,7 @@ export class CacheApplyDispatcher {
         cache,
         proposal.proposal_payload,
         proposal.id,
+        proposal.connection_id,
       );
       return { ...out, durationMs: Date.now() - startedAt };
     }
@@ -95,6 +99,7 @@ export class CacheApplyDispatcher {
         cache,
         proposal.proposal_payload,
         proposal.id,
+        proposal.connection_id,
       );
       return { ...out, durationMs: Date.now() - startedAt };
     }
@@ -112,7 +117,7 @@ export class CacheApplyDispatcher {
   }
 
   private async applySemanticThresholdAdjust(
-    client: Valkey,
+    client: AiKeyWriter,
     cache: ResolvedCache,
     payload: SemanticThresholdAdjustPayload,
     proposalId: string,
@@ -175,7 +180,7 @@ export class CacheApplyDispatcher {
    * recommendation engine can compare "before" vs "after" on the next cycle.
    */
   private async computeMetricsSnapshot(
-    client: Valkey,
+    client: AiKeyWriter,
     prefix: string,
     threshold: number,
   ): Promise<{ signal: string; metrics: TuningMetricsSnapshot } | null> {
@@ -196,7 +201,7 @@ export class CacheApplyDispatcher {
   }
 
   private async applyAgentToolTtlAdjust(
-    client: Valkey,
+    client: AiKeyWriter,
     cache: ResolvedCache,
     payload: AgentToolTtlAdjustPayload,
     proposalId: string,
@@ -223,12 +228,25 @@ export class CacheApplyDispatcher {
   }
 
   private async applySemanticInvalidate(
-    client: Valkey,
+    client: AiKeyWriter,
     cache: ResolvedCache,
     payload: SemanticInvalidatePayload,
     proposalId: string,
+    connectionId: string,
   ): Promise<Omit<ApplyOutcome, 'durationMs'>> {
     const indexName = `${cache.prefix}:idx`;
+    // The entries are on every primary of a cluster: none is deleted unless
+    // each answers and the search finds the entries of all of them.
+    try {
+      await this.keys.assertPrimariesAnswer(connectionId);
+      await this.keys.assertSearchCoversCluster(connectionId, indexName);
+    } catch (err) {
+      throw new ApplyFailedError(proposalId, `Invalidate of ${cache.name} cannot cover the cluster`, {
+        reason: 'cluster_not_covered',
+        cacheName: cache.name,
+        underlying: err instanceof Error ? err.message : String(err),
+      });
+    }
     let raw: unknown;
     try {
       raw = await client.call(
@@ -281,14 +299,39 @@ export class CacheApplyDispatcher {
   }
 
   private async applyAgentInvalidate(
-    client: Valkey,
+    client: AiKeyWriter,
     cache: ResolvedCache,
     payload: AgentInvalidatePayload,
     proposalId: string,
+    connectionId: string,
   ): Promise<Omit<ApplyOutcome, 'durationMs'>> {
+    // The keys are on every primary of a cluster, and SCAN lists one node's:
+    // each is scanned, and none unless all of them answer.
+    let primaries: PrimaryCommands[];
+    try {
+      await this.keys.assertPrimariesAnswer(connectionId);
+      primaries = await this.keys.primariesOf(connectionId);
+    } catch (err) {
+      throw new ApplyFailedError(proposalId, `Invalidate of ${cache.name} cannot cover the cluster`, {
+        reason: 'cluster_not_covered',
+        cacheName: cache.name,
+        underlying: err instanceof Error ? err.message : String(err),
+      });
+    }
+    const scanAndDelete = async (pattern: string): Promise<number> => {
+      try {
+        return await scanAndDeleteOn(primaries, client, pattern);
+      } catch (err) {
+        throw new ApplyFailedError(proposalId, `SCAN and DEL failed during invalidate`, {
+          reason: 'valkey_command_failed',
+          cacheName: cache.name,
+          underlying: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
     if (payload.filter_kind === 'tool') {
       const pattern = `${escapeGlob(cache.prefix)}:tool:${escapeGlob(payload.filter_value)}:*`;
-      const deleted = await scanAndDelete(client, pattern);
+      const deleted = await scanAndDelete(pattern);
       return {
         actualAffected: deleted,
         details: { filter_kind: 'tool', tool_name: payload.filter_value },
@@ -296,7 +339,7 @@ export class CacheApplyDispatcher {
     }
     if (payload.filter_kind === 'key_prefix') {
       const pattern = `${escapeGlob(cache.prefix)}:${escapeGlob(payload.filter_value)}*`;
-      const deleted = await scanAndDelete(client, pattern);
+      const deleted = await scanAndDelete(pattern);
       return {
         actualAffected: deleted,
         details: { filter_kind: 'key_prefix', prefix: payload.filter_value },
@@ -304,7 +347,7 @@ export class CacheApplyDispatcher {
     }
     if (payload.filter_kind === 'session') {
       const pattern = `${escapeGlob(cache.prefix)}:session:${escapeGlob(payload.filter_value)}*`;
-      const deleted = await scanAndDelete(client, pattern);
+      const deleted = await scanAndDelete(pattern);
       return {
         actualAffected: deleted,
         details: { filter_kind: 'session', session_id: payload.filter_value },
@@ -331,19 +374,37 @@ function parseFtSearchKeys(raw: unknown): string[] {
   return keys;
 }
 
-async function scanAndDelete(client: Valkey, pattern: string): Promise<number> {
-  let cursor = '0';
+// SCAN on every primary, each listing the keys in its own slots, and DEL of
+// what matches. A failure part-way says how many keys were already deleted.
+async function scanAndDeleteOn(
+  primaries: PrimaryCommands[],
+  client: AiKeyWriter,
+  pattern: string,
+): Promise<number> {
   let deleted = 0;
-  do {
-    const [next, keys] = (await client.scan(cursor, 'MATCH', pattern, 'COUNT', 500)) as [
-      string,
-      string[],
-    ];
-    cursor = next;
-    if (keys.length > 0) {
-      const removed = await client.del(...keys);
-      deleted += removed;
+  try {
+    for (const primary of primaries) {
+      let cursor = '0';
+      do {
+        const [next, keys] = (await primary.call(
+          'SCAN',
+          cursor,
+          'MATCH',
+          pattern,
+          'COUNT',
+          500,
+        )) as [string, string[]];
+        cursor = next;
+        if (keys.length > 0) {
+          const removed = await client.del(...keys);
+          deleted += removed;
+        }
+      } while (cursor !== '0');
     }
-  } while (cursor !== '0');
+  } catch (err) {
+    throw new Error(
+      `${err instanceof Error ? err.message : err} (${deleted} keys deleted before it)`,
+    );
+  }
   return deleted;
 }

@@ -2,6 +2,7 @@ import { Global, Logger, Module } from '@nestjs/common';
 import { isCloudMode } from '@app/common/utils/cloud-mode';
 import { StorageModule } from '@app/storage/storage.module';
 import { ConnectionsModule } from '@app/connections/connections.module';
+import { ClusterModule } from '@app/cluster/cluster.module';
 import { AgentTokenGuard, MCP_TOKEN_SERVICE } from '@app/common/guards/agent-token.guard';
 import { MemoryProposalService } from './memory-proposal.service';
 import { MemoryApplyDispatcher } from './memory-apply.dispatcher';
@@ -33,7 +34,7 @@ const tokenProviders = AgentTokensServiceClass
 
 @Global()
 @Module({
-  imports: [StorageModule, ConnectionsModule],
+  imports: [StorageModule, ConnectionsModule, ClusterModule],
   controllers: [MemoryProposalMcpController],
   providers: [
     AgentTokenGuard,

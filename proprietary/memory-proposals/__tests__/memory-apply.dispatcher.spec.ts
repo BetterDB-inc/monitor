@@ -1,5 +1,7 @@
 import type { StoredMemoryProposal } from '@betterdb/shared';
 import type { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { AiKeyRouter } from '@app/ai-observability/ai-key-router.service';
+import type { ClusterDiscoveryService } from '@app/cluster/cluster-discovery.service';
 
 const mockForget = jest.fn();
 const mockForgetByScope = jest.fn();
@@ -14,10 +16,16 @@ jest.mock('@betterdb/agent-memory', () => ({
 import { MemoryApplyDispatcher } from '../memory-apply.dispatcher';
 import { MemoryApplyTimeoutError } from '../apply-timing';
 
-function makeRegistry(): ConnectionRegistry {
-  return {
-    get: jest.fn(() => ({ getClient: () => ({}) })),
+// Outside cluster mode: every key is on the connection's own client.
+function makeRegistry(): AiKeyRouter {
+  const registry = {
+    get: jest.fn(() => ({
+      getClient: () => ({ call: async () => 'PONG' }),
+      getCapabilities: () => ({ clusterEnabled: false }),
+    })),
+    getDefaultId: () => 'c1',
   } as unknown as ConnectionRegistry;
+  return new AiKeyRouter(registry, {} as ClusterDiscoveryService);
 }
 
 function proposal(payload: StoredMemoryProposal['proposal_payload']): StoredMemoryProposal {
@@ -65,6 +73,38 @@ describe('MemoryApplyDispatcher', () => {
     const outcome = await dispatcher.dispatch(proposal({ target_kind: 'id', memory_id: 'gone' }));
 
     expect(outcome.actualAffected).toBe(0);
+  });
+
+  describe('by scope', () => {
+    const byScope = proposal({ target_kind: 'scope', scope: { threadId: 't1' }, tags: [] });
+    const keysWith = (checks: Partial<AiKeyRouter>) =>
+      ({
+        commandsFor: () => ({}),
+        assertPrimariesAnswer: jest.fn(async () => undefined),
+        assertSearchCoversCluster: jest.fn(async () => undefined),
+        ...checks,
+      }) as unknown as AiKeyRouter;
+
+    it('forgets what the search finds once every primary answers and the search covers them', async () => {
+      mockForgetByScope.mockResolvedValue(3);
+      const keys = keysWith({});
+
+      const outcome = await new MemoryApplyDispatcher(keys).dispatch(byScope);
+
+      expect(outcome.actualAffected).toBe(3);
+      expect(keys.assertPrimariesAnswer).toHaveBeenCalledWith('conn-1');
+      expect(keys.assertSearchCoversCluster).toHaveBeenCalledWith('conn-1', 'betterdb_ac:mem:idx');
+    });
+
+    it.each([
+      ['a primary does not answer', 'assertPrimariesAnswer'],
+      ['the search answers for one node only', 'assertSearchCoversCluster'],
+    ] as const)('forgets nothing when %s', async (reason, check) => {
+      const keys = keysWith({ [check]: jest.fn(async () => Promise.reject(new Error(reason))) });
+
+      await expect(new MemoryApplyDispatcher(keys).dispatch(byScope)).rejects.toThrow(reason);
+      expect(mockForgetByScope).not.toHaveBeenCalled();
+    });
   });
 
   it('does not leave an unhandled rejection when an abandoned forget fails later', async () => {

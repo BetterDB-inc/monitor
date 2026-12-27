@@ -6,6 +6,7 @@ import {
   MemoryApplyTimeoutError,
 } from '../apply-timing';
 import type { StoredMemoryProposal } from '@betterdb/shared';
+import { ownClientKeys } from '@app/ai-observability/__tests__/own-client-keys';
 
 function proposal(over: Partial<StoredMemoryProposal> = {}): StoredMemoryProposal {
   return {
@@ -126,10 +127,7 @@ describe('dispatch timeout', () => {
   });
 
   it('abandons a forget that outruns the bound', async () => {
-    const registry = {
-      get: () => ({ getClient: () => ({}) }),
-    };
-    const dispatcher = new MemoryApplyDispatcher(registry as never);
+    const dispatcher = new MemoryApplyDispatcher(ownClientKeys());
     dispatcher.configureForTesting({ timeoutMs: 10 });
     jest
       .spyOn(dispatcher as unknown as { run: () => Promise<never> }, 'run')
@@ -141,8 +139,7 @@ describe('dispatch timeout', () => {
   it('leaves no timer behind when the forget finishes first', async () => {
     jest.useFakeTimers();
     try {
-      const registry = { get: () => ({ getClient: () => ({}) }) };
-      const dispatcher = new MemoryApplyDispatcher(registry as never);
+      const dispatcher = new MemoryApplyDispatcher(ownClientKeys());
       dispatcher.configureForTesting({ timeoutMs: 50_000 });
       const outcome = { actualAffected: 1, durationMs: 1, details: {} };
       jest

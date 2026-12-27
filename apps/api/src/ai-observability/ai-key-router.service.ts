@@ -36,6 +36,18 @@ export interface AiKeyClient {
   ttl(key: string): Promise<number>;
 }
 
+/**
+ * The writes an approved proposal applies, next to the reads. `del` takes
+ * keys in any slots; `call` is for a search, on the connection's own node.
+ */
+export interface AiKeyWriter extends AiKeyClient {
+  hset(key: string, field: string, value: string): Promise<number>;
+  lpush(key: string, ...values: string[]): Promise<number>;
+  ltrim(key: string, start: number, stop: number): Promise<string>;
+  del(...keys: string[]): Promise<number>;
+  call(command: string, ...args: Arg[]): Promise<unknown>;
+}
+
 /** One primary of the connection's cluster, for a read every primary answers for itself. */
 export interface PrimaryCommands {
   address: string;
@@ -43,7 +55,8 @@ export interface PrimaryCommands {
 }
 
 // Commands a library may send that name no key, or more than one: sent to one
-// node they would read or change only a part of the cluster.
+// node they would read or change only a part of the cluster. DEL and UNLINK
+// are split by slot instead.
 const NOT_ROUTED: ReadonlySet<string> = new Set([
   'MULTI',
   'EXEC',
@@ -51,8 +64,6 @@ const NOT_ROUTED: ReadonlySet<string> = new Set([
   'WATCH',
   'SCAN',
   'KEYS',
-  'DEL',
-  'UNLINK',
   'MGET',
   'MSET',
   'EVAL',
@@ -166,6 +177,29 @@ export class AiKeyRouter {
     const seed = this.registry.get(connectionId);
     const id = this.routedId(connectionId, seed);
     if (!id) return seed.getClient() as unknown as AiKeyClient;
+    return this.keyClient(id, seed);
+  }
+
+  /**
+   * The connection's raw client for applying an approved proposal: the reads
+   * of clientFor() and the writes, each on the primary that owns the key.
+   */
+  writerFor(connectionId?: string): AiKeyWriter {
+    const seed = this.registry.get(connectionId);
+    const id = this.routedId(connectionId, seed);
+    if (!id) return seed.getClient() as unknown as AiKeyWriter;
+    const call = (command: string, ...args: Arg[]) => this.route(id, seed, command, args);
+    return {
+      ...this.keyClient(id, seed),
+      hset: (key, field, value) => call('HSET', key, field, value) as Promise<number>,
+      lpush: (key, ...values) => call('LPUSH', key, ...values) as Promise<number>,
+      ltrim: (key, start, stop) => call('LTRIM', key, start, stop) as Promise<string>,
+      del: (...keys) => this.deleteBySlot(id, seed, 'DEL', keys),
+      call: (command, ...args) => seed.getClient().call(command, ...args),
+    };
+  }
+
+  private keyClient(id: string, seed: DatabasePort): AiKeyClient {
     const call = (command: string, ...args: Arg[]) => this.route(id, seed, command, args);
     return {
       get: (key) => call('GET', key) as Promise<string | null>,
@@ -191,6 +225,9 @@ export class AiKeyRouter {
           return withDocsSummed(await this.indexInfos(id, String(args[0])));
         }
         if (name.startsWith('FT.')) return seed.getClient().call(command, ...args);
+        if ((name === 'DEL' || name === 'UNLINK') && args.length > 0) {
+          return this.deleteBySlot(id, seed, name, args.map(String));
+        }
         if (NOT_ROUTED.has(name) || args.length === 0) {
           throw new Error(`${name} is not sent to one node of a cluster`);
         }
@@ -231,6 +268,72 @@ export class AiKeyRouter {
                 ),
             },
       );
+  }
+
+  /**
+   * Fails unless every primary of the connection's cluster answers, naming
+   * the first that does not: ahead of a change that touches each of them, so
+   * it is not made on some and missed on the others.
+   */
+  async assertPrimariesAnswer(connectionId?: string): Promise<void> {
+    for (const primary of await this.primariesOf(connectionId)) {
+      try {
+        await primary.call('PING');
+      } catch (err) {
+        throw new Error(
+          `Primary ${primary.address} of the cluster does not answer (${err instanceof Error ? err.message : err}), so nothing was changed`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Fails when a search on this Valkey cluster answers for one node only: the
+   * search module's coordinator is off, which FT.INFO ... CLUSTER says. A
+   * change made from such a search would cover a part of the cluster.
+   */
+  async assertSearchCoversCluster(
+    connectionId: string | undefined,
+    indexName: string,
+  ): Promise<void> {
+    const seed = this.registry.get(connectionId);
+    if (!this.routedId(connectionId, seed) || !valkeySearchInParts(seed)) return;
+    try {
+      await seed.getClient().call('FT.INFO', indexName, 'CLUSTER');
+    } catch (err) {
+      // Any other error (no such index, an older module) is the search's own to give.
+      if (!COORDINATOR_OFF.test(err instanceof Error ? err.message : String(err))) return;
+      throw new Error(
+        `The search coordinator is off on this cluster, so a search of ${indexName} answers for one node only`,
+      );
+    }
+  }
+
+  // DEL or UNLINK of keys in any slots: one command for each slot, on the
+  // primary that owns it. When one fails, the error says how many keys were
+  // already deleted.
+  private async deleteBySlot(
+    connectionId: string,
+    seed: DatabasePort,
+    command: 'DEL' | 'UNLINK',
+    keys: string[],
+  ): Promise<number> {
+    const bySlot = new Map<number, string[]>();
+    for (const key of keys) {
+      const slot = calculateSlot(key);
+      bySlot.set(slot, [...(bySlot.get(slot) ?? []), key]);
+    }
+    let deleted = 0;
+    for (const group of bySlot.values()) {
+      try {
+        deleted += Number(await this.route(connectionId, seed, command, group));
+      } catch (err) {
+        throw new Error(
+          `${command} failed with ${deleted} of ${keys.length} keys already deleted: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+    }
+    return deleted;
   }
 
   /**
@@ -333,6 +436,7 @@ export class AiKeyRouter {
 }
 
 const NO_SUCH_INDEX = /not found|unknown index|no such index/i;
+const COORDINATOR_OFF = /not valid in this configuration/i;
 
 /**
  * Whether each primary holds a part of a search index: Valkey in cluster

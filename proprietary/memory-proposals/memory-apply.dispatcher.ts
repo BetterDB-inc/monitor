@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import { MemoryStore, type MemoryStoreClient } from '@betterdb/agent-memory';
+import { MemoryStore } from '@betterdb/agent-memory';
 import type { StoredMemoryProposal } from '@betterdb/shared';
-import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { AiKeyRouter } from '@app/ai-observability/ai-key-router.service';
 import { APPLY_DISPATCH_TIMEOUT_MS, MemoryApplyTimeoutError } from './apply-timing';
 
 export interface ApplyOutcome {
@@ -14,7 +14,7 @@ export interface ApplyOutcome {
 export class MemoryApplyDispatcher {
   private timeoutMs = APPLY_DISPATCH_TIMEOUT_MS;
 
-  constructor(private readonly registry: ConnectionRegistry) {}
+  constructor(private readonly keys: AiKeyRouter) {}
 
   configureForTesting(options: { timeoutMs?: number }): void {
     if (options.timeoutMs !== undefined) {
@@ -41,9 +41,8 @@ export class MemoryApplyDispatcher {
 
   private async run(proposal: StoredMemoryProposal): Promise<ApplyOutcome> {
     const start = Date.now();
-    const client = this.registry
-      .get(proposal.connection_id)
-      .getClient() as unknown as MemoryStoreClient;
+    // On a cluster each key's command goes to the primary that owns it.
+    const client = this.keys.commandsFor(proposal.connection_id);
     const store = new MemoryStore({ client, name: proposal.store_name });
     const payload = proposal.proposal_payload;
 
@@ -56,6 +55,13 @@ export class MemoryApplyDispatcher {
       };
     }
 
+    // The memories are on every primary of a cluster: none is forgotten
+    // unless each answers and the search finds the memories of all of them.
+    await this.keys.assertPrimariesAnswer(proposal.connection_id);
+    await this.keys.assertSearchCoversCluster(
+      proposal.connection_id,
+      `${proposal.store_name}:mem:idx`,
+    );
     const removed = await store.forgetByScope({ ...(payload.scope ?? {}), tags: payload.tags });
     return {
       actualAffected: removed,
