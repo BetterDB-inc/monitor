@@ -20,6 +20,7 @@ import { DiscoveredInstancesSection } from './connection-selector/DiscoveredInst
 import { ConnectionSwitcher } from './connection-selector/ConnectionSwitcher';
 import { BADGE, ConnectionTypeBadge } from './connection-selector/ConnectionTypeBadge';
 import { OtlpPushTab } from './connection-selector/OtlpPushTab';
+import { MemoryLimitSetting } from './connection-selector/MemoryLimitSetting';
 import { OpenEverestConnect, openEverestAgentUrl } from './connection-selector/OpenEverestConnect';
 import {
   autoRegisterDefaultFor,
@@ -481,6 +482,19 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
     }
   };
 
+  const handleSetMemoryLimit = async (conn: Connection, memoryLimitBytes: number | null) => {
+    try {
+      await fetchApi(`/connections/${conn.id}/memory-limit`, {
+        method: 'PATCH',
+        body: JSON.stringify({ memoryLimitBytes }),
+      });
+      await refreshConnections();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to update the memory limit');
+      throw err;
+    }
+  };
+
   const handleSetDefault = async (id: string) => {
     try {
       await fetchApi(`/connections/${id}/default`, { method: 'POST' });
@@ -538,6 +552,13 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
                   : 'Auto-register cluster nodes'}
                 {conn.autoRegisterNodes === undefined ? ' (default)' : ''}
               </label>
+            )}
+            {!retired && conn.connectionType !== 'external' && (
+              <MemoryLimitSetting
+                connection={conn}
+                seed={connections.find((c) => c.id === conn.membership?.seedId)}
+                onSave={handleSetMemoryLimit}
+              />
             )}
           </div>
         </div>

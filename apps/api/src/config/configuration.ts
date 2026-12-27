@@ -2,6 +2,7 @@ import { accessSync, constants as fsConstants } from 'fs';
 import type { DatabaseAuthMode, TlsConfig } from '@betterdb/shared';
 import { isTrueFlag } from './env-normalize';
 import { dbAuthModeSchema } from './env.schema';
+import { normalizeMemoryLimitBytes } from '../connections/memory-limit';
 
 export interface DatabaseConfig {
   host: string;
@@ -21,6 +22,8 @@ export interface DatabaseConfig {
   tlsConfig?: TlsConfig;
   /** DB_AUTH_MODE: `password` (default) or `certificate` (no AUTH; identity from the client cert). */
   authMode?: DatabaseAuthMode;
+  /** DB_MEMORY_LIMIT_BYTES: the memory limit of the DB_HOST node, used while the connection has none of its own. */
+  memoryLimitBytes?: number;
 }
 
 /**
@@ -129,6 +132,7 @@ export default (): AppConfig => ({
     // connection, read from files so Kubernetes/Docker secrets mount directly.
     tlsConfig: envTlsConfig(),
     authMode: envAuthMode(),
+    memoryLimitBytes: normalizeMemoryLimitBytes(process.env.DB_MEMORY_LIMIT_BYTES) ?? undefined,
   },
   storage: {
     type: 'sqlite',

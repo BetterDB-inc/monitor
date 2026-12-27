@@ -47,6 +47,8 @@ export interface Connection {
   agentIdentity?: AgentIdentity;
   nodeAvailabilityZones?: Record<string, string>;
   managedBy?: ConnectionManagedBy;
+  /** The connection's own memory limit in bytes; a member without one takes its seed's. */
+  memoryLimitBytes?: number;
   /** Redacted tunnel summary; present when the connection is reached through SSH. */
   sshTunnel?: SshTunnelStatus;
   /** Redacted TLS material summary; present when a custom CA or client certificate is configured. */

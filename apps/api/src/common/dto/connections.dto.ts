@@ -2,6 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsString, IsNumber, IsInt, IsBoolean, IsObject, IsOptional, IsIn, Min, Max, MinLength, MaxLength, ValidateNested, ValidateIf } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ENV_DEFAULT_ID } from '../../connections/connection.constants';
+import { MEMORY_LIMIT_MAX_BYTES } from '../../connections/memory-limit';
 import type {
   ConnectionStatus,
   ConnectionCapabilities,
@@ -331,6 +332,13 @@ export class ConnectionStatusDto implements ConnectionStatus {
     type: ConnectionManagedByDto,
   })
   managedBy?: ConnectionManagedByDto;
+
+  @ApiPropertyOptional({
+    description:
+      "The memory the node may use before it is killed (its container limit), in bytes, as set on this connection; absent when not set. A cluster or Sentinel member without one takes its seed's",
+    example: 805306368,
+  })
+  memoryLimitBytes?: number;
 }
 
 /**
@@ -533,6 +541,21 @@ export class SetManagedByDto {
   @ValidateIf((_, value) => value !== null)
   @IsObject()
   managedBy: ConnectionManagedByDto | null;
+}
+
+export class SetMemoryLimitDto {
+  @ApiProperty({
+    description:
+      'The memory the node may use before it is killed (its container limit), in bytes; null clears it',
+    nullable: true,
+    type: Number,
+    example: 805306368,
+  })
+  @ValidateIf((_, value) => value !== null)
+  @IsInt()
+  @Min(1)
+  @Max(MEMORY_LIMIT_MAX_BYTES)
+  memoryLimitBytes: number | null;
 }
 
 /**

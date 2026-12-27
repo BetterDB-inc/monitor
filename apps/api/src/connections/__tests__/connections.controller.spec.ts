@@ -13,7 +13,7 @@ import {
 } from '../../external-metrics/discovered-instances.store';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
-import { DismissDiscoveredDto, SetManagedByDto, SetNodeAvailabilityZonesDto } from '../../common/dto/connections.dto';
+import { DismissDiscoveredDto, SetManagedByDto, SetMemoryLimitDto, SetNodeAvailabilityZonesDto } from '../../common/dto/connections.dto';
 import type { DatabaseConnectionConfig } from '@betterdb/shared';
 
 interface AdapterStub {
@@ -35,6 +35,7 @@ function setup(opts: SetupOptions = {}) {
     setAutoRegister: jest.fn(),
     setNodeAvailabilityZones: jest.fn(),
     setManagedBy: jest.fn(),
+    setMemoryLimit: jest.fn(),
     setDefault: jest.fn(),
     list: jest.fn().mockReturnValue([]),
     getDefaultId: jest.fn().mockReturnValue(null),
@@ -426,5 +427,42 @@ describe('ConnectionsController discovered instances', () => {
   ])('rejects an invalid dismiss body %j', async (body) => {
     const errors = await validate(plainToInstance(DismissDiscoveredDto, body));
     expect(errors.length).toBeGreaterThan(0);
+  });
+});
+
+describe('ConnectionsController.setMemoryLimit', () => {
+  it('forwards the limit to the registry', async () => {
+    const { controller, registry } = setup();
+
+    await expect(controller.setMemoryLimit('seed', { memoryLimitBytes: 805306368 })).resolves.toEqual({
+      success: true,
+    });
+    expect(registry.setMemoryLimit).toHaveBeenCalledWith('seed', 805306368);
+  });
+
+  it('forwards null to clear the limit', async () => {
+    const { controller, registry } = setup();
+
+    await expect(controller.setMemoryLimit('seed', { memoryLimitBytes: null })).resolves.toEqual({
+      success: true,
+    });
+    expect(registry.setMemoryLimit).toHaveBeenCalledWith('seed', null);
+  });
+
+  it.each([
+    ['whole bytes', { memoryLimitBytes: 805306368 }],
+    ['null', { memoryLimitBytes: null }],
+  ])('accepts a body with %s', async (_label, body) => {
+    await expect(validate(plainToInstance(SetMemoryLimitDto, body))).resolves.toEqual([]);
+  });
+
+  it.each([
+    ['no limit', {}],
+    ['zero', { memoryLimitBytes: 0 }],
+    ['a fraction', { memoryLimitBytes: 1.5 }],
+    ['text', { memoryLimitBytes: '805306368' }],
+    ['more than any node has', { memoryLimitBytes: 2 ** 60 }],
+  ])('refuses a body with %s', async (_label, body) => {
+    expect(await validate(plainToInstance(SetMemoryLimitDto, body))).not.toEqual([]);
   });
 });

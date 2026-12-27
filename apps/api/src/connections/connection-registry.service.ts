@@ -21,6 +21,7 @@ import type { DesiredNode } from '../topology/membership-diff';
 
 export { ENV_DEFAULT_ID } from './connection.constants';
 import { ENV_DEFAULT_ID } from './connection.constants';
+import { KnownMemoryLimit, MemoryLimitSource, normalizeMemoryLimitBytes } from './memory-limit';
 
 /** Field-by-field comparison of TLS material (ignores the server-managed flags). */
 function sameTlsMaterial(a: DatabaseConnectionConfig['tlsConfig'], b: DatabaseConnectionConfig['tlsConfig']): boolean {
@@ -132,6 +133,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ConnectionRegistry.name);
   private connections = new Map<string, DatabasePort>();
   private configs = new Map<string, DatabaseConnectionConfig>();
+  private readonly memoryLimitSources: MemoryLimitSource[] = [];
   private serverlessAgentIds = new Set<string>();
   private defaultId: string | null = null;
   private readonly encryption: EnvelopeEncryptionService | null;
@@ -1281,6 +1283,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         membership: config.membership,
         nodeAvailabilityZones: this.zoneMapOwner(config).nodeAvailabilityZones,
         ...(managedBy ? { managedBy } : {}),
+        ...(config.memoryLimitBytes ? { memoryLimitBytes: config.memoryLimitBytes } : {}),
         ...(config.agentIdentity ? { agentIdentity: config.agentIdentity } : {}),
       });
     }
@@ -1299,6 +1302,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       autoRegisterNodes: live.autoRegisterNodes,
       nodeAvailabilityZones: live.nodeAvailabilityZones,
       managedBy: live.managedBy,
+      memoryLimitBytes: live.memoryLimitBytes,
     };
   }
 
@@ -1849,6 +1853,60 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         this.configs.set(ownerId, { ...owner, managedBy });
       }
     });
+  }
+
+  /**
+   * Sets the memory the connection's node may use before it is killed (its container limit);
+   * null clears it. Kept on the connection itself: a member with none takes its seed's.
+   */
+  async setMemoryLimit(id: string, value: unknown | null): Promise<void> {
+    if (!this.configs.has(id)) {
+      throw new NotFoundException(`Connection '${id}' not found.`);
+    }
+    let memoryLimitBytes: number | undefined;
+    if (value !== null && value !== undefined) {
+      const bytes = typeof value === 'number' ? normalizeMemoryLimitBytes(value) : null;
+      if (bytes === null) {
+        throw new BadRequestException('The memory limit must be a whole number of bytes above 0');
+      }
+      memoryLimitBytes = bytes;
+    }
+    await this.withSeedLock(id, async () => {
+      const config = this.configs.get(id);
+      if (!config) {
+        throw new NotFoundException(`Connection '${id}' not found.`);
+      }
+      await this.storage.updateConnection(id, { memoryLimitBytes });
+      this.configs.set(id, { ...config, memoryLimitBytes });
+    });
+  }
+
+  /** Adds a platform that knows the memory limit of the nodes it runs; asked in the order added. */
+  registerMemoryLimitSource(source: MemoryLimitSource): void {
+    this.memoryLimitSources.push(source);
+  }
+
+  /**
+   * The memory limit known for the node at `nodeAddr`, read through this connection, before
+   * the host's RAM is considered: the connection's own setting, else its seed's, else
+   * DB_MEMORY_LIMIT_BYTES when either is the connection from the environment, else what a
+   * platform reports. Null when none is known.
+   */
+  knownMemoryLimit(id: string, nodeAddr: string): KnownMemoryLimit | null {
+    const config = this.configs.get(id);
+    if (!config) return null;
+    const seed = this.zoneMapOwner(config);
+    const fromEnv =
+      (config.id === ENV_DEFAULT_ID || seed.id === ENV_DEFAULT_ID) && process.env.DB_HOST
+        ? this.configService.get('database')?.memoryLimitBytes
+        : undefined;
+    const explicit = config.memoryLimitBytes ?? seed.memoryLimitBytes ?? fromEnv;
+    if (explicit) return { bytes: explicit, basis: 'explicit' };
+    for (const source of this.memoryLimitSources) {
+      const bytes = normalizeMemoryLimitBytes(source.limitBytes(id, nodeAddr));
+      if (bytes !== null) return { bytes, basis: 'platform' };
+    }
+    return null;
   }
 
   private zoneMapOwner(config: DatabaseConnectionConfig): DatabaseConnectionConfig {
