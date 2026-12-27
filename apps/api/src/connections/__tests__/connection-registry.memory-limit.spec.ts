@@ -38,6 +38,7 @@ type Internals = {
 function put(
   registry: ConnectionRegistry,
   config: Partial<DatabaseConnectionConfig> & { id: string },
+  connected = true,
 ): void {
   const full: DatabaseConnectionConfig = {
     name: config.id,
@@ -50,7 +51,7 @@ function put(
   const internals = registry as unknown as Internals;
   internals.configs.set(full.id, full);
   internals.connections.set(full.id, {
-    isConnected: () => true,
+    isConnected: () => connected,
     disconnect: jest.fn().mockResolvedValue(undefined),
     getCapabilities: () => ({}),
   });
@@ -185,6 +186,118 @@ describe('ConnectionRegistry memory limit', () => {
       });
     });
 
+    describe('for another node than the reading connection', () => {
+      const explicit = (bytes: number) => ({ bytes, basis: 'explicit' });
+
+      it("gives a node its own connection's limit when the seed reads it", () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001, memoryLimitBytes: 768 * MiB });
+        put(registry, member('m1', { memoryLimitBytes: 512 * MiB }), false);
+
+        expect(registry.knownMemoryLimit('seed', '10.0.0.2:7002')).toEqual(explicit(512 * MiB));
+      });
+
+      it("gives an unregistered node the seed's limit, not that of the member reading it", () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001, memoryLimitBytes: 768 * MiB });
+        put(registry, member('m1', { memoryLimitBytes: 2048 * MiB }));
+
+        expect(registry.knownMemoryLimit('m1', '10.0.0.9:7009')).toEqual(explicit(768 * MiB));
+        expect(registry.knownMemoryLimit('m1', '10.0.0.2:7002')).toEqual(explicit(2048 * MiB));
+      });
+
+      it('gives it no limit when only the member reading it has one', () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001 });
+        put(registry, member('m1', { memoryLimitBytes: 2048 * MiB }));
+
+        expect(registry.knownMemoryLimit('m1', '10.0.0.9:7009')).toBeNull();
+      });
+
+      it('finds the connection of a node by its cluster node id', () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001, memoryLimitBytes: 768 * MiB });
+        put(
+          registry,
+          member('m1', { host: 'node-b.internal', port: 7002, memoryLimitBytes: 512 * MiB }),
+        );
+
+        expect(registry.knownMemoryLimit('seed', '10.0.0.2:7002')).toEqual(explicit(768 * MiB));
+        expect(registry.knownMemoryLimit('seed', '10.0.0.2:7002', 'm1')).toEqual(
+          explicit(512 * MiB),
+        );
+      });
+
+      it('finds the connection of a node whatever the case of its host', () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001, memoryLimitBytes: 768 * MiB });
+        put(
+          registry,
+          member('m1', { host: 'Node-B.internal', port: 7002, memoryLimitBytes: 512 * MiB }),
+        );
+
+        expect(registry.knownMemoryLimit('seed', 'node-b.INTERNAL:7002')).toEqual(
+          explicit(512 * MiB),
+        );
+      });
+
+      it("gives a registered node without a limit its seed's", () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001, memoryLimitBytes: 768 * MiB });
+        put(registry, member('m1', { memoryLimitBytes: 2048 * MiB }));
+        put(registry, member('m2', { host: '10.0.0.3', port: 7003 }), false);
+
+        expect(registry.knownMemoryLimit('m1', '10.0.0.3:7003')).toEqual(explicit(768 * MiB));
+      });
+
+      it('takes the limit of a connection added for the node by hand', () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001, memoryLimitBytes: 768 * MiB });
+        put(registry, { id: 'byHand', host: '10.0.0.4', port: 7004, memoryLimitBytes: 512 * MiB });
+        put(registry, { id: 'plain', host: '10.0.0.5', port: 7005 }, false);
+
+        expect(registry.knownMemoryLimit('seed', '10.0.0.4:7004')).toEqual(explicit(512 * MiB));
+        expect(registry.knownMemoryLimit('seed', '10.0.0.5:7005')).toEqual(explicit(768 * MiB));
+      });
+
+      it('leaves out a retired member', () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001, memoryLimitBytes: 768 * MiB });
+        put(
+          registry,
+          member('m1', {
+            memoryLimitBytes: 512 * MiB,
+            membership: {
+              seedId: 'seed',
+              nodeId: 'm1',
+              origin: 'auto',
+              source: 'cluster',
+              retiredAt: 1,
+            },
+          }),
+          false,
+        );
+
+        expect(registry.knownMemoryLimit('seed', '10.0.0.2:7002', 'm1')).toEqual(
+          explicit(768 * MiB),
+        );
+      });
+
+      it('asks the platform with the reading connection and the address of the node', () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001 });
+        put(registry, member('m1', { memoryLimitBytes: 2048 * MiB }));
+        const source = platform(1024 * MiB);
+        registry.registerMemoryLimitSource(source);
+
+        expect(registry.knownMemoryLimit('m1', '10.0.0.9:7009')).toEqual({
+          bytes: 1024 * MiB,
+          basis: 'platform',
+        });
+        expect(source.limitBytes).toHaveBeenCalledWith('m1', '10.0.0.9:7009');
+      });
+    });
+
     it('takes a platform limit when the connection has none', () => {
       const { registry } = build();
       put(registry, { id: 'a' });
@@ -251,6 +364,24 @@ describe('ConnectionRegistry memory limit', () => {
           basis: 'explicit',
         });
         expect(registry.knownMemoryLimit('other', 'h:1')).toBeNull();
+      });
+
+      it('is the limit of a node a member of that connection reads', () => {
+        process.env.DB_HOST = 'valkey';
+        const { registry } = build(env);
+        put(registry, { id: ENV_DEFAULT_ID, host: 'valkey', port: 6379 });
+        put(
+          registry,
+          member('m1', {
+            memoryLimitBytes: 2048 * MiB,
+            membership: { seedId: ENV_DEFAULT_ID, nodeId: 'm1', origin: 'auto', source: 'cluster' },
+          }),
+        );
+
+        expect(registry.knownMemoryLimit('m1', '10.0.0.9:7009')).toEqual({
+          bytes: 768 * MiB,
+          basis: 'explicit',
+        });
       });
 
       it('gives way to a limit set on the connection', () => {

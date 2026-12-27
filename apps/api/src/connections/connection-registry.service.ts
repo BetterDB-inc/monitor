@@ -1888,25 +1888,50 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
 
   /**
    * The memory limit known for the node at `nodeAddr`, read through this connection, before
-   * the host's RAM is considered: the connection's own setting, else its seed's, else
-   * DB_MEMORY_LIMIT_BYTES when either is the connection from the environment, else what a
-   * platform reports. Null when none is known.
+   * the host's RAM is considered: the setting of the connection registered for that node, else
+   * its seed's, else that of the seed of the reading connection, else DB_MEMORY_LIMIT_BYTES
+   * when one of those is the connection from the environment, else what a platform reports.
+   * A member's own setting counts for its own node only. Null when none is known.
    */
-  knownMemoryLimit(id: string, nodeAddr: string): KnownMemoryLimit | null {
-    const config = this.configs.get(id);
-    if (!config) return null;
-    const seed = this.zoneMapOwner(config);
-    const fromEnv =
-      (config.id === ENV_DEFAULT_ID || seed.id === ENV_DEFAULT_ID) && process.env.DB_HOST
-        ? this.configService.get('database')?.memoryLimitBytes
-        : undefined;
-    const explicit = config.memoryLimitBytes ?? seed.memoryLimitBytes ?? fromEnv;
+  knownMemoryLimit(id: string, nodeAddr: string, nodeId?: string): KnownMemoryLimit | null {
+    const reader = this.configs.get(id);
+    if (!reader) return null;
+    const explicit = this.memoryLimitSetting(reader, nodeAddr, nodeId);
     if (explicit) return { bytes: explicit, basis: 'explicit' };
     for (const source of this.memoryLimitSources) {
       const bytes = normalizeMemoryLimitBytes(source.limitBytes(id, nodeAddr));
       if (bytes !== null) return { bytes, basis: 'platform' };
     }
     return null;
+  }
+
+  private memoryLimitSetting(
+    reader: DatabaseConnectionConfig,
+    nodeAddr: string,
+    nodeId?: string,
+  ): number | undefined {
+    const ownNode = !nodeAddr || sameHost(nodeAddr, `${reader.host}:${reader.port}`);
+    const node = ownNode ? reader : this.registeredForNode(nodeAddr, nodeId);
+    const seeds = [...(node ? [this.zoneMapOwner(node)] : []), this.zoneMapOwner(reader)];
+    const fromEnv =
+      [node, ...seeds].some((config) => config?.id === ENV_DEFAULT_ID) && process.env.DB_HOST
+        ? this.configService.get('database')?.memoryLimitBytes
+        : undefined;
+    return (
+      node?.memoryLimitBytes ?? seeds.find((seed) => seed.memoryLimitBytes)?.memoryLimitBytes ?? fromEnv
+    );
+  }
+
+  // The listed connection of the node at this address or, in a cluster, with this node id,
+  // connected or not. Of several, one that has a memory limit.
+  private registeredForNode(nodeAddr: string, nodeId?: string): DatabaseConnectionConfig | undefined {
+    const matches = [...this.configs.values()].filter(
+      (config) =>
+        !isRetiredAuto(config) &&
+        (sameHost(nodeAddr, `${config.host}:${config.port}`) ||
+          (!!nodeId && config.membership?.source === 'cluster' && config.membership.nodeId === nodeId)),
+    );
+    return matches.find((config) => config.memoryLimitBytes) ?? matches[0];
   }
 
   private zoneMapOwner(config: DatabaseConnectionConfig): DatabaseConnectionConfig {

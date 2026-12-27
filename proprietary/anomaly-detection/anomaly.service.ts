@@ -6157,6 +6157,7 @@ export class AnomalyService
     ctx: ConnectionContext,
     timestamp: number,
     nodeAddr?: string,
+    nodeId?: string,
   ): Promise<void> {
     const key = nodeAddr ? topologyStateKey(ctx.connectionId, nodeAddr) : ctx.connectionId;
     const state = this.forkMemoryState.get(key) ?? createForkMemoryState();
@@ -6193,6 +6194,7 @@ export class AnomalyService
     const memoryLimit = this.connectionRegistry.knownMemoryLimit(
       ctx.connectionId,
       nodeAddr ?? `${ctx.host}:${ctx.port}`,
+      nodeId,
     );
     if (
       effectiveMemoryLimit(memoryLimit, systemMemory)?.basis === 'host' &&
@@ -16807,7 +16809,7 @@ export class AnomalyService
       }
       if (target.nodeId) this.recordNodeReshardSnapshot(ctx, key, self, info, timestamp);
       this.adoptNodeOpenEvents(ctx.connectionId, key, target.addr);
-      await this.detectForkMemoryRisk(info, nodeCtx, timestamp, target.addr);
+      await this.detectForkMemoryRisk(info, nodeCtx, timestamp, target.addr, target.nodeId);
       this.noteFailedSnapshot(key, target.addr, info, timestamp);
       this.noteFragmentation(key, target.addr, info, timestamp);
       await this.detectCobPressure(info, nodeCtx, timestamp, target.addr, cob);

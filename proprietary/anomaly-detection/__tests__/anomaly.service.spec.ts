@@ -27941,6 +27941,99 @@ describe('AnomalyService', () => {
         expect((service as any).forkMemoryState.has('conn-1')).toBe(false);
       });
 
+      describe('under a memory limit', () => {
+        const MiB = 1024 * 1024;
+        // A node in a container on a host with 64 GiB, saving with 480 MiB resident.
+        const SAVING = {
+          memory: {
+            used_memory: String(480 * MiB),
+            used_memory_rss: String(480 * MiB),
+            total_system_memory: String(64 * 1024 * MiB),
+          },
+          persistence: { rdb_bgsave_in_progress: '1', current_cow_size: '0' },
+        };
+
+        // The registry's own lookup behind the mock: conn-1 is the seed, and `member` is the
+        // connection registered for the node the fan-out reads, which is down.
+        function register(seedLimit: number, member?: { host: string; limit: number }): void {
+          const real = new ConnectionRegistry(
+            {} as never,
+            { get: jest.fn() } as never,
+            {} as never,
+            {} as never,
+            new ExternalMetricsStore(),
+          );
+          const configs = (real as any).configs as Map<string, unknown>;
+          const base = { isDefault: false, createdAt: 1 };
+          configs.set('conn-1', {
+            ...base,
+            id: 'conn-1',
+            name: 'seed',
+            host: 'localhost',
+            port: 6379,
+            memoryLimitBytes: seedLimit,
+          });
+          if (member) {
+            configs.set('m1', {
+              ...base,
+              id: 'm1',
+              name: 'member',
+              host: member.host,
+              port: 6379,
+              memoryLimitBytes: member.limit,
+              membership: { seedId: 'conn-1', nodeId: 'node-b', origin: 'auto', source: 'cluster' },
+            });
+          }
+          (service as any).connectionRegistry.knownMemoryLimit.mockImplementation(
+            (...args: [string, string, string?]) => real.knownMemoryLimit(...args),
+          );
+        }
+
+        it("judges a node on the limit of the seed that reads it", async () => {
+          register(512 * MiB);
+
+          await pollNode(SAVING);
+          await pollNode(SAVING);
+
+          const [fork, ...rest] = events(MetricType.FORK_MEMORY_RISK);
+          expect(rest).toEqual([]);
+          expect(fork).toMatchObject({ severity: AnomalySeverity.CRITICAL, nodeAddr: NODE });
+          expect(fork.message).toContain("93.8% of the connection's memory limit (512MB)");
+          expect(service.forkRiskCritical('conn-1', NODE)).toBe(true);
+        });
+
+        it('stays quiet on a node well under the limit of the seed', async () => {
+          register(768 * MiB);
+
+          await pollNode(SAVING);
+          await pollNode(SAVING);
+
+          expect(events(MetricType.FORK_MEMORY_RISK)).toEqual([]);
+        });
+
+        it('judges a node on the limit of its own connection while that is down', async () => {
+          register(768 * MiB, { host: '10.0.1.5', limit: 512 * MiB });
+
+          await pollNode(SAVING);
+          await pollNode(SAVING);
+
+          const [fork] = events(MetricType.FORK_MEMORY_RISK);
+          expect(fork).toMatchObject({ severity: AnomalySeverity.CRITICAL, nodeAddr: NODE });
+          expect(fork.message).toContain("93.8% of the connection's memory limit (512MB)");
+        });
+
+        it('finds that connection by the node id when it is registered under a hostname', async () => {
+          register(768 * MiB, { host: 'node-b.internal', limit: 512 * MiB });
+
+          await pollNode(SAVING);
+          await pollNode(SAVING);
+
+          expect(events(MetricType.FORK_MEMORY_RISK)).toEqual([
+            expect.objectContaining({ severity: AnomalySeverity.CRITICAL, nodeAddr: NODE }),
+          ]);
+        });
+      });
+
       it('raises output-buffer pressure on a fan-out primary without touching the seed gauge', async () => {
         await pollNode({ replicaOmem: HARD * 0.7, syncFull: 1 });
         await pollNode();
@@ -33592,7 +33685,11 @@ describe('AnomalyService', () => {
           await pollWith(container(200), 2);
 
           expect(events()).toEqual([]);
-          expect(registry().knownMemoryLimit).toHaveBeenCalledWith('conn-1', 'localhost:6379');
+          expect(registry().knownMemoryLimit).toHaveBeenCalledWith(
+            'conn-1',
+            'localhost:6379',
+            undefined,
+          );
           expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(true);
           expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(false);
         });
