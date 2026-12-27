@@ -359,4 +359,136 @@ describe('evaluateForkMemoryRisk', () => {
       expect(reCrit!.level).toBe('critical');
     });
   });
+
+  describe('under a memory limit', () => {
+    const MiB = 1024 * 1024;
+    // A 768 MiB container on a host with 7.72 GiB: INFO reports the host's RAM.
+    const HOST = 8_287_539_200;
+    const LIMIT = 768 * MiB;
+    const explicit = { bytes: LIMIT, basis: 'explicit' as const };
+    const save = (cowMiB: number, over: Partial<ForkMemoryInput> = {}) =>
+      input({
+        bgsaveInProgress: true,
+        usedMemory: 500 * MiB,
+        usedMemoryRss: 500 * MiB,
+        currentCowSize: cowMiB * MiB,
+        totalSystemMemory: HOST,
+        ...over,
+      });
+    const projected = (over: Partial<ForkMemoryInput> = {}) =>
+      input({
+        usedMemory: 500 * MiB,
+        usedMemoryRss: 500 * MiB,
+        rdbLastCowSize: 150 * MiB,
+        writeRatePerSec: 1000,
+        totalSystemMemory: HOST,
+        ...over,
+      });
+    const evaluate = (each: ForkMemoryInput) =>
+      evaluateForkMemoryRisk(createForkMemoryState(), each);
+
+    it('stays quiet against the host memory alone, as before', () => {
+      expect(evaluate(save(150))).toBeNull();
+      expect(evaluate(save(200))).toBeNull();
+      expect(evaluate(projected())).toBeNull();
+    });
+
+    it('warns when a live save projects 84.6% of the limit', () => {
+      const finding = evaluate(save(150, { memoryLimit: explicit }));
+
+      expect(finding).toMatchObject({
+        level: 'warning',
+        kind: 'live-cow-oom',
+        limitBytes: LIMIT,
+        basis: 'explicit',
+      });
+      expect(finding!.projectedFraction).toBeCloseTo(650 / 768, 5);
+    });
+
+    it('is critical when a live save projects 91.1% of the limit', () => {
+      const finding = evaluate(save(200, { memoryLimit: explicit }));
+
+      expect(finding).toMatchObject({ level: 'critical', kind: 'live-cow-oom' });
+      expect(finding!.projectedFraction).toBeCloseTo(700 / 768, 5);
+    });
+
+    it('warns for the projected next fork against the limit', () => {
+      const finding = evaluate(projected({ memoryLimit: explicit }));
+
+      expect(finding).toMatchObject({
+        level: 'warning',
+        kind: 'projected-fork-oom',
+        limitBytes: LIMIT,
+        basis: 'explicit',
+      });
+      expect(finding!.projectedFraction).toBeCloseTo(650 / 768, 5);
+    });
+
+    it('stays quiet at 15.6% of the limit', () => {
+      const low = save(20, {
+        usedMemory: 100 * MiB,
+        usedMemoryRss: 100 * MiB,
+        memoryLimit: explicit,
+      });
+
+      expect(evaluate(low)).toBeNull();
+    });
+
+    it('counts the peak once: RSS plus COW, whatever it is divided by', () => {
+      const onHost = evaluate(save(150, { totalSystemMemory: LIMIT }));
+      const onLimit = evaluate(save(150, { memoryLimit: explicit }));
+
+      expect(onLimit!.projectedFraction).toBe(onHost!.projectedFraction);
+    });
+
+    it.each([
+      ['explicit', "the connection's memory limit (768MB)"],
+      ['platform', "the platform's memory limit (768MB)"],
+    ] as const)('names a limit of basis %s in the finding', (basis, text) => {
+      const limit = { bytes: LIMIT, basis };
+      const live = evaluate(save(150, { memoryLimit: limit }));
+      const next = evaluate(projected({ memoryLimit: limit }));
+
+      for (const finding of [live, next]) {
+        expect(finding!.basis).toBe(basis);
+        expect(finding!.message).toContain(`of ${text}`);
+        expect(finding!.message).toContain('Raise the memory limit or lower maxmemory');
+        expect(finding!.message).not.toContain('total system memory');
+        expect(finding!.message).not.toContain('vm.overcommit_memory');
+      }
+      expect(live!.message).toContain('past the limit');
+    });
+
+    it('names total system memory when no limit is known', () => {
+      const finding = evaluate(save(150, { totalSystemMemory: LIMIT }));
+
+      expect(finding).toMatchObject({ basis: 'host', limitBytes: LIMIT });
+      expect(finding!.message).toContain('of total system memory (768MB)');
+      expect(finding!.message).toContain('vm.overcommit_memory=1');
+      expect(finding!.message).toContain('past available RAM');
+    });
+
+    it('judges against the limit when total_system_memory is not reported', () => {
+      const finding = evaluate(save(150, { totalSystemMemory: null, memoryLimit: explicit }));
+
+      expect(finding).toMatchObject({ level: 'warning', basis: 'explicit' });
+    });
+
+    it('judges against the host memory when the limit is above it', () => {
+      const finding = evaluate(
+        save(150, { totalSystemMemory: LIMIT, memoryLimit: { bytes: HOST, basis: 'explicit' } }),
+      );
+
+      expect(finding).toMatchObject({ level: 'warning', basis: 'host', limitBytes: LIMIT });
+    });
+
+    it('escalates a node already acknowledged on the host basis once a limit is set', () => {
+      const state = createForkMemoryState();
+      expect(evaluateForkMemoryRisk(state, save(200))).toBeNull();
+
+      const finding = evaluateForkMemoryRisk(state, save(200, { memoryLimit: explicit }));
+
+      expect(finding).toMatchObject({ level: 'critical', basis: 'explicit' });
+    });
+  });
 });

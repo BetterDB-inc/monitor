@@ -31,6 +31,7 @@ import { withTimeout } from '@app/common/utils/with-timeout';
 import { isNegativeEnvValue } from '@app/common/utils/env-bool';
 import { isAuthErrorReply } from '@app/common/utils/auth-error';
 import { dialsDataNodes } from '@app/connections/data-node-reach';
+import { effectiveMemoryLimit, hostMemoryLooksShared } from '@app/connections/memory-limit';
 import {
   WEBHOOK_EVENTS_PRO_SERVICE,
   IWebhookEventsProService,
@@ -1423,6 +1424,9 @@ export class AnomalyService
   // cumulative counter (which never resets on AOF-only deployments).
   private forkMemoryState = new Map<string, ForkMemoryState>();
   private forkMemLastChanges = new Map<string, { changes: number; ts: number }>();
+  // Nodes whose fork memory check is judged against the host's RAM while maxmemory suggests a
+  // container with a lower limit.
+  private forkMemoryOnSharedHost = new Map<string, true>();
   private replicationStream = new ReplicationStreamTracker();
   private backlogCoverage = new Map<string, BacklogCoverageState>();
   private backlogCoverageEventIds = new Map<string, string>();
@@ -2159,6 +2163,7 @@ export class AnomalyService
     }
     this.forkMemoryState.delete(connectionId);
     this.forkMemLastChanges.delete(connectionId);
+    this.forkMemoryOnSharedHost.delete(connectionId);
     const hadCobState = this.cobState.delete(connectionId);
     for (const key of [...this.cobHeld.keys()]) {
       if (connectionOfStateKey(key) === connectionId) this.cobHeld.delete(key);
@@ -6182,6 +6187,22 @@ export class AnomalyService
     const saving = info.rdb_bgsave_in_progress === '1' || info.aof_rewrite_in_progress === '1';
     if (rateBaselineMissing && !saving) return;
 
+    // The node's memory limit, when the connection or the platform gives one: in a container
+    // total_system_memory is the host's RAM, not what the kernel kills at.
+    const systemMemory = this.parseNumber(info.total_system_memory);
+    const memoryLimit = this.connectionRegistry.knownMemoryLimit(
+      ctx.connectionId,
+      nodeAddr ?? `${ctx.host}:${ctx.port}`,
+    );
+    if (
+      effectiveMemoryLimit(memoryLimit, systemMemory)?.basis === 'host' &&
+      hostMemoryLooksShared(this.parseNumber(info.maxmemory), systemMemory)
+    ) {
+      this.forkMemoryOnSharedHost.set(key, true);
+    } else {
+      this.forkMemoryOnSharedHost.delete(key);
+    }
+
     const finding = evaluateForkMemoryRisk(state, {
       bgsaveInProgress: info.rdb_bgsave_in_progress === '1',
       aofRewriteInProgress: info.aof_rewrite_in_progress === '1',
@@ -6191,29 +6212,27 @@ export class AnomalyService
       latestForkUsec: this.parseNumber(info.latest_fork_usec),
       usedMemory,
       usedMemoryRss,
-      totalSystemMemory: this.parseNumber(info.total_system_memory),
+      totalSystemMemory: systemMemory,
+      memoryLimit,
       writeRatePerSec,
       timestamp,
     });
 
     if (finding === null) return;
 
-    // RAM at which the projected peak sits at 70%, ten points under the 80%
-    // warning. The finding only fires with total_system_memory known.
-    const systemMemory = this.parseNumber(info.total_system_memory);
-    const values = systemMemory
-      ? [
-          {
-            setting: 'total_system_memory',
-            current: megabytes(systemMemory, false),
-            target: megabytes(
-              (finding.projectedFraction * systemMemory) / (FORK_OOM_WARN_FRACTION - 0.1),
-              true,
-            ),
-            unit: 'MB',
-          },
-        ]
-      : undefined;
+    // The memory at which the projected peak sits at 70%, ten points under the
+    // 80% warning: RAM on the host basis, the node's memory limit otherwise.
+    const values = [
+      {
+        setting: finding.basis === 'host' ? 'total_system_memory' : 'memory limit',
+        current: megabytes(finding.limitBytes, false),
+        target: megabytes(
+          (finding.projectedFraction * finding.limitBytes) / (FORK_OOM_WARN_FRACTION - 0.1),
+          true,
+        ),
+        unit: 'MB',
+      },
+    ];
     const isCritical = finding.level === 'critical';
     const event: AnomalyEvent = {
       id: randomUUID(),
@@ -6227,7 +6246,7 @@ export class AnomalyService
       stdDev: 0,
       // Report the boundary actually crossed, not always the WARN fraction.
       threshold: Math.round((isCritical ? FORK_OOM_CRIT_FRACTION : FORK_OOM_WARN_FRACTION) * 100),
-      ...(values ? { values } : {}),
+      values,
       message: `${isCritical ? 'CRITICAL' : 'WARNING'}: ${finding.message}`,
       resolved: false,
       connectionId: ctx.connectionId,
@@ -6658,6 +6677,22 @@ export class AnomalyService
         ...(config && `${config.host}:${config.port}` === nodeAddr ? [peer] : []),
       ];
       return keys.some((key) => this.forkMemoryState.get(key)?.ackedLevel === 'critical');
+    });
+  }
+
+  /**
+   * Whether the fork memory check of the node at this address is judged against the host's RAM
+   * while its maxmemory suggests a container with a lower limit, so that it may read lower than
+   * it is. Looked up as forkRiskCritical does.
+   */
+  forkRiskOnSharedHost(connectionId: string, nodeAddr: string): boolean {
+    return this.slotMovePeersOf(connectionId).some((peer) => {
+      const config = this.connectionRegistry.getConfig(peer);
+      const keys = [
+        topologyStateKey(peer, nodeAddr),
+        ...(config && `${config.host}:${config.port}` === nodeAddr ? [peer] : []),
+      ];
+      return keys.some((key) => this.forkMemoryOnSharedHost.has(key));
     });
   }
 
@@ -16031,6 +16066,7 @@ export class AnomalyService
       this.resyncEscalationEvents,
       this.forkMemoryState,
       this.forkMemLastChanges,
+      this.forkMemoryOnSharedHost,
       this.cobState,
       this.cobLastSyncFull,
       this.cobLimitCache,

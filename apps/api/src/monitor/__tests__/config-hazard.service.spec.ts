@@ -440,4 +440,65 @@ describe('ConfigHazardService', () => {
       expect(masters).toBe(2);
     });
   });
+
+  describe('fork memory check basis', () => {
+    const MiB = 1024 * 1024;
+    const INFO_MEMORY = `# Memory\r\nmaxmemory:${512 * MiB}\r\ntotal_system_memory:8287539200\r\n`;
+    let knownMemoryLimit: jest.Mock;
+
+    beforeEach(() => {
+      knownMemoryLimit = jest.fn().mockReturnValue(null);
+      registry = {
+        get: jest.fn().mockReturnValue(client),
+        getConfig: jest.fn().mockReturnValue({ id: 'conn-1', host: '10.0.0.1', port: 6379 }),
+        knownMemoryLimit,
+      } as unknown as ConnectionRegistry;
+      service = new ConfigHazardService(registry as ConnectionRegistry);
+      // AOF off and not a cluster, so only this advisory can be raised.
+      client.getConfigValue.mockResolvedValue('no');
+      client.call.mockImplementation((cmd: string, args: string[]) => {
+        if (cmd === 'INFO' && args[0] === 'memory') return Promise.resolve(INFO_MEMORY);
+        if (cmd === 'INFO') return Promise.resolve('# Server\r\nserver_mode:standalone\r\n');
+        return Promise.resolve(null);
+      });
+    });
+
+    it('advises on a node judged against a host memory that looks shared', async () => {
+      const findings = await service.getHazards('conn-1');
+
+      expect(findings.map((finding) => finding.id)).toEqual(['fork-check-host-memory']);
+      expect(knownMemoryLimit).toHaveBeenCalledWith('conn-1', '10.0.0.1:6379');
+    });
+
+    it('is quiet once the connection or the platform gives a limit', async () => {
+      knownMemoryLimit.mockReturnValue({ bytes: 768 * MiB, basis: 'explicit' });
+
+      expect(await service.getHazards('conn-1')).toEqual([]);
+    });
+
+    it('clears once the cached probe expires after the limit is set', async () => {
+      expect(await service.getHazards('conn-1')).toHaveLength(1);
+
+      knownMemoryLimit.mockReturnValue({ bytes: 768 * MiB, basis: 'explicit' });
+      now += 60_001;
+
+      expect(await service.getHazards('conn-1')).toEqual([]);
+    });
+
+    it('gives no advisory, and keeps the others, when INFO memory cannot be read', async () => {
+      client.getConfigValue.mockImplementation((param: string) => {
+        if (param === 'cluster-enabled') return Promise.resolve('yes');
+        if (param === 'cluster-crc-enabled') return Promise.resolve('no');
+        return Promise.resolve('no');
+      });
+      client.call.mockImplementation((cmd: string, args: string[]) => {
+        if (cmd === 'INFO' && args[0] === 'memory') return Promise.reject(new Error('NOPERM'));
+        return Promise.resolve('# Server\r\nserver_mode:standalone\r\n');
+      });
+
+      const findings = await service.getHazards('conn-1');
+
+      expect(findings.map((finding) => finding.id)).toEqual(['cluster-crc-disabled']);
+    });
+  });
 });

@@ -6,6 +6,7 @@ import {
   evaluateAclAofHazard,
   evaluateAppendfsyncHazard,
   evaluateClusterCrcHazard,
+  evaluateForkCheckBasisHazard,
   evaluateSentinelDnsResolutionHazard,
 } from './config-hazard';
 
@@ -127,6 +128,11 @@ export class ConfigHazardService {
       }
     } else {
       this.delayedFsyncTrend.delete(connectionId);
+    }
+
+    const forkBasisFinding = await this.probeForkCheckBasis(connectionId, client);
+    if (forkBasisFinding !== null) {
+      findings.push(forkBasisFinding);
     }
 
     // valkey#4201: cluster bus accepting unverified messages (cluster-crc-enabled
@@ -275,6 +281,42 @@ export class ConfigHazardService {
       aofLastWriteStatus,
       latencyEvents,
     });
+  }
+
+  /**
+   * Whether the fork memory check of this connection's node is judged against a
+   * host's RAM that looks shared (a container with a lower limit). Best-effort:
+   * a failed INFO read gives no advisory.
+   */
+  private async probeForkCheckBasis(
+    connectionId: string,
+    client: ProbeClientLike,
+  ): Promise<ConfigHazardFinding | null> {
+    try {
+      const config = this.connectionRegistry.getConfig(connectionId);
+      if (!config) return null;
+      const raw = await client.call('INFO', ['memory']);
+      if (typeof raw !== 'string') return null;
+      const fields = this.parseInfoFields(raw);
+      const bytes = (field: string) => {
+        const value = Number(fields[field]);
+        return fields[field] !== undefined && Number.isFinite(value) ? value : null;
+      };
+      return evaluateForkCheckBasisHazard({
+        maxmemory: bytes('maxmemory'),
+        totalSystemMemory: bytes('total_system_memory'),
+        limitKnown:
+          this.connectionRegistry.knownMemoryLimit(
+            connectionId,
+            `${config.host}:${config.port}`,
+          ) !== null,
+      });
+    } catch (err) {
+      this.logger.debug(
+        `Fork memory basis probe failed for ${connectionId}: ${(err as Error).message}`,
+      );
+      return null;
+    }
   }
 
   /**

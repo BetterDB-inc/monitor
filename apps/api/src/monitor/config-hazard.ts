@@ -7,6 +7,7 @@
  */
 
 import { ConfigHazardFinding } from '@betterdb/shared';
+import { hostMemoryLooksShared } from '../connections/memory-limit';
 
 export type { ConfigHazardFinding };
 
@@ -427,6 +428,50 @@ function isHostnameValue(value: string): boolean {
     return false;
   }
   return /[a-z]/i.test(trimmed);
+}
+
+export interface ForkCheckBasisInput {
+  /** INFO memory `maxmemory` in bytes (0 when unset), or null when unread. */
+  maxmemory: number | null;
+  /** INFO memory `total_system_memory` in bytes, or null when unread. */
+  totalSystemMemory: number | null;
+  /** Whether the connection or the platform gives the node a memory limit. */
+  limitKnown: boolean;
+}
+
+function gigabytes(bytes: number): string {
+  const gb = bytes / 1024 ** 3;
+  return gb >= 1 ? `${gb.toFixed(1)}GB` : `${Math.round(bytes / 1024 ** 2)}MB`;
+}
+
+/**
+ * The fork memory check divides by the host's RAM when no memory limit is
+ * known for the node, and a server in a container reports the host's RAM, not
+ * its limit. That cannot be read from the server, so this is a guess from the
+ * one sign there is: maxmemory set to a small part of the host's RAM (see
+ * hostMemoryLooksShared). Standing and info-level; setting the connection's
+ * memory limit clears it, also on a host that only looks like one.
+ */
+export function evaluateForkCheckBasisHazard(
+  input: ForkCheckBasisInput,
+): ConfigHazardFinding | null {
+  if (input.limitKnown) return null;
+  if (!hostMemoryLooksShared(input.maxmemory, input.totalSystemMemory)) return null;
+  const host = gigabytes(input.totalSystemMemory as number);
+  const maxmemory = gigabytes(input.maxmemory as number);
+  return {
+    id: 'fork-check-host-memory',
+    severity: 'info',
+    status: 'advisory',
+    message:
+      `The fork memory check of this server is judged against the host's memory (${host}), ` +
+      `and maxmemory (${maxmemory}) is a small part of that, which suggests a container with a ` +
+      `lower memory limit. The server does not report such a limit, so this is a guess. If it ` +
+      `runs in a container, set the connection's memory limit to the container's (Manage ` +
+      `connections, or DB_MEMORY_LIMIT_BYTES for the connection from the environment): until ` +
+      `then a save that would be killed at the limit can read as safe. If it runs on the host ` +
+      `itself, set the limit to the host's memory to clear this.`,
+  };
 }
 
 function isPreAclVersion(version: string | null): boolean {

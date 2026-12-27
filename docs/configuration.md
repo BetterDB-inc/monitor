@@ -73,6 +73,26 @@ Use the connection selector in the top navigation bar to:
 - Add new connections with the "+" button
 - Manage connections (set default, reconnect, delete)
 
+### Memory limit of a connection
+
+A server in a container does not report its memory limit: `total_system_memory` in `INFO` is the RAM of the host the container runs on. The [fork memory check](anomaly-detection.md#fork_memory_risk) needs the limit, since the kernel kills the server at it, long before the host's RAM is used up. So a connection can be told the limit of its node. It is optional, and without one the check is judged against the host's RAM, as before.
+
+- **Web UI:** in **Manage connections**, each connection has a **Memory limit** line. Enter the container's limit in MiB, for example `768`.
+- **API:** `PATCH /api/connections/{id}/memory-limit` with `{"memoryLimitBytes": 805306368}`; `null` clears it. `GET /api/connections` returns the value as `memoryLimitBytes`.
+- **Environment:** `DB_MEMORY_LIMIT_BYTES` gives the limit of the `DB_HOST` connection. A limit set on that connection in the UI or the API is used instead while there is one.
+
+```bash
+curl -b cookies.txt -c cookies.txt -X PATCH http://localhost:3001/api/connections/{id}/memory-limit \
+  -H "Content-Type: application/json" \
+  -d '{"memoryLimitBytes": 805306368}'
+```
+
+The limit belongs to the connection it is set on. A node that a cluster or Sentinel connection registered by itself, and a node read through it, uses that connection's limit until it is given one of its own, so one value on the seed covers a cluster whose nodes all have the same limit.
+
+The limit used is, in this order: the one set on the connection (or its seed, or `DB_MEMORY_LIMIT_BYTES`), the one a platform that runs the node reports, and the host's RAM. No platform reports one in this release. A limit above the host's RAM is not used, since the RAM runs out first. Every `fork_memory_risk` event names what it was judged against.
+
+When no limit is known and `maxmemory` is set to a quarter of the host's RAM or less, the dashboard shows a **Configuration advisory** saying that the check is judged against the host's memory. A dedicated host is rarely given four times its `maxmemory`, and a container sits on a node with many times its share, but it is a guess: a small cache on a large host reads the same, and a container with no `maxmemory` is not noticed. Setting the limit clears the advisory; on a host that is not a container, set it to the host's RAM. The advisory is for the connection's own node only.
+
 ### Connection-Scoped Requests
 
 When making API requests, include the `X-Connection-Id` header to target a specific connection:
@@ -149,6 +169,7 @@ This means:
 | `DB_PASSWORD` | No       | -           | Valkey/Redis password                       |
 | `DB_TYPE`     | No       | `auto`      | Database type: `auto`, `valkey`, or `redis` |
 | `DB_NODE_USERNAME` | No  | -           | The username the nodes BetterDB reaches from `DB_HOST` (a Sentinel's primaries and replicas, or a cluster's other nodes) log in with. An empty value means no username (the `default` user). Unset, with `DB_NODE_PASSWORD` set, falls back to `DB_USERNAME`; with both unset the nodes have no credentials of their own |
+| `DB_MEMORY_LIMIT_BYTES` | No | -        | The memory limit of the `DB_HOST` node in bytes, such as its container limit (`805306368` for 768 MiB). See [Memory limit of a connection](#memory-limit-of-a-connection) |
 | `DB_NODE_PASSWORD` | No  | -           | The password of those nodes. Never taken from `DB_PASSWORD` for node fan-out (see below) |
 
 BetterDB does not need an admin user. See [Minimum ACL](minimum-acl) for a read-only monitoring user and the features each command enables.

@@ -37,11 +37,17 @@ export const BGSAVE_RETRY_WATCH_EVERY_MS = 5_000;
 export const BGSAVE_RETRY_NOTE_EVERY_MS = 30_000;
 // The warning of a run whose last read of the watch failed: the server may have died.
 export const BGSAVE_LAST_READ_FAILED = 'BetterDB could not read the node at the end of the watch.';
+// Added to a proposal for a node whose fork memory check may read lower than it is.
+export const BGSAVE_FORK_CHECK_ON_HOST_NOTE =
+  "The fork memory check of this node is judged against the host's memory, and its maxmemory is a small part of that, which suggests a container with a lower limit. If so, the check reads lower than it is: set the connection's memory limit for it to count the limit.";
 
 export interface BgsaveRetryClusterPort {
   failedSnapshots(connectionId: string): FailedSnapshotHeld[];
   // The fork memory check of the node at the address is at CRITICAL, for a node read.
   forkRiskCritical(connectionId: string, nodeAddr: string): boolean;
+  // That check is judged against the host's RAM while the node's maxmemory suggests a
+  // container with a lower limit: a guess, so it is said in the proposal and holds nothing.
+  forkRiskOnSharedHost?(connectionId: string, nodeAddr: string): boolean;
   // With `runId`, the command goes out only on a socket whose INFO server shows that run_id.
   callNode(
     connectionId: string,
@@ -550,11 +556,19 @@ export class BgsaveRetryKind implements ActionKindHandler {
     const { tries, lastEndedAt } = await this.triesOf(connectionId, address, judged.read);
     if (lastEndedAt !== null && this.now() - lastEndedAt < bgsaveRetryWait(tries)) return null;
     return primary === undefined
-      ? this.draftOf(finding, judged, tries + 1)
-      : this.replicaDraftOf(finding, judged, tries + 1, address, primary);
+      ? this.draftOf(connectionId, finding, judged, tries + 1)
+      : this.replicaDraftOf(connectionId, finding, judged, tries + 1, address, primary);
+  }
+
+  // Said when the fork memory check may read lower than it is; see forkRiskOnSharedHost.
+  private sharedHostNote(connectionId: string, address: string): string {
+    return this.deps.cluster.forkRiskOnSharedHost?.(connectionId, address)
+      ? ` ${BGSAVE_FORK_CHECK_ON_HOST_NOTE}`
+      : '';
   }
 
   private draftOf(
+    connectionId: string,
     finding: FailedSnapshotHeld,
     judged: Extract<RetryJudgement, { ok: true }>,
     attempt: number,
@@ -591,7 +605,8 @@ export class BgsaveRetryKind implements ActionKindHandler {
           : '') +
         '. If it succeeds, writes are accepted at once. If the disk still fails, it fails as before and nothing else changes' +
         (attempt > 1 ? `; this is try ${attempt} since the last good snapshot` : '') +
-        '.',
+        '.' +
+        this.sharedHostNote(connectionId, address),
       nodeIds: [judged.nodeId],
       commands: [{ nodeId: judged.nodeId, address, command: BGSAVE_RETRY_COMMAND }],
       payload,
@@ -599,6 +614,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
   }
 
   private replicaDraftOf(
+    connectionId: string,
     finding: FailedSnapshotHeld,
     judged: Extract<RetryJudgement, { ok: true }>,
     attempt: number,
@@ -628,7 +644,8 @@ export class BgsaveRetryKind implements ActionKindHandler {
           : '') +
         '. If the disk still fails, it fails as before and nothing else changes' +
         (attempt > 1 ? `; this is try ${attempt} since the last good snapshot` : '') +
-        '.',
+        '.' +
+        this.sharedHostNote(connectionId, address),
       nodeIds: [judged.nodeId],
       commands: [{ nodeId: judged.nodeId, address, command: BGSAVE_RETRY_COMMAND }],
       payload,

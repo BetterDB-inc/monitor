@@ -122,6 +122,7 @@ describe('AnomalyService: who receives the webhook for a cluster-wide alert', ()
       getConfig: jest.fn((id: string) =>
         configs[id] ? { id, host: HOSTS[id], port: 6379, name: id, ...configs[id] } : null,
       ),
+      knownMemoryLimit: jest.fn().mockReturnValue(null),
       getDefaultId: jest.fn().mockReturnValue(null),
       isAutoRegistered: jest.fn().mockReturnValue(false),
       listMembers: jest.fn().mockReturnValue([]),

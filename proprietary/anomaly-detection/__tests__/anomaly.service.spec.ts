@@ -221,6 +221,7 @@ describe('AnomalyService', () => {
             list: jest.fn().mockReturnValue([]),
             get: jest.fn(),
             getConfig: jest.fn().mockReturnValue(null),
+            knownMemoryLimit: jest.fn().mockReturnValue(null),
             getDefaultId: jest.fn().mockReturnValue(null),
             isAutoRegistered: jest.fn().mockReturnValue(false),
             listMembers: jest.fn().mockReturnValue([]),
@@ -23183,6 +23184,7 @@ describe('AnomalyService', () => {
               list: jest.fn().mockReturnValue([]),
               get: jest.fn(),
               getConfig: jest.fn(),
+              knownMemoryLimit: jest.fn().mockReturnValue(null),
               noteObservedNodeId: jest.fn(),
               getObservedNodeId: jest.fn(),
               noteOutsideCluster: jest.fn(),
@@ -33562,6 +33564,92 @@ describe('AnomalyService', () => {
         await pollWith(risky);
 
         expectRaisedAgain(MetricType.FORK_MEMORY_RISK, first);
+      });
+
+      describe('under a memory limit', () => {
+        const MiB = 1024 * 1024;
+        // A 768 MiB container on a host with 7.72 GiB, maxmemory 512 MiB.
+        const container = (cowMiB: number) => ({
+          memory: {
+            used_memory: String(500 * MiB),
+            used_memory_rss: String(500 * MiB),
+            total_system_memory: '8287539200',
+            maxmemory: String(512 * MiB),
+          },
+          persistence: { rdb_bgsave_in_progress: '1', current_cow_size: String(cowMiB * MiB) },
+        });
+        const registry = () => (service as any).connectionRegistry;
+        const limit = (bytes: number, basis: 'explicit' | 'platform') =>
+          registry().knownMemoryLimit.mockReturnValue({ bytes, basis });
+
+        beforeEach(() => {
+          registry().getConfig.mockImplementation((id: string) =>
+            id === 'conn-1' ? { id, host: 'localhost', port: 6379 } : null,
+          );
+        });
+
+        it('raises nothing against the host memory, and marks the check as a guess', async () => {
+          await pollWith(container(200), 2);
+
+          expect(events()).toEqual([]);
+          expect(registry().knownMemoryLimit).toHaveBeenCalledWith('conn-1', 'localhost:6379');
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(true);
+          expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it("warns against the connection's limit, with the limit as the value to raise", async () => {
+          limit(768 * MiB, 'explicit');
+          await pollWith(container(150), 2);
+
+          expect(events()).toHaveLength(1);
+          expect(events()[0]).toMatchObject({
+            severity: AnomalySeverity.WARNING,
+            value: 85,
+            // 650 MiB projected peak / 0.7 = 928.6 MiB, rounded up
+            values: [{ setting: 'memory limit', current: 768, target: 929, unit: 'MB' }],
+          });
+          expect(events()[0].message).toContain("84.6% of the connection's memory limit (768MB)");
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it("is critical against the platform's limit, which holds a snapshot retry", async () => {
+          limit(768 * MiB, 'platform');
+          await pollWith(container(200), 2);
+
+          expect(events()).toHaveLength(1);
+          expect(events()[0].severity).toBe(AnomalySeverity.CRITICAL);
+          expect(events()[0].message).toContain("91.1% of the platform's memory limit (768MB)");
+          expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(true);
+        });
+
+        it('raises the level once a limit is set on a node that read as safe', async () => {
+          await pollWith(container(200), 2);
+          expect(events()).toEqual([]);
+
+          limit(768 * MiB, 'explicit');
+          await pollWith(container(200));
+
+          expect(events()).toHaveLength(1);
+          expect(events()[0].severity).toBe(AnomalySeverity.CRITICAL);
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it('is not marked as a guess on a host sized for its maxmemory', async () => {
+          const sized = container(0);
+          sized.memory.maxmemory = String(4096 * MiB);
+          await pollWith(sized, 2);
+
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it('forgets the mark with the connection', async () => {
+          await pollWith(container(0), 2);
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(true);
+
+          (service as any).onConnectionRemoved('conn-1');
+
+          expect((service as any).forkMemoryOnSharedHost.size).toBe(0);
+        });
       });
     });
 
