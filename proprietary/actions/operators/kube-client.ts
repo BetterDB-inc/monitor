@@ -30,6 +30,17 @@ export interface KubePort {
   mergePatch<T>(path: string, body: unknown): Promise<T>;
 }
 
+// The namespace BetterDB's own pod runs in, or null outside a pod.
+export function inClusterNamespace(
+  read: (path: string) => Buffer = (path) => readFileSync(path),
+): string | null {
+  try {
+    return read(`${SA_DIR}/namespace`).toString('utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export function hostForUrl(host: string): string {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
