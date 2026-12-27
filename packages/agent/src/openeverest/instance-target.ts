@@ -3,15 +3,17 @@ import { promises as dns } from 'dns';
 import type { AgentIdentity } from '@betterdb/shared';
 import { Agent } from '../agent';
 import { valkeyTlsOptions } from '../valkey-tls';
-import { Informer, KubeClient, KubeObject, sleep } from './kube-client';
+import { Informer, KubeApiError, KubeClient, KubeObject, sleep } from './kube-client';
 import { parseConnectionSecret, ConnectionCredentials, SecretLike } from './connection-secret';
 import { discoverNodes, DiscoveredNode } from './cluster-discovery';
+import { readPodMemoryLimits } from './pod-memory';
 import type { InstanceRef } from './everest-client';
 
 // One opted-in OpenEverest instance: watches its connection Secret, discovers
 // the Valkey nodes behind it and runs one Agent (one WebSocket to BetterDB)
 // per node. Re-reading the Secret on change covers password rotation; the
-// periodic rediscovery covers scaling and failover.
+// periodic rediscovery covers scaling and failover, and re-reads the memory
+// limit of each node's pod.
 
 export type TargetState = 'off' | 'connecting' | 'monitoring' | 'error';
 
@@ -63,6 +65,8 @@ interface NodeRun {
   name: string;
   agent: Agent | null;
   error?: string;
+  /** The limit the agent reported in its hello; undefined when the pod sets none or it was never read. */
+  memoryLimitBytes?: number;
 }
 
 const RETRY_MS = 15_000;
@@ -88,6 +92,8 @@ export class InstanceTarget {
   private wake: (() => void) | null = null;
   // A kick that arrived while reconcile() was running; served right after it.
   private pending = false;
+  // Why the pods could not be read last time, so each cause is logged once.
+  private podReadError: string | undefined;
 
   constructor(private readonly options: InstanceTargetOptions) {}
 
@@ -272,27 +278,41 @@ export class InstanceTarget {
     }
     if (generation !== this.generation || this.stopped) return;
 
+    // Null when the pods could not be read: each node keeps the limit it has.
+    const read = await this.podMemoryLimits(discovered);
+    if (generation !== this.generation || this.stopped) return;
+    const limits = new Map<string, number | undefined>(
+      discovered.map((n) => [n.id, read ? read.get(n.id) : this.nodes.get(n.id)?.memoryLimitBytes]),
+    );
+
     const wanted = new Map(discovered.map((n) => [n.id, n]));
     const gone = Array.from(this.nodes.keys()).filter((id) => !wanted.has(id));
     await this.stopNodes(gone);
     const toStart: DiscoveredNode[] = [];
     for (const node of discovered) {
       const existing = this.nodes.get(node.id);
-      if (existing && existing.agent && sameAddress(existing.node, node) && existing.node.role === node.role) {
-        // Same connection and role: keep the agent, refresh the hostname.
+      if (
+        existing &&
+        existing.agent &&
+        sameAddress(existing.node, node) &&
+        existing.node.role === node.role &&
+        existing.memoryLimitBytes === limits.get(node.id)
+      ) {
+        // Same connection, role and memory limit: keep the agent, refresh the hostname.
         existing.node = node;
         existing.name = displayName(node);
         continue;
       }
       // A new role at the same address (failover) needs a new agent: READONLY
-      // is decided when the connection is built.
+      // is decided when the connection is built. So does a new memory limit
+      // (a pod resized in place): it goes out in the agent's hello.
       if (existing) await this.stopNodes([node.id]);
       toStart.push(node);
     }
     // Each unreachable node costs a connect timeout, so start a few at once.
     await mapLimit(toStart, this.options.startConcurrency ?? DEFAULT_START_CONCURRENCY, async (node) => {
       if (generation !== this.generation || this.stopped) return;
-      await this.startNode(node, credentials, settings);
+      await this.startNode(node, credentials, settings, limits.get(node.id));
     });
     if (generation !== this.generation || this.stopped) return;
 
@@ -329,7 +349,25 @@ export class InstanceTarget {
     }
   }
 
-  private async startNode(node: DiscoveredNode, credentials: ConnectionCredentials, settings: CloudSettings): Promise<void> {
+  // The memory limit of each node's pod, by node id. Never needed to monitor:
+  // without the permission to read pods, or when the API does not answer, the
+  // nodes are reported without one, and each cause is logged once.
+  private async podMemoryLimits(nodes: DiscoveredNode[]): Promise<Map<string, number> | null> {
+    try {
+      const limits = await readPodMemoryLimits(this.options.kube, this.options.ref.namespace, nodes);
+      this.podReadError = undefined;
+      return limits;
+    } catch (err) {
+      const cause = err instanceof KubeApiError ? `Kubernetes API ${err.status}` : (err as Error).message;
+      if (cause !== this.podReadError) {
+        this.podReadError = cause;
+        this.options.log(`${this.tag} could not read the pods' memory limits (${cause}); monitoring goes on, and BetterDB judges memory against the host's unless a limit was read before`);
+      }
+      return null;
+    }
+  }
+
+  private async startNode(node: DiscoveredNode, credentials: ConnectionCredentials, settings: CloudSettings, memoryLimitBytes?: number): Promise<void> {
     const name = displayName(node);
     const identity: AgentIdentity = {
       platform: 'openeverest',
@@ -340,8 +378,9 @@ export class InstanceTarget {
       node: node.id,
       nodeName: name,
       role: node.role,
+      ...(memoryLimitBytes !== undefined ? { memoryLimitBytes } : {}),
     };
-    const run: NodeRun = { node, name, agent: null };
+    const run: NodeRun = { node, name, agent: null, memoryLimitBytes };
     this.nodes.set(node.id, run);
     const agent = new Agent({
       token: settings.token,

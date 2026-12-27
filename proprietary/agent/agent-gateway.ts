@@ -19,6 +19,8 @@ export const MAX_CONNECTIONS_PER_TOKEN = 512;
 
 const IDENTITY_PLATFORMS: ReadonlySet<string> = new Set(['openeverest']);
 const IDENTITY_MAX_LENGTH = 253;
+// 1 PiB: far above any pod, and a whole number of bytes a double holds exactly.
+const IDENTITY_MAX_MEMORY_LIMIT_BYTES = 2 ** 50;
 // DNS-style names for the Kubernetes-side labels; the node key may be a
 // cluster node id, host:port or a pod name, the cluster id a UID.
 const DNS_NAME = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/;
@@ -53,6 +55,15 @@ export function validateIdentity(raw: unknown): AgentIdentity | null {
   if (value.clusterId !== undefined) identity.clusterId = value.clusterId;
   if (value.nodeName !== undefined) identity.nodeName = value.nodeName;
   if (value.role === 'primary' || value.role === 'replica') identity.role = value.role;
+  // As with the role, a limit that is not one is dropped, not a reason to turn the agent away.
+  if (
+    typeof value.memoryLimitBytes === 'number' &&
+    Number.isInteger(value.memoryLimitBytes) &&
+    value.memoryLimitBytes > 0 &&
+    value.memoryLimitBytes <= IDENTITY_MAX_MEMORY_LIMIT_BYTES
+  ) {
+    identity.memoryLimitBytes = value.memoryLimitBytes;
+  }
   return identity;
 }
 

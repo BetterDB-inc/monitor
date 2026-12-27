@@ -430,6 +430,24 @@ describe('validateIdentity', () => {
     expect(validateIdentity({ ...valid, role })).toEqual(valid);
   });
 
+  it('keeps a memory limit in whole bytes', () => {
+    expect(validateIdentity({ ...valid, memoryLimitBytes: 805306368 })).toEqual({ ...valid, memoryLimitBytes: 805306368 });
+    expect(validateIdentity({ ...valid, memoryLimitBytes: 2 ** 50 })).toEqual({ ...valid, memoryLimitBytes: 2 ** 50 });
+  });
+
+  it.each([
+    ['zero', 0],
+    ['a negative limit', -1],
+    ['a fraction of a byte', 1.5],
+    ['a limit past 1 PiB', 2 ** 50 + 1024],
+    ['infinity', Infinity],
+    ['not a number', NaN],
+    ['a string', '805306368'],
+    ['null', null],
+  ])('drops a memory limit that is %s without rejecting the identity', (_label, memoryLimitBytes) => {
+    expect(validateIdentity({ ...valid, memoryLimitBytes })).toEqual(valid);
+  });
+
   it.each([
     ['not an object', 'openeverest'],
     ['unknown platform', { ...valid, platform: 'other' }],

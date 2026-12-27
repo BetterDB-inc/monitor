@@ -20,7 +20,7 @@ const agentState = {
 class FakeAgent {
   stopped = false;
   cloudError: string | undefined;
-  constructor(readonly config: { valkeyHost: string; valkeyPort: number; clusterReplica?: boolean; readOnly?: boolean; fingerprintKey?: Buffer; identity: { node: string; nodeName?: string; role?: 'primary' | 'replica' } }) {}
+  constructor(readonly config: { valkeyHost: string; valkeyPort: number; clusterReplica?: boolean; readOnly?: boolean; fingerprintKey?: Buffer; identity: { node: string; nodeName?: string; role?: 'primary' | 'replica'; memoryLimitBytes?: number } }) {}
   async start(): Promise<void> {
     agentState.starts.push(this);
     agentState.inFlight += 1;
@@ -70,9 +70,25 @@ const SECRET = {
   stringData: { host: 'valkey-orders.db.svc', port: '6379', username: 'default', password: 'p' },
 };
 
+// The pods of the instance's namespace, or the error their list answers with.
+const podState = { pods: [] as unknown[], error: null as Error | null, lists: 0 };
+
+function valkeyPod(index: number, memory?: string) {
+  return {
+    metadata: { name: `valkey-orders-${index}`, namespace: 'db' },
+    spec: { containers: [{ name: 'valkey', ports: [{ containerPort: 6379 }], ...(memory ? { resources: { limits: { memory } } } : {}) }] },
+    status: { phase: 'Running', podIP: `10.0.0.${index}` },
+  };
+}
+
 class FakeKube {
   namespace = 'everest-system';
-  async get() {
+  async get(path: string) {
+    if (path.startsWith('/api/v1/namespaces/db/pods')) {
+      podState.lists += 1;
+      if (podState.error) throw podState.error;
+      return { metadata: {}, items: podState.pods };
+    }
     return { metadata: { resourceVersion: '1' }, items: [SECRET] };
   }
   watch(_path: string, _rv: string | undefined, _onEvent: unknown, signal: AbortSignal): Promise<void> {
@@ -111,6 +127,9 @@ beforeEach(() => {
   agentState.maxInFlight = 0;
   valkeyState.shards = [shard('aaa', 'master', 0)];
   valkeyState.shardsError = null;
+  podState.pods = [];
+  podState.error = null;
+  podState.lists = 0;
 });
 
 afterEach(() => {
@@ -130,6 +149,105 @@ describe('InstanceTarget node agents', () => {
       expect(agent.config.readOnly).toBe(true);
       expect(agent.config.fingerprintKey).toBe(key);
     }
+    await target.stop();
+  });
+});
+
+describe('InstanceTarget pod memory limits', () => {
+  const MI = 2 ** 20;
+  const limitsSent = () => agentState.starts.filter((a) => !a.stopped).map((a) => [a.config.identity.node, a.config.identity.memoryLimitBytes]);
+
+  it('sends the limit of each node\'s pod in its identity, and none for a pod without one', async () => {
+    valkeyState.shards = [shard('aaa', 'master', 0), shard('bbb', 'master', 1)];
+    podState.pods = [valkeyPod(0, '768Mi'), valkeyPod(1)];
+    const { target } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+
+    expect(limitsSent()).toEqual([['aaa', 768 * MI], ['bbb', undefined]]);
+    expect('memoryLimitBytes' in agentState.starts[1].config.identity).toBe(false);
+    await target.stop();
+  });
+
+  it('reads the pods once per rediscovery, and keeps the agents while nothing changed', async () => {
+    podState.pods = [valkeyPod(0, '768Mi')];
+    const { target } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+    expect(podState.lists).toBe(1);
+
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+
+    expect(podState.lists).toBe(2);
+    expect(agentState.starts).toHaveLength(1);
+    expect(agentState.starts[0].stopped).toBe(false);
+    await target.stop();
+  });
+
+  it('sends a new hello when the pod was resized, or lost its limit', async () => {
+    podState.pods = [valkeyPod(0, '768Mi')];
+    const { target } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+
+    podState.pods = [valkeyPod(0, '1Gi')];
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(agentState.starts[0].stopped).toBe(true);
+    expect(limitsSent()).toEqual([['aaa', 2 ** 30]]);
+
+    podState.pods = [valkeyPod(0)];
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(limitsSent()).toEqual([['aaa', undefined]]);
+    await target.stop();
+  });
+
+  it.each([
+    ['the permission to read pods is missing', Object.assign(new (jest.requireActual('../kube-client').KubeApiError)(403, '/api/v1/namespaces/db/pods', 'forbidden'), {}), /Kubernetes API 403/],
+    ['the API does not answer in time', new Error('Kubernetes API: no answer within 10s on GET /api/v1/namespaces/db/pods'), /no answer within 10s/],
+  ])('monitors without a limit when %s, and says so once', async (_label, error, logged) => {
+    podState.error = error;
+    const { target, logs } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+
+    expect(target.status().state).toBe('monitoring');
+    expect(limitsSent()).toEqual([['aaa', undefined]]);
+
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+
+    expect(agentState.starts).toHaveLength(1);
+    expect(logs.filter((line) => /memory limits/.test(line))).toHaveLength(1);
+    expect(logs.filter((line) => logged.test(line))).toHaveLength(1);
+    await target.stop();
+  });
+
+  it('keeps the limit and the agent through a failed read, and logs a new cause again', async () => {
+    podState.pods = [valkeyPod(0, '768Mi')];
+    const { target, logs } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+
+    podState.error = new Error('socket hang up');
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(agentState.starts).toHaveLength(1);
+    expect(agentState.starts[0].stopped).toBe(false);
+
+    podState.error = null;
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    podState.error = new Error('socket hang up');
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+
+    expect(agentState.starts).toHaveLength(1);
+    expect(logs.filter((line) => /socket hang up/.test(line))).toHaveLength(2);
     await target.stop();
   });
 });

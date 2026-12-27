@@ -230,6 +230,9 @@ export class AgentIdentityDto implements AgentIdentity {
 
   @ApiPropertyOptional({ description: 'Role of the node when the agent last connected', enum: ['primary', 'replica'], example: 'primary' })
   role?: 'primary' | 'replica';
+
+  @ApiPropertyOptional({ description: "Memory limit of the node's pod in bytes, when the pod sets one and the agent could read it", example: 805306368 })
+  memoryLimitBytes?: number;
 }
 
 export class ConnectionManagedByDto {
