@@ -1857,11 +1857,16 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Sets the memory the connection's node may use before it is killed (its container limit);
-   * null clears it. Kept on the connection itself: a member with none takes its seed's.
+   * null clears it. Kept on the connection itself: a member with none takes its seed's. An
+   * agent connection has no stored row, so it takes none.
    */
   async setMemoryLimit(id: string, value: unknown | null): Promise<void> {
-    if (!this.configs.has(id)) {
+    const requested = this.configs.get(id);
+    if (!requested) {
       throw new NotFoundException(`Connection '${id}' not found.`);
+    }
+    if (requested.host === 'agent') {
+      throw new BadRequestException('A memory limit cannot be stored for an agent connection');
     }
     let memoryLimitBytes: number | undefined;
     if (value !== null && value !== undefined) {

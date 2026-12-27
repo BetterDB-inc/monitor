@@ -77,8 +77,8 @@ Use the connection selector in the top navigation bar to:
 
 A server in a container does not report its memory limit: `total_system_memory` in `INFO` is the RAM of the host the container runs on. The [fork memory check](anomaly-detection.md#fork_memory_risk) needs the limit, since the kernel kills the server at it, long before the host's RAM is used up. So a connection can be told the limit of its node. It is optional, and without one the check is judged against the host's RAM, as before.
 
-- **Web UI:** in **Manage connections**, each connection has a **Memory limit** line. Enter the container's limit in MiB, for example `768`.
-- **API:** `PATCH /api/connections/{id}/memory-limit` with `{"memoryLimitBytes": 805306368}`; `null` clears it. `GET /api/connections` returns the value as `memoryLimitBytes`.
+- **Web UI:** in **Manage connections**, a connection BetterDB dials itself has a **Memory limit** line. Enter the container's limit in MiB, for example `768`. An agent connection, an OTLP push connection and a retired member have no such line.
+- **API:** `PATCH /api/connections/{id}/memory-limit` with `{"memoryLimitBytes": 805306368}`; `null` clears it. `GET /api/connections` returns the value as `memoryLimitBytes`. An agent connection is not stored, so a limit for it is refused with `400`.
 - **Environment:** `DB_MEMORY_LIMIT_BYTES` gives the limit of the `DB_HOST` connection. A limit set on that connection in the UI or the API is used instead while there is one.
 
 ```bash

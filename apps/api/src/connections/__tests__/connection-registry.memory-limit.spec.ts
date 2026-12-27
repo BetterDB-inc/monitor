@@ -123,6 +123,18 @@ describe('ConnectionRegistry memory limit', () => {
       );
     });
 
+    it('refuses an agent connection, which has no stored row to keep it in', async () => {
+      const { registry, storage } = build();
+      const adapter = { isConnected: () => true, getCapabilities: () => ({}) };
+      await registry.registerAgentConnection('agent-1', 'Agent', adapter as never);
+
+      await expect(registry.setMemoryLimit('agent-1', 768 * MiB)).rejects.toThrow(
+        new BadRequestException('A memory limit cannot be stored for an agent connection'),
+      );
+      expect(storage.updateConnection).not.toHaveBeenCalled();
+      expect(registry.knownMemoryLimit('agent-1', 'agent:0')).toBeNull();
+    });
+
     it('leaves the limit as it was when storing it fails', async () => {
       const { registry, storage } = build();
       put(registry, { id: 'a', memoryLimitBytes: 256 * MiB });
