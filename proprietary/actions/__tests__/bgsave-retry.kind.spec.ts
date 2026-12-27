@@ -50,6 +50,8 @@ interface Options {
   replica?: Partial<NodeState>;
   // The primary lists the replica, which does not answer.
   replicaDown?: boolean;
+  // The primary does not answer from this clock time on.
+  primaryFailsAt?: number;
   finding?: Partial<FailedSnapshotHeld>;
   findings?: FailedSnapshotHeld[];
   history?: Action[];
@@ -88,6 +90,8 @@ function setup(options: Options = {}) {
     : null;
   if (replica) nodes.set(REPLICA, replica);
   if (options.replicaDown) nodes.delete(REPLICA);
+  // Whether the primary lists the replica: false once the replica follows another primary.
+  let listed = true;
   // A snapshot that started ends when the clock passes its end.
   const saves = new Map<NodeState, { endsAt: number; ends: 'ok' | 'err'; savedSec: number }>();
   const settle = () => {
@@ -119,7 +123,7 @@ function setup(options: Options = {}) {
       `cluster_enabled:${each.clusterId !== null ? 1 : 0}`,
       '# Replication',
       `role:${each.role}`,
-      ...(each === node && replica
+      ...(each === node && replica && listed
         ? [`slave0:ip=10.0.0.6,port=6379,state=online,offset=100,lag=0`]
         : []),
     ].join('\r\n');
@@ -157,7 +161,10 @@ function setup(options: Options = {}) {
         if (args[0] === 'INFO') {
           if (
             options.infoUnreadable ||
-            (options.infoFailsAt !== undefined && clock >= options.infoFailsAt)
+            (options.infoFailsAt !== undefined && clock >= options.infoFailsAt) ||
+            (each === node &&
+              options.primaryFailsAt !== undefined &&
+              clock >= options.primaryFailsAt)
           )
             return { status: 'not_sent', message: 'connect ECONNREFUSED' };
           return { status: 'replied', reply: info(each) };
@@ -240,6 +247,9 @@ function setup(options: Options = {}) {
     context,
     advance: (ms: number) => {
       clock += ms;
+    },
+    reparent: () => {
+      listed = false;
     },
   };
 }
@@ -599,6 +609,51 @@ describe('BgsaveRetryKind', () => {
       replica!.role = 'master';
       const [blocker] = await kind.validate(action);
       expect(blocker).toEqual({ kind: 'stale', detail: `${REPLICA} is not a replica now.` });
+    });
+
+    it('is stale once the replica follows another primary, and sends nothing', async () => {
+      const { kind, context, sent, reparent } = setup({ replica: {} });
+      const action = await proposed(kind);
+      expect(await kind.validate(action)).toEqual([]);
+      reparent();
+      const stale = `${REPLICA} is not a replica of ${ADDRESS} now.`;
+      expect(await kind.validate(action)).toEqual([{ kind: 'stale', detail: stale }]);
+      const result = await kind.execute(action, context);
+      expect(result.nodes[0]).toEqual(
+        expect.objectContaining({ status: 'not_sent', message: `${stale} Nothing was sent.` }),
+      );
+      expect(bgsaves(sent)).toEqual([]);
+    });
+
+    it('is stale once its primary is a replica itself', async () => {
+      const { kind, node } = setup({ replica: {} });
+      const action = await proposed(kind);
+      node.role = 'slave';
+      const [blocker] = await kind.validate(action);
+      expect(blocker).toEqual({
+        kind: 'stale',
+        detail: `${REPLICA} is not a replica of ${ADDRESS} now.`,
+      });
+    });
+
+    it('waits while its primary cannot be read', async () => {
+      const { kind, context, sent, advance } = setup({ replica: {}, primaryFailsAt: NOW + 1 });
+      const action = await proposed(kind);
+      advance(1);
+      const [blocker] = await kind.validate(action);
+      expect(blocker.kind).toBe('unknown');
+      expect(blocker.detail).toContain(`Could not read INFO on ${ADDRESS}`);
+      await kind.execute(action, context);
+      expect(bgsaves(sent)).toEqual([]);
+    });
+
+    it('still runs once the primary accepts writes again', async () => {
+      const { kind, context, node, sent } = setup({ replica: {} });
+      const action = await proposed(kind);
+      node.status = 'ok';
+      const result = await kind.execute(action, context);
+      expect(result.verified).toBe(true);
+      expect(bgsaves(sent)).toEqual([`${REPLICA} BGSAVE`]);
     });
   });
 

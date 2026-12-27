@@ -644,6 +644,18 @@ export class BgsaveRetryKind implements ActionKindHandler {
     if (judged.ok && action.nodeIds[0] !== undefined && judged.nodeId !== action.nodeIds[0]) {
       return blocked('stale', `${payload.address} is another cluster node now.`);
     }
+    if (judged.ok && payload.primaryAddress !== undefined) {
+      // The proposal is for a replica of that primary. The primary lists it, as when it was
+      // proposed: the replica's own master_host may be another name for the same node.
+      const primary = await this.readSnapshot(action.connectionId, payload.primaryAddress);
+      if ('problem' in primary) return blocked('unknown', primary.problem);
+      if (primary.role !== 'master' || !primary.read.replicas.includes(payload.address)) {
+        return blocked(
+          'stale',
+          `${payload.address} is not a replica of ${payload.primaryAddress} now.`,
+        );
+      }
+    }
     if (judged.ok && judged.read.lastSaveAt !== payload.lastSaveAt) {
       return blocked(
         'stale',
