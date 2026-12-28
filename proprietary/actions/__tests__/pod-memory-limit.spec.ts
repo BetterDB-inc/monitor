@@ -5,7 +5,10 @@ import {
   inClusterNamespace,
 } from '../operators/kube-client';
 import {
+  POD_LIMIT_MAX_CAUSES,
+  POD_LIMIT_MAX_READS,
   POD_LIMIT_RETRY_MS,
+  POD_LIMIT_SAY_AGAIN_MS,
   POD_LIMIT_TTL_MS,
   PodMemoryLimitService,
   podMemoryLimitSource,
@@ -78,7 +81,25 @@ describe('parseMemoryQuantity', () => {
     ['1E9', 1_000_000_000],
     ['.5Gi', 2 ** 29],
     [' 768Mi ', 768 * MI],
+    ['9007199254740991', Number.MAX_SAFE_INTEGER],
   ])('reads %s', (raw, bytes) => {
+    expect(parseMemoryQuantity(raw)).toBe(bytes);
+  });
+
+  // The first two are what the API answers for a limit of 1.2Gi and of 1.2345678Gi.
+  it.each([
+    ['1288490188800m', 1_288_490_189],
+    ['1325607081423667200n', 1_325_607_082],
+    ['1073741824000m', 2 ** 30],
+    ['1073741824000001u', 2 ** 30 + 1],
+    ['1073741824000000001n', 2 ** 30 + 1],
+    ['500m', 1],
+    ['1000m', 1],
+    ['1001m', 2],
+    ['100u', 1],
+    ['1n', 1],
+    ['1.5e-3', 1],
+  ])('rounds the sub-unit amount %s up to whole bytes', (raw, bytes) => {
     expect(parseMemoryQuantity(raw)).toBe(bytes);
   });
 
@@ -92,13 +113,15 @@ describe('parseMemoryQuantity', () => {
   });
 
   it.each([
-    '500m',
-    '1000m',
-    '100u',
-    '1n',
     '',
     '0',
     '0Mi',
+    '0m',
+    'm',
+    '1mm',
+    '1mi',
+    '1U',
+    '1N',
     '-1Gi',
     'Mi',
     '1 Gi',
@@ -115,6 +138,8 @@ describe('parseMemoryQuantity', () => {
     expect(parseMemoryQuantity(1.5)).toBeNull();
     expect(parseMemoryQuantity(0)).toBeNull();
     expect(parseMemoryQuantity('9000Ei')).toBeNull();
+    expect(parseMemoryQuantity('9007199254740993')).toBeNull();
+    expect(parseMemoryQuantity('1e400')).toBeNull();
   });
 });
 
@@ -232,6 +257,20 @@ describe('podLimitFor', () => {
     ).toEqual({ limit: { bytes: 2 ** 30, container: null }, matched: false });
   });
 
+  it('takes the limit of the pod when several containers have one and none declares the port', () => {
+    const judged = podLimitFor(
+      pod({
+        podLimit: '1Gi',
+        containers: [
+          { name: 'exporter', limit: '64Mi' },
+          { name: 'valkey', limit: '768Mi' },
+        ],
+      }),
+      6379,
+    );
+    expect(judged).toEqual({ limit: { bytes: 2 ** 30, container: null }, matched: false });
+  });
+
   it('takes the lower of the container limit and the limit of the pod', () => {
     expect(podLimitFor(pod({ podLimit: '512Mi' }), 6379).limit).toEqual({
       bytes: 512 * MI,
@@ -267,7 +306,7 @@ describe('podLimitFor', () => {
 
   it('has none when the limit is not a memory quantity', () => {
     expect(
-      podLimitFor(pod({ containers: [{ name: 'valkey', port: 6379, limit: '500m' }] }), 6379).limit,
+      podLimitFor(pod({ containers: [{ name: 'valkey', port: 6379, limit: '1KB' }] }), 6379).limit,
     ).toBeNull();
   });
 });
@@ -326,6 +365,8 @@ describe('PodMemoryLimitService', () => {
       own?: string | null;
       answer?: (path: string) => Answer;
       resolve?: (host: string) => Promise<string[]>;
+      // 0.5 is the middle of the spread: the entry lasts exactly its time.
+      random?: () => number;
     } = {},
   ) {
     let clock = 1_800_000_000_000;
@@ -346,6 +387,7 @@ describe('PodMemoryLimitService', () => {
       ownNamespace: () => (options.own === undefined ? 'db' : options.own),
       resolve: options.resolve ?? (async () => [IP]),
       now: () => clock,
+      random: options.random ?? (() => 0.5),
       log: (message) => logs.push(message),
     });
     return {
@@ -361,7 +403,9 @@ describe('PodMemoryLimitService', () => {
   }
 
   const LIMIT = { bytes: 768 * MI, namespace: 'db', pod: 'valkey-0', container: 'valkey' };
-  const selector = (ip: string) => `fieldSelector=${encodeURIComponent(`status.podIP=${ip}`)}`;
+  // resourceVersion=0: the API server answers from its cache, without a quorum read.
+  const selector = (ip: string) =>
+    `fieldSelector=${encodeURIComponent(`status.podIP=${ip}`)}&resourceVersion=0`;
 
   it('finds the pod of a node by its IP, in its own namespace', async () => {
     const { service, paths } = setup();
@@ -485,6 +529,97 @@ describe('PodMemoryLimitService', () => {
       await service.limitOf(IP, 6379);
       expect(kube.get).toHaveBeenCalledTimes(2);
     });
+
+    it('reads nodes read together again up to a tenth of the 5 minutes apart', async () => {
+      const other = '10.244.1.8';
+      const tenth = POD_LIMIT_TTL_MS / 10;
+      const draws = [0, 1];
+      const { service, kube, advance } = setup({ random: () => draws.shift() ?? 0.5 });
+      await service.limitOf(IP, 6379);
+      await service.limitOf(other, 6379);
+      advance(9 * tenth);
+      await service.limitOf(IP, 6379);
+      await service.limitOf(other, 6379);
+      expect(kube.get).toHaveBeenCalledTimes(3);
+      advance(2 * tenth - 1);
+      await service.limitOf(other, 6379);
+      expect(kube.get).toHaveBeenCalledTimes(3);
+      advance(1);
+      await service.limitOf(other, 6379);
+      expect(kube.get).toHaveBeenCalledTimes(4);
+    });
+
+    it('asks for 4 nodes at a time and for the rest in turn, without holding a peek', async () => {
+      const { service, kube } = setup();
+      let open = 0;
+      let most = 0;
+      kube.get.mockImplementation(async () => {
+        most = Math.max(most, ++open);
+        await new Promise((done) => setImmediate(done));
+        open--;
+        return { items: [] } as never;
+      });
+      const ips = Array.from({ length: 10 }, (_, index) => `10.244.3.${index}`);
+      expect(ips.map((ip) => service.peek(ip, 6379))).toEqual(ips.map(() => undefined));
+      await Promise.all(ips.map((ip) => service.limitOf(ip, 6379)));
+      expect(most).toBe(POD_LIMIT_MAX_READS);
+      expect(kube.get).toHaveBeenCalledTimes(10);
+      expect(ips.map((ip) => service.peek(ip, 6379))).toEqual(ips.map(() => null));
+    });
+
+    it('gives a turn to the next node when a read fails', async () => {
+      const { service, kube } = setup({
+        answer: () => new KubeUnreachableError('no answer within 10s'),
+      });
+      const ips = Array.from({ length: 10 }, (_, index) => `10.244.3.${index}`);
+      await Promise.all(ips.map((ip) => service.limitOf(ip, 6379)));
+      expect(kube.get).toHaveBeenCalledTimes(10);
+    });
+
+    it('reads again in a minute when the pod of a limit it knew is gone, as in a restart', async () => {
+      const { service, kube, state, advance } = setup();
+      await service.limitOf(IP, 6379);
+      state.answer = () => ({ items: [pod({ deleting: true })] });
+      advance(POD_LIMIT_TTL_MS);
+      expect(await service.limitOf(IP, 6379)).toBeNull();
+      advance(POD_LIMIT_RETRY_MS - 1);
+      await service.limitOf(IP, 6379);
+      expect(kube.get).toHaveBeenCalledTimes(2);
+      state.answer = () => ({ items: [pod()] });
+      advance(1);
+      expect(await service.limitOf(IP, 6379)).toEqual(LIMIT);
+      expect(kube.get).toHaveBeenCalledTimes(3);
+    });
+
+    it('reads again in 5 minutes once the pod has been gone twice', async () => {
+      const { service, kube, state, advance } = setup();
+      await service.limitOf(IP, 6379);
+      state.answer = () => ({ items: [] });
+      advance(POD_LIMIT_TTL_MS);
+      await service.limitOf(IP, 6379);
+      advance(POD_LIMIT_RETRY_MS);
+      await service.limitOf(IP, 6379);
+      advance(POD_LIMIT_TTL_MS - 1);
+      await service.limitOf(IP, 6379);
+      expect(kube.get).toHaveBeenCalledTimes(3);
+      advance(1);
+      await service.limitOf(IP, 6379);
+      expect(kube.get).toHaveBeenCalledTimes(4);
+    });
+
+    it('keeps the limit read before when the token is refused, and tries again in a minute', async () => {
+      const { service, kube, logs, state, advance } = setup();
+      await service.limitOf(IP, 6379);
+      state.answer = (path) => new KubeApiError(401, path, 'Unauthorized');
+      advance(POD_LIMIT_TTL_MS);
+      expect(await service.limitOf(IP, 6379)).toEqual(LIMIT);
+      advance(POD_LIMIT_RETRY_MS);
+      expect(await service.limitOf(IP, 6379)).toEqual(LIMIT);
+      expect(kube.get).toHaveBeenCalledTimes(3);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain('Could not list pods in namespace db');
+      expect(logs[0]).toContain('Kubernetes API 401');
+    });
   });
 
   describe('when it cannot ask', () => {
@@ -554,23 +689,85 @@ describe('PodMemoryLimitService', () => {
       expect(logs).toHaveLength(1);
     });
 
-    it('has none when the API does not answer, and says so again only after it answered', async () => {
-      const { service, logs, state, advance } = setup({
+    it('has none when the API does not answer, and says so once an hour', async () => {
+      const { service, logs, advance } = setup({
         answer: () => new KubeUnreachableError('no answer within 10s'),
       });
       expect(await service.limitOf(IP, 6379)).toBeNull();
-      advance(POD_LIMIT_RETRY_MS);
+      advance(POD_LIMIT_SAY_AGAIN_MS - POD_LIMIT_RETRY_MS);
       expect(await service.limitOf(IP, 6379)).toBeNull();
       expect(logs).toEqual([
         'Could not list pods in namespace db, so the memory limit of pods there is not read: no answer within 10s',
       ]);
-      state.answer = () => ({ items: [pod()] });
       advance(POD_LIMIT_RETRY_MS);
-      expect(await service.limitOf(IP, 6379)).toEqual(LIMIT);
-      state.answer = () => new KubeUnreachableError('no answer within 10s');
-      advance(POD_LIMIT_TTL_MS);
       await service.limitOf(IP, 6379);
       expect(logs).toHaveLength(2);
+    });
+
+    it('does not say an outage again because another read of the namespace worked', async () => {
+      const down = '10.244.1.8';
+      const { service, logs, advance } = setup({
+        answer: (path) =>
+          path.includes(encodeURIComponent(down))
+            ? new KubeUnreachableError('no answer within 10s')
+            : { items: [pod()] },
+      });
+      await service.limitOf(down, 6379);
+      expect(await service.limitOf(IP, 6379)).toEqual(LIMIT);
+      advance(POD_LIMIT_RETRY_MS);
+      await service.limitOf(down, 6379);
+      expect(logs).toHaveLength(1);
+    });
+
+    it('says a missing Role that follows an outage in the same namespace', async () => {
+      const { service, logs, state, advance } = setup({
+        answer: () => new KubeUnreachableError('connect ECONNREFUSED 10.96.0.1:443'),
+      });
+      await service.limitOf(IP, 6379);
+      state.answer = (path) => new KubeApiError(403, path, 'pods is forbidden');
+      advance(POD_LIMIT_RETRY_MS);
+      await service.limitOf(IP, 6379);
+      expect(logs).toHaveLength(2);
+      expect(logs[1]).toContain('BetterDB may not list pods in namespace db (Kubernetes API 403)');
+      expect(logs[1]).toContain('podMemoryLimits');
+    });
+
+    it('holds only so many causes it has said', async () => {
+      const { service, logs } = setup({
+        resolve: async (host) => {
+          throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' });
+        },
+      });
+      const name = (index: number) => `valkey-${index}.example`;
+      for (let index = 0; index <= POD_LIMIT_MAX_CAUSES; index++) {
+        await service.limitOf(name(index), 6379);
+      }
+      expect(logs).toHaveLength(POD_LIMIT_MAX_CAUSES + 1);
+      // The newest is still held and not said again; the oldest was dropped and is.
+      for (const index of [POD_LIMIT_MAX_CAUSES, 0]) {
+        service.forget(name(index), 6379);
+        await service.limitOf(name(index), 6379);
+      }
+      expect(logs).toHaveLength(POD_LIMIT_MAX_CAUSES + 2);
+    });
+
+    it('has none, and does not reject, for a pod it cannot read', async () => {
+      const { service, kube, logs } = setup({ answer: () => ({ items: [null] }) });
+      await expect(service.limitOf(IP, 6379)).resolves.toBeNull();
+      await expect(service.limitOf(IP, 6379)).resolves.toBeNull();
+      expect(kube.get).toHaveBeenCalledTimes(1);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain(`Could not read the pod at ${IP}:6379`);
+    });
+
+    it('leaves no rejection behind a peek', async () => {
+      const { service } = setup({ answer: () => ({ items: [null] }) });
+      const started = jest.spyOn(service, 'limitOf');
+      expect(service.peek(IP, 6379)).toBeUndefined();
+      await expect(started.mock.results[0].value).resolves.toBeNull();
+      // An unhandled rejection would fail the test here, as it stops the API.
+      await new Promise((done) => setImmediate(done));
+      expect(service.peek(IP, 6379)).toBeNull();
     });
 
     it('has none for an answer that is not a list', async () => {
@@ -591,6 +788,33 @@ describe('PodMemoryLimitService', () => {
       expect(logs).toEqual([
         "Could not resolve valkey.example, so its pod's memory limit is not read: getaddrinfo ENOTFOUND valkey.example",
       ]);
+    });
+
+    it('says once that a name which resolves to no pod, as a Service does, cannot be matched', async () => {
+      const name = 'my-valkey.default.svc.cluster.local';
+      const { service, logs, advance } = setup({
+        resolve: async () => ['10.96.12.34'],
+        answer: () => ({ items: [] }),
+      });
+      expect(await service.limitOf(name, 6379)).toBeNull();
+      advance(24 * POD_LIMIT_SAY_AGAIN_MS);
+      expect(await service.limitOf(name, 6379)).toBeNull();
+      expect(logs).toEqual([
+        `${name} resolves to 10.96.12.34, which is the address of no pod where BetterDB looks. A Service's address cannot be matched to a pod: set the connection's memory limit instead.`,
+      ]);
+    });
+
+    it('does not say it for an IP, a name whose pod it found, or a namespace it could not read', async () => {
+      const none = setup({ answer: () => ({ items: [] }) });
+      await none.service.limitOf(IP, 6379);
+      expect(none.logs).toEqual([]);
+      const found = setup();
+      await found.service.limitOf('valkey-0.valkey.db.svc', 6379);
+      expect(found.logs).toEqual([]);
+      const refused = setup({ answer: (path) => new KubeApiError(403, path, 'pods is forbidden') });
+      await refused.service.limitOf('valkey-0.valkey.db.svc', 6379);
+      expect(refused.logs).toHaveLength(1);
+      expect(refused.logs[0]).toContain('BetterDB may not list pods');
     });
   });
 });
@@ -617,6 +841,19 @@ describe('podMemoryLimitSource', () => {
     expect(peek).toHaveBeenCalledWith('fd00::7', 6379);
   });
 
+  it.each([
+    ['[fd00::7]:6379', 'fd00::7'],
+    ['[FD00:0:0:0:0:0:0:7]:6379', 'fd00::7'],
+    ['FD00:0:0:0:0:0:0:7:6379', 'fd00::7'],
+    ['[::ffff:10.244.1.7]:6379', IP],
+  ])('asks for %s as the pod has it', (nodeAddr, host) => {
+    const { peek, source: pods } = source({ host: 'fd00::1', port: 6379 });
+
+    pods.limitBytes('a', nodeAddr);
+
+    expect(peek).toHaveBeenCalledWith(host, 6379);
+  });
+
   it.each([null, undefined])('gives none while the pod read gave %s', (read) => {
     expect(source({ host: 'valkey', port: 6379 }, read).source.limitBytes('a', `${IP}:6379`)).toBe(
       null,
@@ -627,11 +864,33 @@ describe('podMemoryLimitSource', () => {
     ['is not known', null],
     ['goes through an agent', { host: 'agent', port: 0 }],
     ['is pushed from outside', { host: 'valkey', port: 6379, connectionType: 'external' }],
-    ['goes through an SSH tunnel', { host: 'valkey', port: 6379, sshTunnel: { host: 'bastion' } }],
+    [
+      'goes through an SSH tunnel',
+      { host: 'valkey', port: 6379, sshTunnel: { enabled: true, host: 'bastion' } },
+    ],
   ])('does not look when the connection %s', (_, config) => {
     const { peek, source: pods } = source(config);
 
     expect(pods.limitBytes('a', `${IP}:6379`)).toBeNull();
+    expect(peek).not.toHaveBeenCalled();
+  });
+
+  it('looks when the SSH tunnel of the connection is switched off', () => {
+    const { peek, source: pods } = source({
+      host: 'valkey',
+      port: 6379,
+      sshTunnel: { enabled: false, host: 'bastion' },
+    });
+
+    expect(pods.limitBytes('a', `${IP}:6379`)).toBe(768 * MI);
+    expect(peek).toHaveBeenCalledWith(IP, 6379);
+  });
+
+  it('does not look for a link-local address with a zone, which is no pod address', () => {
+    const { peek, source: pods } = source({ host: 'fe80::1%eth0', port: 6379 });
+
+    expect(pods.limitBytes('a', '[fe80::1%eth0]:6379')).toBeNull();
+    expect(pods.limitBytes('a', 'fe80::1%eth0:6379')).toBeNull();
     expect(peek).not.toHaveBeenCalled();
   });
 
@@ -640,6 +899,8 @@ describe('podMemoryLimitSource', () => {
 
     expect(pods.limitBytes('a', 'valkey')).toBeNull();
     expect(pods.limitBytes('a', 'valkey:x')).toBeNull();
+    expect(pods.limitBytes('a', 'valkey:')).toBeNull();
+    expect(pods.limitBytes('a', 'valkey:0')).toBeNull();
     expect(peek).not.toHaveBeenCalled();
   });
 });

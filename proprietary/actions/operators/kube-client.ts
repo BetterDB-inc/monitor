@@ -8,6 +8,9 @@ import * as https from 'https';
 
 const SA_DIR = '/var/run/secrets/kubernetes.io/serviceaccount';
 export const KUBE_TIMEOUT_MS = 10_000;
+// Connections kept open to the API server. Calls beyond them wait for one, so a burst does not
+// open a TLS connection per call.
+export const KUBE_MAX_SOCKETS = 4;
 
 export class KubeApiError extends Error {
   constructor(
@@ -83,6 +86,7 @@ export class InClusterKubeClient implements KubePort {
     this.agent ??= new https.Agent({
       ca: this.secret('ca.crt'),
       keepAlive: true,
+      maxSockets: KUBE_MAX_SOCKETS,
       rejectUnauthorized: true,
     });
     const payload = body === undefined ? undefined : JSON.stringify(body);

@@ -4,6 +4,7 @@ import { Logger } from '@nestjs/common';
 import type { DatabaseConnectionConfig } from '@betterdb/shared';
 import { dialsDataNodes } from '@app/connections/data-node-reach';
 import type { MemoryLimitSource } from '@app/connections/memory-limit';
+import { normalizeIp, splitHostPort } from '../../anomaly-detection/topology-targets';
 import {
   InClusterKubeClient,
   KubeApiError,
@@ -23,7 +24,15 @@ import {
 export const POD_LIMIT_TTL_MS = 5 * 60_000;
 // A read that failed is tried again sooner than one that answered.
 export const POD_LIMIT_RETRY_MS = 60_000;
+// Each limit is kept up to this share of its time shorter or longer, so nodes read together are
+// not all read again together.
+export const POD_LIMIT_JITTER = 0.1;
 export const POD_LIMIT_MAX_ENTRIES = 5_000;
+// Nodes whose pods are read at the same time. The others wait their turn.
+export const POD_LIMIT_MAX_READS = 4;
+// A cause that lasts is said again after this long.
+export const POD_LIMIT_SAY_AGAIN_MS = 60 * 60_000;
+export const POD_LIMIT_MAX_CAUSES = 1_000;
 
 export interface PodMemoryLimit {
   bytes: number;
@@ -62,38 +71,48 @@ interface PodObject {
   };
 }
 
-const BINARY: Record<string, number> = {
-  Ki: 2 ** 10,
-  Mi: 2 ** 20,
-  Gi: 2 ** 30,
-  Ti: 2 ** 40,
-  Pi: 2 ** 50,
-  Ei: 2 ** 60,
+const BINARY: Record<string, bigint> = {
+  Ki: 2n ** 10n,
+  Mi: 2n ** 20n,
+  Gi: 2n ** 30n,
+  Ti: 2n ** 40n,
+  Pi: 2n ** 50n,
+  Ei: 2n ** 60n,
 };
+// As powers of ten. The sub-units are what the API writes for a limit that is not a whole number
+// of bytes: 1.2Gi comes back as 1288490188800m.
 const DECIMAL: Record<string, number> = {
-  '': 1,
-  k: 1e3,
-  M: 1e6,
-  G: 1e9,
-  T: 1e12,
-  P: 1e15,
-  E: 1e18,
+  n: -9,
+  u: -6,
+  m: -3,
+  '': 0,
+  k: 3,
+  M: 6,
+  G: 9,
+  T: 12,
+  P: 15,
+  E: 18,
 };
-const QUANTITY = /^(\d+(?:\.\d*)?|\.\d+)(Ki|Mi|Gi|Ti|Pi|Ei|[kMGTPE]|[eE][+-]?\d+)?$/;
+const QUANTITY = /^(\d+(?:\.\d*)?|\.\d+)(Ki|Mi|Gi|Ti|Pi|Ei|[numkMGTPE]|[eE][+-]?\d{1,3})?$/;
 
-// A Kubernetes memory quantity in bytes, rounded up as the kubelet does. Null for anything that
-// is not a whole positive amount of bytes: the sub-unit suffixes (m, u, n) are not memory.
+// A Kubernetes memory quantity in bytes, rounded up to whole bytes as Kubernetes does. Null for
+// anything that is not a positive amount of bytes a number holds exactly.
 export function parseMemoryQuantity(raw: unknown): number | null {
   if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
   if (typeof raw !== 'string') return null;
   const match = QUANTITY.exec(raw.trim());
   if (!match) return null;
+  const [whole, fraction = ''] = match[1].split('.');
   const suffix = match[2] ?? '';
-  const factor = /^[eE]/.test(suffix)
-    ? 10 ** Number(suffix.slice(1))
-    : (BINARY[suffix] ?? DECIMAL[suffix]);
-  const bytes = Math.ceil(Number(match[1]) * factor);
-  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+  // In whole numbers: a float does not hold the 19 digits of 1325607081423667200n.
+  let amount = BigInt(whole + fraction);
+  let power = -fraction.length;
+  const binary = BINARY[suffix];
+  if (binary !== undefined) amount *= binary;
+  else power += /^[eE]/.test(suffix) ? Number(suffix.slice(1)) : DECIMAL[suffix];
+  const scale = 10n ** BigInt(Math.abs(power));
+  const bytes = power < 0 ? (amount + scale - 1n) / scale : amount * scale;
+  return bytes > 0n && bytes <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bytes) : null;
 }
 
 const disabled = (raw: string | undefined) =>
@@ -128,8 +147,8 @@ function containerLimit(pod: PodObject, container: ContainerSpec): number | null
 }
 
 // The limit the node at `port` runs under in this pod: `matched` says its container was told
-// apart by the port. Null when the pod has no memory limit, or more than one container has one
-// and none declares the port.
+// apart by the port. Null when the pod has no memory limit, or it has several containers, none
+// declares the port, and the pod has no limit of its own.
 export function podLimitFor(
   pod: PodObject,
   port: number,
@@ -154,14 +173,11 @@ export function podLimitFor(
   // to be the node's pod at all.
   if (pod.spec?.hostNetwork) return { limit: null, matched: false };
   if (containers.length === 1) return { limit: pick(containers[0]), matched: false };
-  const limited = containers.filter((container) => containerLimit(pod, container) !== null);
-  if (limited.length === 0) {
-    return {
-      limit: podLevel === null ? null : { bytes: podLevel, container: null },
-      matched: false,
-    };
-  }
-  return { limit: null, matched: false };
+  // Which container runs the node is not known: only the pod's own limit holds for all of them.
+  return {
+    limit: podLevel === null ? null : { bytes: podLevel, container: null },
+    matched: false,
+  };
 }
 
 const running = (pod: PodObject) =>
@@ -194,30 +210,51 @@ export interface PodMemoryLimitDeps {
   ownNamespace?: () => string | null;
   resolve?: (host: string) => Promise<string[]>;
   now?: () => number;
+  random?: () => number;
   log?: (message: string) => void;
 }
 
 interface Entry {
-  at: number;
-  // False when the read failed in a way that may pass: it is tried again sooner.
-  ok: boolean;
+  // When the limit is read again.
+  until: number;
   limit: PodMemoryLimit | null;
 }
 
 const resolveHost = async (host: string): Promise<string[]> =>
   (await dns.lookup(host, { all: true })).map((each) => each.address);
 
+const reasonOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+// The kind of a failure, so that a missing Role is told from an outage in the same place.
+function kindOf(err: unknown): string {
+  if (err instanceof KubeApiError) return String(err.status);
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' ? code : err instanceof Error ? err.name : 'error';
+}
+
+// Oldest first: what was added first goes once the map holds more than `max`.
+function dropOldest(map: Map<string, unknown>, max: number): void {
+  for (const oldest of map.keys()) {
+    if (map.size <= max) break;
+    map.delete(oldest);
+  }
+}
+
 export class PodMemoryLimitService {
   private readonly kube: Pick<KubePort, 'get'>;
   private readonly scope: PodLimitScope;
   private readonly resolve: (host: string) => Promise<string[]>;
   private readonly now: () => number;
+  private readonly random: () => number;
   private readonly log: (message: string) => void;
   private readonly entries = new Map<string, Entry>();
   private readonly reading = new Map<string, Promise<PodMemoryLimit | null>>();
-  // Causes already logged, so a missing Role is said once and not on every read. A cause is
-  // said again once the read it broke has worked in between.
-  private readonly said = new Set<string>();
+  // Reads that wait for one of the POD_LIMIT_MAX_READS turns.
+  private readonly waiting: (() => void)[] = [];
+  private turns = 0;
+  // When each cause was last logged, by place and kind of failure, so a missing Role is said
+  // once and not on every read, and is still said after an outage in the same place.
+  private readonly said = new Map<string, number>();
   private outside = false;
 
   constructor(deps: PodMemoryLimitDeps = {}) {
@@ -226,6 +263,7 @@ export class PodMemoryLimitService {
     this.scope = podLimitScope(deps.env ?? process.env, deps.ownNamespace ?? inClusterNamespace);
     this.resolve = deps.resolve ?? resolveHost;
     this.now = deps.now ?? Date.now;
+    this.random = deps.random ?? Math.random;
     this.log = deps.log ?? ((message) => logger.log(message));
   }
 
@@ -247,11 +285,23 @@ export class PodMemoryLimitService {
     if (entry && !this.stale(entry)) return entry.limit;
     const inFlight = this.reading.get(key);
     if (inFlight) return inFlight;
-    const read = this.read(host, port)
+    const known = entry?.limit ?? null;
+    const read = this.inTurn(() => this.read(host, port))
+      // Nothing may be thrown from here: peek does not wait for the read, and a rejection
+      // nobody handles stops the API.
+      .catch((err) => {
+        this.once(
+          `pod:${kindOf(err)}`,
+          `Could not read the pod at ${key}, so its memory limit is not read: ${reasonOf(err)}`,
+        );
+        return { ok: false, limit: null };
+      })
       .then((result) => {
         // A failed read keeps the limit read before it: the pod did not lose its limit.
-        const limit = result.ok ? result.limit : (entry?.limit ?? null);
-        this.remember(key, { at: this.now(), ok: result.ok, limit });
+        const limit = result.ok ? result.limit : known;
+        // No pod where one had a limit is often a restart: it is looked for again soon.
+        const settled = result.ok && (limit !== null || known === null);
+        this.remember(key, limit, settled ? POD_LIMIT_TTL_MS : POD_LIMIT_RETRY_MS);
         return limit;
       })
       .finally(() => this.reading.delete(key));
@@ -264,22 +314,39 @@ export class PodMemoryLimitService {
   }
 
   private stale(entry: Entry): boolean {
-    return this.now() - entry.at >= (entry.ok ? POD_LIMIT_TTL_MS : POD_LIMIT_RETRY_MS);
+    return this.now() >= entry.until;
   }
 
-  private remember(key: string, entry: Entry): void {
+  private remember(key: string, limit: PodMemoryLimit | null, ttl: number): void {
+    const spread = ttl * POD_LIMIT_JITTER * (2 * this.random() - 1);
     this.entries.delete(key);
-    this.entries.set(key, entry);
-    // Oldest first: nodes that left are dropped once the map is full.
-    for (const oldest of this.entries.keys()) {
-      if (this.entries.size <= POD_LIMIT_MAX_ENTRIES) break;
-      this.entries.delete(oldest);
+    this.entries.set(key, { until: this.now() + Math.round(ttl + spread), limit });
+    // Nodes that left are dropped once the map is full.
+    dropOldest(this.entries, POD_LIMIT_MAX_ENTRIES);
+  }
+
+  // Runs the read when one of the turns is free, so a burst of new nodes does not ask the
+  // Kubernetes API for all of them at once.
+  private async inTurn<T>(read: () => Promise<T>): Promise<T> {
+    if (this.turns < POD_LIMIT_MAX_READS) this.turns++;
+    else await new Promise<void>((next) => this.waiting.push(next));
+    try {
+      return await read();
+    } finally {
+      // The turn goes straight to the read that waited longest, if any.
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.turns--;
     }
   }
 
-  private once(cause: string, message: string): void {
-    if (this.said.has(cause)) return;
-    this.said.add(cause);
+  // Logs a cause once, and again only after `again`.
+  private once(cause: string, message: string, again = POD_LIMIT_SAY_AGAIN_MS): void {
+    const last = this.said.get(cause);
+    if (last !== undefined && this.now() - last < again) return;
+    this.said.delete(cause);
+    this.said.set(cause, this.now());
+    dropOldest(this.said, POD_LIMIT_MAX_CAUSES);
     this.log(message);
   }
 
@@ -290,11 +357,10 @@ export class PodMemoryLimitService {
     let ips: string[];
     try {
       ips = isIP(host) ? [host] : await this.resolve(host);
-      this.said.delete(`dns:${host}`);
     } catch (err) {
       this.once(
-        `dns:${host}`,
-        `Could not resolve ${host}, so its pod's memory limit is not read: ${err instanceof Error ? err.message : String(err)}`,
+        `dns:${host}:${kindOf(err)}`,
+        `Could not resolve ${host}, so its pod's memory limit is not read: ${reasonOf(err)}`,
       );
       return { ok: false, limit: null };
     }
@@ -308,29 +374,32 @@ export class PodMemoryLimitService {
             }))
           : [];
     const pods: PodObject[] = [];
-    // A refusal is an answer: a missing Role is not asked for again every minute.
+    // A missing Role is an answer: it is not asked for again every minute. Anything else may
+    // pass, also a token the API does not take (401).
     let ok = true;
+    let refused = false;
     for (const { where, path } of paths) {
       for (const ip of new Set(ips)) {
-        // One pod per answer, not the namespace: the API filters by the pod's IP.
-        const query = `${path}?fieldSelector=${encodeURIComponent(`status.podIP=${ip}`)}`;
+        // One pod per answer, not the namespace: the API filters by the pod's IP. With
+        // resourceVersion=0 it answers from its cache, a moment old, and does not ask etcd.
+        const query = `${path}?fieldSelector=${encodeURIComponent(`status.podIP=${ip}`)}&resourceVersion=0`;
         try {
           const list = await this.kube.get<{ items?: PodObject[] }>(query);
           pods.push(...(list.items ?? []));
-          this.said.delete(`read:${where}`);
         } catch (err) {
           if (err instanceof KubeNotInClusterError) {
             this.outside = true;
             this.once('outside', `Pod memory limits are not read: ${err.message}`);
             return { ok: false, limit: null };
           }
-          const refused = err instanceof KubeApiError && (err.status === 401 || err.status === 403);
-          if (!refused) ok = false;
+          const forbidden = err instanceof KubeApiError && err.status === 403;
+          if (forbidden) refused = true;
+          else ok = false;
           this.once(
-            `read:${where}`,
-            refused
-              ? `BetterDB may not list pods in ${where} (Kubernetes API ${(err as KubeApiError).status}), so the memory limit of pods there is not read. The Helm chart grants it with podMemoryLimits.`
-              : `Could not list pods in ${where}, so the memory limit of pods there is not read: ${err instanceof Error ? err.message : String(err)}`,
+            `read:${where}:${kindOf(err)}`,
+            forbidden
+              ? `BetterDB may not list pods in ${where} (Kubernetes API 403), so the memory limit of pods there is not read. The Helm chart grants it with podMemoryLimits.`
+              : `Could not list pods in ${where}, so the memory limit of pods there is not read: ${reasonOf(err)}`,
           );
           // The same refusal or outage answers every other IP of this place.
           break;
@@ -345,6 +414,14 @@ export class PodMemoryLimitService {
       return true;
     });
     const limit = limitAmong(matching, port);
+    // A name whose addresses are no pod's is mostly a Service: its own IP is not a pod's.
+    if (matching.length === 0 && ok && !refused && !isIP(host)) {
+      this.once(
+        `service:${host}`,
+        `${host} resolves to ${ips.join(', ')}, which is the address of no pod where BetterDB looks. A Service's address cannot be matched to a pod: set the connection's memory limit instead.`,
+        Infinity,
+      );
+    }
     // A limit found is the answer whatever else failed; none found while a place could not be
     // read is not known to be none.
     return { ok: ok || limit !== null, limit };
@@ -363,11 +440,12 @@ export function podMemoryLimitSource(
   return {
     limitBytes(connectionId, nodeAddr) {
       const config = configOf(connectionId);
-      if (!config || !dialsDataNodes(config) || config.sshTunnel) return null;
-      const at = nodeAddr.lastIndexOf(':');
-      const port = Number(nodeAddr.slice(at + 1));
-      if (at <= 0 || !Number.isInteger(port)) return null;
-      return pods.peek(nodeAddr.slice(0, at), port)?.bytes ?? null;
+      if (!config || !dialsDataNodes(config) || config.sshTunnel?.enabled) return null;
+      const node = splitHostPort(nodeAddr);
+      // A link-local address with a zone is no pod's, and normalizeIp does not take one.
+      if (!node || node.host.includes('%')) return null;
+      // The address as a pod has it: without brackets, an IPv6 one in its short form.
+      return pods.peek(normalizeIp(node.host), node.port)?.bytes ?? null;
     },
   };
 }
