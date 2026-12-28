@@ -476,6 +476,13 @@ describe('ConfigHazardService', () => {
       expect(await service.getHazards('conn-1')).toEqual([]);
     });
 
+    it('is quiet on an agent connection, which takes no limit to clear it with', async () => {
+      const { getConfig } = registry as unknown as { getConfig: jest.Mock };
+      getConfig.mockReturnValue({ id: 'conn-1', host: 'agent', port: 0 });
+
+      expect(await service.getHazards('conn-1')).toEqual([]);
+    });
+
     it('is quiet with a limit of the whole host, which the check does not divide by', async () => {
       knownMemoryLimit.mockReturnValue({ bytes: 8 * 1024 * MiB, basis: 'explicit' });
 

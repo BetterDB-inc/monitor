@@ -3,6 +3,7 @@ jest.mock('../../database/adapters/unified.adapter');
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import type { DatabaseConnectionConfig } from '@betterdb/shared';
 import { ConnectionRegistry, ENV_DEFAULT_ID } from '../connection-registry.service';
+import { UnifiedDatabaseAdapter } from '../../database/adapters/unified.adapter';
 import { ExternalMetricsStore } from '../../external-metrics/external-metrics-store';
 
 const MiB = 1024 * 1024;
@@ -227,6 +228,25 @@ describe('ConnectionRegistry memory limit', () => {
       });
     });
 
+    it('is kept by a reconnect that was running when it was set', async () => {
+      const { registry } = build();
+      put(registry, { id: 'a' });
+      let connected!: () => void;
+      jest.mocked(UnifiedDatabaseAdapter.prototype.connect).mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          connected = resolve;
+        }),
+      );
+
+      const reconnecting = registry.reconnect('a');
+      await flush();
+      await registry.setMemoryLimit('a', 512 * MiB);
+      connected();
+      await reconnecting;
+
+      expect(registry.getConfig('a')?.memoryLimitBytes).toBe(512 * MiB);
+    });
+
     it('does not bring back a connection removed while the limit was being stored', async () => {
       const { registry, stored } = slowStorage();
       put(registry, { id: 'seed' });
@@ -360,6 +380,43 @@ describe('ConnectionRegistry memory limit', () => {
         expect(registry.knownMemoryLimit('m1', '10.0.0.3:7003')).toEqual(explicit(768 * MiB));
       });
 
+      it("gives it its own seed's ahead of that of the connection reading it", () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001, memoryLimitBytes: 768 * MiB });
+        put(registry, member('m1'), false);
+        put(registry, { id: 'other', host: '10.0.0.8', port: 7008, memoryLimitBytes: 4096 * MiB });
+
+        expect(registry.knownMemoryLimit('other', '10.0.0.2:7002')).toEqual(explicit(768 * MiB));
+      });
+
+      it('finds a connection added by hand under a name by the node id it was seen with', () => {
+        const { registry } = build();
+        put(registry, { id: 'a', host: 'valkey-0.svc', port: 6379, memoryLimitBytes: 512 * MiB });
+        put(registry, { id: 'b', host: 'valkey-1.svc', port: 6379, memoryLimitBytes: 2048 * MiB });
+        registry.noteObservedNodeId('b', 'node-b');
+
+        expect(registry.knownMemoryLimit('a', '10.0.0.3:6379', 'node-b')).toEqual(
+          explicit(2048 * MiB),
+        );
+      });
+
+      it('leaves out a connection through an SSH tunnel, whose address is in another network', () => {
+        const { registry } = build();
+        put(registry, { id: 'seed', host: '10.0.0.1', port: 7001, memoryLimitBytes: 4096 * MiB });
+        put(registry, {
+          id: 'tunnelled',
+          host: '10.0.0.5',
+          port: 6379,
+          memoryLimitBytes: 256 * MiB,
+          sshTunnel: { enabled: true, host: 'bastion', port: 22, username: 'u' } as never,
+        });
+
+        expect(registry.knownMemoryLimit('seed', '10.0.0.5:6379')).toEqual(explicit(4096 * MiB));
+        expect(registry.knownMemoryLimit('tunnelled', '10.0.0.5:6379')).toEqual(
+          explicit(256 * MiB),
+        );
+      });
+
       it('takes the limit of a connection added for the node by hand', () => {
         const { registry } = build();
         put(registry, { id: 'seed', host: '10.0.0.1', port: 7001, memoryLimitBytes: 768 * MiB });
@@ -451,6 +508,20 @@ describe('ConnectionRegistry memory limit', () => {
       });
     });
 
+    it('goes on without a platform that throws', () => {
+      const { registry } = build();
+      put(registry, { id: 'a' });
+      registry.registerMemoryLimitSource({
+        limitBytes: () => {
+          throw new Error('no answer');
+        },
+      });
+      registry.registerMemoryLimitSource(platform(2048 * MiB));
+
+      expect(registry.knownMemoryLimit('a', 'h:1')?.bytes).toBe(2048 * MiB);
+      expect(registry.list()).toHaveLength(1);
+    });
+
     describe('DB_MEMORY_LIMIT_BYTES', () => {
       const env = { database: { memoryLimitBytes: 768 * MiB } };
 
@@ -493,6 +564,15 @@ describe('ConnectionRegistry memory limit', () => {
           bytes: 768 * MiB,
           basis: 'explicit',
         });
+      });
+
+      it('is the limit of that node also when a connection with another limit reads it', () => {
+        process.env.DB_HOST = 'valkey';
+        const { registry } = build(env);
+        put(registry, { id: ENV_DEFAULT_ID, host: '10.0.0.1', port: 6379 }, false);
+        put(registry, { id: 'other', memoryLimitBytes: 4096 * MiB });
+
+        expect(registry.knownMemoryLimit('other', '10.0.0.1:6379')?.bytes).toBe(768 * MiB);
       });
 
       it('gives way to a limit set on the connection', () => {

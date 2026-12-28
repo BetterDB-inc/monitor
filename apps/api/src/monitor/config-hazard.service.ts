@@ -298,6 +298,8 @@ export class ConfigHazardService {
     client: ProbeClientLike,
   ): Promise<ConfigHazardFinding | null> {
     try {
+      // An agent connection takes no memory limit, so nothing could clear the advisory.
+      if (this.connectionRegistry.getConfig(connectionId)?.host === 'agent') return null;
       const raw = await client.call('INFO', ['memory']);
       if (typeof raw !== 'string') return null;
       const fields = this.parseInfoFields(raw);

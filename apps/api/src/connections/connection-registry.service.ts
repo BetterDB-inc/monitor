@@ -1907,9 +1907,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   /**
    * The memory limit known for the node at `nodeAddr`, read through this connection, before
    * the host's RAM is considered: the setting of the connection registered for that node, else
-   * its seed's, else that of the seed of the reading connection, else DB_MEMORY_LIMIT_BYTES
-   * when one of those is the connection from the environment, else what a platform reports.
-   * A member's own setting counts for its own node only. Null when none is known.
+   * its seed's, else DB_MEMORY_LIMIT_BYTES when one of the two is the connection from the
+   * environment; else the same of the seed of the reading connection; else what a platform
+   * reports. A member's own setting counts for its own node only. Null when none is known.
    */
   knownMemoryLimit(id: string, nodeAddr: string, nodeId?: string): KnownMemoryLimit | null {
     const reader = this.configs.get(id);
@@ -1917,10 +1917,26 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     const explicit = this.memoryLimitSetting(reader, nodeAddr, nodeId);
     if (explicit) return { bytes: explicit, basis: 'explicit' };
     for (const source of this.memoryLimitSources) {
-      const bytes = normalizeMemoryLimitBytes(source.limitBytes(id, nodeAddr));
+      const bytes = this.platformMemoryLimit(source, id, nodeAddr);
       if (bytes !== null) return { bytes, basis: 'platform' };
     }
     return null;
+  }
+
+  // A platform that fails has no answer: it must not break the poll or the connection list.
+  private platformMemoryLimit(
+    source: MemoryLimitSource,
+    id: string,
+    nodeAddr: string,
+  ): number | null {
+    try {
+      return normalizeMemoryLimitBytes(source.limitBytes(id, nodeAddr));
+    } catch (err) {
+      this.logger.debug(
+        `No platform memory limit for ${nodeAddr}: ${err instanceof Error ? err.message : err}`,
+      );
+      return null;
+    }
   }
 
   // The limit the connection's own node is judged by while the connection has none set, and
@@ -1941,20 +1957,29 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   ): number | undefined {
     const ownNode = !nodeAddr || sameHost(nodeAddr, `${reader.host}:${reader.port}`);
     const node = ownNode ? reader : this.registeredForNode(nodeAddr, nodeId);
-    const seeds = [...(node ? [this.zoneMapOwner(node)] : []), this.zoneMapOwner(reader)];
-    const fromEnv =
-      [node, ...seeds].some((config) => config?.id === ENV_DEFAULT_ID) && process.env.DB_HOST
-        ? this.configService.get('database')?.memoryLimitBytes
-        : undefined;
+    const readerSeed = this.zoneMapOwner(reader);
+    const nodeSeed = node && this.zoneMapOwner(node);
     return (
       node?.memoryLimitBytes ??
-      seeds.find((seed) => seed.memoryLimitBytes)?.memoryLimitBytes ??
-      fromEnv
+      nodeSeed?.memoryLimitBytes ??
+      this.envMemoryLimit(node, nodeSeed) ??
+      readerSeed.memoryLimitBytes ??
+      this.envMemoryLimit(readerSeed)
     );
   }
 
+  // DB_MEMORY_LIMIT_BYTES, when one of these is the connection from the environment.
+  private envMemoryLimit(
+    ...configs: (DatabaseConnectionConfig | undefined)[]
+  ): number | undefined {
+    return configs.some((config) => config?.id === ENV_DEFAULT_ID) && process.env.DB_HOST
+      ? this.configService.get('database')?.memoryLimitBytes
+      : undefined;
+  }
+
   // The listed connection of the node at this address or, in a cluster, with this node id,
-  // connected or not. Of several, one that has a memory limit.
+  // connected or not. Of several, one that has a memory limit. An address behind an SSH tunnel
+  // is one of another network, where another node can have it.
   private registeredForNode(
     nodeAddr: string,
     nodeId?: string,
@@ -1962,10 +1987,10 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     const matches = [...this.configs.values()].filter(
       (config) =>
         !isRetiredAuto(config) &&
-        (sameHost(nodeAddr, `${config.host}:${config.port}`) ||
+        ((!config.sshTunnel?.enabled && sameHost(nodeAddr, `${config.host}:${config.port}`)) ||
           (!!nodeId &&
-            config.membership?.source === 'cluster' &&
-            config.membership.nodeId === nodeId)),
+            ((config.membership?.source === 'cluster' && config.membership.nodeId === nodeId) ||
+              this.observedNodeIds.get(config.id) === nodeId))),
     );
     return matches.find((config) => config.memoryLimitBytes) ?? matches[0];
   }
