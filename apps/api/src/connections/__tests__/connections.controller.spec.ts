@@ -451,6 +451,7 @@ describe('ConnectionsController.setMemoryLimit', () => {
 
   it.each([
     ['whole bytes', { memoryLimitBytes: 805306368 }],
+    ['1 MiB', { memoryLimitBytes: 1048576 }],
     ['null', { memoryLimitBytes: null }],
   ])('accepts a body with %s', async (_label, body) => {
     await expect(validate(plainToInstance(SetMemoryLimitDto, body))).resolves.toEqual([]);
@@ -459,6 +460,8 @@ describe('ConnectionsController.setMemoryLimit', () => {
   it.each([
     ['no limit', {}],
     ['zero', { memoryLimitBytes: 0 }],
+    ['MiB sent as bytes', { memoryLimitBytes: 768 }],
+    ['less than 1 MiB', { memoryLimitBytes: 1048575 }],
     ['a fraction', { memoryLimitBytes: 1.5 }],
     ['text', { memoryLimitBytes: '805306368' }],
     ['more than any node has', { memoryLimitBytes: 2 ** 60 }],

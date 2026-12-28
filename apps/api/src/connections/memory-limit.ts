@@ -27,27 +27,37 @@ export interface MemoryLimitSource {
   limitBytes(connectionId: string, nodeAddr: string): number | null;
 }
 
+/**
+ * The smallest limit taken: 1 MiB, below any server. The API takes bytes and
+ * the UI MiB, so a smaller figure is MiB sent as bytes.
+ */
+export const MEMORY_LIMIT_MIN_BYTES = 1024 ** 2;
+
 /** The largest limit a connection may be given: 64 TiB, far above any node. */
 export const MEMORY_LIMIT_MAX_BYTES = 64 * 1024 ** 4;
 
-/** A stored or requested limit as whole bytes, or null when it is not a usable one. */
+/**
+ * A stored, requested or reported limit as whole bytes, or null when it is not
+ * a usable one: not whole, under MEMORY_LIMIT_MIN_BYTES or over
+ * MEMORY_LIMIT_MAX_BYTES.
+ */
 export function normalizeMemoryLimitBytes(value: unknown): number | null {
   const bytes = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
   if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes)) return null;
-  return bytes > 0 && bytes <= MEMORY_LIMIT_MAX_BYTES ? bytes : null;
+  return bytes >= MEMORY_LIMIT_MIN_BYTES && bytes <= MEMORY_LIMIT_MAX_BYTES ? bytes : null;
 }
 
 /**
- * The limit a memory check divides by. A known limit above the host's RAM
- * cannot be reached before the RAM runs out, so the host's RAM stands then.
- * Null when neither is known.
+ * The limit a memory check divides by. A known limit at or above the host's
+ * RAM says the node has the whole host: the RAM runs out first, so the host's
+ * RAM stands then, with its wording and advice. Null when neither is known.
  */
 export function effectiveMemoryLimit(
   known: KnownMemoryLimit | null,
   totalSystemMemory: number | null,
 ): MemoryLimit | null {
   const host = totalSystemMemory !== null && totalSystemMemory > 0 ? totalSystemMemory : null;
-  if (known && known.bytes > 0 && (host === null || known.bytes <= host)) return known;
+  if (known && known.bytes > 0 && (host === null || known.bytes < host)) return known;
   return host === null ? null : { bytes: host, basis: 'host' };
 }
 
@@ -72,6 +82,20 @@ export function hostMemoryLooksShared(
   if (maxmemory === null || maxmemory <= 0) return false;
   if (totalSystemMemory === null || totalSystemMemory <= 0) return false;
   return totalSystemMemory >= HOST_MEMORY_CONTAINER_RATIO * maxmemory;
+}
+
+/**
+ * Whether a node's fork memory check may read lower than it is: no limit is
+ * known for it, from the connection or the platform, and its host's RAM looks
+ * shared. The one test behind the dashboard advisory and the note on a snapshot
+ * retry, so setting any limit, also one at or above the host's RAM, ends both.
+ */
+export function memoryLimitLooksMissing(
+  limitKnown: boolean,
+  maxmemory: number | null,
+  totalSystemMemory: number | null,
+): boolean {
+  return !limitKnown && hostMemoryLooksShared(maxmemory, totalSystemMemory);
 }
 
 export function memoryLimitBasisText(basis: MemoryLimitBasis): string {

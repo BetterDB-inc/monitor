@@ -17,6 +17,7 @@ import {
   SPLIT_BRAIN_MAX_SPAN_MS,
 } from '../incident-sequence-rules';
 import { RESYNC_ESCALATION_WINDOW_MS } from '../recovery-amplification-detector';
+import { forkLimitSetting } from '../fork-memory-risk-detector';
 import { SequenceRule, getSequenceRules } from '../sequence-rules';
 import { AnomalyEvent, AnomalyPattern, AnomalySeverity, AnomalyType, MetricType } from '../types';
 
@@ -809,5 +810,55 @@ describe('incident sequence rules', () => {
       expect.arrayContaining([AnomalyPattern.RECOVERY_AMPLIFICATION, AnomalyPattern.BACKLOG_EXHAUSTION]),
     );
     expect(recommendations.filter((r) => r.includes('repl-backlog-size'))).toHaveLength(1);
+  });
+
+  describe('the value a fork memory event names', () => {
+    const fork = (at: number, setting: string): AnomalyEvent => ({
+      ...event(MetricType.FORK_MEMORY_RISK, at),
+      values: [{ setting, current: 768, target: 929, unit: 'MB' }],
+    });
+    const withFork: Array<[AnomalyPattern, (setting: string) => AnomalyEvent[]]> = [
+      [
+        AnomalyPattern.RECOVERY_AMPLIFICATION,
+        (setting) => [event(MetricType.RESYNC_ESCALATION, 0), fork(MIN, setting)],
+      ],
+      [
+        AnomalyPattern.DIVERGENCE_UNDER_PRESSURE,
+        (setting) => [
+          event(MetricType.OPS_PER_SEC, 0),
+          event(MetricType.REPLICATION_DIVERGENCE, MIN),
+          event(MetricType.MEMORY_USED, 2 * MIN),
+          fork(3 * MIN, setting),
+        ],
+      ],
+      [
+        AnomalyPattern.RESHARD_DIVERGENCE_PRESSURE,
+        (setting) => [
+          event(MetricType.RESHARD_SHARD_SKEW, 0),
+          event(MetricType.REPLICATION_DIVERGENCE, MIN),
+          event(MetricType.MEMORY_USED, 2 * MIN),
+          fork(3 * MIN, setting),
+        ],
+      ],
+    ];
+
+    it.each(withFork)('is not listed under %s, whose text does not name it', (pattern, events) => {
+      for (const basis of ['host', 'explicit', 'platform'] as const) {
+        const [incident] = incidentsOf(events(forkLimitSetting(basis)), [ruleFor(pattern)]);
+        const match = incident.sequenceMatches.find((m) => m.pattern === pattern);
+
+        expect(match).toBeDefined();
+        expect(match?.values).toBeUndefined();
+      }
+    });
+
+    it('is named by no recommendation of a registered rule', () => {
+      const recommendations = getSequenceRules().flatMap((rule) => rule.recommendations);
+
+      for (const basis of ['host', 'explicit', 'platform'] as const) {
+        const name = forkLimitSetting(basis).split(' ')[0];
+        expect(recommendations.filter((text) => text.includes(name))).toEqual([]);
+      }
+    });
   });
 });
