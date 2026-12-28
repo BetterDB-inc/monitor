@@ -216,6 +216,12 @@ describe('TargetManager opt-ins', () => {
     expect(sessions).toBe(orders);
     await Promise.all([orders?.read('db'), sessions?.read('db')]);
     expect(list.mock.calls.filter(([path]) => path.startsWith('/api/v1/namespaces/db/pods'))).toHaveLength(1);
+
+    // Each rediscovery reads them again.
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    await orders?.read('db');
+    now.mockRestore();
+    expect(list.mock.calls.filter(([path]) => path.startsWith('/api/v1/namespaces/db/pods'))).toHaveLength(2);
     await manager.stop();
   });
 

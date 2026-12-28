@@ -6,7 +6,7 @@ import { valkeyTlsOptions } from '../valkey-tls';
 import { Informer, KubeApiError, KubeClient, KubeObject, sleep } from './kube-client';
 import { parseConnectionSecret, ConnectionCredentials, SecretLike } from './connection-secret';
 import { discoverNodes, DiscoveredNode } from './cluster-discovery';
-import { nodeMemoryLimits, PodReader } from './pod-memory';
+import { nodeMemoryLimits, PodReader, type NodeMemoryLimits } from './pod-memory';
 import type { InstanceRef } from './everest-client';
 
 // One opted-in OpenEverest instance: watches its connection Secret, discovers
@@ -291,16 +291,18 @@ export class InstanceTarget {
     }
     if (generation !== this.generation || this.stopped) return;
 
-    // Null when the pods could not be read, or not yet: each node keeps the
-    // limit last read for it while it is at the same address. At another one
-    // it runs in another pod, and has none until a read succeeds.
+    // Null when the pods could not be read, or not yet. A node then keeps the
+    // limit last read for it while it is at the same address, as does one whose
+    // pod is not found: it may be restarting. At another address it runs in
+    // another pod, and has none until that pod is read.
     const read = await this.podMemoryLimits(discovered);
     if (generation !== this.generation || this.stopped) return;
     const limits = new Map<string, number>();
     const lastLimits = new Map<string, { node: DiscoveredNode; bytes: number }>();
     for (const node of discovered) {
       const last = this.lastLimits.get(node.id);
-      const bytes = read ? read.get(node.id) : last && sameAddress(last.node, node) ? last.bytes : undefined;
+      const known = read !== null && !read.unmatched.has(node.id);
+      const bytes = known ? read.limits.get(node.id) : last && sameAddress(last.node, node) ? last.bytes : undefined;
       if (bytes === undefined) continue;
       limits.set(node.id, bytes);
       lastLimits.set(node.id, { node, bytes });
@@ -375,7 +377,7 @@ export class InstanceTarget {
   // could not be read, or not within POD_WAIT_MS. Never needed to monitor:
   // without the permission to read pods, or when the API does not answer,
   // monitoring goes on, and each cause is logged once.
-  private async podMemoryLimits(nodes: DiscoveredNode[]): Promise<Map<string, number> | null> {
+  private async podMemoryLimits(nodes: DiscoveredNode[]): Promise<NodeMemoryLimits | null> {
     const newOrMoved = nodes.some((node) => {
       const run = this.nodes.get(node.id);
       return !run || !sameAddress(run.node, node);
@@ -390,13 +392,13 @@ export class InstanceTarget {
         return null;
       }
       this.podReadError = undefined;
-      const { limits, unreadable } = nodeMemoryLimits(pods, nodes);
-      const cause = unreadable.join(', ');
+      const found = nodeMemoryLimits(pods, nodes);
+      const cause = found.unreadable.join(', ');
       if (cause && cause !== this.unreadableLimits) {
         this.options.log(`${this.tag} could not read the memory limit of ${cause}; it is not sent to BetterDB`);
       }
       this.unreadableLimits = cause;
-      return limits;
+      return found;
     } catch (err) {
       this.logPodReadError(err);
       return null;

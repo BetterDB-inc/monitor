@@ -125,6 +125,8 @@ export function podOf(pods: readonly Pod[], node: DiscoveredNode): Pod | null {
 export interface NodeMemoryLimits {
   /** Bytes per node id, for the nodes whose pod sets a limit. */
   limits: Map<string, number>;
+  /** Ids of the nodes no pod was found for, or more than one: their limit is not known. */
+  unmatched: Set<string>;
   /** Each pod of a node with a limit that could not be read, and that quantity, sorted. */
   unreadable: string[];
 }
@@ -132,17 +134,21 @@ export interface NodeMemoryLimits {
 /** The memory limit of each node's pod, among `pods`. */
 export function nodeMemoryLimits(pods: readonly Pod[], nodes: DiscoveredNode[]): NodeMemoryLimits {
   const limits = new Map<string, number>();
+  const unmatched = new Set<string>();
   const unreadable = new Set<string>();
   for (const node of nodes) {
     const pod = podOf(pods, node);
-    if (!pod) continue;
+    if (!pod) {
+      unmatched.add(node.id);
+      continue;
+    }
     const limit = podMemoryLimit(pod, node.port);
     if (limit !== null) limits.set(node.id, limit);
     for (const quantity of limitQuantities(pod, node.port)) {
       if (parseMemoryQuantity(quantity) === null) unreadable.add(`${pod.metadata.name} (${JSON.stringify(quantity)})`);
     }
   }
-  return { limits, unreadable: Array.from(unreadable).sort() };
+  return { limits, unmatched, unreadable: Array.from(unreadable).sort() };
 }
 
 // What matching a node to its pod and reading its limit take, and no more: a

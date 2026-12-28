@@ -270,6 +270,61 @@ describe('InstanceTarget pod memory limits', () => {
     await target.stop();
   });
 
+  it('keeps the limit and the agent of a node whose pod is not there for a moment', async () => {
+    podState.pods = [valkeyPod(0, '768Mi')];
+    const { target } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+
+    // Its pod is being replaced: finished, and then not listed.
+    podState.pods = [{ ...valkeyPod(0, '768Mi'), status: { phase: 'Failed', podIP: '10.0.0.0' } }];
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    podState.pods = [];
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(agentState.starts).toHaveLength(1);
+    expect(agentState.starts[0].stopped).toBe(false);
+
+    podState.pods = [valkeyPod(0, '1Gi')];
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(agentState.starts).toHaveLength(2);
+    expect(limitsSent()).toEqual([['aaa', 2 ** 30]]);
+    await target.stop();
+  });
+
+  it('uses a read another instance made since, but reads anew for a node that moved', async () => {
+    valkeyState.shards = [moved('aaa', 0, '10.0.0.0')];
+    podState.pods = [valkeyPod(0, '768Mi')];
+    const pods = podReader(new FakeKube());
+    const orders = build({ pods });
+    const carts = build({ pods, instance: 'carts' });
+    orders.target.setConnectionSecret('orders-conn');
+    await settle();
+    await jest.advanceTimersByTimeAsync(30_000);
+    carts.target.setConnectionSecret('orders-conn');
+    await settle();
+    expect(podState.lists).toBe(2);
+
+    // The read of carts is 30 s old.
+    await jest.advanceTimersByTimeAsync(30_000);
+    await settle();
+    expect(podState.lists).toBe(2);
+    await jest.advanceTimersByTimeAsync(30_000);
+    await settle();
+    expect(podState.lists).toBe(3);
+
+    podState.pods = [{ ...valkeyPod(0, '4Gi'), status: { phase: 'Running', podIP: '10.0.0.9' } }];
+    valkeyState.shards = [moved('aaa', 0, '10.0.0.9')];
+    await jest.advanceTimersByTimeAsync(30_000);
+    await settle();
+    expect(podState.lists).toBe(4);
+    expect(limitsSent()).toEqual([['aaa', 768 * MI], ['aaa', 4 * 2 ** 30]]);
+    await orders.target.stop();
+    await carts.target.stop();
+  });
+
   it('says once which pod has a limit it cannot read, and sends the others', async () => {
     valkeyState.shards = [shard('aaa', 'master', 0), shard('bbb', 'master', 1)];
     podState.pods = [valkeyPod(0, '1Kb'), valkeyPod(1, '1288490188800m')];
