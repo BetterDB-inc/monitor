@@ -6204,11 +6204,7 @@ export class AnomalyService
             nodeId,
           );
     if (
-      memoryLimitLooksMissing(
-        memoryLimit !== null,
-        this.parseNumber(info.maxmemory),
-        systemMemory,
-      )
+      memoryLimitLooksMissing(memoryLimit !== null, this.parseNumber(info.maxmemory), systemMemory)
     ) {
       this.forkMemoryOnSharedHost.set(key, true);
     } else {

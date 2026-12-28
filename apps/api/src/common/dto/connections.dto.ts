@@ -355,7 +355,8 @@ export class ConnectionStatusDto implements ConnectionStatus {
   memoryLimitBytes?: number;
 
   @ApiPropertyOptional({
-    description: 'The memory limit that applies while none is set on this connection; absent when one is, or when none is known',
+    description:
+      'The memory limit that applies while none is set on this connection; absent when one is, or when none is known',
     type: InheritedMemoryLimitDto,
   })
   inheritedMemoryLimit?: InheritedMemoryLimitDto;

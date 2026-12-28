@@ -1947,18 +1947,25 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         ? this.configService.get('database')?.memoryLimitBytes
         : undefined;
     return (
-      node?.memoryLimitBytes ?? seeds.find((seed) => seed.memoryLimitBytes)?.memoryLimitBytes ?? fromEnv
+      node?.memoryLimitBytes ??
+      seeds.find((seed) => seed.memoryLimitBytes)?.memoryLimitBytes ??
+      fromEnv
     );
   }
 
   // The listed connection of the node at this address or, in a cluster, with this node id,
   // connected or not. Of several, one that has a memory limit.
-  private registeredForNode(nodeAddr: string, nodeId?: string): DatabaseConnectionConfig | undefined {
+  private registeredForNode(
+    nodeAddr: string,
+    nodeId?: string,
+  ): DatabaseConnectionConfig | undefined {
     const matches = [...this.configs.values()].filter(
       (config) =>
         !isRetiredAuto(config) &&
         (sameHost(nodeAddr, `${config.host}:${config.port}`) ||
-          (!!nodeId && config.membership?.source === 'cluster' && config.membership.nodeId === nodeId)),
+          (!!nodeId &&
+            config.membership?.source === 'cluster' &&
+            config.membership.nodeId === nodeId)),
     );
     return matches.find((config) => config.memoryLimitBytes) ?? matches[0];
   }
