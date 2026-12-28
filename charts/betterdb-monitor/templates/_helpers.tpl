@@ -108,6 +108,18 @@ true
 {{- end -}}
 
 {{/*
+Whether anything BetterDB does here calls the Kubernetes API, so the pod needs
+its ServiceAccount's token: "true" or "false".
+*/}}
+{{- define "betterdb-monitor.callsKubernetes" -}}
+{{- if or (include "betterdb-monitor.podMemoryLimits.enabled" .) (.Values.hyperspikeOperator | default dict).enabled -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{/*
 The namespaces BetterDB may read pods in, comma-separated and each once: the
 release namespace when none is listed.
 */}}

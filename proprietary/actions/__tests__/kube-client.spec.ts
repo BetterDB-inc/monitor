@@ -2,6 +2,7 @@ import * as https from 'https';
 import {
   InClusterKubeClient,
   KUBE_MAX_SOCKETS,
+  KubeNotInClusterError,
   KubeUnreachableError,
 } from '../operators/kube-client';
 
@@ -25,6 +26,19 @@ describe('InClusterKubeClient', () => {
     );
     expect(KUBE_MAX_SOCKETS).toBeLessThanOrEqual(8);
     expect(https.request).toHaveBeenCalledTimes(20);
+  });
+
+  it.each([
+    ['ENOENT', KubeNotInClusterError],
+    ['EMFILE', KubeUnreachableError],
+  ])('tells a token that is not mounted from one it cannot read now: %s', async (code, type) => {
+    const failing = () => {
+      throw Object.assign(new Error(`${code}: open`), { code });
+    };
+
+    const failed = (async () => new InClusterKubeClient(env, failing).get('/api/v1/pods'))();
+
+    await expect(failed).rejects.toBeInstanceOf(type);
   });
 
   it.each(['ECONNREFUSED', 'CERT_HAS_EXPIRED'])('keeps the code of a failure: %s', async (code) => {

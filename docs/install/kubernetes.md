@@ -242,7 +242,9 @@ after an update can exceed, restarting the pod again and again. Check with
 `helm get values betterdb-monitor -n betterdb`, and if it is set, add
 `--set startupProbe.failureThreshold=120` to the upgrade.
 
-Upgrading from a chart that did not read pod memory limits:
+Upgrading from a chart that did not read pod memory limits. With
+`hyperspikeOperator.enabled=true` the pod already ran as the chart's
+ServiceAccount, and only the first point applies:
 
 - It needs the right to create ServiceAccounts, Roles and RoleBindings. With
   `podMemoryLimits.enabled=false` it needs only the first.

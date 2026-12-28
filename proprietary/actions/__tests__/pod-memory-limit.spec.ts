@@ -576,6 +576,14 @@ describe('PodMemoryLimitService', () => {
       expect(kube.get).toHaveBeenCalledTimes(10);
     });
 
+    it('gives a turn to the next node when an answer cannot be read', async () => {
+      const { service, kube } = setup({ answer: () => ({ items: [null] }) as never });
+      const ips = Array.from({ length: 10 }, (_, index) => `10.244.3.${index}`);
+      ips.forEach((ip) => service.peek(ip, 6379));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(kube.get).toHaveBeenCalledTimes(10);
+    });
+
     it('reads again in a minute when the pod of a limit it knew is gone, as in a restart', async () => {
       const { service, kube, state, advance } = setup();
       await service.limitOf(IP, 6379);
@@ -815,8 +823,20 @@ describe('PodMemoryLimitService', () => {
       advance(24 * POD_LIMIT_SAY_AGAIN_MS);
       expect(await service.limitOf(name, 6379)).toBeNull();
       expect(logs).toEqual([
-        `${name} resolves to 10.96.12.34, which is the address of no pod where BetterDB looks. A Service's address cannot be matched to a pod: set the connection's memory limit instead.`,
+        `${name} resolves to 10.96.12.34, which is the address of no pod in namespace db. If its pod is in another namespace, list that one in POD_MEMORY_LIMIT_NAMESPACES (podMemoryLimits.namespaces in the Helm chart). If this is the name of a ClusterIP Service, set the connection's memory limit instead. A server that is not a pod needs neither.`,
       ]);
+    });
+
+    it('names no other namespace to list when it looked in all of them', async () => {
+      const { service, logs } = setup({
+        env: { POD_MEMORY_LIMIT_NAMESPACES: '*' },
+        resolve: async () => ['10.96.12.34'],
+        answer: () => ({ items: [] }),
+      });
+      await service.limitOf('cache.example', 6379);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).not.toContain('POD_MEMORY_LIMIT_NAMESPACES');
+      expect(logs[0]).toContain('ClusterIP Service');
     });
 
     it('does not say it for an IP, a name whose pod it found, or a namespace it could not read', async () => {
@@ -830,6 +850,10 @@ describe('PodMemoryLimitService', () => {
       await refused.service.limitOf('valkey-0.valkey.db.svc', 6379);
       expect(refused.logs).toHaveLength(1);
       expect(refused.logs[0]).toContain('BetterDB may not list pods');
+      const outage = setup({ answer: () => new KubeUnreachableError('no answer within 10s') });
+      await outage.service.limitOf('valkey-0.valkey.db.svc', 6379);
+      expect(outage.logs).toHaveLength(1);
+      expect(outage.logs[0]).toContain('Could not list pods');
     });
   });
 });

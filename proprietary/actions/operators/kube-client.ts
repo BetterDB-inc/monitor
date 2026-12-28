@@ -81,7 +81,12 @@ export class InClusterKubeClient implements KubePort {
   private secret(name: string): Buffer {
     try {
       return this.read(`${SA_DIR}/${name}`);
-    } catch {
+    } catch (err) {
+      const { code, message } = err as NodeJS.ErrnoException;
+      // Mounted, and not readable now, as when no file descriptor is free: that may pass.
+      if (code !== undefined && code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw new KubeUnreachableError(`Could not read ${SA_DIR}/${name}: ${message}`, code);
+      }
       throw new KubeNotInClusterError(
         `No ServiceAccount ${name} is mounted at ${SA_DIR}. Set automountServiceAccountToken on the BetterDB pod.`,
       );

@@ -187,6 +187,14 @@ tests:
           path: spec.template.spec.serviceAccountName
           value: RELEASE-NAME-betterdb-monitor
         template: templates/deployment.yaml
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+        template: templates/deployment.yaml
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+        template: templates/serviceaccount.yaml
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -304,3 +312,19 @@ tests:
           path: roleRef.name
           value: betterdb-monitor-production-europe-west1-data-platform-observability-staging-pods
         documentIndex: 1
+
+  - it: mounts the token for the hyperspike access alone
+    set:
+      podMemoryLimits.enabled: false
+      hyperspikeOperator.enabled: true
+      hyperspikeOperator.valkeys:
+        - { namespace: drift, name: vk }
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: true
+        template: templates/deployment.yaml
+      - equal:
+          path: automountServiceAccountToken
+          value: true
+        template: templates/serviceaccount.yaml

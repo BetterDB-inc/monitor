@@ -421,11 +421,15 @@ export class PodMemoryLimitService {
       return true;
     });
     const limit = limitAmong(matching, port);
-    // A name whose addresses are no pod's is mostly a Service: its own IP is not a pod's.
+    // Its pod is elsewhere, or the name is a Service's, whose own IP is no pod's, or no pod's.
     if (matching.length === 0 && ok && !refused && !isIP(host)) {
       this.once(
         `service:${host}`,
-        `${host} resolves to ${ips.join(', ')}, which is the address of no pod where BetterDB looks. A Service's address cannot be matched to a pod: set the connection's memory limit instead.`,
+        `${host} resolves to ${ips.join(', ')}, which is the address of no pod in ${paths.map(({ where }) => where).join(', ')}. ` +
+          (this.scope.kind === 'namespaces'
+            ? 'If its pod is in another namespace, list that one in POD_MEMORY_LIMIT_NAMESPACES (podMemoryLimits.namespaces in the Helm chart). '
+            : '') +
+          "If this is the name of a ClusterIP Service, set the connection's memory limit instead. A server that is not a pod needs neither.",
         Infinity,
       );
     }
