@@ -145,6 +145,90 @@ describe('ConnectionRegistry memory limit', () => {
     });
   });
 
+  describe('setMemoryLimit while something else changes the connection', () => {
+    // Holds the write of the limit open until `stored()` is called.
+    function slowStorage() {
+      const built = build();
+      let stored!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        stored = resolve;
+      });
+      built.storage.updateConnection.mockImplementation(
+        (_id: string, updates: Partial<DatabaseConnectionConfig>) =>
+          'memoryLimitBytes' in updates ? gate : Promise.resolve(),
+      );
+      return { ...built, stored };
+    }
+
+    const flush = async () => {
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    };
+
+    const primary = {
+      host: '10.0.0.2',
+      port: 7002,
+      nodeId: 'm1',
+      source: 'cluster' as const,
+      role: 'primary' as const,
+    };
+
+    it('waits for the lock of the seed, which a topology update of the member holds', async () => {
+      const { registry, stored } = slowStorage();
+      put(registry, { id: 'seed' });
+      put(registry, member('m1'));
+
+      const setting = registry.setMemoryLimit('m1', 512 * MiB);
+      await flush();
+      let refreshed = false;
+      const refreshing = registry.withSeedLock('seed', async () => {
+        await registry.refreshChild('m1', primary);
+        refreshed = true;
+      });
+      await flush();
+
+      expect(refreshed).toBe(false);
+
+      stored();
+      await Promise.all([setting, refreshing]);
+
+      expect(registry.getConfig('m1')).toMatchObject({
+        memoryLimitBytes: 512 * MiB,
+        membership: { role: 'primary' },
+      });
+    });
+
+    it('keeps what a reconnect changed while the limit was being stored', async () => {
+      const { registry, stored } = slowStorage();
+      put(registry, { id: 'a', credentialStatus: 'invalid', credentialError: 'WRONGPASS' });
+
+      const setting = registry.setMemoryLimit('a', 512 * MiB);
+      await flush();
+      await registry.reconnect('a');
+      stored();
+      await setting;
+
+      expect(registry.getConfig('a')).toMatchObject({
+        memoryLimitBytes: 512 * MiB,
+        credentialStatus: 'valid',
+      });
+    });
+
+    it('does not bring back a connection removed while the limit was being stored', async () => {
+      const { registry, stored } = slowStorage();
+      put(registry, { id: 'seed' });
+      put(registry, member('m1'));
+
+      const setting = registry.setMemoryLimit('m1', 512 * MiB);
+      await flush();
+      await registry.removeChild('m1');
+      stored();
+      await setting;
+
+      expect(registry.getConfig('m1')).toBeNull();
+      expect(registry.list({ includeRetired: true }).some((c) => c.id === 'm1')).toBe(false);
+    });
+  });
+
   describe('knownMemoryLimit', () => {
     const platform = (bytes: number | null) => ({ limitBytes: jest.fn().mockReturnValue(bytes) });
 

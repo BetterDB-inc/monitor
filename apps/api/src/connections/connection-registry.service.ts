@@ -1876,13 +1876,16 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       }
       memoryLimitBytes = bytes;
     }
-    await this.withSeedLock(id, async () => {
-      const config = this.configs.get(id);
-      if (!config) {
+    // The seed's lock, which removing a member and reconciling the topology hold.
+    await this.withSeedLock(this.zoneMapOwner(requested).id, async () => {
+      if (!this.configs.has(id)) {
         throw new NotFoundException(`Connection '${id}' not found.`);
       }
       await this.storage.updateConnection(id, { memoryLimitBytes });
-      this.configs.set(id, { ...config, memoryLimitBytes });
+      const config = this.configs.get(id);
+      if (config) {
+        this.configs.set(id, { ...config, memoryLimitBytes });
+      }
     });
   }
 
