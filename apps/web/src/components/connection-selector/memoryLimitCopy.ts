@@ -1,13 +1,22 @@
 export const MIB = 1024 * 1024;
 
+// What the API takes: MEMORY_LIMIT_MIN_BYTES and MEMORY_LIMIT_MAX_BYTES there.
+const MIN_BYTES = MIB;
+const MAX_BYTES = 64 * 1024 ** 4;
+
 export function memoryLimitText(bytes: number): string {
   const mib = bytes / MIB;
   return mib >= 1024 ? `${Number((mib / 1024).toFixed(2))} GiB` : `${Number(mib.toFixed(1))} MiB`;
 }
 
-/** Bytes for a limit typed in MiB, or null when it is not a number above 0. */
+/** The limit as the field in MiB shows it, to one decimal. */
+export function memoryLimitInput(bytes: number): string {
+  return String(Number((bytes / MIB).toFixed(1)));
+}
+
+/** Bytes for a limit typed in MiB, or null when the API would not take it. */
 export function memoryLimitBytesOf(input: string): number | null {
-  const mib = Number(input.trim());
-  if (input.trim() === '' || !Number.isFinite(mib) || mib <= 0) return null;
-  return Math.round(mib * MIB);
+  if (input.trim() === '') return null;
+  const bytes = Math.round(Number(input) * MIB);
+  return Number.isSafeInteger(bytes) && bytes >= MIN_BYTES && bytes <= MAX_BYTES ? bytes : null;
 }

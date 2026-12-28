@@ -318,7 +318,8 @@ export class ConnectionsController {
   @ApiResponse({ status: 200, description: 'Memory limit updated', type: SuccessResponseDto })
   @ApiResponse({
     status: 400,
-    description: 'Not a whole number of bytes above 0, or an agent connection, which stores none',
+    description:
+      'Not a whole number of bytes from 1 MiB up, or an agent connection, which stores none',
   })
   @ApiResponse({ status: 404, description: 'Connection not found' })
   async setMemoryLimit(

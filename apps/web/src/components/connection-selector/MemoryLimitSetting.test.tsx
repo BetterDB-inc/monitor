@@ -26,12 +26,20 @@ describe('memoryLimitText', () => {
 describe('memoryLimitBytesOf', () => {
   it('reads MiB as bytes', () => {
     expect(memoryLimitBytesOf('768')).toBe(805306368);
-    expect(memoryLimitBytesOf(' 0.5 ')).toBe(524288);
+    expect(memoryLimitBytesOf(' 1.5 ')).toBe(1572864);
   });
 
-  it.each(['', ' ', '0', '-1', 'abc'])('takes %j as no limit', (input) => {
-    expect(memoryLimitBytesOf(input)).toBeNull();
+  it('takes what the API takes: 1 MiB to 64 TiB', () => {
+    expect(memoryLimitBytesOf('1')).toBe(MIB);
+    expect(memoryLimitBytesOf('67108864')).toBe(64 * 1024 ** 4);
   });
+
+  it.each(['', ' ', '0', '-1', 'abc', '0.5', '0.0000001', '67108865', '1e308', 'Infinity'])(
+    'takes %j as no limit',
+    (input) => {
+      expect(memoryLimitBytesOf(input)).toBeNull();
+    },
+  );
 });
 
 describe('MemoryLimitSetting', () => {
@@ -97,6 +105,54 @@ describe('MemoryLimitSetting', () => {
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
     fireEvent.change(screen.getByLabelText('Memory limit in MiB'), { target: { value: '0' } });
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+  });
+
+  it.each(['1e308', '0.0000001', '805306368'])(
+    'does not save %s MiB, which is outside what the API takes',
+    (typed) => {
+      const onSave = vi.fn().mockResolvedValue(undefined);
+      render(
+        <MemoryLimitSetting
+          connection={connection({ memoryLimitBytes: 768 * MIB })}
+          onSave={onSave}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+      fireEvent.change(screen.getByLabelText('Memory limit in MiB'), { target: { value: typed } });
+
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      expect(onSave).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves a limit that was not edited as stored, to the byte', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(
+      <MemoryLimitSetting connection={connection({ memoryLimitBytes: 500000000 })} onSave={onSave} />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+    expect(screen.getByLabelText('Memory limit in MiB')).toHaveValue(476.8);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument(),
+    );
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('saves a limit that was edited', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const conn = connection({ memoryLimitBytes: 500000000 });
+    render(<MemoryLimitSetting connection={conn} onSave={onSave} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+    fireEvent.change(screen.getByLabelText('Memory limit in MiB'), { target: { value: '512' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(conn, 512 * MIB));
   });
 
   it('clears a limit that is set', async () => {

@@ -107,12 +107,26 @@ describe('ConnectionRegistry memory limit', () => {
       expect(registry.getConfig('seed')?.memoryLimitBytes).toBeUndefined();
     });
 
-    it.each([0, -5, 1.5, '805306368', {}, Number.MAX_SAFE_INTEGER])('refuses %p', async (value) => {
-      const { registry, storage } = build();
+    it.each([0, -5, 768, MiB - 1, 1.5, '805306368', {}, Number.MAX_SAFE_INTEGER])(
+      'refuses %p',
+      async (value) => {
+        const { registry, storage } = build();
+        put(registry, { id: 'a' });
+
+        await expect(registry.setMemoryLimit('a', value)).rejects.toBeInstanceOf(
+          BadRequestException,
+        );
+        expect(storage.updateConnection).not.toHaveBeenCalled();
+      },
+    );
+
+    it('takes a limit of 1 MiB, the smallest', async () => {
+      const { registry } = build();
       put(registry, { id: 'a' });
 
-      await expect(registry.setMemoryLimit('a', value)).rejects.toBeInstanceOf(BadRequestException);
-      expect(storage.updateConnection).not.toHaveBeenCalled();
+      await registry.setMemoryLimit('a', MiB);
+
+      expect(registry.getConfig('a')?.memoryLimitBytes).toBe(MiB);
     });
 
     it('refuses a connection that is not there', async () => {
@@ -427,6 +441,7 @@ describe('ConnectionRegistry memory limit', () => {
       put(registry, { id: 'a' });
       registry.registerMemoryLimitSource(platform(null));
       registry.registerMemoryLimitSource(platform(0));
+      registry.registerMemoryLimitSource(platform(768));
       registry.registerMemoryLimitSource(platform(2048 * MiB));
       registry.registerMemoryLimitSource(platform(4096 * MiB));
 

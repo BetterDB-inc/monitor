@@ -21,7 +21,13 @@ import type { DesiredNode } from '../topology/membership-diff';
 
 export { ENV_DEFAULT_ID } from './connection.constants';
 import { ENV_DEFAULT_ID } from './connection.constants';
-import { KnownMemoryLimit, MemoryLimitSource, normalizeMemoryLimitBytes } from './memory-limit';
+import {
+  KnownMemoryLimit,
+  MEMORY_LIMIT_MAX_BYTES,
+  MEMORY_LIMIT_MIN_BYTES,
+  MemoryLimitSource,
+  normalizeMemoryLimitBytes,
+} from './memory-limit';
 
 /** Field-by-field comparison of TLS material (ignores the server-managed flags). */
 function sameTlsMaterial(a: DatabaseConnectionConfig['tlsConfig'], b: DatabaseConnectionConfig['tlsConfig']): boolean {
@@ -1872,7 +1878,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     if (value !== null && value !== undefined) {
       const bytes = typeof value === 'number' ? normalizeMemoryLimitBytes(value) : null;
       if (bytes === null) {
-        throw new BadRequestException('The memory limit must be a whole number of bytes above 0');
+        throw new BadRequestException(
+          `The memory limit must be a whole number of bytes from ${MEMORY_LIMIT_MIN_BYTES} (1 MiB) to ${MEMORY_LIMIT_MAX_BYTES} (64 TiB)`,
+        );
       }
       memoryLimitBytes = bytes;
     }

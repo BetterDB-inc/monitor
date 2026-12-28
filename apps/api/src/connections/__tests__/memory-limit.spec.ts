@@ -1,6 +1,7 @@
 import {
   HOST_MEMORY_CONTAINER_RATIO,
   MEMORY_LIMIT_MAX_BYTES,
+  MEMORY_LIMIT_MIN_BYTES,
   effectiveMemoryLimit,
   hostMemoryLooksShared,
   memoryLimitBasisText,
@@ -12,15 +13,21 @@ const MiB = 1024 * 1024;
 const GiB = 1024 * MiB;
 
 describe('normalizeMemoryLimitBytes', () => {
-  it('keeps whole bytes above 0, also when stored as text', () => {
+  it('keeps whole bytes from 1 MiB up, also when stored as text', () => {
+    expect(MEMORY_LIMIT_MIN_BYTES).toBe(MiB);
     expect(normalizeMemoryLimitBytes(768 * MiB)).toBe(768 * MiB);
     expect(normalizeMemoryLimitBytes('805306368')).toBe(805306368);
+    expect(normalizeMemoryLimitBytes(MiB)).toBe(MiB);
     expect(normalizeMemoryLimitBytes(MEMORY_LIMIT_MAX_BYTES)).toBe(MEMORY_LIMIT_MAX_BYTES);
   });
 
   it.each([
     0,
     -1,
+    1,
+    768,
+    MiB - 1,
+    '768',
     1.5,
     NaN,
     Infinity,

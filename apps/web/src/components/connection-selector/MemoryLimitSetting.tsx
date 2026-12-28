@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Connection } from '../../hooks/useConnection';
-import { MIB, memoryLimitBytesOf, memoryLimitText } from './memoryLimitCopy';
+import { memoryLimitBytesOf, memoryLimitInput, memoryLimitText } from './memoryLimitCopy';
 
 /**
  * The connection's memory limit: what its node may use before it is killed, which a server in
@@ -35,6 +35,12 @@ export function MemoryLimitSetting({
     }
   };
 
+  // The field shows the stored bytes to one decimal, so sending it unedited would change them.
+  const saveInput = () => {
+    if (own !== undefined && input === memoryLimitInput(own)) setEditing(false);
+    else if (bytes !== null) void save(bytes);
+  };
+
   if (!editing) {
     return (
       <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
@@ -51,7 +57,7 @@ export function MemoryLimitSetting({
           className="underline hover:text-foreground"
           title="The memory this node may use before it is killed, such as its container limit. The fork memory check is judged against it; without one it is judged against the host's memory."
           onClick={() => {
-            setInput(own !== undefined ? String(Number((own / MIB).toFixed(1))) : '');
+            setInput(own !== undefined ? memoryLimitInput(own) : '');
             setEditing(true);
           }}
         >
@@ -80,7 +86,7 @@ export function MemoryLimitSetting({
         type="button"
         className="px-2 py-0.5 border rounded hover:bg-muted disabled:opacity-50"
         disabled={saving || bytes === null}
-        onClick={() => bytes !== null && save(bytes)}
+        onClick={saveInput}
       >
         Save
       </button>

@@ -27,14 +27,24 @@ export interface MemoryLimitSource {
   limitBytes(connectionId: string, nodeAddr: string): number | null;
 }
 
+/**
+ * The smallest limit taken: 1 MiB, below any server. The API takes bytes and
+ * the UI MiB, so a smaller figure is MiB sent as bytes.
+ */
+export const MEMORY_LIMIT_MIN_BYTES = 1024 ** 2;
+
 /** The largest limit a connection may be given: 64 TiB, far above any node. */
 export const MEMORY_LIMIT_MAX_BYTES = 64 * 1024 ** 4;
 
-/** A stored or requested limit as whole bytes, or null when it is not a usable one. */
+/**
+ * A stored, requested or reported limit as whole bytes, or null when it is not
+ * a usable one: not whole, under MEMORY_LIMIT_MIN_BYTES or over
+ * MEMORY_LIMIT_MAX_BYTES.
+ */
 export function normalizeMemoryLimitBytes(value: unknown): number | null {
   const bytes = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
   if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes)) return null;
-  return bytes > 0 && bytes <= MEMORY_LIMIT_MAX_BYTES ? bytes : null;
+  return bytes >= MEMORY_LIMIT_MIN_BYTES && bytes <= MEMORY_LIMIT_MAX_BYTES ? bytes : null;
 }
 
 /**
