@@ -27989,7 +27989,7 @@ describe('AnomalyService', () => {
           );
         }
 
-        it("judges a node on the limit of the seed that reads it", async () => {
+        it('judges a node on the limit of the seed that reads it', async () => {
           register(512 * MiB);
 
           await pollNode(SAVING);
@@ -33736,6 +33736,23 @@ describe('AnomalyService', () => {
           sized.memory.maxmemory = String(4096 * MiB);
           await pollWith(sized, 2);
 
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it('stays off for a valkey-proxy connection, whose read sums its shards', async () => {
+          // Three shards at 400 MiB each under 768 MiB: the proxy's INFO adds up
+          // used_memory_rss and leaves total_system_memory out.
+          (dbClient as any).getCapabilities = jest.fn().mockReturnValue({ isProxy: true });
+          limit(768 * MiB, 'explicit');
+          const summed = {
+            memory: { used_memory: String(1140 * MiB), used_memory_rss: String(1200 * MiB) },
+            persistence: { rdb_bgsave_in_progress: '1', current_cow_size: '0' },
+          };
+
+          await pollWith(summed, 2);
+
+          expect(events()).toEqual([]);
+          expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(false);
           expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
         });
 

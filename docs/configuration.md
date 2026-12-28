@@ -87,7 +87,7 @@ curl -b cookies.txt -c cookies.txt -X PATCH http://localhost:3001/api/connection
   -d '{"memoryLimitBytes": 805306368}'
 ```
 
-The limit belongs to the connection it is set on. A node that a cluster or Sentinel connection registered by itself, and a node read through it, uses that connection's limit until it is given one of its own, so one value on the seed covers a cluster whose nodes all have the same limit.
+The limit belongs to the connection it is set on. A node that a cluster or Sentinel connection registered by itself, and a node read through it, uses that connection's limit until it is given one of its own, so one value on the seed covers a cluster whose nodes all have the same limit. A valkey-proxy connection reads its shards as one server with their memory added up, so the fork memory check is not run for it and a limit set on it is not used.
 
 The limit used is, in this order: the one set on the connection (or its seed, or `DB_MEMORY_LIMIT_BYTES`), the one a platform that runs the node reports, and the host's RAM. No platform reports one in this release. A limit above the host's RAM is not used, since the RAM runs out first. Every `fork_memory_risk` event names what it was judged against.
 

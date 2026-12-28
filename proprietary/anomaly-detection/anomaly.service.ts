@@ -32,6 +32,7 @@ import { isNegativeEnvValue } from '@app/common/utils/env-bool';
 import { isAuthErrorReply } from '@app/common/utils/auth-error';
 import { dialsDataNodes } from '@app/connections/data-node-reach';
 import { effectiveMemoryLimit, hostMemoryLooksShared } from '@app/connections/memory-limit';
+import { isProxyClient } from '@app/common/services/proxy-log-entries';
 import {
   WEBHOOK_EVENTS_PRO_SERVICE,
   IWebhookEventsProService,
@@ -6189,13 +6190,18 @@ export class AnomalyService
     if (rateBaselineMissing && !saving) return;
 
     // The node's memory limit, when the connection or the platform gives one: in a container
-    // total_system_memory is the host's RAM, not what the kernel kills at.
+    // total_system_memory is the host's RAM, not what the kernel kills at. A valkey-proxy read
+    // sums used_memory_rss over its shards and has no total_system_memory, so the limit of one
+    // node is not taken for it and the check stays off.
     const systemMemory = this.parseNumber(info.total_system_memory);
-    const memoryLimit = this.connectionRegistry.knownMemoryLimit(
-      ctx.connectionId,
-      nodeAddr ?? `${ctx.host}:${ctx.port}`,
-      nodeId,
-    );
+    const memoryLimit =
+      !nodeAddr && isProxyClient(ctx.client)
+        ? null
+        : this.connectionRegistry.knownMemoryLimit(
+            ctx.connectionId,
+            nodeAddr ?? `${ctx.host}:${ctx.port}`,
+            nodeId,
+          );
     if (
       effectiveMemoryLimit(memoryLimit, systemMemory)?.basis === 'host' &&
       hostMemoryLooksShared(this.parseNumber(info.maxmemory), systemMemory)
