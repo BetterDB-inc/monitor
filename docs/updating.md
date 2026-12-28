@@ -238,6 +238,28 @@ ALTER TABLE command_log_entries ADD CONSTRAINT command_log_entries_legacy_key
 
   Updating again drops these constraints automatically.
 
+## The chart's ServiceAccount (Kubernetes)
+
+The Helm chart now runs the pod as a ServiceAccount of its own, named after the
+release, and by default gives it a Role that may list pods, to read the
+[memory limits of the monitored pods](kubernetes#memory-limits-of-the-monitored-pods).
+A release that had `hyperspikeOperator.enabled=true` already ran as that
+ServiceAccount. For any other, upgrading to this chart:
+
+- **Needs the right to create Roles and RoleBindings**, unless
+  `podMemoryLimits.enabled=false` is set.
+- **Moves the pod off the namespace's `default` ServiceAccount.** Image pull
+  secrets or security context constraints bound to `default` no longer apply
+  to it: bind them to the chart's ServiceAccount.
+- **Rolling back**: `helm rollback` to a chart from before this change removes
+  the ServiceAccount, but Kubernetes keeps its name on the Deployment, so no
+  new pod can be created. Set the Deployment back to `default`:
+
+```bash
+kubectl patch deployment betterdb-monitor -n betterdb --type merge \
+  -p '{"spec":{"template":{"spec":{"serviceAccountName":"default","serviceAccount":"default"}}}}'
+```
+
 ## Release notes
 
 Every banner links to the release notes for the target version. You can also

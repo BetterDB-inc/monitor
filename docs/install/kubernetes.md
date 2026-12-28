@@ -36,6 +36,12 @@ kubectl port-forward -n betterdb svc/betterdb-monitor 3001:3001
 one in the UI. Inside a cluster, use the Kubernetes service DNS name of your
 database (`<service>.<namespace>.svc.cluster.local`), not `localhost`.
 
+The name of a ClusterIP Service, as above, does not tell BetterDB which pod is
+behind it, so it cannot read that pod's memory limit: set the memory limit of
+such a connection yourself. Where Valkey runs in another namespace than
+BetterDB's, also list that namespace in `podMemoryLimits.namespaces`. See
+[Memory limits of the monitored pods](#memory-limits-of-the-monitored-pods).
+
 ## Override default values
 
 Create a `values.yaml` with the values you want to override (see the annotated
@@ -167,10 +173,10 @@ for the token Secret and dashboard folder details.
 
 Valkey reports the host's RAM as `total_system_memory`, also in a container, so
 the memory limit that gets a Valkey pod killed has to be read from the pod. The
-chart gives BetterDB a ServiceAccount and a Role with `get` and `list` on pods,
-and nothing else, in the release namespace. BetterDB finds the pod of a
-monitored node by its IP and reads the memory limit of the container that
-exposes the node's port.
+chart gives BetterDB's ServiceAccount a Role with `list` on pods, and nothing
+else, in the release namespace. BetterDB finds the pod of a monitored node by
+its IP and reads the memory limit of the container that exposes the node's
+port.
 
 ```yaml
 podMemoryLimits:
@@ -179,12 +185,32 @@ podMemoryLimits:
   # clusterWide: true           # or every namespace, with a ClusterRole
 ```
 
+The default covers the release namespace only. When Valkey runs in another
+namespace, as in the install above, no pod is found until that namespace is
+listed in `podMemoryLimits.namespaces` (or `clusterWide` is set).
+
+The lookup works for a node addressed by:
+
+- **its pod's IP**, as the nodes of a cluster or Sentinel connection are, which
+  BetterDB finds from the topology;
+- **a pod's name behind a headless Service**, such as
+  `valkey-0.valkey-headless.valkey.svc.cluster.local`.
+
+It does not work for the name of a ClusterIP Service, such as
+`my-valkey.default.svc.cluster.local` in the install above: that name resolves
+to the Service's IP, which is no pod's. For such a connection set the
+[memory limit of the connection](../configuration.md#memory-limit-of-a-connection)
+yourself. In a cluster reached through a Service name, the other nodes are
+read by IP, but the seed's own node is read by that name and keeps the host's
+RAM unless the limit is set. BetterDB logs once when a name resolves to no pod.
+
 Installing it needs the right to create Roles (a ClusterRole for
 `clusterWide`). Where the installer has none, set `podMemoryLimits.enabled`
 to `false`. A node that is not a pod where BetterDB may look, a pod without a
-memory limit, and a node reached through a load balancer or NodePort keep the
-host's RAM. A release upgraded with `--reuse-values` from a chart before this
-block keeps no access until `podMemoryLimits.enabled=true` is set.
+memory limit, and a node reached through a ClusterIP Service name, a load
+balancer or a NodePort keep the host's RAM. A release upgraded with
+`--reuse-values` from a chart before this block keeps no access until
+`podMemoryLimits.enabled=true` is set.
 
 ## Upgrade the helm chart
 
@@ -215,6 +241,22 @@ release installed from a full copy of the chart's `values.yaml` stores the old
 after an update can exceed, restarting the pod again and again. Check with
 `helm get values betterdb-monitor -n betterdb`, and if it is set, add
 `--set startupProbe.failureThreshold=120` to the upgrade.
+
+Upgrading from a chart that did not read pod memory limits:
+
+- It needs the right to create Roles and RoleBindings, unless
+  `podMemoryLimits.enabled=false` is set.
+- The pod moves from the namespace's `default` ServiceAccount to the chart's
+  own, named after the release. Image pull secrets or security context
+  constraints bound to `default` no longer apply to it: bind them to the new
+  ServiceAccount.
+- `helm rollback` to the earlier chart removes that ServiceAccount, but the
+  Deployment keeps its name, so no new pod can be created. Set it back:
+
+```bash
+kubectl patch deployment betterdb-monitor -n betterdb --type merge \
+  -p '{"spec":{"template":{"spec":{"serviceAccountName":"default","serviceAccount":"default"}}}}'
+```
 
 The default image tag is pinned to the chart's `appVersion` (the `-no-ai`
 variant), so `helm upgrade` after a `repo update` moves you to the release the
