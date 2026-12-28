@@ -482,13 +482,34 @@ describe('ConfigHazardService', () => {
       expect(await service.getHazards('conn-1')).toEqual([]);
     });
 
-    it('clears once the cached probe expires after the limit is set', async () => {
+    it('clears as soon as the limit is set, with the probe still cached', async () => {
       expect(await service.getHazards('conn-1')).toHaveLength(1);
+      const reads = client.call.mock.calls.length;
 
       knownMemoryLimit.mockReturnValue({ bytes: 768 * MiB, basis: 'explicit' });
-      now += 60_001;
 
       expect(await service.getHazards('conn-1')).toEqual([]);
+      expect(client.call.mock.calls).toHaveLength(reads);
+    });
+
+    it('keeps the other cached findings when the limit is set', async () => {
+      client.getConfigValue.mockImplementation((param: string) =>
+        Promise.resolve(param === 'cluster-enabled' ? 'yes' : 'no'),
+      );
+      const ids = async () => (await service.getHazards('conn-1')).map((finding) => finding.id);
+      expect(await ids()).toEqual(['fork-check-host-memory', 'cluster-crc-disabled']);
+
+      knownMemoryLimit.mockReturnValue({ bytes: 768 * MiB, basis: 'explicit' });
+
+      expect(await ids()).toEqual(['cluster-crc-disabled']);
+    });
+
+    it('advises a user without CONFIG GET, which it does not need', async () => {
+      client.getConfigValue.mockRejectedValue(new Error('NOPERM config|get'));
+
+      const findings = await service.getHazards('conn-1');
+
+      expect(findings.map((finding) => finding.id)).toEqual(['fork-check-host-memory']);
     });
 
     it('gives no advisory, and keeps the others, when INFO memory cannot be read', async () => {

@@ -91,7 +91,7 @@ The limit belongs to the connection it is set on. A node that a cluster or Senti
 
 The limit used is, in this order: the one set on the connection (or its seed, or `DB_MEMORY_LIMIT_BYTES`), the one a platform that runs the node reports, and the host's RAM. No platform reports one in this release. A limit at or above the host's RAM says that the node has the whole host: the RAM runs out first, so the check is judged against the host's RAM, with the same wording and advice as without a limit. Every `fork_memory_risk` event names what it was judged against.
 
-When no limit is known and `maxmemory` is set to a quarter of the host's RAM or less, the dashboard shows a **Configuration advisory** saying that the check is judged against the host's memory. A dedicated host is rarely given four times its `maxmemory`, and a container sits on a node with many times its share, but it is a guess: a small cache on a large host reads the same, and a container with no `maxmemory` is not noticed. Setting a limit clears the advisory, and with it the note on a [snapshot retry](actions.md#retry-a-failed-snapshot) proposal, which goes by the same test; on a host that is not a container, set it to the host's RAM or above. The advisory is for the connection's own node only.
+When no limit is known and `maxmemory` is set to a quarter of the host's RAM or less, the dashboard shows a **Configuration advisory** saying that the check is judged against the host's memory. A dedicated host is rarely given four times its `maxmemory`, and a container sits on a node with many times its share, but it is a guess: a small cache on a large host reads the same, and a container with no `maxmemory` is not noticed. The advisory reads `INFO` only, so it is shown for a connection without `+config|get` too. Setting a limit clears it, and with the next read of the node also the note on a [snapshot retry](actions.md#retry-a-failed-snapshot) proposal, which goes by the same test; on a host that is not a container, set it to the host's RAM or above. The advisory is for the connection's own node only.
 
 ### Connection-Scoped Requests
 
@@ -169,8 +169,8 @@ This means:
 | `DB_PASSWORD` | No       | -           | Valkey/Redis password                       |
 | `DB_TYPE`     | No       | `auto`      | Database type: `auto`, `valkey`, or `redis` |
 | `DB_NODE_USERNAME` | No  | -           | The username the nodes BetterDB reaches from `DB_HOST` (a Sentinel's primaries and replicas, or a cluster's other nodes) log in with. An empty value means no username (the `default` user). Unset, with `DB_NODE_PASSWORD` set, falls back to `DB_USERNAME`; with both unset the nodes have no credentials of their own |
-| `DB_MEMORY_LIMIT_BYTES` | No | -        | The memory limit of the `DB_HOST` node in bytes, such as its container limit (`805306368` for 768 MiB). See [Memory limit of a connection](#memory-limit-of-a-connection) |
 | `DB_NODE_PASSWORD` | No  | -           | The password of those nodes. Never taken from `DB_PASSWORD` for node fan-out (see below) |
+| `DB_MEMORY_LIMIT_BYTES` | No | -        | The memory limit of the `DB_HOST` node in bytes, at least 1 MiB (`1048576`), such as its container limit (`805306368` for 768 MiB). See [Memory limit of a connection](#memory-limit-of-a-connection) |
 
 BetterDB does not need an admin user. See [Minimum ACL](minimum-acl) for a read-only monitoring user and the features each command enables.
 
