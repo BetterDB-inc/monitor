@@ -66,9 +66,9 @@ jest.mock('iovalkey', () => ({
 // A node dialled by IP is looked up by reverse DNS for its pod name; none answers here.
 jest.mock('dns', () => ({ promises: { reverse: jest.fn(async () => []) } }));
 
-import { InstanceTarget } from '../instance-target';
+import { InstanceTarget, POD_WAIT_MS } from '../instance-target';
 import { KubeApiError } from '../kube-client';
-import { PodReader, POD_READ_FORBIDDEN_RETRY_MS, POD_READ_TIMEOUT_MS } from '../pod-memory';
+import { PodReader, POD_READ_FORBIDDEN_RETRY_MS } from '../pod-memory';
 
 const SECRET = {
   metadata: { name: 'orders-conn', namespace: 'db', resourceVersion: '1' },
@@ -399,6 +399,51 @@ describe('InstanceTarget pod memory limits', () => {
     await target.stop();
   });
 
+  it('uses a read that takes longer than it waits as soon as it is there, and calls it no failure', async () => {
+    podState.pods = [valkeyPod(0, '768Mi')];
+    podState.delayMs = 5_000;
+    const { target, logs } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+    await jest.advanceTimersByTimeAsync(POD_WAIT_MS);
+    await settle();
+    expect(limitsSent()).toEqual([['aaa', undefined]]);
+
+    await jest.advanceTimersByTimeAsync(5_000 - POD_WAIT_MS);
+    await settle();
+    expect(limitsSent()).toEqual([['aaa', 768 * MI]]);
+    expect(podState.lists).toBe(1);
+
+    // Later reads are as slow: the agent stays, and a resize is still seen.
+    await jest.advanceTimersByTimeAsync(70_000);
+    await settle();
+    expect(agentState.starts).toHaveLength(2);
+    podState.pods = [valkeyPod(0, '1Gi')];
+    await jest.advanceTimersByTimeAsync(70_000);
+    await settle();
+    expect(limitsSent()).toEqual([['aaa', 2 ** 30]]);
+    expect(logs.filter((line) => /memory limit/.test(line))).toEqual([]);
+    await target.stop();
+  });
+
+  it('logs a read that fails after it stopped waiting, once', async () => {
+    podState.delayMs = 10_000;
+    podState.error = new Error('Kubernetes API: no answer within 10s on GET /api/v1/namespaces/db/pods');
+    const { target, logs } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+    for (let i = 0; i < 4; i++) {
+      await jest.advanceTimersByTimeAsync(60_000);
+      await settle();
+    }
+
+    expect(target.status().state).toBe('monitoring');
+    expect(agentState.starts).toHaveLength(1);
+    expect(logs.filter((line) => /memory limits/.test(line))).toHaveLength(1);
+    expect(logs.filter((line) => /no answer within 10s/.test(line))).toHaveLength(1);
+    await target.stop();
+  });
+
   it('follows a failover within seconds when the pod read does not answer', async () => {
     podState.pods = [valkeyPod(0, '768Mi')];
     const { target } = build();
@@ -412,7 +457,7 @@ describe('InstanceTarget pod memory limits', () => {
     await settle();
     expect(agentState.starts).toHaveLength(1);
 
-    await jest.advanceTimersByTimeAsync(POD_READ_TIMEOUT_MS);
+    await jest.advanceTimersByTimeAsync(POD_WAIT_MS);
     await settle();
     expect(agentState.starts).toHaveLength(2);
     expect(agentState.starts[1].config.identity).toMatchObject({ role: 'replica', memoryLimitBytes: 768 * MI });

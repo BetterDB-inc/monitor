@@ -28,9 +28,6 @@ export type Pod = KubeObject & {
 };
 
 const PAGE = 500;
-// The read of a namespace's pods gives up after this long as a whole: a
-// reconcile waits for it, and the limit is never needed to monitor.
-export const POD_READ_TIMEOUT_MS = 3_000;
 // A refused read (403) stands this long before the API is asked again: the
 // permission is left out on purpose, and each request is a line in the audit log.
 export const POD_READ_FORBIDDEN_RETRY_MS = 15 * 60_000;
@@ -208,6 +205,8 @@ export class PodReader {
    * The live pods of `namespace`, read at most `maxAgeMs` ago. Rejects when
    * they cannot be read; the caller decides what that means. A failure is
    * reused too, see POD_READ_FORBIDDEN_RETRY_MS and POD_READ_FAILED_RETRY_MS.
+   * A namespace with thousands of pods takes seconds to list, so a caller with
+   * something else to do should not wait for it to the end.
    */
   read(namespace: string, maxAgeMs = this.options.reuseMs): Promise<readonly Pod[]> {
     if (!this.options.enabled) return Promise.resolve([]);
@@ -234,34 +233,17 @@ export class PodReader {
   }
 
   private async list(namespace: string): Promise<Pod[]> {
-    const deadline = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        reject(new Error(`the pods of ${namespace} were not read within ${POD_READ_TIMEOUT_MS / 1000}s`));
-        deadline.abort();
-      }, POD_READ_TIMEOUT_MS);
-    });
-    try {
-      return await Promise.race([this.pages(namespace, deadline.signal), late]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  private async pages(namespace: string, signal: AbortSignal): Promise<Pod[]> {
     const pods: Pod[] = [];
     let next: string | undefined;
     do {
       const page = await this.kube.get<KubeList<Pod>>(
         `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods?limit=${PAGE}${next ? `&continue=${encodeURIComponent(next)}` : ''}`,
-        signal,
       );
       for (const pod of page.items ?? []) {
         if (!finished(pod)) pods.push(trimmed(pod));
       }
       next = page.metadata?.continue || undefined;
-    } while (next && !signal.aborted);
+    } while (next);
     return pods;
   }
 }

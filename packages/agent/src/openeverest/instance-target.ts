@@ -77,6 +77,9 @@ const DEFAULT_START_CONCURRENCY = 4;
 // A new or moved node is matched against pods read at most this long ago: its
 // pod may be younger than the read the namespace's instances share.
 const NEW_NODE_POD_AGE_MS = 5_000;
+// How long a reconcile waits for the pods. A failover or a new node must not
+// wait for a slow API; a read that takes longer is used once it is there.
+export const POD_WAIT_MS = 3_000;
 
 export class InstanceTarget {
   private secretName: string | null = null;
@@ -288,9 +291,9 @@ export class InstanceTarget {
     }
     if (generation !== this.generation || this.stopped) return;
 
-    // Null when the pods could not be read: each node keeps the limit last
-    // read for it while it is at the same address. At another one it runs in
-    // another pod, and has none until a read succeeds.
+    // Null when the pods could not be read, or not yet: each node keeps the
+    // limit last read for it while it is at the same address. At another one
+    // it runs in another pod, and has none until a read succeeds.
     const read = await this.podMemoryLimits(discovered);
     if (generation !== this.generation || this.stopped) return;
     const limits = new Map<string, number>();
@@ -369,16 +372,23 @@ export class InstanceTarget {
   }
 
   // The memory limit of each node's pod, by node id, or null when the pods
-  // could not be read. Never needed to monitor: without the permission to read
-  // pods, or when the API does not answer in time, monitoring goes on, and
-  // each cause is logged once.
+  // could not be read, or not within POD_WAIT_MS. Never needed to monitor:
+  // without the permission to read pods, or when the API does not answer,
+  // monitoring goes on, and each cause is logged once.
   private async podMemoryLimits(nodes: DiscoveredNode[]): Promise<Map<string, number> | null> {
     const newOrMoved = nodes.some((node) => {
       const run = this.nodes.get(node.id);
       return !run || !sameAddress(run.node, node);
     });
+    const waiting = new AbortController();
     try {
-      const pods = await this.options.pods.read(this.options.ref.namespace, newOrMoved ? NEW_NODE_POD_AGE_MS : undefined);
+      const read = this.options.pods.read(this.options.ref.namespace, newOrMoved ? NEW_NODE_POD_AGE_MS : undefined);
+      const pods = await Promise.race([read, sleep(POD_WAIT_MS, waiting.signal)]);
+      if (!pods) {
+        // Still being read: the reconcile it wakes finds the result at hand.
+        void read.then(() => this.kick(), (err) => this.logPodReadError(err));
+        return null;
+      }
       this.podReadError = undefined;
       const { limits, unreadable } = nodeMemoryLimits(pods, nodes);
       const cause = unreadable.join(', ');
@@ -388,13 +398,18 @@ export class InstanceTarget {
       this.unreadableLimits = cause;
       return limits;
     } catch (err) {
-      const cause = err instanceof KubeApiError ? `Kubernetes API ${err.status}` : (err as Error).message;
-      if (cause !== this.podReadError) {
-        this.podReadError = cause;
-        this.options.log(`${this.tag} could not read the pods' memory limits (${cause}); monitoring goes on, and BetterDB judges memory against the host's unless a limit was read before`);
-      }
+      this.logPodReadError(err);
       return null;
+    } finally {
+      waiting.abort();
     }
+  }
+
+  private logPodReadError(err: unknown): void {
+    const cause = err instanceof KubeApiError ? `Kubernetes API ${err.status}` : (err as Error).message;
+    if (this.stopped || cause === this.podReadError) return;
+    this.podReadError = cause;
+    this.options.log(`${this.tag} could not read the pods' memory limits (${cause}); monitoring goes on, and BetterDB judges memory against the host's unless a limit was read before`);
   }
 
   private async startNode(node: DiscoveredNode, credentials: ConnectionCredentials, settings: CloudSettings, memoryLimitBytes?: number): Promise<void> {

@@ -7,7 +7,6 @@ import {
   PodReader,
   POD_READ_FAILED_RETRY_MS,
   POD_READ_FORBIDDEN_RETRY_MS,
-  POD_READ_TIMEOUT_MS,
 } from '../pod-memory';
 import { KubeApiError } from '../kube-client';
 import type { DiscoveredNode } from '../cluster-discovery';
@@ -357,29 +356,6 @@ describe('PodReader', () => {
     await jest.advanceTimersByTimeAsync(POD_READ_FAILED_RETRY_MS);
     await expect(pods.read('db')).rejects.toThrow(/500/);
     expect(get).toHaveBeenCalledTimes(2);
-  });
-
-  it('gives up on a read that takes too long, and ends the request', async () => {
-    let signal: AbortSignal | undefined;
-    const get = jest.fn((_path: string, given: AbortSignal) => {
-      signal = given;
-      return new Promise(() => undefined);
-    });
-    const failed = reader(get).read('db').catch((err: Error) => err.message);
-
-    await jest.advanceTimersByTimeAsync(POD_READ_TIMEOUT_MS - 1);
-    expect(signal?.aborted).toBe(false);
-    await jest.advanceTimersByTimeAsync(1);
-
-    expect(await failed).toBe('the pods of db were not read within 3s');
-    expect(signal?.aborted).toBe(true);
-    expect(jest.getTimerCount()).toBe(0);
-  });
-
-  it('leaves no timer behind after a read that answered', async () => {
-    const get = jest.fn().mockResolvedValue({ metadata: {}, items: [] });
-    await reader(get).read('db');
-    expect(jest.getTimerCount()).toBe(0);
   });
 
   it('never asks the API when it is told not to read pods', async () => {
