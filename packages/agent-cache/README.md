@@ -532,7 +532,10 @@ Every public method emits an OTel span. Spans require an OpenTelemetry SDK to be
 
 Connect [BetterDB Monitor](https://github.com/BetterDB-inc/monitor) to the same Valkey instance and it will automatically detect the agent cache stats hash and surface hit rates, cost savings, and per-tool effectiveness in the dashboard.
 
-On a Valkey cluster, connect Monitor to any node: it reads the registry, heartbeat and stats keys on the primaries that own their slots and shows the cache under that connection.
+On a Valkey cluster, connect Monitor directly to any node: it reads the registry, heartbeat and stats keys on the primaries that own their slots and shows the cache under that connection. There are two exceptions:
+
+- Through an agent, Monitor reads only the node the agent is attached to. A cache whose registry is on another primary is not discovered, and granting the ACL rules on every primary does not change that.
+- A node connection that a cluster connection adopted through [auto-registration](https://github.com/BetterDB-inc/monitor/blob/master/docs/cluster-auto-registration.md) shows no caches itself. They are shown under the cluster connection.
 
 ### Discovery markers
 

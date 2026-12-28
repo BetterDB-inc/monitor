@@ -1,7 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { DiscoveryReaderService } from '../discovery-reader.service';
 import type { ConnectionRegistry } from '../../connections/connection-registry.service';
-import type { AiKeyRouter } from '../ai-key-router.service';
+import { NodeReadError, type AiKeyRouter } from '../ai-key-router.service';
 
 type CallFn = (cmd: string, args: string[]) => Promise<unknown> | unknown;
 
@@ -114,6 +114,54 @@ describe('DiscoveryReaderService.discover', () => {
     expect(log).toHaveBeenCalledTimes(1);
     expect(log.mock.calls[0][0]).toContain('not the same as none being registered');
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('notes each cause of a registry it could not read on its node once', async () => {
+    const reply = Object.assign(new Error("NOPERM no permissions to run the 'hgetall' command"), {
+      name: 'ReplyError',
+    });
+    const failures = [
+      new NodeReadError('10.0.0.2:6379', false, new Error('next try in 20s')),
+      new NodeReadError('10.0.0.2:6379', false, new Error('next try in 5s')),
+      new NodeReadError('10.0.0.2:6379', true, reply),
+      new Error('MOVED 8209 10.0.0.9:6379'),
+      new NodeReadError('10.0.0.2:6379', false, new Error('Connection timeout')),
+      new NodeReadError('10.0.0.2:6379', true, reply),
+    ];
+    const client = { call: jest.fn(async () => Promise.reject(failures.shift())) };
+    const svc = new DiscoveryReaderService({} as ConnectionRegistry, makeKeys());
+    const log = jest.spyOn((svc as unknown as { logger: Logger }).logger, 'log').mockImplementation(() => undefined);
+    const warn = jest.spyOn((svc as unknown as { logger: Logger }).logger, 'warn').mockImplementation(() => undefined);
+
+    for (let i = 0; i < 6; i++) {
+      await expect(svc.discoverWithClient(client as never)).resolves.toEqual([]);
+    }
+
+    expect(log.mock.calls.map(([line]) => line)).toEqual([
+      'Discovery registry lives on cluster node 10.0.0.2:6379, which this connection cannot reach (next try in 20s); AI instances are not discovered, which is not the same as none being registered',
+      "Discovery registry lives on cluster node 10.0.0.2:6379, which denied the read (NOPERM no permissions to run the 'hgetall' command); AI instances are not discovered, which is not the same as none being registered",
+      'Discovery registry lives on a cluster node this connection could not read (MOVED 8209 10.0.0.9:6379); AI instances are not discovered, which is not the same as none being registered',
+    ]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('warns about a reply another node gave that is about the key, as on its own node', async () => {
+    const wrongType = Object.assign(new Error('WRONGTYPE Operation against a key'), {
+      name: 'ReplyError',
+    });
+    const client = {
+      call: jest.fn().mockRejectedValue(new NodeReadError('10.0.0.2:6379', true, wrongType)),
+    };
+    const svc = new DiscoveryReaderService({} as ConnectionRegistry, makeKeys());
+    const log = jest.spyOn((svc as unknown as { logger: Logger }).logger, 'log').mockImplementation(() => undefined);
+    const warn = jest.spyOn((svc as unknown as { logger: Logger }).logger, 'warn').mockImplementation(() => undefined);
+
+    await expect(svc.discoverWithClient(client as never)).resolves.toEqual([]);
+
+    expect(log).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      'Failed to read discovery registry: WRONGTYPE Operation against a key',
+    );
   });
 
   it('says nothing about an empty registry', async () => {

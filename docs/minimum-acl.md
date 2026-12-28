@@ -88,6 +88,8 @@ When the seed connection uses a database other than 0, the reads on the other pr
 +select +multi +exec
 ```
 
+An agent connection reads only the node the agent is attached to. A registry on another primary is not discovered through it, and granting these rules on every primary does not change that. A node connection that a cluster seed adopted shows no instances itself: the seed shows them.
+
 ### ACL auditing
 
 ACL drift detection, config-change webhooks, and the "default user" config hazard check. Config-change webhooks read the ACL user list first, so without this add-on they don't report config setting changes either. `ACL LIST` returns password hashes for every user. Leave this out if that is a concern.

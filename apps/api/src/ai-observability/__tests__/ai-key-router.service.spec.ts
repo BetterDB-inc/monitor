@@ -202,6 +202,7 @@ function makeCluster(opts: {
 
   const ownRaw = raw(seed);
   const seedClient = {
+    isConnected: () => true,
     call: async (command: string, args: string[]) => run(seed, command, args[0]),
     getClient: () => ownRaw,
     getCapabilities: () => ({
