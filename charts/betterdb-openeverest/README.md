@@ -57,7 +57,7 @@ and every write on these connections. No pod is restarted and no database CR is 
 | `betterdb.caFile` | `""` | Path to a CA bundle already mounted via `extraVolumes`; ignored when `betterdb.ca` is set. |
 | `betterdb.existingFingerprintSecret` | `""` | Secret with `key` (32+ random bytes, base64) to tag redacted secrets with, instead of the chart-generated one. Needed with `helm template`/GitOps. |
 | `watchNamespaces` | `[]` | Namespaces whose Instances, Secrets and pods the plugin may read. Empty: cluster-wide. |
-| `rbac.readPods` | `true` | Let the plugin read (get, list) pods there, for the memory limit of each Valkey node's pod. Valkey reports the host's RAM, not its container's limit. `false`: nodes are monitored without a limit. |
+| `rbac.readPods` | `true` | Let the plugin list pods there, for the memory limit of each Valkey node's pod. Valkey reports the host's RAM, not its container's limit. Only `false` turns it off: the rule is left out, the plugin does not ask for pods, and nodes are monitored without a limit. A self-hosted Monitor uses the limit from the release after 0.62.0. |
 | `openeverest.apiUrl` | `""` | OpenEverest API for the authorization check; empty uses the in-cluster default. |
 | `openeverest.clusterName` | `main` | OpenEverest's name for this Kubernetes cluster. |
 | `plugin.name` | `betterdb` | Plugin CR name; cluster-scoped, one install per OpenEverest. |

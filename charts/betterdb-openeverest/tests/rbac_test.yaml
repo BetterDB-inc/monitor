@@ -2,7 +2,8 @@ suite: rbac
 templates:
   - templates/rbac.yaml
 tests:
-  - it: grants cluster-wide read on instances, secrets and pods by default, and nothing else cluster-wide
+  # The agent only lists pods, so `get` is not granted.
+  - it: grants cluster-wide read on instances and secrets and list on pods by default, and nothing else cluster-wide
     documentIndex: 0
     asserts:
       - isKind:
@@ -24,7 +25,7 @@ tests:
           value:
             apiGroups: [""]
             resources: [pods]
-            verbs: [get, list]
+            verbs: [list]
       - equal:
           path: rules[3]
           value:
@@ -47,6 +48,68 @@ tests:
       - lengthEqual:
           path: rules
           count: 3
+
+  # helm upgrade --reuse-values from a chart older than rbac.readPods carries
+  # values without the key; null removes it here the same way.
+  - it: grants pods when the values have no rbac.readPods key
+    documentIndex: 0
+    set:
+      rbac.readPods: null
+    asserts:
+      - equal:
+          path: rules[2]
+          value:
+            apiGroups: [""]
+            resources: [pods]
+            verbs: [list]
+      - lengthEqual:
+          path: rules
+          count: 4
+
+  # --set-string rbac.readPods=false gives a string, which is never empty.
+  - it: leaves pods out when rbac.readPods is the string "false"
+    documentIndex: 0
+    set:
+      rbac.readPods: "false"
+    asserts:
+      - equal:
+          path: rules[2].resources
+          value: [namespaces]
+      - lengthEqual:
+          path: rules
+          count: 3
+
+  - it: leaves pods out of the Roles in watchNamespaces when rbac.readPods is off
+    set:
+      watchNamespaces: [databases, staging]
+      rbac.readPods: false
+    asserts:
+      - hasDocuments:
+          count: 8
+      - equal:
+          path: rules[1].resources
+          value: [secrets]
+        documentIndex: 0
+      - lengthEqual:
+          path: rules
+          count: 2
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: staging
+        documentIndex: 2
+      - lengthEqual:
+          path: rules
+          count: 2
+        documentIndex: 2
+      - equal:
+          path: rules[0].resources
+          value: [namespaces]
+        documentIndex: 4
+      - lengthEqual:
+          path: rules
+          count: 1
+        documentIndex: 4
 
   - it: never grants a write verb cluster-wide, and names no database CR group
     documentIndex: 0
@@ -71,7 +134,7 @@ tests:
           content: delete
       - equal:
           path: rules[2].verbs
-          value: [get, list]
+          value: [list]
       - notContains:
           path: rules[0].apiGroups
           content: valkey.io
@@ -178,7 +241,7 @@ tests:
           value:
             apiGroups: [""]
             resources: [pods]
-            verbs: [get, list]
+            verbs: [list]
         documentIndex: 0
       - lengthEqual:
           path: rules

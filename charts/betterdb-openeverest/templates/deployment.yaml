@@ -69,6 +69,8 @@ spec:
             - name: WATCH_NAMESPACES
               value: {{ join "," . | quote }}
             {{- end }}
+            - name: BETTERDB_READ_PODS
+              value: {{ include "betterdb-openeverest.readPods" . | quote }}
             {{- if $caFile }}
             - name: BETTERDB_CA_FILE
               value: {{ $caFile | quote }}
