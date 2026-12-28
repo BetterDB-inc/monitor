@@ -622,6 +622,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
       lastSaveAt: read.lastSaveAt,
       attempt,
       primaryAddress: primary,
+      ...(read.follows !== null && { follows: read.follows }),
     };
     return {
       findingKey: `bgsave:${address}:${read.runId}:${read.lastSaveAt}:${attempt}`,
@@ -651,14 +652,20 @@ export class BgsaveRetryKind implements ActionKindHandler {
     connectionId: string,
     address: string,
     primaryAddress: string,
+    followed: string | undefined,
     replica: SnapshotRead,
   ): Promise<RetryJudgement | null> {
     const primary = await this.readSnapshot(connectionId, primaryAddress);
     if ('problem' in primary) {
       // A primary that cannot be read is the usual one after a failover, and would hold the
-      // proposal until it expires: a replica whose link is up to another address is taken to
-      // follow another node.
-      if (replica.linkUp && replica.follows !== null && replica.follows !== primaryAddress) {
+      // proposal until it expires: a replica whose link is up to another address than when it
+      // was proposed follows another node.
+      if (
+        replica.linkUp &&
+        replica.follows !== null &&
+        followed !== undefined &&
+        replica.follows !== followed
+      ) {
         return blocked(
           'stale',
           `${address} follows ${replica.follows} now, and ${primaryAddress} cannot be read.`,
@@ -702,6 +709,7 @@ export class BgsaveRetryKind implements ActionKindHandler {
         action.connectionId,
         payload.address,
         payload.primaryAddress,
+        payload.follows,
         judged.read,
       );
       if (moved) return moved;

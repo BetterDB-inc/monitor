@@ -56,6 +56,8 @@ interface Options {
   replicaDown?: boolean;
   // The primary does not answer from this clock time on.
   primaryFailsAt?: number;
+  // The name the replica has for its primary, when it is not ADDRESS.
+  primaryAlias?: string;
   finding?: Partial<FailedSnapshotHeld>;
   findings?: FailedSnapshotHeld[];
   history?: Action[];
@@ -97,7 +99,8 @@ function setup(options: Options = {}) {
   if (options.replicaDown) nodes.delete(REPLICA);
   // The primary the replica follows, and whether its link to it is up. The primary lists the
   // replica while it follows it with the link up.
-  let follows = ADDRESS;
+  let follows = options.primaryAlias ?? ADDRESS;
+  const attached = follows;
   let linkUp = true;
   // A snapshot that started ends when the clock passes its end.
   const saves = new Map<NodeState, { endsAt: number; ends: 'ok' | 'err'; savedSec: number }>();
@@ -138,7 +141,7 @@ function setup(options: Options = {}) {
             `master_link_status:${linkUp ? 'up' : 'down'}`,
           ]
         : []),
-      ...(each === node && replica && follows === ADDRESS && linkUp && !node.loading
+      ...(each === node && replica && follows === attached && linkUp && !node.loading
         ? [`slave0:ip=10.0.0.6,port=6379,state=online,offset=100,lag=0`]
         : []),
     ].join('\r\n');
@@ -565,6 +568,7 @@ describe('BgsaveRetryKind', () => {
         lastSaveAt: LAST_SAVE,
         attempt: 1,
         primaryAddress: ADDRESS,
+        follows: ADDRESS,
       });
       expect(draft.reason).toContain(`${REPLICA} stops on the first one it applies`);
       expect(draft.reason).toContain('replica-ignore-disk-write-errors');
@@ -726,6 +730,34 @@ describe('BgsaveRetryKind', () => {
         expect.objectContaining({ status: 'not_sent', message: `${stale} Nothing was sent.` }),
       );
       expect(bgsaves(sent)).toEqual([]);
+    });
+
+    it('waits while its primary cannot be read and the replica knows it by another name', async () => {
+      const { kind, context, sent, advance, reparent } = setup({
+        replica: {},
+        primaryAlias: 'primary.example:6379',
+        primaryFailsAt: NOW + 1,
+      });
+      const action = await proposed(kind);
+      advance(1);
+      const [blocker] = await kind.validate(action);
+      expect(blocker.kind).toBe('unknown');
+      expect(blocker.detail).toContain(`Could not read INFO on ${ADDRESS}`);
+      await kind.execute(action, context);
+      expect(bgsaves(sent)).toEqual([]);
+      reparent();
+      const [moved] = await kind.validate(action);
+      expect(moved.kind).toBe('stale');
+    });
+
+    it('waits on a proposal stored without the primary the replica followed', async () => {
+      const { kind, advance, reparent } = setup({ replica: {}, primaryFailsAt: NOW + 1 });
+      const action = await proposed(kind);
+      const { follows: _follows, ...payload } = action.payload as BgsaveRetryPayload;
+      advance(1);
+      reparent();
+      const [blocker] = await kind.validate({ ...action, payload });
+      expect(blocker.kind).toBe('unknown');
     });
 
     it('waits while neither its primary can be read nor the link of the replica is up', async () => {
