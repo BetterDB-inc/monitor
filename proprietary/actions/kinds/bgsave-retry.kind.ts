@@ -152,6 +152,11 @@ interface SnapshotRead {
   role: string;
   // The replicas a primary lists in INFO replication, as ip:port.
   replicas: string[];
+  // On a replica: the primary it follows, as host:port, and whether its link to it is up.
+  follows: string | null;
+  linkUp: boolean;
+  // It loads its dataset after a restart: a primary lists no replica until it is done.
+  loading: boolean;
   status: string;
   inProgress: boolean;
   // An RDB child runs: inProgress without an AOF rewrite.
@@ -314,6 +319,10 @@ export class BgsaveRetryKind implements ActionKindHandler {
         runId: info.run_id,
         role: info.role ?? '',
         replicas: replicasOf(info),
+        follows:
+          info.master_host && info.master_port ? `${info.master_host}:${info.master_port}` : null,
+        linkUp: info.master_link_status === 'up',
+        loading: info.loading === '1',
         status: info.rdb_last_bgsave_status,
         inProgress: info.rdb_bgsave_in_progress === '1' || info.aof_rewrite_in_progress === '1',
         rdbSaving: info.rdb_bgsave_in_progress === '1',
@@ -635,6 +644,50 @@ export class BgsaveRetryKind implements ActionKindHandler {
     };
   }
 
+  // Why a proposal for the replica at `address` of the primary at `primaryAddress` does not
+  // hold now, or null while that primary lists the replica, as when it was proposed: the
+  // replica's own master_host may be another name for the same node.
+  private async movedFrom(
+    connectionId: string,
+    address: string,
+    primaryAddress: string,
+    replica: SnapshotRead,
+  ): Promise<RetryJudgement | null> {
+    const primary = await this.readSnapshot(connectionId, primaryAddress);
+    if ('problem' in primary) {
+      // A primary that cannot be read is the usual one after a failover, and would hold the
+      // proposal until it expires: a replica whose link is up to another address is taken to
+      // follow another node.
+      if (replica.linkUp && replica.follows !== null && replica.follows !== primaryAddress) {
+        return blocked(
+          'stale',
+          `${address} follows ${replica.follows} now, and ${primaryAddress} cannot be read.`,
+        );
+      }
+      return blocked('unknown', primary.problem);
+    }
+    if (primary.role !== 'master') {
+      return blocked('stale', `${address} is not a replica of ${primaryAddress} now.`);
+    }
+    if (primary.read.replicas.includes(address)) return null;
+    // Not listed is not moved: a primary lists no replica while it loads after a restart, and
+    // none whose link is down for a moment. A replica with its link up to this primary would
+    // be listed, so only then has it moved.
+    if (primary.read.loading) {
+      return blocked(
+        'unknown',
+        `${primaryAddress} is loading its dataset and lists no replica yet.`,
+      );
+    }
+    if (!replica.linkUp) {
+      return blocked(
+        'unknown',
+        `${primaryAddress} does not list ${address}, whose link to its primary is down.`,
+      );
+    }
+    return blocked('stale', `${address} is not a replica of ${primaryAddress} now.`);
+  }
+
   private async judgeNow(action: Action): Promise<RetryJudgement> {
     const payload = action.payload as BgsaveRetryPayload;
     const judged = await this.judge(action.connectionId, payload.address, {
@@ -645,16 +698,13 @@ export class BgsaveRetryKind implements ActionKindHandler {
       return blocked('stale', `${payload.address} is another cluster node now.`);
     }
     if (judged.ok && payload.primaryAddress !== undefined) {
-      // The proposal is for a replica of that primary. The primary lists it, as when it was
-      // proposed: the replica's own master_host may be another name for the same node.
-      const primary = await this.readSnapshot(action.connectionId, payload.primaryAddress);
-      if ('problem' in primary) return blocked('unknown', primary.problem);
-      if (primary.role !== 'master' || !primary.read.replicas.includes(payload.address)) {
-        return blocked(
-          'stale',
-          `${payload.address} is not a replica of ${payload.primaryAddress} now.`,
-        );
-      }
+      const moved = await this.movedFrom(
+        action.connectionId,
+        payload.address,
+        payload.primaryAddress,
+        judged.read,
+      );
+      if (moved) return moved;
     }
     if (judged.ok && judged.read.lastSaveAt !== payload.lastSaveAt) {
       return blocked(
