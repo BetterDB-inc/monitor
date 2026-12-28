@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Inject, Optional, NotFoundException, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
-import { AgentIdentity, TopologyMembership, ConnectionStatus, CreateConnectionRequest, CredentialStatus, TestConnectionResponse, DatabaseConnectionConfig, DatabaseConnectionType, ConnectionManagedBy, NodeAvailabilityZones, normalizeManagedBy, normalizeNodeAvailabilityZones, tlsConfigStatus } from '@betterdb/shared';
+import { AgentIdentity, TopologyMembership, ConnectionStatus, CreateConnectionRequest, CredentialStatus, TestConnectionResponse, DatabaseConnectionConfig, DatabaseConnectionType, ConnectionManagedBy, InheritedMemoryLimit, NodeAvailabilityZones, normalizeManagedBy, normalizeNodeAvailabilityZones, tlsConfigStatus } from '@betterdb/shared';
 import { StoragePort } from '../common/interfaces/storage-port.interface';
 import { DatabasePort } from '../common/interfaces/database-port.interface';
 import { UnifiedDatabaseAdapter } from '../database/adapters/unified.adapter';
@@ -1251,6 +1251,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         }
       }
       const managedBy = this.zoneMapOwner(config).managedBy;
+      const inheritedMemoryLimit = this.inheritedMemoryLimit(config);
 
       result.push({
         id: config.id,
@@ -1290,6 +1291,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         nodeAvailabilityZones: this.zoneMapOwner(config).nodeAvailabilityZones,
         ...(managedBy ? { managedBy } : {}),
         ...(config.memoryLimitBytes ? { memoryLimitBytes: config.memoryLimitBytes } : {}),
+        ...(inheritedMemoryLimit ? { inheritedMemoryLimit } : {}),
         ...(config.agentIdentity ? { agentIdentity: config.agentIdentity } : {}),
       });
     }
@@ -1919,6 +1921,17 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       if (bytes !== null) return { bytes, basis: 'platform' };
     }
     return null;
+  }
+
+  // The limit the connection's own node is judged by while the connection has none set, and
+  // where that comes from, so that the UI shows it before it is overridden.
+  private inheritedMemoryLimit(config: DatabaseConnectionConfig): InheritedMemoryLimit | null {
+    if (config.memoryLimitBytes) return null;
+    const known = this.knownMemoryLimit(config.id, `${config.host}:${config.port}`);
+    if (!known) return null;
+    if (known.basis === 'platform') return { bytes: known.bytes, source: 'platform' };
+    const fromSeed = this.zoneMapOwner(config).memoryLimitBytes !== undefined;
+    return { bytes: known.bytes, source: fromSeed ? 'seed' : 'environment' };
   }
 
   private memoryLimitSetting(

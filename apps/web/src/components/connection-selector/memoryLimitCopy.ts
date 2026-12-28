@@ -1,3 +1,5 @@
+import type { InheritedMemoryLimit } from '@betterdb/shared';
+
 export const MIB = 1024 * 1024;
 
 // What the API takes: MEMORY_LIMIT_MIN_BYTES and MEMORY_LIMIT_MAX_BYTES there.
@@ -7,6 +9,13 @@ const MAX_BYTES = 64 * 1024 ** 4;
 export function memoryLimitText(bytes: number): string {
   const mib = bytes / MIB;
   return mib >= 1024 ? `${Number((mib / 1024).toFixed(2))} GiB` : `${Number(mib.toFixed(1))} MiB`;
+}
+
+/** A limit that is not set on the connection itself, with where it is set. */
+export function inheritedLimitText({ bytes, source }: InheritedMemoryLimit): string {
+  if (source === 'environment') return `${memoryLimitText(bytes)}, from DB_MEMORY_LIMIT_BYTES`;
+  if (source === 'seed') return `${memoryLimitText(bytes)}, from the seed connection`;
+  return `${memoryLimitText(bytes)}, reported by the platform`;
 }
 
 /** The limit as the field in MiB shows it, to one decimal. */

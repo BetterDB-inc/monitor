@@ -115,6 +115,7 @@ const member = {
   isConnected: true,
   connectionType: 'direct',
   membership: { seedId: 'seed', nodeId: 'n1', origin: 'auto', source: 'cluster' },
+  inheritedMemoryLimit: { bytes: 1024 * MIB, source: 'seed' },
 };
 const retired = {
   id: 'retired',
@@ -162,7 +163,9 @@ describe('ConnectionSelector - memory limit', () => {
 
     expect(row('plain').getByTestId('memory-limit-plain')).toHaveTextContent('not set');
     expect(row('seed').getByTestId('memory-limit-seed')).toHaveTextContent('1 GiB');
-    expect(row('member').getByTestId('memory-limit-member')).toHaveTextContent('1 GiB');
+    expect(row('member').getByTestId('memory-limit-member')).toHaveTextContent(
+      '1 GiB, from the seed connection',
+    );
   });
 
   it('shows none on an agent connection, an OTLP push connection and a retired member', () => {

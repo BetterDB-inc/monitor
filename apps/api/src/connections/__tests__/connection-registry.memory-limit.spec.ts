@@ -515,4 +515,70 @@ describe('ConnectionRegistry memory limit', () => {
       });
     });
   });
+
+  describe('the limit listed for a connection with none of its own', () => {
+    const listed = (registry: ConnectionRegistry, id: string) =>
+      registry.list().find((c) => c.id === id);
+    const env = { database: { memoryLimitBytes: 768 * MiB } };
+
+    it("is its seed's", async () => {
+      const { registry } = build();
+      put(registry, { id: 'seed', memoryLimitBytes: 768 * MiB });
+      put(registry, member('m1'));
+
+      expect(listed(registry, 'm1')).toMatchObject({
+        inheritedMemoryLimit: { bytes: 768 * MiB, source: 'seed' },
+      });
+      expect(listed(registry, 'm1')).not.toHaveProperty('memoryLimitBytes');
+      expect(listed(registry, 'seed')).not.toHaveProperty('inheritedMemoryLimit');
+    });
+
+    it('is DB_MEMORY_LIMIT_BYTES for the connection from the environment and its members', () => {
+      process.env.DB_HOST = 'valkey';
+      const { registry } = build(env);
+      put(registry, { id: ENV_DEFAULT_ID, host: 'valkey', port: 6379 });
+      put(
+        registry,
+        member('m1', {
+          membership: { seedId: ENV_DEFAULT_ID, nodeId: 'm1', origin: 'auto', source: 'cluster' },
+        }),
+      );
+      put(registry, { id: 'other', host: 'other', port: 6379 });
+
+      const fromEnv = { bytes: 768 * MiB, source: 'environment' };
+      expect(listed(registry, ENV_DEFAULT_ID)?.inheritedMemoryLimit).toEqual(fromEnv);
+      expect(listed(registry, 'm1')?.inheritedMemoryLimit).toEqual(fromEnv);
+      expect(listed(registry, 'other')).not.toHaveProperty('inheritedMemoryLimit');
+    });
+
+    it('is what a platform reports for the address of the connection', () => {
+      const { registry } = build();
+      put(registry, { id: 'a', host: '10.0.0.1', port: 6379 });
+      const source = { limitBytes: jest.fn().mockReturnValue(1024 * MiB) };
+      registry.registerMemoryLimitSource(source);
+
+      expect(listed(registry, 'a')?.inheritedMemoryLimit).toEqual({
+        bytes: 1024 * MiB,
+        source: 'platform',
+      });
+      expect(source.limitBytes).toHaveBeenCalledWith('a', '10.0.0.1:6379');
+    });
+
+    it('gives way to one set on the connection, and is back once that is cleared', async () => {
+      process.env.DB_HOST = 'valkey';
+      const { registry } = build(env);
+      put(registry, { id: ENV_DEFAULT_ID, host: 'valkey', port: 6379 });
+
+      await registry.setMemoryLimit(ENV_DEFAULT_ID, 512 * MiB);
+      expect(listed(registry, ENV_DEFAULT_ID)?.memoryLimitBytes).toBe(512 * MiB);
+      expect(listed(registry, ENV_DEFAULT_ID)).not.toHaveProperty('inheritedMemoryLimit');
+
+      await registry.setMemoryLimit(ENV_DEFAULT_ID, null);
+      expect(listed(registry, ENV_DEFAULT_ID)).not.toHaveProperty('memoryLimitBytes');
+      expect(listed(registry, ENV_DEFAULT_ID)?.inheritedMemoryLimit).toEqual({
+        bytes: 768 * MiB,
+        source: 'environment',
+      });
+    });
+  });
 });

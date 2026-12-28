@@ -1,26 +1,29 @@
 import { useState } from 'react';
 import type { Connection } from '../../hooks/useConnection';
-import { memoryLimitBytesOf, memoryLimitInput, memoryLimitText } from './memoryLimitCopy';
+import {
+  inheritedLimitText,
+  memoryLimitBytesOf,
+  memoryLimitInput,
+  memoryLimitText,
+} from './memoryLimitCopy';
 
 /**
  * The connection's memory limit: what its node may use before it is killed, which a server in
- * a container does not report. The fork memory check is judged against it. A cluster or
- * Sentinel member without one takes its seed's.
+ * a container does not report. The fork memory check is judged against it. Without one of its
+ * own the connection shows the limit that applies from elsewhere, which setting one overrides.
  */
 export function MemoryLimitSetting({
   connection,
-  seed,
   onSave,
 }: {
   connection: Connection;
-  seed?: Connection;
   onSave: (connection: Connection, memoryLimitBytes: number | null) => Promise<void>;
 }) {
   const [editing, setEditing] = useState(false);
   const [input, setInput] = useState('');
   const [saving, setSaving] = useState(false);
   const own = connection.memoryLimitBytes;
-  const inherited = own === undefined ? seed?.memoryLimitBytes : undefined;
+  const inherited = own === undefined ? connection.inheritedMemoryLimit : undefined;
   const bytes = memoryLimitBytesOf(input);
 
   const save = async (value: number | null) => {
@@ -49,7 +52,7 @@ export function MemoryLimitSetting({
           {own !== undefined
             ? memoryLimitText(own)
             : inherited !== undefined
-              ? `${memoryLimitText(inherited)} (from ${seed?.name})`
+              ? inheritedLimitText(inherited)
               : 'not set'}
         </span>
         <button
@@ -61,7 +64,7 @@ export function MemoryLimitSetting({
             setEditing(true);
           }}
         >
-          {own !== undefined ? 'Change' : 'Set'}
+          {own !== undefined ? 'Change' : inherited !== undefined ? 'Override' : 'Set'}
         </button>
       </div>
     );

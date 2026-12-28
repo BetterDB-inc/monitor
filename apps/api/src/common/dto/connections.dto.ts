@@ -23,6 +23,7 @@ import type {
   TopologyKind,
   TopologyRole,
   AgentIdentity,
+  InheritedMemoryLimit,
 } from '@betterdb/shared';
 
 /**
@@ -251,6 +252,19 @@ export class ConnectionManagedByDto {
   refreshSeconds?: number;
 }
 
+export class InheritedMemoryLimitDto implements InheritedMemoryLimit {
+  @ApiProperty({ description: 'The limit, in bytes', example: 805306368 })
+  bytes: number;
+
+  @ApiProperty({
+    description:
+      'Where it is set: on the seed connection, in DB_MEMORY_LIMIT_BYTES (environment), or by the platform that runs the node',
+    enum: ['seed', 'environment', 'platform'],
+    example: 'environment',
+  })
+  source: InheritedMemoryLimit['source'];
+}
+
 /**
  * DTO for connection status
  */
@@ -335,10 +349,16 @@ export class ConnectionStatusDto implements ConnectionStatus {
 
   @ApiPropertyOptional({
     description:
-      "The memory the node may use before it is killed (its container limit), in bytes, as set on this connection; absent when not set. A cluster or Sentinel member without one takes its seed's",
+      'The memory the node may use before it is killed (its container limit), in bytes, as set on this connection; absent when not set',
     example: 805306368,
   })
   memoryLimitBytes?: number;
+
+  @ApiPropertyOptional({
+    description: 'The memory limit that applies while none is set on this connection; absent when one is, or when none is known',
+    type: InheritedMemoryLimitDto,
+  })
+  inheritedMemoryLimit?: InheritedMemoryLimitDto;
 }
 
 /**
