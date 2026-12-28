@@ -63,15 +63,21 @@ jest.mock('iovalkey', () => ({
   })),
 }));
 
+// A node dialled by IP is looked up by reverse DNS for its pod name; none answers here.
+jest.mock('dns', () => ({ promises: { reverse: jest.fn(async () => []) } }));
+
 import { InstanceTarget } from '../instance-target';
+import { KubeApiError } from '../kube-client';
+import { PodReader, POD_READ_FORBIDDEN_RETRY_MS, POD_READ_TIMEOUT_MS } from '../pod-memory';
 
 const SECRET = {
   metadata: { name: 'orders-conn', namespace: 'db', resourceVersion: '1' },
   stringData: { host: 'valkey-orders.db.svc', port: '6379', username: 'default', password: 'p' },
 };
 
-// The pods of the instance's namespace, or the error their list answers with.
-const podState = { pods: [] as unknown[], error: null as Error | null, lists: 0 };
+// The pods of the instance's namespace, or the error their list answers with,
+// after `delayMs` when the API is slow to answer.
+const podState = { pods: [] as unknown[], error: null as Error | null, lists: 0, delayMs: 0 };
 
 function valkeyPod(index: number, memory?: string) {
   return {
@@ -86,6 +92,7 @@ class FakeKube {
   async get(path: string) {
     if (path.startsWith('/api/v1/namespaces/db/pods')) {
       podState.lists += 1;
+      if (podState.delayMs) await new Promise((resolve) => setTimeout(resolve, podState.delayMs));
       if (podState.error) throw podState.error;
       return { metadata: {}, items: podState.pods };
     }
@@ -101,15 +108,26 @@ function shard(id: string, role: 'master' | 'replica', index: number) {
   return ['slots', [0, 100], 'nodes', [['id', id, 'port', 6379, 'ip', `10.0.0.${index}`, 'endpoint', host, 'hostname', host, 'role', role, 'health', 'online']]];
 }
 
-function build(options: { startConcurrency?: number; fingerprintKey?: Buffer } = {}) {
+// A primary that announces no hostname, so it is dialled at its IP: the address changes with the pod.
+function moved(id: string, index: number, ip: string) {
+  return ['slots', [0, 100], 'nodes', [['id', id, 'port', 6379, 'ip', ip, 'endpoint', ip, 'role', 'master', 'health', 'online']]];
+}
+
+// As the manager builds it: a read is reused for a little under one rediscovery.
+const podReader = (kube: FakeKube, enabled = true) => new PodReader(kube as never, { enabled, reuseMs: 54_000 });
+
+function build(options: { startConcurrency?: number; fingerprintKey?: Buffer; pods?: PodReader; instance?: string } = {}) {
   const logs: string[] = [];
+  const kube = new FakeKube();
+  const { instance = 'orders', pods = podReader(kube), ...rest } = options;
   const target = new InstanceTarget({
-    ref: { cluster: 'main', namespace: 'db', instance: 'orders' },
-    kube: new FakeKube() as never,
+    ref: { cluster: 'main', namespace: 'db', instance },
+    kube: kube as never,
+    pods,
     settings: () => ({ url: 'ws://monitor/api/agent/ws', token: 't' }),
     rediscoverIntervalMs: 60_000,
     log: (m) => logs.push(m),
-    ...options,
+    ...rest,
   });
   return { target, logs };
 }
@@ -130,6 +148,7 @@ beforeEach(() => {
   podState.pods = [];
   podState.error = null;
   podState.lists = 0;
+  podState.delayMs = 0;
 });
 
 afterEach(() => {
@@ -205,7 +224,7 @@ describe('InstanceTarget pod memory limits', () => {
   });
 
   it.each([
-    ['the permission to read pods is missing', Object.assign(new (jest.requireActual('../kube-client').KubeApiError)(403, '/api/v1/namespaces/db/pods', 'forbidden'), {}), /Kubernetes API 403/],
+    ['the permission to read pods is missing', new KubeApiError(403, '/api/v1/namespaces/db/pods', 'forbidden'), /Kubernetes API 403/],
     ['the API does not answer in time', new Error('Kubernetes API: no answer within 10s on GET /api/v1/namespaces/db/pods'), /no answer within 10s/],
   ])('monitors without a limit when %s, and says so once', async (_label, error, logged) => {
     podState.error = error;
@@ -248,6 +267,155 @@ describe('InstanceTarget pod memory limits', () => {
 
     expect(agentState.starts).toHaveLength(1);
     expect(logs.filter((line) => /socket hang up/.test(line))).toHaveLength(2);
+    await target.stop();
+  });
+
+  it('says once which pod has a limit it cannot read, and sends the others', async () => {
+    valkeyState.shards = [shard('aaa', 'master', 0), shard('bbb', 'master', 1)];
+    podState.pods = [valkeyPod(0, '1Kb'), valkeyPod(1, '1288490188800m')];
+    const { target, logs } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+
+    expect(limitsSent()).toEqual([['aaa', undefined], ['bbb', 1288490189]]);
+    expect(logs.filter((line) => /memory limit of/.test(line))).toEqual(['[db/orders] could not read the memory limit of valkey-orders-0 ("1Kb"); it is not sent to BetterDB']);
+    await target.stop();
+  });
+
+  it('reads the pods once for the instances of a namespace, on each rediscovery', async () => {
+    podState.pods = [valkeyPod(0, '768Mi')];
+    const pods = podReader(new FakeKube());
+    const orders = build({ pods });
+    const carts = build({ pods, instance: 'carts' });
+    orders.target.setConnectionSecret('orders-conn');
+    carts.target.setConnectionSecret('orders-conn');
+    await settle();
+
+    expect(podState.lists).toBe(1);
+    expect(limitsSent()).toEqual([['aaa', 768 * MI], ['aaa', 768 * MI]]);
+
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(podState.lists).toBe(2);
+    await orders.target.stop();
+    await carts.target.stop();
+  });
+
+  it('reads the pods anew for nodes it starts afresh, not a read from before', async () => {
+    podState.pods = [valkeyPod(0, '768Mi')];
+    const { target } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+
+    podState.pods = [valkeyPod(0, '1Gi')];
+    await jest.advanceTimersByTimeAsync(20_000);
+    target.onSettingsChanged();
+    await settle();
+
+    expect(podState.lists).toBe(2);
+    expect(limitsSent()).toEqual([['aaa', 2 ** 30]]);
+    await target.stop();
+  });
+
+  it('never asks for the pods when it is told not to read them, and logs nothing of it', async () => {
+    podState.pods = [valkeyPod(0, '768Mi')];
+    const { target, logs } = build({ pods: podReader(new FakeKube(), false) });
+    target.setConnectionSecret('orders-conn');
+    await settle();
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+
+    expect(podState.lists).toBe(0);
+    expect(target.status().state).toBe('monitoring');
+    expect(limitsSent()).toEqual([['aaa', undefined]]);
+    expect(logs.filter((line) => /memory limit/.test(line))).toEqual([]);
+    await target.stop();
+  });
+
+  it('asks again only after a quarter of an hour once the read was refused', async () => {
+    podState.error = new KubeApiError(403, '/api/v1/namespaces/db/pods', 'forbidden');
+    const { target } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+    for (let i = 0; i < 10; i++) {
+      await jest.advanceTimersByTimeAsync(60_000);
+      await settle();
+    }
+    expect(podState.lists).toBe(1);
+
+    // The permission was granted: the next read after the wait sends the limit.
+    podState.error = null;
+    podState.pods = [valkeyPod(0, '768Mi')];
+    await jest.advanceTimersByTimeAsync(POD_READ_FORBIDDEN_RETRY_MS - 10 * 60_000);
+    await settle();
+    expect(podState.lists).toBe(2);
+    expect(limitsSent()).toEqual([['aaa', 768 * MI]]);
+    await target.stop();
+  });
+
+  it('gives a node that moved no limit while the pods cannot be read: the old pod\'s is not the new one\'s', async () => {
+    valkeyState.shards = [shard('aaa', 'master', 0), shard('bbb', 'master', 1)];
+    podState.pods = [valkeyPod(0, '768Mi'), valkeyPod(1, '768Mi')];
+    const { target } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+
+    // The permission is taken away, then the instance is scaled up: aaa's pod comes back at a new address.
+    podState.error = new KubeApiError(403, '/api/v1/namespaces/db/pods', 'forbidden');
+    podState.pods = [{ ...valkeyPod(0, '4Gi'), status: { phase: 'Running', podIP: '10.0.0.9' } }, valkeyPod(1, '768Mi')];
+    valkeyState.shards = [moved('aaa', 0, '10.0.0.9'), shard('bbb', 'master', 1)];
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(limitsSent()).toEqual([['bbb', 768 * MI], ['aaa', undefined]]);
+
+    // Back at the first address it still has none: that limit was the old pod's.
+    valkeyState.shards = [shard('aaa', 'master', 0), shard('bbb', 'master', 1)];
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(limitsSent()).toEqual([['bbb', 768 * MI], ['aaa', undefined]]);
+    await target.stop();
+  });
+
+  it('keeps the limits through a change of settings while the pods cannot be read, and starts each agent once', async () => {
+    valkeyState.shards = [shard('aaa', 'master', 0), shard('bbb', 'master', 1)];
+    podState.pods = [valkeyPod(0, '768Mi'), valkeyPod(1, '1Gi')];
+    const { target } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+
+    podState.error = new Error('socket hang up');
+    await jest.advanceTimersByTimeAsync(20_000);
+    target.onSettingsChanged();
+    await settle();
+    expect(agentState.starts).toHaveLength(4);
+    expect(limitsSent()).toEqual([['aaa', 768 * MI], ['bbb', 2 ** 30]]);
+
+    podState.error = null;
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(agentState.starts).toHaveLength(4);
+    await target.stop();
+  });
+
+  it('follows a failover within seconds when the pod read does not answer', async () => {
+    podState.pods = [valkeyPod(0, '768Mi')];
+    const { target } = build();
+    target.setConnectionSecret('orders-conn');
+    await settle();
+
+    podState.delayMs = 10_000;
+    podState.error = new Error('Kubernetes API: no answer within 10s on GET /api/v1/namespaces/db/pods');
+    valkeyState.shards = [shard('aaa', 'replica', 0)];
+    await jest.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(agentState.starts).toHaveLength(1);
+
+    await jest.advanceTimersByTimeAsync(POD_READ_TIMEOUT_MS);
+    await settle();
+    expect(agentState.starts).toHaveLength(2);
+    expect(agentState.starts[1].config.identity).toMatchObject({ role: 'replica', memoryLimitBytes: 768 * MI });
     await target.stop();
   });
 });

@@ -1,4 +1,15 @@
-import { parseMemoryQuantity, podMemoryLimit, podOf, readPodMemoryLimits, Pod } from '../pod-memory';
+import {
+  nodeMemoryLimits,
+  parseMemoryQuantity,
+  podMemoryLimit,
+  podOf,
+  Pod,
+  PodReader,
+  POD_READ_FAILED_RETRY_MS,
+  POD_READ_FORBIDDEN_RETRY_MS,
+  POD_READ_TIMEOUT_MS,
+} from '../pod-memory';
+import { KubeApiError } from '../kube-client';
 import type { DiscoveredNode } from '../cluster-discovery';
 
 const MI = 2 ** 20;
@@ -187,32 +198,203 @@ describe('podOf', () => {
   });
 });
 
-describe('readPodMemoryLimits', () => {
-  it('lists the namespace once, page by page, and maps each node that has a limit', async () => {
-    const pages: Record<string, { metadata: { continue?: string }; items: Pod[] }> = {
-      '/api/v1/namespaces/db/pods?limit=500': {
-        metadata: { continue: 'next page' },
-        items: [pod('v-0', '10.0.0.5', { containers: [container('valkey', '768Mi', 6379)] })],
-      },
-      '/api/v1/namespaces/db/pods?limit=500&continue=next%20page': {
-        metadata: {},
-        items: [pod('v-1', '10.0.0.6', { containers: [container('valkey', undefined, 6379)] })],
-      },
-    };
-    const get = jest.fn(async (path: string) => pages[path]);
-
-    const limits = await readPodMemoryLimits({ get } as never, 'db', [
+describe('nodeMemoryLimits', () => {
+  it('maps each node whose pod has a limit', () => {
+    const pods = [
+      pod('v-0', '10.0.0.5', { containers: [container('valkey', '768Mi', 6379)] }),
+      pod('v-1', '10.0.0.6', { containers: [container('valkey', undefined, 6379)] }),
+    ];
+    const { limits, unreadable } = nodeMemoryLimits(pods, [
       node({ id: 'aaa', host: '10.0.0.5' }),
       node({ id: 'bbb', host: '10.0.0.6' }),
       node({ id: 'ccc', host: '10.0.0.7' }),
     ]);
 
-    expect(get.mock.calls.map(([path]) => path)).toEqual(Object.keys(pages));
     expect(Array.from(limits)).toEqual([['aaa', 768 * MI]]);
+    expect(unreadable).toEqual([]);
   });
 
-  it('throws what the Kubernetes API answered, for the caller to judge', async () => {
-    const get = jest.fn().mockRejectedValue(new Error('Kubernetes API 403 on /api/v1/namespaces/db/pods'));
-    await expect(readPodMemoryLimits({ get } as never, 'db', [node()])).rejects.toThrow(/403/);
+  it('names the pods of the nodes whose limit it cannot read, and no other pod', () => {
+    const pods = [
+      pod('v-1', '10.0.0.6', { containers: [container('valkey', '1Kb', 6379)] }),
+      pod('v-0', '10.0.0.5', { containers: [container('valkey', '2Gi', 6379)], resources: { limits: { memory: 'lots' } } }),
+      pod('other', '10.0.0.9', { containers: [container('app', 'much', 8080)] }),
+    ];
+    const { limits, unreadable } = nodeMemoryLimits(pods, [node({ id: 'aaa', host: '10.0.0.5' }), node({ id: 'bbb', host: '10.0.0.6' })]);
+
+    expect(Array.from(limits)).toEqual([['aaa', 2 ** 31]]);
+    expect(unreadable).toEqual(['v-0 ("lots")', 'v-1 ("1Kb")']);
+  });
+});
+
+describe('PodReader', () => {
+  const PATH = '/api/v1/namespaces/db/pods?limit=500';
+  const valkey = (name: string, ip: string, memory?: string) => pod(name, ip, { containers: [container('valkey', memory, 6379)] });
+  const reader = (get: jest.Mock, enabled = true) => new PodReader({ get } as never, { enabled, reuseMs: 54_000 });
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('lists the namespace page by page and leaves finished pods out', async () => {
+    const pages: Record<string, { metadata: { continue?: string }; items: Pod[] }> = {
+      [PATH]: { metadata: { continue: 'next page' }, items: [valkey('v-0', '10.0.0.5', '768Mi'), pod('job-x', '10.0.0.5', {}, 'Succeeded')] },
+      [`${PATH}&continue=next%20page`]: { metadata: {}, items: [valkey('v-1', '10.0.0.6'), pod('old', '10.0.0.6', {}, 'Failed')] },
+    };
+    const get = jest.fn(async (path: string) => pages[path]);
+
+    const pods = await reader(get).read('db');
+
+    expect(get.mock.calls.map(([path]) => path)).toEqual(Object.keys(pages));
+    expect(pods.map((p) => p.metadata.name)).toEqual(['v-0', 'v-1']);
+  });
+
+  it('keeps of each pod only what finding it and reading its limit take', async () => {
+    const full = {
+      metadata: { name: 'v-0', namespace: 'db', uid: 'u-1', labels: { app: 'valkey' }, annotations: { note: 'x'.repeat(1000) }, managedFields: [{ manager: 'kubelet' }] },
+      spec: {
+        nodeName: 'worker-1',
+        volumes: [{ name: 'data' }],
+        resources: { limits: { memory: '1Gi', cpu: '2' }, requests: { memory: '1Gi' } },
+        containers: [
+          {
+            name: 'valkey',
+            image: 'valkey/valkey:9',
+            env: [{ name: 'PASSWORD', value: 'secret' }],
+            ports: [{ name: 'client', containerPort: 6379, protocol: 'TCP' }],
+            resources: { limits: { memory: '768Mi', cpu: '1' }, requests: { memory: '512Mi' } },
+          },
+        ],
+      },
+      status: {
+        phase: 'Running',
+        hostIP: '192.168.1.10',
+        podIP: '10.0.0.5',
+        podIPs: [{ ip: '10.0.0.5' }],
+        conditions: [{ type: 'Ready', status: 'True' }],
+        containerStatuses: [{ name: 'valkey', ready: true, image: 'valkey/valkey:9', resources: { limits: { memory: '512Mi', cpu: '1' } } }],
+      },
+    };
+    const get = jest.fn().mockResolvedValue({ metadata: {}, items: [full] });
+
+    const [kept] = await reader(get).read('db');
+
+    expect(kept).toEqual({
+      metadata: { name: 'v-0' },
+      spec: {
+        resources: { limits: { memory: '1Gi' } },
+        containers: [{ name: 'valkey', ports: [{ containerPort: 6379 }], resources: { limits: { memory: '768Mi' } } }],
+      },
+      status: {
+        phase: 'Running',
+        podIP: '10.0.0.5',
+        podIPs: [{ ip: '10.0.0.5' }],
+        containerStatuses: [{ name: 'valkey', resources: { limits: { memory: '512Mi' } } }],
+      },
+    });
+    expect(podMemoryLimit(kept, 6379)).toBe(512 * MI);
+    expect(podOf([kept], node())).toBe(kept);
+  });
+
+  it('reads a namespace once for callers that ask together, and each namespace for itself', async () => {
+    const get = jest.fn(async (path: string) => ({ metadata: {}, items: [valkey(path.includes('/db/') ? 'v-0' : 'w-0', '10.0.0.5', '768Mi')] }));
+    const pods = reader(get);
+
+    const [first, second, other] = await Promise.all([pods.read('db'), pods.read('db'), pods.read('staging')]);
+
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(second).toBe(first);
+    expect(other.map((p) => p.metadata.name)).toEqual(['w-0']);
+  });
+
+  it('reuses a read until it is older than asked for', async () => {
+    const get = jest.fn().mockResolvedValue({ metadata: {}, items: [] });
+    const pods = reader(get);
+    await pods.read('db');
+
+    await jest.advanceTimersByTimeAsync(53_999);
+    await pods.read('db');
+    expect(get).toHaveBeenCalledTimes(1);
+
+    // A caller that needs a younger read than the one at hand gets a new one.
+    await pods.read('db', 5_000);
+    expect(get).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(4_999);
+    await pods.read('db', 5_000);
+    expect(get).toHaveBeenCalledTimes(2);
+
+    await jest.advanceTimersByTimeAsync(54_000);
+    await pods.read('db');
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it('lets a refused read stand for a quarter of an hour, whatever age is asked for', async () => {
+    const get = jest.fn().mockRejectedValue(new KubeApiError(403, PATH, 'forbidden'));
+    const pods = reader(get);
+    await expect(pods.read('db')).rejects.toThrow(/403/);
+
+    await jest.advanceTimersByTimeAsync(POD_READ_FORBIDDEN_RETRY_MS - 1);
+    await expect(pods.read('db', 5_000)).rejects.toThrow(/403/);
+    expect(get).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(1);
+    get.mockResolvedValue({ metadata: {}, items: [valkey('v-0', '10.0.0.5', '768Mi')] });
+    expect(await pods.read('db')).toHaveLength(1);
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets any other failure stand for a few seconds only', async () => {
+    const get = jest.fn().mockRejectedValue(new KubeApiError(500, PATH, 'etcd unavailable'));
+    const pods = reader(get);
+    await expect(pods.read('db')).rejects.toThrow(/500/);
+    await expect(pods.read('db')).rejects.toThrow(/500/);
+    expect(get).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(POD_READ_FAILED_RETRY_MS);
+    await expect(pods.read('db')).rejects.toThrow(/500/);
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives up on a read that takes too long, and ends the request', async () => {
+    let signal: AbortSignal | undefined;
+    const get = jest.fn((_path: string, given: AbortSignal) => {
+      signal = given;
+      return new Promise(() => undefined);
+    });
+    const failed = reader(get).read('db').catch((err: Error) => err.message);
+
+    await jest.advanceTimersByTimeAsync(POD_READ_TIMEOUT_MS - 1);
+    expect(signal?.aborted).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+
+    expect(await failed).toBe('the pods of db were not read within 3s');
+    expect(signal?.aborted).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('leaves no timer behind after a read that answered', async () => {
+    const get = jest.fn().mockResolvedValue({ metadata: {}, items: [] });
+    await reader(get).read('db');
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('never asks the API when it is told not to read pods', async () => {
+    const get = jest.fn();
+    expect(await reader(get, false).read('db')).toEqual([]);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it('forgets a namespace nobody asks about any more', async () => {
+    const get = jest.fn().mockResolvedValue({ metadata: {}, items: [] });
+    const pods = reader(get);
+    await pods.read('gone');
+    await jest.advanceTimersByTimeAsync(54_000);
+    await pods.read('db');
+
+    expect(Array.from((pods as unknown as { reads: Map<string, unknown> }).reads.keys())).toEqual(['db']);
   });
 });

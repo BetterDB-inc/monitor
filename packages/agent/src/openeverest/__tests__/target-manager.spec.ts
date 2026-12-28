@@ -9,7 +9,7 @@ class FakeTarget {
   stopped = false;
   settingsChanges = 0;
 
-  constructor(readonly options: { ref: { cluster: string; namespace: string; instance: string }; clusterId?: string; fingerprintKey?: Buffer }) {
+  constructor(readonly options: { ref: { cluster: string; namespace: string; instance: string }; clusterId?: string; fingerprintKey?: Buffer; pods?: { read(namespace: string): Promise<unknown[]> } }) {
     mockTargets.push(this);
   }
 
@@ -150,6 +150,7 @@ function config(overrides: Partial<OpenEverestConfig> = {}): OpenEverestConfig {
     watchNamespaces: [],
     localCluster: 'main',
     rediscoverIntervalMs: 60_000,
+    readPods: true,
     ...overrides,
   };
 }
@@ -199,6 +200,37 @@ describe('TargetManager opt-ins', () => {
     expect(keys).toHaveLength(4);
     expect(new Set(keys)).toEqual(new Set([Buffer.alloc(32, 5).toString('hex')]));
     await restarted.stop();
+  });
+
+  it('hands every target the one reader of pods, so the instances of a namespace share a read', async () => {
+    const kube = new FakeKube();
+    kube.objects.set(INSTANCES, [instance('db', 'orders'), instance('db', 'sessions')]);
+    kube.configMap = { metadata: { name: 'targets', resourceVersion: '1' }, data: { main__db__orders: '{}', main__db__sessions: '{}' } };
+    const { manager } = build(kube);
+    await manager.start();
+    await flush();
+    const list = jest.spyOn(kube, 'get');
+
+    const [orders, sessions] = mockTargets.map((t) => t.options.pods);
+    expect(orders).toBeDefined();
+    expect(sessions).toBe(orders);
+    await Promise.all([orders?.read('db'), sessions?.read('db')]);
+    expect(list.mock.calls.filter(([path]) => path.startsWith('/api/v1/namespaces/db/pods'))).toHaveLength(1);
+    await manager.stop();
+  });
+
+  it('gives the targets a reader that never asks for pods when BETTERDB_READ_PODS is off', async () => {
+    const kube = new FakeKube();
+    kube.objects.set(INSTANCES, [instance('db', 'orders')]);
+    kube.configMap = { metadata: { name: 'targets', resourceVersion: '1' }, data: { main__db__orders: '{}' } };
+    const { manager } = build(kube, { readPods: false });
+    await manager.start();
+    await flush();
+    const list = jest.spyOn(kube, 'get');
+
+    expect(await mockTargets[0].options.pods?.read('db')).toEqual([]);
+    expect(list).not.toHaveBeenCalled();
+    await manager.stop();
   });
 
   it('prunes opt-ins whose Instance no longer exists once the informers have listed', async () => {
