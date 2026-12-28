@@ -1,9 +1,11 @@
 import {
   HOST_MEMORY_CONTAINER_RATIO,
   MEMORY_LIMIT_MAX_BYTES,
+  MEMORY_LIMIT_MIN_BYTES,
   effectiveMemoryLimit,
   hostMemoryLooksShared,
   memoryLimitBasisText,
+  memoryLimitLooksMissing,
   normalizeMemoryLimitBytes,
 } from '../memory-limit';
 
@@ -11,15 +13,21 @@ const MiB = 1024 * 1024;
 const GiB = 1024 * MiB;
 
 describe('normalizeMemoryLimitBytes', () => {
-  it('keeps whole bytes above 0, also when stored as text', () => {
+  it('keeps whole bytes from 1 MiB up, also when stored as text', () => {
+    expect(MEMORY_LIMIT_MIN_BYTES).toBe(MiB);
     expect(normalizeMemoryLimitBytes(768 * MiB)).toBe(768 * MiB);
     expect(normalizeMemoryLimitBytes('805306368')).toBe(805306368);
+    expect(normalizeMemoryLimitBytes(MiB)).toBe(MiB);
     expect(normalizeMemoryLimitBytes(MEMORY_LIMIT_MAX_BYTES)).toBe(MEMORY_LIMIT_MAX_BYTES);
   });
 
   it.each([
     0,
     -1,
+    1,
+    768,
+    MiB - 1,
+    '768',
     1.5,
     NaN,
     Infinity,
@@ -60,6 +68,17 @@ describe('effectiveMemoryLimit', () => {
     });
   });
 
+  it('takes the host memory when the limit is the whole of it', () => {
+    expect(effectiveMemoryLimit({ bytes: 8 * GiB, basis: 'explicit' }, 8 * GiB)).toEqual({
+      bytes: 8 * GiB,
+      basis: 'host',
+    });
+    expect(effectiveMemoryLimit({ bytes: 8 * GiB - 1, basis: 'explicit' }, 8 * GiB)).toEqual({
+      bytes: 8 * GiB - 1,
+      basis: 'explicit',
+    });
+  });
+
   it('is null when neither is known', () => {
     expect(effectiveMemoryLimit(null, null)).toBeNull();
     expect(effectiveMemoryLimit(null, 0)).toBeNull();
@@ -84,6 +103,22 @@ describe('hostMemoryLooksShared', () => {
     expect(hostMemoryLooksShared(null, 64 * GiB)).toBe(false);
     expect(hostMemoryLooksShared(512 * MiB, null)).toBe(false);
     expect(hostMemoryLooksShared(512 * MiB, 0)).toBe(false);
+  });
+});
+
+describe('memoryLimitLooksMissing', () => {
+  it('holds when no limit is known and the host memory looks shared', () => {
+    expect(memoryLimitLooksMissing(false, 512 * MiB, 8_287_539_200)).toBe(true);
+  });
+
+  it('does not hold once a limit is known, also one above the host memory', () => {
+    expect(memoryLimitLooksMissing(true, 512 * MiB, 8_287_539_200)).toBe(false);
+  });
+
+  it('does not hold on a host sized for its maxmemory', () => {
+    expect(memoryLimitLooksMissing(false, 4 * GiB, 8 * GiB)).toBe(false);
+    expect(memoryLimitLooksMissing(false, null, 8 * GiB)).toBe(false);
+    expect(memoryLimitLooksMissing(false, 512 * MiB, null)).toBe(false);
   });
 });
 

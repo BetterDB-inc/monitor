@@ -1,26 +1,29 @@
 import { useState } from 'react';
 import type { Connection } from '../../hooks/useConnection';
-import { MIB, memoryLimitBytesOf, memoryLimitText } from './memoryLimitCopy';
+import {
+  inheritedLimitText,
+  memoryLimitBytesOf,
+  memoryLimitInput,
+  memoryLimitText,
+} from './memoryLimitCopy';
 
 /**
  * The connection's memory limit: what its node may use before it is killed, which a server in
- * a container does not report. The fork memory check is judged against it. A cluster or
- * Sentinel member without one takes its seed's.
+ * a container does not report. The fork memory check is judged against it. Without one of its
+ * own the connection shows the limit that applies from elsewhere, which setting one overrides.
  */
 export function MemoryLimitSetting({
   connection,
-  seed,
   onSave,
 }: {
   connection: Connection;
-  seed?: Connection;
   onSave: (connection: Connection, memoryLimitBytes: number | null) => Promise<void>;
 }) {
   const [editing, setEditing] = useState(false);
   const [input, setInput] = useState('');
   const [saving, setSaving] = useState(false);
   const own = connection.memoryLimitBytes;
-  const inherited = own === undefined ? seed?.memoryLimitBytes : undefined;
+  const inherited = own === undefined ? connection.inheritedMemoryLimit : undefined;
   const bytes = memoryLimitBytesOf(input);
 
   const save = async (value: number | null) => {
@@ -35,6 +38,12 @@ export function MemoryLimitSetting({
     }
   };
 
+  // The field shows the stored bytes to one decimal, so sending it unedited would change them.
+  const saveInput = () => {
+    if (own !== undefined && input === memoryLimitInput(own)) setEditing(false);
+    else if (bytes !== null) void save(bytes);
+  };
+
   if (!editing) {
     return (
       <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
@@ -43,7 +52,7 @@ export function MemoryLimitSetting({
           {own !== undefined
             ? memoryLimitText(own)
             : inherited !== undefined
-              ? `${memoryLimitText(inherited)} (from ${seed?.name})`
+              ? inheritedLimitText(inherited)
               : 'not set'}
         </span>
         <button
@@ -51,11 +60,11 @@ export function MemoryLimitSetting({
           className="underline hover:text-foreground"
           title="The memory this node may use before it is killed, such as its container limit. The fork memory check is judged against it; without one it is judged against the host's memory."
           onClick={() => {
-            setInput(own !== undefined ? String(Number((own / MIB).toFixed(1))) : '');
+            setInput(own !== undefined ? memoryLimitInput(own) : '');
             setEditing(true);
           }}
         >
-          {own !== undefined ? 'Change' : 'Set'}
+          {own !== undefined ? 'Change' : inherited !== undefined ? 'Override' : 'Set'}
         </button>
       </div>
     );
@@ -80,7 +89,7 @@ export function MemoryLimitSetting({
         type="button"
         className="px-2 py-0.5 border rounded hover:bg-muted disabled:opacity-50"
         disabled={saving || bytes === null}
-        onClick={() => bytes !== null && save(bytes)}
+        onClick={saveInput}
       >
         Save
       </button>

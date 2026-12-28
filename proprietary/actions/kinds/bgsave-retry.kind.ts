@@ -39,7 +39,7 @@ export const BGSAVE_RETRY_NOTE_EVERY_MS = 30_000;
 export const BGSAVE_LAST_READ_FAILED = 'BetterDB could not read the node at the end of the watch.';
 // Added to a proposal for a node whose fork memory check may read lower than it is.
 export const BGSAVE_FORK_CHECK_ON_HOST_NOTE =
-  "The fork memory check of this node is judged against the host's memory, and its maxmemory is a small part of that, which suggests a container with a lower limit. If so, the check reads lower than it is: set the connection's memory limit for it to count the limit.";
+  "The fork memory check of this node is judged against the host's memory, and its maxmemory is a small part of that, which suggests a container with a lower limit. If so, the check reads lower than it is: set the connection's memory limit for it to count the limit (an agent connection takes none).";
 
 export interface BgsaveRetryClusterPort {
   failedSnapshots(connectionId: string): FailedSnapshotHeld[];

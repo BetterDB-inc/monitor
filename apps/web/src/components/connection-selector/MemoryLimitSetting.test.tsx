@@ -26,12 +26,20 @@ describe('memoryLimitText', () => {
 describe('memoryLimitBytesOf', () => {
   it('reads MiB as bytes', () => {
     expect(memoryLimitBytesOf('768')).toBe(805306368);
-    expect(memoryLimitBytesOf(' 0.5 ')).toBe(524288);
+    expect(memoryLimitBytesOf(' 1.5 ')).toBe(1572864);
   });
 
-  it.each(['', ' ', '0', '-1', 'abc'])('takes %j as no limit', (input) => {
-    expect(memoryLimitBytesOf(input)).toBeNull();
+  it('takes what the API takes: 1 MiB to 64 TiB', () => {
+    expect(memoryLimitBytesOf('1')).toBe(MIB);
+    expect(memoryLimitBytesOf('67108864')).toBe(64 * 1024 ** 4);
   });
+
+  it.each(['', ' ', '0', '-1', 'abc', '0.5', '0.0000001', '67108865', '1e308', 'Infinity'])(
+    'takes %j as no limit',
+    (input) => {
+      expect(memoryLimitBytesOf(input)).toBeNull();
+    },
+  );
 });
 
 describe('MemoryLimitSetting', () => {
@@ -53,25 +61,47 @@ describe('MemoryLimitSetting', () => {
     expect(screen.getByTestId('memory-limit-conn-1')).toHaveTextContent('Memory limit: 768 MiB');
   });
 
-  it("shows a member its seed's limit, and its own once it has one", () => {
-    const seed = connection({ id: 'seed', name: 'prod', memoryLimitBytes: 1024 * MIB });
-    const { rerender } = render(
-      <MemoryLimitSetting connection={connection()} seed={seed} onSave={vi.fn()} />,
-    );
+  it.each([
+    ['environment', 'Memory limit: 768 MiB, from DB_MEMORY_LIMIT_BYTES'],
+    ['seed', 'Memory limit: 768 MiB, from the seed connection'],
+    ['platform', 'Memory limit: 768 MiB, reported by the platform'],
+  ] as const)(
+    'shows a limit that applies from the %s, and offers to override it',
+    (source, text) => {
+      render(
+        <MemoryLimitSetting
+          connection={connection({ inheritedMemoryLimit: { bytes: 768 * MIB, source } })}
+          onSave={vi.fn()}
+        />,
+      );
 
-    expect(screen.getByTestId('memory-limit-conn-1')).toHaveTextContent(
-      'Memory limit: 1 GiB (from prod)',
+      expect(screen.getByTestId('memory-limit-conn-1')).toHaveTextContent(text);
+      expect(screen.getByRole('button', { name: 'Override' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Set' })).not.toBeInTheDocument();
+    },
+  );
+
+  it('shows the inherited limit again once its own is cleared', () => {
+    const { rerender } = render(
+      <MemoryLimitSetting
+        connection={connection({ memoryLimitBytes: 512 * MIB })}
+        onSave={vi.fn()}
+      />,
     );
+    expect(screen.getByTestId('memory-limit-conn-1')).toHaveTextContent('Memory limit: 512 MiB');
 
     rerender(
       <MemoryLimitSetting
-        connection={connection({ memoryLimitBytes: 512 * MIB })}
-        seed={seed}
+        connection={connection({
+          inheritedMemoryLimit: { bytes: 1024 * MIB, source: 'environment' },
+        })}
         onSave={vi.fn()}
       />,
     );
 
-    expect(screen.getByTestId('memory-limit-conn-1')).toHaveTextContent('Memory limit: 512 MiB');
+    expect(screen.getByTestId('memory-limit-conn-1')).toHaveTextContent(
+      'Memory limit: 1 GiB, from DB_MEMORY_LIMIT_BYTES',
+    );
   });
 
   it('saves a limit typed in MiB as bytes', async () => {
@@ -99,6 +129,57 @@ describe('MemoryLimitSetting', () => {
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
   });
 
+  it.each(['1e308', '0.0000001', '805306368'])(
+    'does not save %s MiB, which is outside what the API takes',
+    (typed) => {
+      const onSave = vi.fn().mockResolvedValue(undefined);
+      render(
+        <MemoryLimitSetting
+          connection={connection({ memoryLimitBytes: 768 * MIB })}
+          onSave={onSave}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+      fireEvent.change(screen.getByLabelText('Memory limit in MiB'), { target: { value: typed } });
+
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      expect(onSave).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves a limit that was not edited as stored, to the byte', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(
+      <MemoryLimitSetting
+        connection={connection({ memoryLimitBytes: 500000000 })}
+        onSave={onSave}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+    expect(screen.getByLabelText('Memory limit in MiB')).toHaveValue(476.8);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument(),
+    );
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('saves a limit that was edited', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const conn = connection({ memoryLimitBytes: 500000000 });
+    render(<MemoryLimitSetting connection={conn} onSave={onSave} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+    fireEvent.change(screen.getByLabelText('Memory limit in MiB'), { target: { value: '512' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(conn, 512 * MIB));
+  });
+
   it('clears a limit that is set', async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     const conn = connection({ memoryLimitBytes: 768 * MIB });
@@ -112,11 +193,14 @@ describe('MemoryLimitSetting', () => {
   });
 
   it('offers no Clear when there is nothing of its own to clear', () => {
-    const seed = connection({ id: 'seed', name: 'prod', memoryLimitBytes: 1024 * MIB });
-    render(<MemoryLimitSetting connection={connection()} seed={seed} onSave={vi.fn()} />);
+    const inheritedMemoryLimit = { bytes: 1024 * MIB, source: 'seed' as const };
+    render(
+      <MemoryLimitSetting connection={connection({ inheritedMemoryLimit })} onSave={vi.fn()} />,
+    );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Override' }));
 
+    expect(screen.getByLabelText('Memory limit in MiB')).toHaveValue(null);
     expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument();
   });
 

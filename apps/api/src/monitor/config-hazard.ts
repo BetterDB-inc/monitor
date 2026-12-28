@@ -7,7 +7,7 @@
  */
 
 import { ConfigHazardFinding } from '@betterdb/shared';
-import { hostMemoryLooksShared } from '../connections/memory-limit';
+import { memoryLimitLooksMissing } from '../connections/memory-limit';
 
 export type { ConfigHazardFinding };
 
@@ -449,14 +449,16 @@ function gigabytes(bytes: number): string {
  * known for the node, and a server in a container reports the host's RAM, not
  * its limit. That cannot be read from the server, so this is a guess from the
  * one sign there is: maxmemory set to a small part of the host's RAM (see
- * hostMemoryLooksShared). Standing and info-level; setting the connection's
- * memory limit clears it, also on a host that only looks like one.
+ * memoryLimitLooksMissing, which the note on a snapshot retry goes by too).
+ * Standing and info-level; setting the connection's memory limit clears it,
+ * also on a host that only looks like one.
  */
 export function evaluateForkCheckBasisHazard(
   input: ForkCheckBasisInput,
 ): ConfigHazardFinding | null {
-  if (input.limitKnown) return null;
-  if (!hostMemoryLooksShared(input.maxmemory, input.totalSystemMemory)) return null;
+  if (!memoryLimitLooksMissing(input.limitKnown, input.maxmemory, input.totalSystemMemory)) {
+    return null;
+  }
   const host = gigabytes(input.totalSystemMemory as number);
   const maxmemory = gigabytes(input.maxmemory as number);
   return {
@@ -470,7 +472,8 @@ export function evaluateForkCheckBasisHazard(
       `runs in a container, set the connection's memory limit to the container's (Manage ` +
       `connections, or DB_MEMORY_LIMIT_BYTES for the connection from the environment): until ` +
       `then a save that would be killed at the limit can read as safe. If it runs on the host ` +
-      `itself, set the limit to the host's memory to clear this.`,
+      `itself, set the limit to the host's memory or above to clear this: the check stays ` +
+      `judged against the host's memory.`,
   };
 }
 

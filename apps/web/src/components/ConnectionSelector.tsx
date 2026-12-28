@@ -553,12 +553,8 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
                 {conn.autoRegisterNodes === undefined ? ' (default)' : ''}
               </label>
             )}
-            {!retired && conn.connectionType !== 'external' && (
-              <MemoryLimitSetting
-                connection={conn}
-                seed={connections.find((c) => c.id === conn.membership?.seedId)}
-                onSave={handleSetMemoryLimit}
-              />
+            {!retired && conn.connectionType !== 'external' && conn.connectionType !== 'agent' && (
+              <MemoryLimitSetting connection={conn} onSave={handleSetMemoryLimit} />
             )}
           </div>
         </div>
