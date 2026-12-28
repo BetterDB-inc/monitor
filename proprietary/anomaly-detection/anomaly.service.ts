@@ -31,7 +31,7 @@ import { withTimeout } from '@app/common/utils/with-timeout';
 import { isNegativeEnvValue } from '@app/common/utils/env-bool';
 import { isAuthErrorReply } from '@app/common/utils/auth-error';
 import { dialsDataNodes } from '@app/connections/data-node-reach';
-import { effectiveMemoryLimit, hostMemoryLooksShared } from '@app/connections/memory-limit';
+import { memoryLimitLooksMissing } from '@app/connections/memory-limit';
 import { isProxyClient } from '@app/common/services/proxy-log-entries';
 import {
   WEBHOOK_EVENTS_PRO_SERVICE,
@@ -482,6 +482,7 @@ import {
   createForkMemoryState,
   evaluateForkMemoryRisk,
   forkAlertScore,
+  forkLimitSetting,
 } from './fork-memory-risk-detector';
 import { ReplicationStreamSample, ReplicationStreamTracker } from './replication-stream';
 import { OutboxEntry, PendingSave, PersistenceOutbox } from './anomaly-persistence-outbox';
@@ -1425,8 +1426,8 @@ export class AnomalyService
   // cumulative counter (which never resets on AOF-only deployments).
   private forkMemoryState = new Map<string, ForkMemoryState>();
   private forkMemLastChanges = new Map<string, { changes: number; ts: number }>();
-  // Nodes whose fork memory check is judged against the host's RAM while maxmemory suggests a
-  // container with a lower limit.
+  // Nodes with no known memory limit whose fork memory check is judged against the host's RAM
+  // while maxmemory suggests a container with a lower limit.
   private forkMemoryOnSharedHost = new Map<string, true>();
   private replicationStream = new ReplicationStreamTracker();
   private backlogCoverage = new Map<string, BacklogCoverageState>();
@@ -6203,8 +6204,11 @@ export class AnomalyService
             nodeId,
           );
     if (
-      effectiveMemoryLimit(memoryLimit, systemMemory)?.basis === 'host' &&
-      hostMemoryLooksShared(this.parseNumber(info.maxmemory), systemMemory)
+      memoryLimitLooksMissing(
+        memoryLimit !== null,
+        this.parseNumber(info.maxmemory),
+        systemMemory,
+      )
     ) {
       this.forkMemoryOnSharedHost.set(key, true);
     } else {
@@ -6232,7 +6236,7 @@ export class AnomalyService
     // 80% warning: RAM on the host basis, the node's memory limit otherwise.
     const values = [
       {
-        setting: finding.basis === 'host' ? 'total_system_memory' : 'memory limit',
+        setting: forkLimitSetting(finding.basis),
         current: megabytes(finding.limitBytes, false),
         target: megabytes(
           (finding.projectedFraction * finding.limitBytes) / (FORK_OOM_WARN_FRACTION - 0.1),
@@ -6689,9 +6693,9 @@ export class AnomalyService
   }
 
   /**
-   * Whether the fork memory check of the node at this address is judged against the host's RAM
-   * while its maxmemory suggests a container with a lower limit, so that it may read lower than
-   * it is. Looked up as forkRiskCritical does.
+   * Whether the fork memory check of the node at this address, with no known memory limit, is
+   * judged against the host's RAM while its maxmemory suggests a container with a lower limit,
+   * so that it may read lower than it is. Looked up as forkRiskCritical does.
    */
   forkRiskOnSharedHost(connectionId: string, nodeAddr: string): boolean {
     return this.slotMovePeersOf(connectionId).some((peer) => {

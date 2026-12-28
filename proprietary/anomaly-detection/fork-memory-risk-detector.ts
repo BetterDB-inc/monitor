@@ -35,8 +35,9 @@
  * Both paths divide by the node's memory limit when one is known (the
  * connection's setting, or the platform's): in a container total_system_memory
  * is the host's RAM, far above the cgroup limit the kernel kills at. Without a
- * known limit they divide by total_system_memory. The projected peak is the
- * same either way; every finding names the basis it was judged against.
+ * known limit, or with one at or above total_system_memory, they divide by
+ * total_system_memory. The projected peak is the same either way; every
+ * finding names the basis it was judged against.
  */
 import {
   KnownMemoryLimit,
@@ -136,10 +137,11 @@ const OVERCOMMIT_REMEDY =
   'Ensure vm.overcommit_memory=1 (not readable from INFO — verify on the host) and enough RAM ' +
   'headroom, reduce the write burst during saves, or consider a replica-offloaded / forkless save.';
 
-// Under a memory limit the kernel kills at the limit whatever vm.overcommit_memory says.
+// Under a memory limit the kernel kills at the limit whatever vm.overcommit_memory says. The
+// limit to raise is the container's own, not the figure the connection was given.
 const LIMIT_REMEDY =
-  'Raise the memory limit or lower maxmemory so a fork has room, reduce the write burst during ' +
-  'saves, or consider a replica-offloaded / forkless save.';
+  "Raise the container's or pod's memory limit, or lower maxmemory, so a fork has room, reduce " +
+  'the write burst during saves, or consider a replica-offloaded / forkless save.';
 
 function remedy(basis: MemoryLimitBasis): string {
   return basis === 'host' ? OVERCOMMIT_REMEDY : LIMIT_REMEDY;
@@ -148,6 +150,16 @@ function remedy(basis: MemoryLimitBasis): string {
 // What the peak would run past, as the sentence names it.
 function ceiling(basis: MemoryLimitBasis): string {
   return basis === 'host' ? 'available RAM' : 'the limit';
+}
+
+/**
+ * The setting an event's value to raise is named after: the host's RAM, or the
+ * limit of the container the node runs in, which is not the field in BetterDB
+ * and not maxmemory. No sequence rule's recommendation names either, so an
+ * incident match does not list the value under text that does not mention it.
+ */
+export function forkLimitSetting(basis: MemoryLimitBasis): string {
+  return basis === 'host' ? 'total_system_memory' : 'container_memory_limit';
 }
 
 function saveLabel(input: ForkMemoryInput): string {

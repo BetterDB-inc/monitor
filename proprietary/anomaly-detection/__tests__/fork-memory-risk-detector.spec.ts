@@ -7,6 +7,7 @@ import {
   acknowledgeForkMemoryFinding,
   createForkMemoryState,
   evaluateForkMemoryRisk,
+  forkLimitSetting,
 } from '../fork-memory-risk-detector';
 
 const GB = 1024 * 1024 * 1024;
@@ -452,7 +453,10 @@ describe('evaluateForkMemoryRisk', () => {
       for (const finding of [live, next]) {
         expect(finding!.basis).toBe(basis);
         expect(finding!.message).toContain(`of ${text}`);
-        expect(finding!.message).toContain('Raise the memory limit or lower maxmemory');
+        expect(finding!.message).toContain(
+          "Raise the container's or pod's memory limit, or lower maxmemory,",
+        );
+        expect(finding!.message).not.toContain('Raise the memory limit');
         expect(finding!.message).not.toContain('total system memory');
         expect(finding!.message).not.toContain('vm.overcommit_memory');
       }
@@ -480,6 +484,22 @@ describe('evaluateForkMemoryRisk', () => {
       );
 
       expect(finding).toMatchObject({ level: 'warning', basis: 'host', limitBytes: LIMIT });
+    });
+
+    it('keeps the host wording and advice when the limit is the whole host memory', () => {
+      const finding = evaluate(
+        save(150, { totalSystemMemory: LIMIT, memoryLimit: { bytes: LIMIT, basis: 'explicit' } }),
+      );
+
+      expect(finding).toMatchObject({ level: 'warning', basis: 'host', limitBytes: LIMIT });
+      expect(finding!.message).toContain('of total system memory (768MB)');
+      expect(finding!.message).toContain('vm.overcommit_memory=1');
+    });
+
+    it('names the value to raise after what the peak was judged against', () => {
+      expect(forkLimitSetting('host')).toBe('total_system_memory');
+      expect(forkLimitSetting('explicit')).toBe('container_memory_limit');
+      expect(forkLimitSetting('platform')).toBe('container_memory_limit');
     });
 
     it('escalates a node already acknowledged on the host basis once a limit is set', () => {

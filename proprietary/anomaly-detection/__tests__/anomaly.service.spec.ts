@@ -26965,6 +26965,39 @@ describe('AnomalyService', () => {
       expect(forkEntry(aged)?.values).toEqual(expected);
     });
 
+    it('leaves a fork target on the memory limit out of a match whose text does not name it', async () => {
+      const GB = 1024 ** 3;
+      const forking = {
+        bytes: 2000,
+        syncFull: 1,
+        replicaState: 'send_bulk',
+        memory: {
+          used_memory: String(9 * GB),
+          used_memory_rss: String(9 * GB),
+          total_system_memory: String(64 * GB),
+        },
+        persistence: { rdb_bgsave_in_progress: '1', current_cow_size: '0' },
+      };
+      (service as any).connectionRegistry.knownMemoryLimit.mockReturnValue({
+        bytes: 10 * GB,
+        basis: 'explicit',
+      });
+      await pollPrimary({ bytes: 2000 });
+      await pollPrimary({ bytes: 2000, replica: false });
+      await pollPrimary({ bytes: 2000, syncFull: 1, replicaState: 'wait_bgsave' });
+      await pollPrimary(forking);
+      await pollPrimary(forking);
+      await (service as any).tickIncidentTimelines(clock);
+
+      const expected = [
+        { setting: 'container_memory_limit', current: 10240, target: 13166, unit: 'MB' },
+      ];
+      const [incident] = (service as any).liveIncidents;
+      expect(events(MetricType.FORK_MEMORY_RISK)[0].values).toEqual(expected);
+      expect(incident.matchedPatterns).toEqual([AnomalyPattern.RECOVERY_AMPLIFICATION]);
+      expect(incident.sequenceMatches[0].values).toBeUndefined();
+    });
+
     it('keeps values after the emitting connection leaves the scope', async () => {
       const registry = (service as any).connectionRegistry;
       registry.getConfig.mockImplementation((id: string) =>
@@ -33703,7 +33736,7 @@ describe('AnomalyService', () => {
             severity: AnomalySeverity.WARNING,
             value: 85,
             // 650 MiB projected peak / 0.7 = 928.6 MiB, rounded up
-            values: [{ setting: 'memory limit', current: 768, target: 929, unit: 'MB' }],
+            values: [{ setting: 'container_memory_limit', current: 768, target: 929, unit: 'MB' }],
           });
           expect(events()[0].message).toContain("84.6% of the connection's memory limit (768MB)");
           expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
@@ -33728,6 +33761,19 @@ describe('AnomalyService', () => {
 
           expect(events()).toHaveLength(1);
           expect(events()[0].severity).toBe(AnomalySeverity.CRITICAL);
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it('is judged against the host, and is no guess, with a limit of the whole host', async () => {
+          limit(8 * 1024 * MiB, 'explicit');
+          const full = container(0);
+          full.memory.used_memory_rss = String(7000 * MiB);
+          await pollWith(full, 2);
+
+          expect(events()).toHaveLength(1);
+          expect(events()[0].message).toContain('of total system memory');
+          expect(events()[0].message).toContain('vm.overcommit_memory=1');
+          expect(events()[0].values?.[0].setting).toBe('total_system_memory');
           expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
         });
 

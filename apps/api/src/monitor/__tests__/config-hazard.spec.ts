@@ -394,7 +394,9 @@ describe('evaluateForkCheckBasisHazard', () => {
     const finding = evaluateForkCheckBasisHazard(container);
 
     expect(finding?.message).toContain('so this is a guess');
-    expect(finding?.message).toContain("set the limit to the host's memory to clear this");
+    expect(finding?.message).toContain(
+      "set the limit to the host's memory or above to clear this: the check stays judged against the host's memory",
+    );
   });
 
   it('is quiet once a memory limit is known', () => {

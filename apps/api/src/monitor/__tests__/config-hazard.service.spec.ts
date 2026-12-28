@@ -476,6 +476,12 @@ describe('ConfigHazardService', () => {
       expect(await service.getHazards('conn-1')).toEqual([]);
     });
 
+    it('is quiet with a limit of the whole host, which the check does not divide by', async () => {
+      knownMemoryLimit.mockReturnValue({ bytes: 8 * 1024 * MiB, basis: 'explicit' });
+
+      expect(await service.getHazards('conn-1')).toEqual([]);
+    });
+
     it('clears once the cached probe expires after the limit is set', async () => {
       expect(await service.getHazards('conn-1')).toHaveLength(1);
 
