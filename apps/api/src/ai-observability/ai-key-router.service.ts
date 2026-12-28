@@ -32,10 +32,54 @@ function answersAt(node: DiscoveredNode, address: string): boolean {
   return node.hostname !== undefined && `${node.hostname}:${port}` === address;
 }
 
+// A redirect without a host (":6381", or "?:6381" where a hostname is
+// preferred and none is set) names a port on the host of the node that sent it.
+function onHostOf(sender: DiscoveredNode | undefined, address: string): string {
+  const colon = address.lastIndexOf(':');
+  const host = address.slice(0, colon);
+  if (!sender || (host !== '' && host !== '?')) return address;
+  const own = sender.address.split('@')[0];
+  return `${own.slice(0, own.lastIndexOf(':'))}${address.slice(colon)}`;
+}
+
 type ClusterMember = DatabaseConnectionConfig & { membership: TopologyMembership };
 
 const isClusterMember = (config: DatabaseConnectionConfig | null): config is ClusterMember =>
   config?.membership?.source === 'cluster' && config.membership.retiredAt === undefined;
+
+// Capabilities are unknown until the connection has connected once: its own
+// client reads then, and the read says why it fails.
+function inClusterMode(client: DatabasePort): boolean {
+  try {
+    return client.getCapabilities().clusterEnabled === true;
+  } catch {
+    return false;
+  }
+}
+
+// A node that does not answer has the topology read again at most this often
+// for a connection: every read on it fails until its shard has failed over.
+const TOPOLOGY_REREAD_INTERVAL_MS = 10_000;
+
+// A reply of the server. A refused password is the cause of the error that the
+// node's client could not be opened.
+const isReply = (err: unknown): boolean =>
+  err instanceof Error && (err.name === 'ReplyError' || isReply(err.cause));
+
+/**
+ * A read that failed on another node of the cluster than the connection's
+ * own, with the message of what failed. `answered` is false when the node
+ * gave no reply: nothing answers at its address, or the command timed out.
+ */
+export class NodeReadError extends Error {
+  constructor(
+    readonly address: string,
+    readonly answered: boolean,
+    cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
 
 /**
  * The AI registry, heartbeat and stats keys of one cluster hash to different
@@ -50,6 +94,8 @@ export class AiKeyRouter {
   // One reader per connection, so callers can tell a client they have seen
   // before; rebuilt when the registry hands out another client for it.
   private readonly readers = new Map<string, { client: DatabasePort; reader: KeyReader }>();
+  // When a node that did not answer last had each connection's topology read again.
+  private readonly topologyRereadAt = new Map<string, number>();
 
   constructor(
     private readonly registry: ConnectionRegistry,
@@ -89,11 +135,7 @@ export class AiKeyRouter {
    */
   readerFor(connectionId: string | undefined, client: DatabasePort): KeyReader {
     const id = connectionId ?? this.registry.getDefaultId() ?? undefined;
-    if (
-      !id ||
-      !client.getCapabilities().clusterEnabled ||
-      !dialsDataNodes(this.registry.getConfig(id))
-    ) {
+    if (!id || !inClusterMode(client) || !dialsDataNodes(this.registry.getConfig(id))) {
       return client;
     }
     const known = this.readers.get(id);
@@ -105,6 +147,7 @@ export class AiKeyRouter {
 
   forget(connectionId: string): void {
     this.readers.delete(connectionId);
+    this.topologyRereadAt.delete(connectionId);
   }
 
   private async route(
@@ -118,17 +161,22 @@ export class AiKeyRouter {
       return await this.callOn(connectionId, seed, owner, command, args);
     } catch (err) {
       const redirect = redirectOf(err);
-      if (!redirect) throw err;
+      if (!redirect) throw this.failedOn(connectionId, owner, err, true);
       // MOVED: the slot has another owner than the topology read said, so
       // read it again. ASK: the slot is being moved and this one key is
       // already on the target, which answers it only after ASKING.
       if (redirect.kind === 'MOVED') this.clusterDiscovery.forgetTopology(connectionId);
-      const target = await this.nodeAt(connectionId, redirect.address);
+      const target = await this.nodeAt(connectionId, redirect.address, owner);
       if (!target) throw err;
-      if (redirect.kind === 'MOVED') {
-        return this.callOn(connectionId, seed, target, command, args);
+      try {
+        if (redirect.kind === 'MOVED') {
+          return await this.callOn(connectionId, seed, target, command, args);
+        }
+        return await this.callAsking(connectionId, seed, target, command, args);
+      } catch (again) {
+        // MOVED had the topology read again already.
+        throw this.failedOn(connectionId, target, again, redirect.kind === 'ASK');
       }
-      return this.callAsking(connectionId, seed, target, command, args);
     }
   }
 
@@ -146,13 +194,40 @@ export class AiKeyRouter {
     }
   }
 
-  private async nodeAt(connectionId: string, address: string): Promise<DiscoveredNode | null> {
+  // `sender` is the node whose reply named the address; null for the seed's own.
+  private async nodeAt(
+    connectionId: string,
+    address: string,
+    sender: DiscoveredNode | null,
+  ): Promise<DiscoveredNode | null> {
     try {
       const nodes = await this.clusterDiscovery.discoverNodes(connectionId);
-      return nodes.find((node) => answersAt(node, address)) ?? null;
+      const from = sender ?? nodes.find((node) => node.flags.includes('myself'));
+      const named = onHostOf(from, address);
+      return nodes.find((node) => answersAt(node, named)) ?? null;
     } catch {
       return null;
     }
+  }
+
+  // What a failed read throws. On another node than the connection's own it
+  // names that node, and when the node did not answer, its shard may have
+  // failed over: the next read reads the topology again.
+  private failedOn(
+    connectionId: string,
+    node: DiscoveredNode | null,
+    err: unknown,
+    reread: boolean,
+  ): unknown {
+    if (!node || node.flags.includes('myself') || redirectOf(err)) return err;
+    const answered = isReply(err);
+    const now = Date.now();
+    const rereadAt = this.topologyRereadAt.get(connectionId) ?? -Infinity;
+    if (!answered && reread && now - rereadAt >= TOPOLOGY_REREAD_INTERVAL_MS) {
+      this.topologyRereadAt.set(connectionId, now);
+      this.clusterDiscovery.forgetTopology(connectionId);
+    }
+    return new NodeReadError(node.address.split('@')[0], answered, err);
   }
 
   private async callOn(
@@ -186,6 +261,10 @@ export class AiKeyRouter {
       .call('ASKING')
       .call(command, ...args)
       .exec();
+    // A refused ASKING is what failed: the command after it is then answered
+    // with a redirect back to the node that sent ASK.
+    const refused = replies?.[0]?.[0];
+    if (refused) throw refused;
     const [error, reply] = replies?.[1] ?? [new Error('ASKING pipeline returned no reply'), null];
     if (error) throw error;
     return reply;

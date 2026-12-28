@@ -7,7 +7,8 @@ import {
   type AiInstanceMarker,
 } from '@betterdb/shared';
 import { ConnectionRegistry } from '../connections/connection-registry.service';
-import { AiKeyRouter, redirectOf, type KeyReader } from './ai-key-router.service';
+import { isAuthErrorReply } from '../common/utils/auth-error';
+import { AiKeyRouter, NodeReadError, redirectOf, type KeyReader } from './ai-key-router.service';
 
 const KNOWN_KINDS: ReadonlySet<string> = new Set<AiInstanceKind>([
   'agent_cache',
@@ -27,8 +28,9 @@ const KNOWN_KINDS: ReadonlySet<string> = new Set<AiInstanceKind>([
 @Injectable()
 export class DiscoveryReaderService {
   private readonly logger = new Logger(DiscoveryReaderService.name);
-  // Readers already told that the registry key could not be reached on its cluster node.
-  private readonly redirectNoticed = new WeakSet<KeyReader>();
+  // What each reader was already told about a registry it could not read on
+  // its cluster node: the causes, each logged once.
+  private readonly noticed = new WeakMap<KeyReader, Set<string>>();
 
   constructor(
     private readonly registry: ConnectionRegistry,
@@ -52,20 +54,23 @@ export class DiscoveryReaderService {
     try {
       const raw = await client.call('HGETALL', [REGISTRY_KEY]);
       fields = parseHashReply(raw);
-      // Read again: a later redirect that is not followed is news once more.
-      this.redirectNoticed.delete(client);
+      // Read again: a later read that fails on its node is news once more.
+      this.noticed.delete(client);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       // The registry key hashes to whichever cluster node owns its slot. A
       // redirect that still reaches here was not followed: the connection
       // cannot dial that node (it goes through an agent), or the node is not
-      // in the topology read. That is not an empty registry, so say so, once
-      // instead of on every poll.
-      if (redirectOf(err)) {
-        if (!this.redirectNoticed.has(client)) {
-          this.redirectNoticed.add(client);
+      // in the topology read. A read that failed on that node did not reach
+      // it, or was denied there. Neither is an empty registry, so say so,
+      // once for each cause instead of on every poll.
+      const unread = unreadOnNode(err, message);
+      if (unread) {
+        const causes = this.noticed.get(client) ?? new Set<string>();
+        if (!causes.has(unread.cause)) {
+          this.noticed.set(client, causes.add(unread.cause));
           this.logger.log(
-            `Discovery registry lives on a cluster node this connection could not read (${message}); AI instances are not discovered, which is not the same as none being registered`,
+            `Discovery registry lives on ${unread.node} (${message}); AI instances are not discovered, which is not the same as none being registered`,
           );
         }
         return [];
@@ -110,6 +115,23 @@ export class DiscoveryReaderService {
       return null;
     }
   }
+}
+
+// Why the registry could not be read on the cluster node that holds it, or
+// null for a failure of another kind (the connection's own node, or the key).
+function unreadOnNode(err: unknown, message: string): { cause: string; node: string } | null {
+  if (redirectOf(err)) {
+    return { cause: 'redirect', node: 'a cluster node this connection could not read' };
+  }
+  if (!(err instanceof NodeReadError)) return null;
+  if (!err.answered) {
+    return {
+      cause: 'unreachable',
+      node: `cluster node ${err.address}, which this connection cannot reach`,
+    };
+  }
+  if (!isAuthErrorReply(message)) return null;
+  return { cause: 'denied', node: `cluster node ${err.address}, which denied the read` };
 }
 
 function safeParseMarker(value: string): AiInstanceMarker | null {
