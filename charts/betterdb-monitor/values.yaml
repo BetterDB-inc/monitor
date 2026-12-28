@@ -239,8 +239,8 @@ extraEnvFrom: []
 
 # Lets BetterDB read the config drift the hyperspike valkey-operator reports on
 # a Valkey resource, and patch that resource's spec.extraConfig once an admin
-# approves (see docs/actions.md). The chart then gives BetterDB a ServiceAccount
-# and, in each namespace listed, a Role with get and patch on those Valkey
+# approves (see docs/actions.md). The chart then gives BetterDB's ServiceAccount,
+# in each namespace listed, a Role with get and patch on those Valkey
 # resources only, by name. Kubernetes RBAC cannot limit patch to one field:
 # the ServiceAccount can patch any part of the named Valkey resources. BetterDB's
 # code only ever patches spec.extraConfig. Also set BETTERDB_CONFIG_ACTIONS=true
@@ -254,17 +254,20 @@ hyperspikeOperator:
 # Lets BetterDB read the memory limit of the pods the Valkey nodes it monitors
 # run in. Valkey reports the host's RAM also in a container, so without this
 # the fork memory check (see docs/anomaly-detection.md) is judged against the
-# host's RAM. The chart gives BetterDB a ServiceAccount and a Role with get and
-# list on pods, nothing else: in the release namespace by default, in each
-# namespace listed, or in every namespace with a ClusterRole. A node that is
-# not a pod where BetterDB may look keeps the host's RAM. Installing a Role
-# needs the right to create RBAC objects: set enabled to false where the
-# installer has none.
+# host's RAM. The chart gives BetterDB's ServiceAccount a Role with list on
+# pods, nothing else: in the release namespace by default, in each namespace
+# listed, or in every namespace with a ClusterRole. A node that is not a pod
+# where BetterDB may look keeps the host's RAM. A pod is found by the node's
+# pod IP or its name behind a headless Service. The name of a ClusterIP Service
+# resolves to the Service's IP, which is no pod's: set the memory limit of such
+# a connection yourself. Installing a Role needs the right to create RBAC
+# objects: set enabled to false where the installer has none.
 podMemoryLimits:
   enabled: true
   # Read pods in every namespace. Takes the place of `namespaces`.
   clusterWide: false
-  # Namespaces to read pods in. Empty means the release namespace.
+  # Namespaces to read pods in. Empty means the release namespace: list the
+  # namespace Valkey runs in when it is another one.
   namespaces: []
   #  - valkey
 

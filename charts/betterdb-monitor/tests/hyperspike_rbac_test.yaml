@@ -10,15 +10,16 @@ tests:
           count: 0
         template: templates/hyperspike-rbac.yaml
 
-  - it: leaves the pod's ServiceAccount alone when pod memory limits are off too
+  - it: runs the pod as the chart's ServiceAccount when pod memory limits are off too
     set:
       podMemoryLimits.enabled: false
     asserts:
-      - hasDocuments:
-          count: 0
+      - isKind:
+          of: ServiceAccount
         template: templates/serviceaccount.yaml
-      - notExists:
+      - equal:
           path: spec.template.spec.serviceAccountName
+          value: RELEASE-NAME-betterdb-monitor
         template: templates/deployment.yaml
 
   - it: refuses to turn on without a Valkey to name
@@ -102,8 +103,9 @@ tests:
       - hasDocuments:
           count: 0
         template: templates/hyperspike-rbac.yaml
-      - notExists:
+      - equal:
           path: spec.template.spec.serviceAccountName
+          value: RELEASE-NAME-betterdb-monitor
         template: templates/deployment.yaml
 
   - it: quotes a namespace that looks like a number

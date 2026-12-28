@@ -118,12 +118,3 @@ release namespace when none is listed.
 {{- end -}}
 {{- $names | default (list .Release.Namespace) | uniq | sortAlpha | join "," -}}
 {{- end -}}
-
-{{/*
-Whether the pod runs as the chart's own ServiceAccount.
-*/}}
-{{- define "betterdb-monitor.serviceAccount.enabled" -}}
-{{- if or (.Values.hyperspikeOperator | default dict).enabled (include "betterdb-monitor.podMemoryLimits.enabled" .) -}}
-true
-{{- end -}}
-{{- end -}}

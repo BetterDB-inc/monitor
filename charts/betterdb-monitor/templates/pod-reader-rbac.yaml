@@ -1,14 +1,15 @@
 {{- /*
 BetterDB reads the memory limit of the pods the Valkey nodes it monitors run
 in, so the fork memory check is judged against the container's limit and not
-the host's RAM. It may get and list pods only: in the release namespace by
-default, in the namespaces listed, or in every namespace.
+the host's RAM. It may list pods only: in the release namespace by default, in
+the namespaces listed, or in every namespace.
 */ -}}
 {{- if include "betterdb-monitor.podMemoryLimits.enabled" . }}
 {{- $pods := .Values.podMemoryLimits }}
 {{- /* Named with the release namespace too: two releases of one name in different namespaces
-     may list the same namespace, and a ClusterRole has none. */ -}}
-{{- $roleName := printf "%s-%s-pods" (include "betterdb-monitor.fullname" $) $.Release.Namespace | trunc 63 | trimSuffix "-" }}
+     may list the same namespace, and a ClusterRole has none. Not cut to 63 characters, which
+     would take the end that keeps the names apart: an RBAC name may be 253. */ -}}
+{{- $roleName := printf "%s-%s-pods" (include "betterdb-monitor.fullname" $) $.Release.Namespace }}
 {{- if $pods.clusterWide }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -19,7 +20,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -50,7 +51,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

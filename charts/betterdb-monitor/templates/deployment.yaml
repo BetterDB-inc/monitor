@@ -43,10 +43,8 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      {{- if include "betterdb-monitor.serviceAccount.enabled" . }}
       serviceAccountName: {{ include "betterdb-monitor.fullname" . }}
       automountServiceAccountToken: true
-      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
