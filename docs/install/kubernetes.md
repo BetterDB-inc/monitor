@@ -206,7 +206,7 @@ RAM unless the limit is set. BetterDB logs once when a name resolves to no pod.
 
 Installing it needs the right to create Roles (a ClusterRole for
 `clusterWide`). Where the installer has none, set `podMemoryLimits.enabled`
-to `false`. A node that is not a pod where BetterDB may look, a pod without a
+to `false`. The chart creates its ServiceAccount either way. A node that is not a pod where BetterDB may look, a pod without a
 memory limit, and a node reached through a ClusterIP Service name, a load
 balancer or a NodePort keep the host's RAM. A release upgraded with
 `--reuse-values` from a chart before this block keeps no access until
@@ -244,8 +244,8 @@ after an update can exceed, restarting the pod again and again. Check with
 
 Upgrading from a chart that did not read pod memory limits:
 
-- It needs the right to create Roles and RoleBindings, unless
-  `podMemoryLimits.enabled=false` is set.
+- It needs the right to create ServiceAccounts, Roles and RoleBindings. With
+  `podMemoryLimits.enabled=false` it needs only the first.
 - The pod moves from the namespace's `default` ServiceAccount to the chart's
   own, named after the release. Image pull secrets or security context
   constraints bound to `default` no longer apply to it: bind them to the new

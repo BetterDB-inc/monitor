@@ -246,8 +246,8 @@ release, and by default gives it a Role that may list pods, to read the
 A release that had `hyperspikeOperator.enabled=true` already ran as that
 ServiceAccount. For any other, upgrading to this chart:
 
-- **Needs the right to create Roles and RoleBindings**, unless
-  `podMemoryLimits.enabled=false` is set.
+- **Needs the right to create ServiceAccounts, Roles and RoleBindings.** With
+  `podMemoryLimits.enabled=false` it needs only the first.
 - **Moves the pod off the namespace's `default` ServiceAccount.** Image pull
   secrets or security context constraints bound to `default` no longer apply
   to it: bind them to the chart's ServiceAccount.
