@@ -30,6 +30,10 @@ describe('parseMemoryQuantity', () => {
     ['12e+6', 12e6],
     ['1.5Gi', 1.5 * 2 ** 30],
     ['.5Gi', 2 ** 29],
+    ['0.001Ei', 1152921504606847],
+    ['0.001E', 1e15],
+    ['1e-3', 1],
+    ['1500e-3', 2],
     ['+1Gi', 2 ** 30],
     [805306368, 805306368],
   ])('reads %p as %p bytes', (raw, bytes) => {
@@ -39,11 +43,25 @@ describe('parseMemoryQuantity', () => {
   it('rounds a fraction of a byte up, as Kubernetes does', () => {
     expect(parseMemoryQuantity('1.5')).toBe(2);
     expect(parseMemoryQuantity('0.1Ki')).toBe(103);
+    expect(parseMemoryQuantity('500m')).toBe(1);
+  });
+
+  // The API server writes a limit that is not a whole number of bytes this way.
+  it.each([
+    ['1.2Gi', '1288490188800m', 1288490189],
+    ['1.0001Gi', '1073849198182400u', 1073849199],
+    ['2.3Gi', '2469606195200m', 2469606196],
+    ['100Gi in milli', '107374182400000m', 100 * 2 ** 30],
+    ['a nano quantity past what a double holds', '1073741824000000001n', 2 ** 30 + 1],
+    ['a whole nano quantity', '1073741824000000000n', 2 ** 30],
+  ])('reads %s, stored as %s, as %p bytes', (_label, raw, bytes) => {
+    expect(parseMemoryQuantity(raw)).toBe(bytes);
   });
 
   it.each([
-    ['the milli suffix', '500m'],
     ['zero', '0'],
+    ['zero in milli', '0m'],
+    ['a power of ten out of range', '1e400'],
     ['a negative amount', '-1Gi'],
     ['an unknown suffix', '1Kb'],
     ['an upper-case kilo, which Kubernetes does not have', '1K'],
@@ -100,8 +118,32 @@ describe('podMemoryLimit', () => {
   });
 
   it('reports nothing for a quantity it cannot read or a pod without a spec', () => {
-    expect(podMemoryLimit(pod('v-0', '10.0.0.5', { containers: [container('valkey', '500m', 6379)] }), 6379)).toBeNull();
+    expect(podMemoryLimit(pod('v-0', '10.0.0.5', { containers: [container('valkey', '1Kb', 6379)] }), 6379)).toBeNull();
     expect(podMemoryLimit({ metadata: { name: 'v-0' } }, 6379)).toBeNull();
+  });
+
+  describe('after a resize in place', () => {
+    const resized = (applied: Pod['status'], spec = '2Gi'): Pod => ({
+      ...pod('v-0', '10.0.0.5', { containers: [container('exporter', '64Mi', 9121), container('valkey', spec, 6379)] }),
+      status: { phase: 'Running', podIP: '10.0.0.5', ...applied },
+    });
+
+    it('takes the limit the kubelet applied to the container, not the one in the spec', () => {
+      const applied = { containerStatuses: [{ name: 'exporter', resources: { limits: { memory: '64Mi' } } }, { name: 'valkey', resources: { limits: { memory: '1Gi' } } }] };
+      expect(podMemoryLimit(resized(applied), 6379)).toBe(2 ** 30);
+    });
+
+    it('takes the spec when the status names no limit for the container', () => {
+      expect(podMemoryLimit(resized({ containerStatuses: [{ name: 'valkey' }] }), 6379)).toBe(2 ** 31);
+      expect(podMemoryLimit(resized({ containerStatuses: [{ name: 'valkey', resources: { limits: { cpu: '1' } } }] }), 6379)).toBe(2 ** 31);
+      expect(podMemoryLimit(resized({ containerStatuses: [{ name: 'exporter', resources: { limits: { memory: '64Mi' } } }] }), 6379)).toBe(2 ** 31);
+    });
+
+    it('still counts a lower pod-level limit', () => {
+      const p = resized({ containerStatuses: [{ name: 'valkey', resources: { limits: { memory: '4Gi' } } }] });
+      p.spec = { ...p.spec, resources: { limits: { memory: '3Gi' } } };
+      expect(podMemoryLimit(p, 6379)).toBe(3 * 2 ** 30);
+    });
   });
 });
 

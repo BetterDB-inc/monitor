@@ -18,50 +18,84 @@ interface Container {
 
 export type Pod = KubeObject & {
   spec?: { containers?: Container[]; resources?: Resources };
-  status?: { phase?: string; podIP?: string; podIPs?: Array<{ ip?: string }> };
+  status?: {
+    phase?: string;
+    podIP?: string;
+    podIPs?: Array<{ ip?: string }>;
+    containerStatuses?: Array<{ name?: string; resources?: Resources }>;
+  };
 };
 
 const PAGE = 500;
 
-const BINARY: Readonly<Record<string, number>> = {
-  Ki: 2 ** 10,
-  Mi: 2 ** 20,
-  Gi: 2 ** 30,
-  Ti: 2 ** 40,
-  Pi: 2 ** 50,
-  Ei: 2 ** 60,
+const BINARY: Readonly<Record<string, bigint>> = {
+  Ki: 1n << 10n,
+  Mi: 1n << 20n,
+  Gi: 1n << 30n,
+  Ti: 1n << 40n,
+  Pi: 1n << 50n,
+  Ei: 1n << 60n,
 };
-const DECIMAL: Readonly<Record<string, number>> = { k: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15, E: 1e18 };
+// Powers of ten. The API server writes a limit that is not a whole number of
+// bytes in milli, micro or nano units: 1.2Gi comes back as 1288490188800m.
+const DECIMAL: Readonly<Record<string, number>> = { n: -9, u: -6, m: -3, k: 3, M: 6, G: 9, T: 12, P: 15, E: 18 };
 // <number><suffix>: a binary suffix, a decimal one, or a decimal exponent.
-// The milli suffix (`m`) is left out: a fraction of a byte is no memory limit.
-const QUANTITY = /^\+?(\d+(?:\.\d*)?|\.\d+)(Ki|Mi|Gi|Ti|Pi|Ei|[kMGTPE]|[eE][+-]?\d+)?$/;
+const QUANTITY = /^\+?(\d+(?:\.\d*)?|\.\d+)(Ki|Mi|Gi|Ti|Pi|Ei|[numkMGTPE]|[eE][+-]?\d+)?$/;
+// No memory limit takes a power of ten past this, either way.
+const MAX_EXPONENT = 30;
 
-/** Bytes of a Kubernetes memory quantity (`768Mi`, `1G`, `805306368`, `1e9`), or null. */
+/**
+ * Bytes of a Kubernetes memory quantity (`768Mi`, `1G`, `805306368`, `1e9`,
+ * `1288490188800m`), or null. A fraction of a byte is rounded up, as
+ * Kubernetes does.
+ */
 export function parseMemoryQuantity(raw: unknown): number | null {
   if (typeof raw !== 'string' && typeof raw !== 'number') return null;
   const match = QUANTITY.exec(String(raw).trim());
   if (!match) return null;
   const [, digits, suffix = ''] = match;
-  const scale = BINARY[suffix] ?? DECIMAL[suffix] ?? (suffix ? Number(`1${suffix}`) : 1);
-  // Kubernetes rounds a fractional byte count up.
-  const bytes = Math.ceil(Number(digits) * scale);
-  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+  const [whole, fraction = ''] = digits.split('.');
+  // The power of ten of a decimal suffix or an exponent; none for a binary suffix or a bare number.
+  const exponent = suffix in BINARY ? 0 : (DECIMAL[suffix] ?? Number(suffix.slice(1)));
+  if (Math.abs(exponent) > MAX_EXPONENT) return null;
+  // In whole numbers: a nano quantity of a few GiB is past what a double holds exactly.
+  let numerator = BigInt(whole + fraction) * (BINARY[suffix] ?? 1n);
+  let denominator = 10n ** BigInt(fraction.length);
+  if (exponent > 0) numerator *= 10n ** BigInt(exponent);
+  else denominator *= 10n ** BigInt(-exponent);
+  const bytes = (numerator + denominator - 1n) / denominator;
+  return bytes > 0n && bytes <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bytes) : null;
 }
 
-const memoryLimit = (resources: Resources | undefined) => parseMemoryQuantity(resources?.limits?.memory);
+const memoryQuantity = (resources: Resources | undefined) => resources?.limits?.memory;
 
 /**
- * The memory limit that bounds the server listening on `port` in the pod: the
+ * The quantities that bound the server listening on `port` in the pod: the
  * limit of the container that names the port, or of the only container, and
- * the pod-level limit when it is lower or the only one. Null when the pod sets
- * none, or has several containers and none (or more than one) names the port:
- * the limit of a sidecar is not the server's.
+ * the pod-level limit. The container's is the one in the pod's status when it
+ * is there: after a resize in place, that is what the kubelet applied. None
+ * for a pod with several containers of which none (or more than one) names
+ * the port: the limit of a sidecar is not the server's.
  */
-export function podMemoryLimit(pod: Pod, port: number): number | null {
+function limitQuantities(pod: Pod, port: number): unknown[] {
   const containers = pod.spec?.containers ?? [];
   const serving = containers.filter((c) => (c.ports ?? []).some((p) => p.containerPort === port));
   const server = serving.length === 1 ? serving[0] : serving.length === 0 && containers.length === 1 ? containers[0] : null;
-  const limits = [memoryLimit(server?.resources), memoryLimit(pod.spec?.resources)].filter((limit): limit is number => limit !== null);
+  const applied = server?.name ? (pod.status?.containerStatuses ?? []).find((status) => status.name === server.name) : undefined;
+  return [memoryQuantity(applied?.resources) ?? memoryQuantity(server?.resources), memoryQuantity(pod.spec?.resources)].filter(
+    (quantity) => quantity !== undefined && quantity !== null,
+  );
+}
+
+/**
+ * The memory limit that bounds the server listening on `port` in the pod: the
+ * lower of its container's limit and the pod-level one. Null when the pod
+ * sets none that can be read.
+ */
+export function podMemoryLimit(pod: Pod, port: number): number | null {
+  const limits = limitQuantities(pod, port)
+    .map(parseMemoryQuantity)
+    .filter((limit): limit is number => limit !== null);
   return limits.length > 0 ? Math.min(...limits) : null;
 }
 
