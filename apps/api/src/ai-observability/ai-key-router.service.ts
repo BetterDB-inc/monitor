@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type Valkey from 'iovalkey';
 import calculateSlot from 'cluster-key-slot';
+import type { DatabaseConnectionConfig, TopologyMembership } from '@betterdb/shared';
 import { ConnectionRegistry } from '../connections/connection-registry.service';
 import { dialsDataNodes } from '../connections/data-node-reach';
 import { ClusterDiscoveryService, DiscoveredNode } from '../cluster/cluster-discovery.service';
@@ -31,6 +32,11 @@ function answersAt(node: DiscoveredNode, address: string): boolean {
   return node.hostname !== undefined && `${node.hostname}:${port}` === address;
 }
 
+type ClusterMember = DatabaseConnectionConfig & { membership: TopologyMembership };
+
+const isClusterMember = (config: DatabaseConnectionConfig | null): config is ClusterMember =>
+  config?.membership?.source === 'cluster' && config.membership.retiredAt === undefined;
+
 /**
  * The AI registry, heartbeat and stats keys of one cluster hash to different
  * slots, so they live on different primaries, while a connection's client is
@@ -56,8 +62,24 @@ export class AiKeyRouter {
    * polling it would store every sample once per node.
    */
   ownedBySeed(connectionId: string | undefined): boolean {
-    const membership = this.registry.getConfig(connectionId)?.membership;
-    return membership?.source === 'cluster' && this.registry.getConfig(membership.seedId) !== null;
+    return this.readingSeed(connectionId) !== null;
+  }
+
+  // The seed that reads the AI instances for this member, or null when the
+  // connection reads its own: it is no member, or a retired one, or its seed
+  // is not connected, so it is not polled. A seed that is a member too (two
+  // connections that adopted each other) reads for no one: each would leave
+  // the keys to the other.
+  private readingSeed(connectionId: string | undefined): DatabaseConnectionConfig | null {
+    const config = this.registry.getConfig(connectionId);
+    if (!isClusterMember(config)) return null;
+    const seed = this.registry.getConfig(config.membership.seedId);
+    if (!seed || isClusterMember(seed)) return null;
+    try {
+      return this.registry.get(seed.id).isConnected() ? seed : null;
+    } catch {
+      return null;
+    }
   }
 
   /**

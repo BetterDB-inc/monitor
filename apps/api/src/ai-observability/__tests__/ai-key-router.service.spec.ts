@@ -124,6 +124,7 @@ function makeCluster(opts: {
   });
 
   const seedClient = {
+    isConnected: () => true,
     call: async (command: string, args: string[]) => answer(seed, command, args[0]),
     getClient: () => raw(seed),
     getCapabilities: () => ({
