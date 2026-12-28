@@ -732,6 +732,20 @@ describe('PodMemoryLimitService', () => {
       expect(logs[1]).toContain('podMemoryLimits');
     });
 
+    it('says a second kind of outage that follows the first in the same namespace', async () => {
+      const { service, logs, state, advance } = setup({
+        answer: () => new KubeUnreachableError('connect ECONNREFUSED', 'ECONNREFUSED'),
+      });
+      await service.limitOf(IP, 6379);
+      state.answer = () => new KubeUnreachableError('certificate has expired', 'CERT_HAS_EXPIRED');
+      advance(POD_LIMIT_RETRY_MS);
+      await service.limitOf(IP, 6379);
+      advance(POD_LIMIT_RETRY_MS);
+      await service.limitOf(IP, 6379);
+      expect(logs).toHaveLength(2);
+      expect(logs[1]).toContain('certificate has expired');
+    });
+
     it('holds only so many causes it has said', async () => {
       const { service, logs } = setup({
         resolve: async (host) => {
@@ -760,14 +774,15 @@ describe('PodMemoryLimitService', () => {
       expect(logs[0]).toContain(`Could not read the pod at ${IP}:6379`);
     });
 
-    it('leaves no rejection behind a peek', async () => {
-      const { service } = setup({ answer: () => ({ items: [null] }) });
-      const started = jest.spyOn(service, 'limitOf');
+    it('leaves no rejection behind a peek, and says the failure once', async () => {
+      const { service, logs } = setup();
+      jest.spyOn(service, 'limitOf').mockRejectedValue(new Error('boom'));
       expect(service.peek(IP, 6379)).toBeUndefined();
-      await expect(started.mock.results[0].value).resolves.toBeNull();
-      // An unhandled rejection would fail the test here, as it stops the API.
+      expect(service.peek(IP, 6379)).toBeUndefined();
       await new Promise((done) => setImmediate(done));
-      expect(service.peek(IP, 6379)).toBeNull();
+      expect(logs).toEqual([
+        `Could not read the pod at ${IP}:6379, so its memory limit is not read: boom`,
+      ]);
     });
 
     it('has none for an answer that is not a list', async () => {

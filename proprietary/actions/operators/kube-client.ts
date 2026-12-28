@@ -25,8 +25,18 @@ export class KubeApiError extends Error {
 // No ServiceAccount is mounted: BetterDB does not run in a pod, or automounting is off.
 export class KubeNotInClusterError extends Error {}
 
-// The API server could not be reached or did not answer in time.
-export class KubeUnreachableError extends Error {}
+// The API server could not be reached or did not answer in time. `code` is Node's, such as
+// ECONNREFUSED, when there is one.
+export class KubeUnreachableError extends Error {
+  constructor(
+    message: string,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+const unreachable = (err: NodeJS.ErrnoException) => new KubeUnreachableError(err.message, err.code);
 
 export interface KubePort {
   get<T>(path: string): Promise<T>;
@@ -111,7 +121,7 @@ export class InClusterKubeClient implements KubePort {
         (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (chunk: Buffer) => chunks.push(chunk));
-          res.on('error', (err) => reject(new KubeUnreachableError(err.message)));
+          res.on('error', (err) => reject(unreachable(err)));
           res.on('end', () => {
             const text = Buffer.concat(chunks).toString('utf8');
             const status = res.statusCode ?? 0;
@@ -130,7 +140,7 @@ export class InClusterKubeClient implements KubePort {
       req.on('timeout', () =>
         req.destroy(new Error(`no answer within ${Math.round(this.timeoutMs / 1000)}s`)),
       );
-      req.on('error', (err) => reject(new KubeUnreachableError(err.message)));
+      req.on('error', (err) => reject(unreachable(err)));
       if (payload !== undefined) req.write(payload);
       req.end();
     });

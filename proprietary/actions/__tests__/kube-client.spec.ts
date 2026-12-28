@@ -1,5 +1,9 @@
 import * as https from 'https';
-import { InClusterKubeClient, KUBE_MAX_SOCKETS } from '../operators/kube-client';
+import {
+  InClusterKubeClient,
+  KUBE_MAX_SOCKETS,
+  KubeUnreachableError,
+} from '../operators/kube-client';
 
 jest.mock('https', () => ({
   Agent: jest.fn(),
@@ -21,5 +25,19 @@ describe('InClusterKubeClient', () => {
     );
     expect(KUBE_MAX_SOCKETS).toBeLessThanOrEqual(8);
     expect(https.request).toHaveBeenCalledTimes(20);
+  });
+
+  it.each(['ECONNREFUSED', 'CERT_HAS_EXPIRED'])('keeps the code of a failure: %s', async (code) => {
+    (https.request as jest.Mock).mockReturnValueOnce({
+      on: (event: string, listener: (err: Error) => void) => {
+        if (event === 'error') listener(Object.assign(new Error('no connection'), { code }));
+      },
+      end: jest.fn(),
+    });
+
+    const failed = new InClusterKubeClient(env, read).get('/api/v1/pods');
+
+    await expect(failed).rejects.toBeInstanceOf(KubeUnreachableError);
+    await expect(failed).rejects.toMatchObject({ message: 'no connection', code });
   });
 });

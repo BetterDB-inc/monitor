@@ -271,8 +271,12 @@ export class PodMemoryLimitService {
   // is started when there is none or it is old, so a poll is never held by the Kubernetes API.
   peek(host: string, port: number): PodMemoryLimit | null | undefined {
     if (this.scope.kind === 'off' || this.outside) return null;
-    const entry = this.entries.get(`${host}:${port}`);
-    if (!entry || this.stale(entry)) void this.limitOf(host, port);
+    const key = `${host}:${port}`;
+    const entry = this.entries.get(key);
+    if (!entry || this.stale(entry)) {
+      // Nobody waits for this read, and a rejection nobody handles stops the API.
+      this.limitOf(host, port).catch((err) => this.sayUnread(key, err));
+    }
     return entry?.limit;
   }
 
@@ -287,13 +291,9 @@ export class PodMemoryLimitService {
     if (inFlight) return inFlight;
     const known = entry?.limit ?? null;
     const read = this.inTurn(() => this.read(host, port))
-      // Nothing may be thrown from here: peek does not wait for the read, and a rejection
-      // nobody handles stops the API.
+      // An answer that cannot be read is a failed read: remembered, and tried again later.
       .catch((err) => {
-        this.once(
-          `pod:${kindOf(err)}`,
-          `Could not read the pod at ${key}, so its memory limit is not read: ${reasonOf(err)}`,
-        );
+        this.sayUnread(key, err);
         return { ok: false, limit: null };
       })
       .then((result) => {
@@ -348,6 +348,13 @@ export class PodMemoryLimitService {
     this.said.set(cause, this.now());
     dropOldest(this.said, POD_LIMIT_MAX_CAUSES);
     this.log(message);
+  }
+
+  private sayUnread(key: string, err: unknown): void {
+    this.once(
+      `pod:${kindOf(err)}`,
+      `Could not read the pod at ${key}, so its memory limit is not read: ${reasonOf(err)}`,
+    );
   }
 
   private async read(
