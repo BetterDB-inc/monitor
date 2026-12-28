@@ -204,7 +204,7 @@ Tune the push interval with `OTEL_METRICS_EXPORT_INTERVAL_MS` (default `15000`).
 
 Any other value logs a warning and uses `mirror`. `METRICS_EXPORT_PROFILE` applies in both modes.
 
-The two modes also differ in instrument type. `mirror` keeps each family's Prometheus type, and the totals Monitor reads from the server's `INFO`, such as `betterdb_sync_full_total`, `betterdb_keyspace_hits_total` and `betterdb_net_input_bytes_total`, are Prometheus gauges (see the [metrics reference](prometheus-metrics.md)), so they arrive as OTLP gauges. `semconv` sends them as cumulative monotonic sums, which is what a backend that takes rates from the instrument type needs. They are the server's own totals in both modes, so they start again from zero when the server restarts.
+The two modes also differ in instrument type. `mirror` keeps each family's Prometheus type, and the totals Monitor reads from the server's `INFO`, such as `betterdb_sync_full_total`, `betterdb_keyspace_hits_total` and `betterdb_net_input_bytes_total`, are Prometheus gauges (see the [metrics reference](prometheus-metrics.md)), so they arrive as OTLP gauges. `semconv` sends them as cumulative monotonic sums (delta sums when the standard `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` is `delta`), which is what a backend that takes rates from the instrument type needs. They are the server's own totals in both modes, so they start again from zero when the server restarts.
 
 **Resource attributes in `semconv` mode**
 
