@@ -129,6 +129,36 @@ describe('ClusterDiscoveryService unresponsive node', () => {
     jest.useRealTimers();
   });
 
+  it('warns once that a node refuses to reconnect, and again after it came back', async () => {
+    const reconnects = () =>
+      warn.mock.calls.filter(([message]) => String(message).startsWith('Failed to reconnect'));
+    const refused = () => Promise.reject(new Error('Connection is closed.'));
+    const drop = (client: FakeClient, connect: () => Promise<void>) => {
+      client.status = 'end';
+      client.connect.mockImplementation(connect);
+    };
+    const ask = async () => {
+      nextConnect = refused;
+      await service.getNodeConnection(healthy.id, 'seed').catch(() => undefined);
+    };
+    const client = (await service.getNodeConnection(
+      healthy.id,
+      'seed',
+    )) as unknown as FakeClient;
+    drop(client, refused);
+
+    await ask();
+    await ask();
+    expect(reconnects()).toHaveLength(1);
+
+    client.connect.mockResolvedValue(undefined);
+    await ask();
+    drop(client, refused);
+    await ask();
+    await ask();
+    expect(reconnects()).toHaveLength(2);
+  });
+
   it('refuses a node at once after one of its commands timed out', async () => {
     await silence();
 
