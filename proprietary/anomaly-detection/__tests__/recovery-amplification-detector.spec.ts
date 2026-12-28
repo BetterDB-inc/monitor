@@ -1,5 +1,6 @@
+import { InfoParser } from '@app/database/parsers/info.parser';
 import { IncidentTimelineEntry, matchSequence, matchSequences } from '../incident-timeline';
-import { ReplicationStreamSample } from '../replication-stream';
+import { ReplicationStreamSample, ReplicationStreamTracker } from '../replication-stream';
 import {
   BACKLOG_COVERAGE_CRITICAL_SEC,
   BACKLOG_COVERAGE_WARNING_SEC,
@@ -289,7 +290,7 @@ describe('observeResyncEscalation', () => {
       });
     });
 
-    it.each(['wait_bgsave', 'send_bulk', 'bg_transfer', 'rdb_transmitted'])(
+    it.each(['wait_bgsave', 'send_bulk', 'bg_transfer', 'rdb_transmitted', 'send_bulk_and_stream'])(
       'emits when the replica enters %s',
       (syncState) => {
         const state = createResyncEscalationState();
@@ -386,6 +387,102 @@ describe('observeResyncEscalation', () => {
           state,
           at(T0 + 6000, line(REPLICA_A, 'online'), line(REPLICA_B, 'online')),
           counters(2),
+          null,
+        );
+
+        expect(b).toMatchObject([{ addr: REPLICA_B, fullSyncs: 1 }]);
+      });
+
+      // For up to one cron tick Valkey lists the main channel as online next to the RDB channel.
+      it.each([
+        ['the RDB channel first', ['wait_bgsave', 'online']],
+        ['the main channel first', ['online', 'wait_bgsave']],
+        ['the RDB channel done', ['rdb_transmitted', 'online']],
+      ])('counts the sync once when the main channel is already online, %s', (_, states) => {
+        const state = createResyncEscalationState();
+        const online = at(T0, line(REPLICA_A, 'online'), line(REPLICA_B, 'online'));
+        observeResyncEscalation(state, online, counters(), 40);
+        observeResyncEscalation(state, at(T0 + 1000), counters(), null);
+        const both = at(T0 + 2000, ...states.map((s) => line(REPLICA_A, s)));
+
+        expect(observeResyncEscalation(state, both, counters(1), null)).toMatchObject([
+          { addr: REPLICA_A, fullSyncs: 1 },
+        ]);
+        observeResyncEscalation(state, at(T0 + 3000, line(REPLICA_A, 'online')), counters(1), null);
+
+        const b = observeResyncEscalation(
+          state,
+          at(T0 + 4000, line(REPLICA_A, 'online'), line(REPLICA_B, 'online')),
+          counters(2),
+          null,
+        );
+
+        expect(b).toMatchObject([{ addr: REPLICA_B, fullSyncs: 1 }]);
+      });
+    });
+
+    describe('a Redis 8 RDB-channel sync', () => {
+      // The line a Redis 8 primary lists for one replica, read from its source and not captured:
+      // the main channel alone, in wait_bgsave and then in send_bulk_and_stream until the RDB
+      // is delivered.
+      const waiting = (timestamp: number) => at(timestamp, line(REPLICA_A, 'wait_bgsave'));
+      const streaming = (timestamp: number) =>
+        at(timestamp, line(REPLICA_A, 'send_bulk_and_stream'));
+
+      it('emits once across the states and the polls, and counts the sync once', () => {
+        const state = createResyncEscalationState();
+        observeResyncEscalation(state, at(T0, line(REPLICA_A, 'online')), counters(), 40);
+        observeResyncEscalation(state, at(T0 + 1000), counters(), null);
+
+        const polls = [
+          waiting(T0 + 2000),
+          streaming(T0 + 3000),
+          streaming(T0 + 2 * RESYNC_ESCALATION_WINDOW_MS),
+          at(T0 + 2 * RESYNC_ESCALATION_WINDOW_MS + 1000, line(REPLICA_A, 'online')),
+        ].map((poll) => observeResyncEscalation(state, poll, counters(1, 0, 1), null));
+
+        expect(polls.map((escalations) => escalations.length)).toEqual([1, 0, 0, 0]);
+        expect(state.attributedFullSyncs).toBe(2);
+      });
+
+      it('emits when the first state read is send_bulk_and_stream, past the escalation window', () => {
+        const state = createResyncEscalationState();
+        observeResyncEscalation(state, at(T0, line(REPLICA_A, 'online')), counters(), 40);
+        observeResyncEscalation(state, at(T0 + 1000), counters(), null);
+
+        expect(
+          observeResyncEscalation(state, streaming(T0 + 2000), counters(1), null),
+        ).toHaveLength(1);
+        const late = T0 + 2 * RESYNC_ESCALATION_WINDOW_MS;
+        expect(observeResyncEscalation(state, streaming(late), counters(1), null)).toEqual([]);
+        expect(
+          observeResyncEscalation(
+            state,
+            at(late + 1000, line(REPLICA_A, 'online')),
+            counters(1),
+            40,
+          ),
+        ).toEqual([]);
+      });
+
+      it('counts the sync once, so another replica keeps its own full sync', () => {
+        const state = createResyncEscalationState();
+        const online = at(T0, line(REPLICA_A, 'online'), line(REPLICA_B, 'online'));
+        observeResyncEscalation(state, online, counters(), 40);
+        observeResyncEscalation(state, at(T0 + 1000), counters(), null);
+        observeResyncEscalation(state, waiting(T0 + 2000), counters(0, 0, 1), null);
+        observeResyncEscalation(state, streaming(T0 + 3000), counters(1, 0, 1), null);
+        observeResyncEscalation(
+          state,
+          at(T0 + 4000, line(REPLICA_A, 'online')),
+          counters(1, 0, 1),
+          null,
+        );
+
+        const b = observeResyncEscalation(
+          state,
+          at(T0 + 5000, line(REPLICA_A, 'online'), line(REPLICA_B, 'online')),
+          counters(2, 0, 1),
           null,
         );
 
@@ -700,6 +797,97 @@ describe('observeResyncEscalation', () => {
     observeResyncEscalation(state, gone(T0 + 1000), counters(0), null);
 
     expect(observeResyncEscalation(state, back(T0 + 2000), counters(0), 40)).toEqual([]);
+  });
+});
+
+describe('a dual-channel resync read on a Valkey 9.2.2 primary', () => {
+  // INFO stats and INFO replication of the primary while its replica dropped and came back
+  // through a dual-channel full sync, at the milliseconds since the first read. The address is
+  // an example one.
+  const read = (ms: number, syncs: number[], offset: number, ...replicas: string[]) => ({
+    ms,
+    text: [
+      '# Stats',
+      `sync_full:${syncs[0]}`,
+      `sync_partial_ok:${syncs[1]}`,
+      `sync_partial_err:${syncs[2]}`,
+      '',
+      '# Replication',
+      'role:master',
+      `connected_slaves:${replicas.length}`,
+      ...replicas,
+      'master_replid:23cbcb4423d41fa8fa1a9ae271c783657713b167',
+      `master_repl_offset:${offset}`,
+      'repl_backlog_active:1',
+      'repl_backlog_size:20480',
+      '',
+    ].join('\r\n'),
+  });
+  const READS = [
+    read(
+      0,
+      [1, 2, 0],
+      92743,
+      'slave0:ip=10.0.0.2,port=6379,state=online,offset=28,lag=4,type=replica',
+    ),
+    read(542, [1, 2, 0], 92757),
+    read(
+      6644,
+      [2, 2, 1],
+      92757,
+      'slave0:ip=10.0.0.2,port=6379,state=wait_bgsave,offset=0,lag=0,type=rdb-channel',
+    ),
+    read(
+      7760,
+      [2, 3, 1],
+      92757,
+      'slave0:ip=10.0.0.2,port=6379,state=wait_bgsave,offset=0,lag=0,type=rdb-channel',
+      'slave1:ip=10.0.0.2,port=6379,state=bg_transfer,offset=0,lag=0,type=main-channel',
+    ),
+    read(
+      17142,
+      [2, 3, 1],
+      92771,
+      'slave0:ip=10.0.0.2,port=6379,state=bg_transfer,offset=0,lag=0,type=main-channel',
+    ),
+    read(
+      29195,
+      [2, 4, 1],
+      92785,
+      'slave0:ip=10.0.0.2,port=6379,state=online,offset=0,lag=0,type=replica',
+    ),
+    read(
+      30287,
+      [2, 4, 1],
+      92785,
+      'slave0:ip=10.0.0.2,port=6379,state=online,offset=92785,lag=0,type=replica',
+    ),
+  ];
+
+  it('escalates once and counts the sync once', () => {
+    const tracker = new ReplicationStreamTracker();
+    const state = createResyncEscalationState();
+
+    const escalations = READS.map(({ ms, text }) => {
+      const { stats, replication } = InfoParser.parse(text) as Record<
+        string,
+        Record<string, string>
+      >;
+      const sample = tracker.observe('primary', { ...stats, ...replication }, T0 + ms)!;
+      const syncs = counters(
+        Number(stats.sync_full),
+        Number(stats.sync_partial_ok),
+        Number(stats.sync_partial_err),
+      );
+      return observeResyncEscalation(state, sample, syncs, null);
+    });
+
+    expect(escalations.map((each) => each.length)).toEqual([0, 0, 1, 0, 0, 0, 0]);
+    expect(escalations[2]).toMatchObject([
+      { addr: '10.0.0.2:6379', syncState: 'wait_bgsave', disconnectedForMs: 6102, fullSyncs: 1 },
+    ]);
+    // One for the replica first read as online and one for the resync: sync_full moved by one.
+    expect(state.attributedFullSyncs).toBe(2);
   });
 });
 
