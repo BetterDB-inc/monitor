@@ -6,6 +6,7 @@ import { createHash } from 'crypto';
 import { AgentTokensService } from './agent-tokens.service';
 import { AgentDatabaseAdapter } from './agent-database-adapter';
 import { ConnectionRegistry } from '../../apps/api/src/connections/connection-registry.service';
+import { MEMORY_LIMIT_MAX_BYTES } from '../../apps/api/src/connections/memory-limit';
 import type { AgentHelloMessage, AgentConnectionInfo, AgentIdentity, AgentWelcomeMessage } from '@betterdb/shared';
 
 const LIVENESS_CHECK_MS = 5000;
@@ -19,8 +20,6 @@ export const MAX_CONNECTIONS_PER_TOKEN = 512;
 
 const IDENTITY_PLATFORMS: ReadonlySet<string> = new Set(['openeverest']);
 const IDENTITY_MAX_LENGTH = 253;
-// 1 PiB: far above any pod, and a whole number of bytes a double holds exactly.
-const IDENTITY_MAX_MEMORY_LIMIT_BYTES = 2 ** 50;
 // DNS-style names for the Kubernetes-side labels; the node key may be a
 // cluster node id, host:port or a pod name, the cluster id a UID.
 const DNS_NAME = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/;
@@ -56,11 +55,12 @@ export function validateIdentity(raw: unknown): AgentIdentity | null {
   if (value.nodeName !== undefined) identity.nodeName = value.nodeName;
   if (value.role === 'primary' || value.role === 'replica') identity.role = value.role;
   // As with the role, a limit that is not one is dropped, not a reason to turn the agent away.
+  // The maximum is the registry's, which ignores a larger one.
   if (
     typeof value.memoryLimitBytes === 'number' &&
     Number.isInteger(value.memoryLimitBytes) &&
     value.memoryLimitBytes > 0 &&
-    value.memoryLimitBytes <= IDENTITY_MAX_MEMORY_LIMIT_BYTES
+    value.memoryLimitBytes <= MEMORY_LIMIT_MAX_BYTES
   ) {
     identity.memoryLimitBytes = value.memoryLimitBytes;
   }

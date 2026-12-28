@@ -4,6 +4,7 @@ import { EventEmitter } from 'events';
 import type { WebSocket } from 'ws';
 import { AgentGateway, agentConnectionId, agentConnectionName, validateIdentity, MAX_CONNECTIONS_PER_TOKEN } from './agent-gateway';
 import { ConnectionRegistry } from '../../apps/api/src/connections/connection-registry.service';
+import { MEMORY_LIMIT_MAX_BYTES } from '../../apps/api/src/connections/memory-limit';
 import { ExternalMetricsStore } from '../../apps/api/src/external-metrics/external-metrics-store';
 import { DiscoveredInstancesStore } from '../../apps/api/src/external-metrics/discovered-instances.store';
 
@@ -430,16 +431,17 @@ describe('validateIdentity', () => {
     expect(validateIdentity({ ...valid, role })).toEqual(valid);
   });
 
-  it('keeps a memory limit in whole bytes', () => {
+  it('keeps a memory limit in whole bytes, up to the largest a connection may be given', () => {
     expect(validateIdentity({ ...valid, memoryLimitBytes: 805306368 })).toEqual({ ...valid, memoryLimitBytes: 805306368 });
-    expect(validateIdentity({ ...valid, memoryLimitBytes: 2 ** 50 })).toEqual({ ...valid, memoryLimitBytes: 2 ** 50 });
+    expect(validateIdentity({ ...valid, memoryLimitBytes: MEMORY_LIMIT_MAX_BYTES })).toEqual({ ...valid, memoryLimitBytes: MEMORY_LIMIT_MAX_BYTES });
   });
 
   it.each([
     ['zero', 0],
     ['a negative limit', -1],
     ['a fraction of a byte', 1.5],
-    ['a limit past 1 PiB', 2 ** 50 + 1024],
+    ['a limit past 64 TiB, which the registry would not use', MEMORY_LIMIT_MAX_BYTES + 1],
+    ['a limit of 1 PiB', 2 ** 50],
     ['infinity', Infinity],
     ['not a number', NaN],
     ['a string', '805306368'],
@@ -544,6 +546,49 @@ describe('AgentGateway identified agents', () => {
     const listed = registry.list().filter((c) => c.id === id);
     expect(listed).toHaveLength(1);
     expect(listed[0].agentIdentity?.role).toBe('replica');
+  });
+
+  describe('with the memory limit of the node\'s pod in the hello', () => {
+    const MiB = 2 ** 20;
+    const id = agentConnectionId(TOKEN_ID, 'OpenEverest', { ...identity, node: 'n1' } as never);
+
+    it('gives the connection that limit, as the platform\'s', async () => {
+      const registry = buildRegistry();
+      const gateway = new AgentGateway({} as never, registry);
+      connectIdentified(gateway, TOKEN_ID, 'n1', { memoryLimitBytes: 768 * MiB });
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(registry.knownMemoryLimit(id, 'agent:0')).toEqual({ bytes: 768 * MiB, basis: 'platform' });
+      expect(registry.list().find((c) => c.id === id)?.agentIdentity?.memoryLimitBytes).toBe(768 * MiB);
+    });
+
+    it('replaces it when the node reconnects with another, and clears it when it reconnects with none', async () => {
+      const registry = buildRegistry();
+      const gateway = new AgentGateway({} as never, registry);
+      const first = connectIdentified(gateway, TOKEN_ID, 'n1', { memoryLimitBytes: 768 * MiB });
+      await jest.advanceTimersByTimeAsync(0);
+
+      first.drop();
+      const resized = connectIdentified(gateway, TOKEN_ID, 'n1', { memoryLimitBytes: 1024 * MiB });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(registry.knownMemoryLimit(id, 'agent:0')).toEqual({ bytes: 1024 * MiB, basis: 'platform' });
+
+      resized.drop();
+      connectIdentified(gateway, TOKEN_ID, 'n1');
+      await jest.advanceTimersByTimeAsync(0);
+      expect(registry.isListed(id)).toBe(true);
+      expect(registry.knownMemoryLimit(id, 'agent:0')).toBeNull();
+    });
+
+    it('keeps no limit the registry would not use', async () => {
+      const registry = buildRegistry();
+      const gateway = new AgentGateway({} as never, registry);
+      connectIdentified(gateway, TOKEN_ID, 'n1', { memoryLimitBytes: 2 ** 49 });
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(registry.list().find((c) => c.id === id)?.agentIdentity).toEqual({ ...identity, node: 'n1' });
+      expect(registry.knownMemoryLimit(id, 'agent:0')).toBeNull();
+    });
   });
 
   it('closes an agent whose identity is malformed before registering anything', async () => {
