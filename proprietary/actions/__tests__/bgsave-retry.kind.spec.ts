@@ -650,9 +650,34 @@ describe('BgsaveRetryKind', () => {
       expect(bgsaves(sent)).toEqual([]);
     });
 
-    it('waits while the link of the replica to its primary is down', async () => {
+    // A primary whose snapshot failed answers the replica's PING with MISCONF, so a link that
+    // dropped does not come back before the primary's own retry.
+    it('holds while the link is down and the replica follows the same primary', async () => {
       const { kind, context, sent, link } = setup({ replica: {} });
       const action = await proposed(kind);
+      link(false);
+      expect(await kind.validate(action)).toEqual([]);
+      await kind.execute(action, context);
+      expect(bgsaves(sent)).toEqual([`${REPLICA} BGSAVE`]);
+    });
+
+    it('is stale once the replica follows another primary, also with its link down', async () => {
+      const { kind, context, sent, link, reparent } = setup({ replica: {} });
+      const action = await proposed(kind);
+      reparent();
+      link(false);
+      expect(await kind.validate(action)).toEqual([
+        { kind: 'stale', detail: `${REPLICA} follows ${NEW_PRIMARY} now.` },
+      ]);
+      await kind.execute(action, context);
+      expect(bgsaves(sent)).toEqual([]);
+    });
+
+    it('waits while the link is down on a proposal stored without what the replica followed', async () => {
+      const { kind, context, sent, link } = setup({ replica: {} });
+      const stored = await proposed(kind);
+      const { follows: _follows, ...payload } = stored.payload as BgsaveRetryPayload;
+      const action = { ...stored, payload };
       link(false);
       expect(await kind.validate(action)).toEqual([
         {
@@ -680,9 +705,9 @@ describe('BgsaveRetryKind', () => {
       ]);
       link(false);
       expect(await blockers()).toEqual(['unknown']);
-      // Loaded, and the replica is not attached yet.
+      // Loaded, and the replica is not attached yet: it still follows this primary.
       node.loading = false;
-      expect(await blockers()).toEqual(['unknown']);
+      expect(await blockers()).toEqual([]);
       link(true);
       expect(await blockers()).toEqual([]);
     });

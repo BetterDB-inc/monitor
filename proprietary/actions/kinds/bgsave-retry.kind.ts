@@ -688,11 +688,17 @@ export class BgsaveRetryKind implements ActionKindHandler {
         `${primaryAddress} is loading its dataset and lists no replica yet.`,
       );
     }
+    // The link can stay down for as long as the primary's own snapshot fails: it answers the
+    // replica's PING with MISCONF. The address the replica follows then says whether it moved.
     if (!replica.linkUp) {
-      return blocked(
-        'unknown',
-        `${primaryAddress} does not list ${address}, whose link to its primary is down.`,
-      );
+      if (replica.follows === null || followed === undefined) {
+        return blocked(
+          'unknown',
+          `${primaryAddress} does not list ${address}, whose link to its primary is down.`,
+        );
+      }
+      if (replica.follows === followed) return null;
+      return blocked('stale', `${address} follows ${replica.follows} now.`);
     }
     return blocked('stale', `${address} is not a replica of ${primaryAddress} now.`);
   }
