@@ -22,6 +22,7 @@ export function MemoryLimitSetting({
 }) {
   const [editing, setEditing] = useState(false);
   const [input, setInput] = useState('');
+  const [opened, setOpened] = useState('');
   const [saving, setSaving] = useState(false);
   const own = connection.memoryLimitBytes;
   const inherited = own === undefined ? connection.inheritedMemoryLimit : undefined;
@@ -40,9 +41,10 @@ export function MemoryLimitSetting({
     }
   };
 
-  // The field shows the stored bytes to one decimal, so sending it unedited would change them.
+  // The field shows the stored bytes to one decimal, so sending it unedited would change them,
+  // or undo a change made elsewhere since it was opened.
   const saveInput = () => {
-    if (own !== undefined && input === memoryLimitInput(own)) setEditing(false);
+    if (input === opened) setEditing(false);
     else if (bytes !== null) void save(bytes);
   };
 
@@ -63,7 +65,9 @@ export function MemoryLimitSetting({
             className="underline hover:text-foreground"
             title="The memory this node may use before it is killed, such as its container limit. The fork memory check is judged against it; without one it is judged against the host's memory."
             onClick={() => {
-              setInput(own !== undefined ? memoryLimitInput(own) : '');
+              const shown = own !== undefined ? memoryLimitInput(own) : '';
+            setInput(shown);
+            setOpened(shown);
               setEditing(true);
             }}
           >
@@ -85,6 +89,7 @@ export function MemoryLimitSetting({
           aria-label="Memory limit in MiB"
           className="w-24 px-1 py-0.5 border rounded bg-background text-foreground"
           value={input}
+          disabled={saving}
           onChange={(e) => setInput(e.target.value)}
         />
         MiB

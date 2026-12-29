@@ -469,8 +469,11 @@ export class ProvisioningService {
       await this.applyManifests(manifests, namespace);
 
       // Before the wait, so the app is back from its restart about when the
-      // instance is ready and gets linked.
-      await this.setAppValkeyEnv(namespace, cloudValkeyEnv(host, instance.maxmemory));
+      // instance is ready and gets linked. Not for an instance deleted since: the
+      // app can have the env of the one created after it.
+      if (await this.prisma.valkeyInstance.count({ where: { id: instanceId, status: 'provisioning' } })) {
+        await this.setAppValkeyEnv(namespace, cloudValkeyEnv(host, instance.maxmemory));
+      }
 
       // Wait for the StatefulSet to become ready.
       await this.waitForStatefulSetReady(namespace, release, 6 * 60 * 1000);

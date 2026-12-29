@@ -72,3 +72,53 @@ describe('setAppValkeyEnv', () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('provisionValkeyInstance', () => {
+  const run = async (stillProvisioning: boolean) => {
+    const done = async () => undefined;
+    const service = Object.create(ProvisioningService.prototype);
+    const setAppValkeyEnv = vi.fn(done);
+    Object.assign(service, {
+      valkeyDomain: 'valkey.example',
+      logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      prisma: {
+        valkeyInstance: {
+          findUnique: async () => ({
+            id: 'i1',
+            tenantId: 't1',
+            name: 'cache',
+            maxmemory: '1gb',
+            status: 'pending',
+          }),
+          updateMany: vi
+            .fn()
+            .mockResolvedValueOnce({ count: 1 })
+            .mockResolvedValue({ count: stillProvisioning ? 1 : 0 }),
+          count: async () => (stillProvisioning ? 1 : 0),
+        },
+        tenant: { findUnique: async () => ({ id: 't1', subdomain: 'a', isDemo: false }) },
+      },
+      createNamespace: done,
+      createResourceQuota: done,
+      ensureTenantNetworkPolicy: done,
+      createValkeySecret: done,
+      renderValkeyChart: async () => [],
+      applyManifests: done,
+      waitForStatefulSetReady: done,
+      teardownValkeyResources: done,
+      setAppValkeyEnv,
+    });
+    await service.provisionValkeyInstance('i1');
+    return setAppValkeyEnv.mock.calls;
+  };
+
+  it('tells the app the limit of the instance', async () => {
+    expect(await run(true)).toEqual([
+      ['tenant-a', cloudValkeyEnv(expect.stringMatching(/\.valkey\.example$/), '1gb')],
+    ]);
+  });
+
+  it('leaves the app alone when the instance was deleted meanwhile', async () => {
+    expect(await run(false)).toEqual([]);
+  });
+});
