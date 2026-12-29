@@ -1930,7 +1930,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Drops a limit a platform reported for this node: its server uses more than that, so it is
+   * Drops a limit a platform reported for this node: its server holds more than that, so it is
    * the limit of another container, such as a TCP proxy in front of it. For as long as the
    * platform reports the same one.
    */
@@ -1948,8 +1948,13 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   ): number | null {
     try {
       const bytes = normalizeMemoryLimitBytes(source.limitBytes(id, nodeAddr));
-      const rejected = this.foreignMemoryLimits.get(id)?.get(nodeAddr.toLowerCase());
-      return bytes === rejected ? null : bytes;
+      const rejected = this.foreignMemoryLimits.get(id);
+      const rejectedBytes = rejected?.get(nodeAddr.toLowerCase());
+      if (bytes === null || rejectedBytes === undefined) return bytes;
+      if (bytes === rejectedBytes) return null;
+      // Another limit is another container, or this one was resized.
+      rejected?.delete(nodeAddr.toLowerCase());
+      return bytes;
     } catch (err) {
       this.logger.debug(
         `No platform memory limit for ${nodeAddr}: ${err instanceof Error ? err.message : err}`,

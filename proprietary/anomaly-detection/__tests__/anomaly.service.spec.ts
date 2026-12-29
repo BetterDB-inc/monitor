@@ -33959,6 +33959,19 @@ describe('AnomalyService', () => {
           );
         });
 
+        it("keeps a pod's limit when only the resident set is above it", async () => {
+          // As measured: 256 MiB limit, 225 MiB of data, resident set 263 MiB.
+          limit(256 * MiB, 'platform');
+          const close = container(5);
+          close.memory.used_memory = String(225 * MiB);
+          close.memory.used_memory_rss = String(263 * MiB);
+          await pollWith(close, 2);
+
+          expect(events()).toHaveLength(1);
+          expect(events()[0].severity).toBe(AnomalySeverity.CRITICAL);
+          expect(registry().rejectPlatformMemoryLimit).not.toHaveBeenCalled();
+        });
+
         it("keeps the connection's own limit when the server is above it", async () => {
           limit(400 * MiB, 'explicit');
           await pollWith(container(200), 2);

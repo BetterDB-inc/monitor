@@ -533,8 +533,15 @@ describe('ConnectionRegistry memory limit', () => {
       expect(registry.knownMemoryLimit('a', 'Proxy.svc:6379')).toBeNull();
       expect(listed()).toBeUndefined();
 
+      source.limitBytes.mockReturnValue(null);
+      expect(listed()).toBeUndefined();
+      source.limitBytes.mockReturnValue(128 * MiB);
+      expect(listed()).toBeUndefined();
+
       source.limitBytes.mockReturnValue(1024 * MiB);
       expect(listed()?.bytes).toBe(1024 * MiB);
+      source.limitBytes.mockReturnValue(128 * MiB);
+      expect(listed()?.bytes).toBe(128 * MiB);
     });
 
     it('asks the platforms in the order added and skips one with no usable answer', () => {

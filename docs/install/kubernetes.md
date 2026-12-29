@@ -202,7 +202,8 @@ When several pods are behind a Service, their limit is used only when they all
 have the same one. When they do not, or the connection names the Service by its
 IP and not its name, set the
 [memory limit of the connection](../configuration.md#memory-limit-of-a-connection)
-yourself. A Service with several ports has to use the port the pod listens on,
+yourself. Do the same when the Service is that of a TCP proxy, such as HAProxy, in
+front of Valkey: the limit found is then the proxy's. A Service with several ports has to use the port the pod listens on,
 unless the pod has a single container. BetterDB logs once when a name is of no
 pod or Service where it looks.
 

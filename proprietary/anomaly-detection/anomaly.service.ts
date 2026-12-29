@@ -6226,12 +6226,16 @@ export class AnomalyService
       !nodeAddr && isProxyClient(ctx.client)
         ? null
         : this.connectionRegistry.knownMemoryLimit(ctx.connectionId, limitAddr, nodeId);
-    // The kernel would have killed a server above its limit, so a platform's limit below what
-    // the server uses is another container's: a TCP proxy's in front of it.
+    // The kernel kills a server whose data passes its limit, so a platform's limit below that is
+    // another container's: a TCP proxy's in front of it. The resident set alone does not say so:
+    // it counts pages of the binary that are charged to another container, and reads above the
+    // limit on a server that is only close to it.
+    const usedByData = this.parseNumber(info.used_memory);
     if (
       memoryLimit?.basis === 'platform' &&
+      usedByData !== null &&
       usedMemoryRss !== null &&
-      memoryLimit.bytes < usedMemoryRss
+      memoryLimit.bytes < Math.min(usedByData, usedMemoryRss)
     ) {
       this.connectionRegistry.rejectPlatformMemoryLimit(
         ctx.connectionId,
