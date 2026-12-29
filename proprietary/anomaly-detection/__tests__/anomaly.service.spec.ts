@@ -10375,12 +10375,12 @@ describe('AnomalyService', () => {
         id === 'conn-1' ? { id, host: 'localhost', port: 6379 } : null,
       );
       expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(false);
-      (service as any).forkMemoryState.set('conn-1', { ackedLevel: 'critical', ackedKind: 'live-fork-oom' });
+      (service as any).forkMemoryState.set('conn-1', { level: 'critical' });
       expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(true);
       expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(false);
-      (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { ackedLevel: 'critical', ackedKind: 'live-fork-oom' });
+      (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { level: 'critical' });
       expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(true);
-      (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { ackedLevel: 'warning', ackedKind: 'live-fork-oom' });
+      (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { level: 'warning' });
       expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(false);
     });
 

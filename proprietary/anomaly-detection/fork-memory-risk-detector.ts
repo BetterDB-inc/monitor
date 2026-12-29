@@ -28,7 +28,10 @@
  * COB hysteresis contract: it returns a finding only when the risk level
  * ESCALATES above the last ACKNOWLEDGED level, keeps returning that finding
  * until the caller acknowledges a successful emit (so a failed emit retries next
- * poll), and re-arms — dropping the acknowledged level — as the risk recedes.
+ * poll), and re-arms — dropping the acknowledged level — once the risk has stayed
+ * lower for FORK_REARM_MS. Not at once: the live path reads nothing between two
+ * saves and the projected one nothing when the write rate dips for a poll, so a
+ * node that stays at risk would raise the same alert again and again.
  * vm.overcommit_memory is not exposed by INFO, so the advisory always flags it
  * as a host-side thing to verify rather than asserting it is misconfigured.
  *
@@ -65,6 +68,9 @@ export const SLOW_FORK_USEC = 500_000;
  */
 export const FORK_PROJECT_WRITE_RATE_PER_SEC = 1_000;
 
+/** How long the risk has to stay below the alerted severity before it can alert at that severity again. */
+export const FORK_REARM_MS = 30 * 60_000;
+
 export type ForkRiskLevel = 'none' | 'warning' | 'critical';
 export type ForkRiskKind = 'live-cow-oom' | 'projected-fork-oom';
 
@@ -89,6 +95,10 @@ export interface ForkMemoryState {
   ackedLevel: ForkRiskLevel;
   /** Kind of the acknowledged finding, so a live risk isn't masked by a projected one. */
   ackedKind: ForkRiskKind;
+  /** The level as last read. The acknowledged one outlives it by up to FORK_REARM_MS. */
+  level: ForkRiskLevel;
+  /** Since when the risk reads below the acknowledged severity, and the highest it read since. */
+  below: { since: number; level: ForkRiskLevel; kind: ForkRiskKind } | null;
 }
 
 export interface ForkMemoryFinding {
@@ -121,7 +131,15 @@ export function forkAlertScore(state: ForkMemoryState): number {
 }
 
 export function createForkMemoryState(): ForkMemoryState {
-  return { ackedLevel: 'none', ackedKind: 'projected-fork-oom' };
+  return { ackedLevel: 'none', ackedKind: 'projected-fork-oom', level: 'none', below: null };
+}
+
+/** The state of a node whose finding was raised before a restart. */
+export function restoredForkMemoryState(
+  level: ForkMemoryFinding['level'],
+  kind: ForkRiskKind,
+): ForkMemoryState {
+  return { ackedLevel: level, ackedKind: kind, level, below: null };
 }
 
 function formatBytes(bytes: number): string {
@@ -305,9 +323,38 @@ function assess(input: ForkMemoryInput): Assessment {
 }
 
 /**
+ * A lower combined severity — whether a level drop OR a live->projected kind drop
+ * at the same level — lowers the acknowledged one once it has lasted FORK_REARM_MS,
+ * to the highest read in that time, so a later rise escalates and alerts again.
+ */
+function rearmAfterLastingDrop(state: ForkMemoryState, now: Assessment, timestamp: number): void {
+  const score = severityScore(now.level, now.kind);
+  if (score >= severityScore(state.ackedLevel, state.ackedKind)) {
+    state.below = null;
+    return;
+  }
+  const below = state.below;
+  if (below === null) {
+    state.below = { since: timestamp, level: now.level, kind: now.kind };
+    return;
+  }
+  if (score > severityScore(below.level, below.kind)) {
+    below.level = now.level;
+    below.kind = now.kind;
+  }
+  if (timestamp - below.since < FORK_REARM_MS) return;
+  state.ackedLevel = below.level;
+  state.ackedKind = below.kind;
+  state.below =
+    score < severityScore(below.level, below.kind)
+      ? { since: timestamp, level: now.level, kind: now.kind }
+      : null;
+}
+
+/**
  * Evaluates one poll's INFO snapshot against the connection's hysteresis state
- * and returns a finding to emit, or null. Mutates `state` only to RE-ARM on a
- * drop; the acknowledged level is advanced by `acknowledgeForkMemoryFinding`
+ * and returns a finding to emit, or null. Mutates `state` to keep the level read
+ * and to RE-ARM after a lasting drop; the acknowledged level is advanced by `acknowledgeForkMemoryFinding`
  * after a successful emit, so an un-acknowledged (failed) emit is re-returned on
  * the next poll.
  */
@@ -318,13 +365,8 @@ export function evaluateForkMemoryRisk(
   const assessment = assess(input);
   const currentScore = severityScore(assessment.level, assessment.kind);
 
-  // De-escalation re-arms immediately: a drop to a lower combined severity —
-  // whether a level drop OR a live->projected kind drop at the same level —
-  // lowers the acknowledged severity so a later rise escalates and alerts again.
-  if (currentScore < severityScore(state.ackedLevel, state.ackedKind)) {
-    state.ackedLevel = assessment.level;
-    state.ackedKind = assessment.kind;
-  }
+  state.level = assessment.level;
+  rearmAfterLastingDrop(state, assessment, input.timestamp);
 
   const escalated = currentScore > severityScore(state.ackedLevel, state.ackedKind);
   if (!escalated) {
@@ -352,6 +394,7 @@ export function acknowledgeForkMemoryFinding(
 ): void {
   state.ackedLevel = finding.level;
   state.ackedKind = finding.kind;
+  state.below = null;
 }
 
 export function forkMemoryRearm(state: ForkMemoryState): () => void {
