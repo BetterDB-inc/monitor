@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import { MemoryStore, type MemoryStoreClient } from '@betterdb/agent-memory';
+import { MemoryStore } from '@betterdb/agent-memory';
 import type { StoredMemoryProposal } from '@betterdb/shared';
-import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { AiKeyRouter, type KeyCommands } from '@app/ai-observability/ai-key-router.service';
 import { APPLY_DISPATCH_TIMEOUT_MS, MemoryApplyTimeoutError } from './apply-timing';
 
 export interface ApplyOutcome {
@@ -14,7 +14,7 @@ export interface ApplyOutcome {
 export class MemoryApplyDispatcher {
   private timeoutMs = APPLY_DISPATCH_TIMEOUT_MS;
 
-  constructor(private readonly registry: ConnectionRegistry) {}
+  constructor(private readonly keys: AiKeyRouter) {}
 
   configureForTesting(options: { timeoutMs?: number }): void {
     if (options.timeoutMs !== undefined) {
@@ -41,13 +41,12 @@ export class MemoryApplyDispatcher {
 
   private async run(proposal: StoredMemoryProposal): Promise<ApplyOutcome> {
     const start = Date.now();
-    const client = this.registry
-      .get(proposal.connection_id)
-      .getClient() as unknown as MemoryStoreClient;
-    const store = new MemoryStore({ client, name: proposal.store_name });
+    // On a cluster each key's command goes to the primary that owns it.
+    const client = this.keys.commandsFor(proposal.connection_id);
     const payload = proposal.proposal_payload;
 
     if (payload.target_kind === 'id') {
+      const store = new MemoryStore({ client, name: proposal.store_name });
       const removed = await store.forget(payload.memory_id);
       return {
         actualAffected: removed ? 1 : 0,
@@ -56,7 +55,24 @@ export class MemoryApplyDispatcher {
       };
     }
 
-    const removed = await store.forgetByScope({ ...(payload.scope ?? {}), tags: payload.tags });
+    // The memories are on every primary of a cluster: none is forgotten
+    // unless each answers and the search finds the memories of all of them.
+    await this.keys.assertPrimariesAnswer(proposal.connection_id);
+    await this.keys.assertSearchCoversCluster(
+      proposal.connection_id,
+      `${proposal.store_name}:mem:idx`,
+    );
+    const counted = countingDeletes(client);
+    const store = new MemoryStore({ client: counted.client, name: proposal.store_name });
+    let removed: number;
+    try {
+      removed = await store.forgetByScope({ ...(payload.scope ?? {}), tags: payload.tags });
+    } catch (err) {
+      if (counted.deleted() === 0) throw err;
+      throw new Error(
+        `${err instanceof Error ? err.message : err} (${counted.deleted()} memories deleted before it)`,
+      );
+    }
     return {
       actualAffected: removed,
       durationMs: Date.now() - start,
@@ -68,4 +84,19 @@ export class MemoryApplyDispatcher {
       },
     };
   }
+}
+
+// The store deletes in batches and throws away its count when one fails.
+function countingDeletes(client: KeyCommands): { client: KeyCommands; deleted: () => number } {
+  let deleted = 0;
+  return {
+    client: {
+      call: async (command, ...args) => {
+        const reply = await client.call(command, ...args);
+        if (command.toUpperCase() === 'DEL') deleted += Number(reply);
+        return reply;
+      },
+    },
+    deleted: () => deleted,
+  };
 }

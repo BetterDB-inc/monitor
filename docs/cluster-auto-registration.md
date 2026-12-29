@@ -271,6 +271,18 @@ primaries are read in the seed's database: when that is not database 0,
 each read there runs as `MULTI`, `SELECT`, the read, `SELECT 0`, `EXEC`, so
 the shared connection is back in database 0 whatever the read answers.
 
+Approving a cache or memory proposal writes the same way: each key is
+changed on the primary that owns it, and a `DEL` of keys in several slots
+is sent as one `DEL` for each slot. An invalidation that removes entries
+from every primary (a tool's entries, a key prefix, a session, the entries
+or memories a search finds) first checks that every primary answers. One
+that goes by a search (a semantic cache's entries, memories by scope) also
+checks on Valkey that the search coordinator is on and reaches every node. valkey-search 1.0, as in
+the Valkey 8.1 and 9.0 bundles, does not say, so there it is always refused;
+that version has no search by filter alone, so it could not run it either. When a check fails, the proposal fails with the reason and nothing is
+deleted. When a delete fails part-way, the failure says how many keys
+were already deleted.
+
 On Valkey a search index is in parts, one on each primary for the keys in
 its slots, so an instance's item count and index size are the sum of
 `FT.INFO` over the primaries that have the index, and none is shown when a

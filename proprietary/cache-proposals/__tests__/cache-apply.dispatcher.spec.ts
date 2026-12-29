@@ -3,6 +3,8 @@ import {
 } from '../cache-apply.dispatcher';
 import { CacheResolverService, type ResolvedCache } from '../cache-resolver.service';
 import type { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { AiKeyRouter } from '@app/ai-observability/ai-key-router.service';
+import type { ClusterDiscoveryService } from '@app/cluster/cluster-discovery.service';
 import { ApplyFailedError } from '../errors';
 import type { StoredCacheProposal } from '@betterdb/shared';
 
@@ -32,19 +34,30 @@ class FakeClient {
   public callArgs: Array<unknown[]> = [];
 
   async call(...args: unknown[]): Promise<unknown> {
+    if (args[0] === 'PING') return 'PONG';
+    // The raw client's SCAN, as the dispatcher sends it to each primary.
+    if (args[0] === 'SCAN') {
+      const [, cursor, match, pattern, count, n] = args as [string, string, string, string, string, number];
+      return this.scan(cursor, match, pattern, count, n);
+    }
     this.callArgs.push(args);
     return this.ftSearchResponse;
   }
 }
 
 const buildDispatcher = (cache: ResolvedCache, client: FakeClient) => {
+  // Outside cluster mode: every key is on the connection's own client.
   const registry = {
-    get: () => ({ getClient: () => client }),
+    get: () => ({ getClient: () => client, getCapabilities: () => ({ clusterEnabled: false }) }),
+    getDefaultId: () => 'c1',
   } as unknown as ConnectionRegistry;
   const resolver = {
     resolveCacheByName: async () => cache,
   } as unknown as CacheResolverService;
-  return new CacheApplyDispatcher(registry, resolver);
+  return new CacheApplyDispatcher(
+    new AiKeyRouter(registry, {} as ClusterDiscoveryService),
+    resolver,
+  );
 };
 
 const SEMANTIC_CACHE: ResolvedCache = {

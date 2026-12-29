@@ -76,6 +76,14 @@ function makeCluster(opts: {
   dbType?: 'valkey' | 'redis';
   // FT.INFO replies by node and index name; a node without one has no such index.
   indexes?: Record<string, Record<string, unknown[]>>;
+  // Nodes that refuse every command.
+  down?: string[];
+  // False when the search module's coordinator is off.
+  coordinator?: boolean;
+  // Through valkey-proxy, with clusterEnabled false.
+  proxy?: boolean;
+  // What FT.INFO ... CLUSTER answers instead: a reply, or an error.
+  clusterInfo?: unknown[] | Error;
 }) {
   const seed = opts.seed ?? 'n1';
   const data: Record<string, unknown> = opts.data ?? {
@@ -109,8 +117,38 @@ function makeCluster(opts: {
   // The database each command was answered in, by node.
   const databases: Array<{ node: string; command: string; database: number }> = [];
   const selected: Record<string, number> = { [seed]: opts.database ?? 0 };
-  const run = (node: string, command: string, key: string): unknown => {
+  // Every write a node took, in order.
+  const writes: Array<{ node: string; command: string; keys: string[] }> = [];
+  const run = (node: string, command: string, key: string, rest: unknown[] = []): unknown => {
+    if (opts.down?.includes(node)) throw new Error('connect ECONNREFUSED');
+    if (command === 'PING') return 'PONG';
     databases.push({ node, command, database: selected[node] ?? 0 });
+    if (command === 'FT.INFO' && rest[0] === 'CLUSTER') {
+      if (opts.clusterInfo instanceof Error) throw opts.clusterInfo;
+      if (opts.clusterInfo) return opts.clusterInfo;
+      if (opts.coordinator === false) {
+        throw new Error('ERR CLUSTER option is not valid in this configuration');
+      }
+      return ['mode', 'cluster'];
+    }
+    // SCAN lists the node's own keys; the pattern is a prefix and '*'.
+    if (command === 'SCAN') {
+      const prefix = String(rest[1]).replace(/\*$/, '');
+      return ['0', Object.keys(data).filter((k) => servedBy(k) === node && k.startsWith(prefix))];
+    }
+    if (command === 'DEL' || command === 'UNLINK') {
+      const keys = [key, ...rest.map(String)];
+      answer(node, command, key);
+      writes.push({ node, command, keys });
+      const present = keys.filter((k) => k in data);
+      for (const k of present) delete data[k];
+      return present.length;
+    }
+    if (command === 'HSET' || command === 'LPUSH' || command === 'LTRIM') {
+      answer(node, command, key);
+      writes.push({ node, command, keys: [key] });
+      return command === 'LTRIM' ? 'OK' : 1;
+    }
     if (command.startsWith('FT.')) {
       calls.push({ node, command, key });
       const info = opts.indexes?.[node]?.[key];
@@ -127,12 +165,12 @@ function makeCluster(opts: {
     once: (_event: 'close', listener: () => void) => {
       closed[node] = [...(closed[node] ?? []), listener];
     },
-    call: async (command: string, key: string) => run(node, command, key),
+    call: async (command: string, key: string, ...rest: unknown[]) => run(node, command, key, rest),
     pipeline: () => {
-      const queued: Array<[string, string | number | undefined]> = [];
+      const queued: Array<[string, string | number | undefined, unknown[]]> = [];
       const chain = {
-        call: (command: string, key?: string | number) => {
-          queued.push([command, key]);
+        call: (command: string, key?: string | number, ...rest: unknown[]) => {
+          queued.push([command, key, rest]);
           return chain;
         },
         // As the server answers: inside MULTI a command is queued, or refused
@@ -142,7 +180,7 @@ function makeCluster(opts: {
           let transaction: unknown[] | null = null;
           let discarded = false;
           const before = selected[node] ?? 0;
-          for (const [command, key] of queued) {
+          for (const [command, key, rest] of queued) {
             if (command === 'ASKING') {
               asked.add(node);
               replies.push([null, 'OK']);
@@ -162,7 +200,7 @@ function makeCluster(opts: {
               else replies.push(refused ? [reply, null] : [null, reply]);
             } else {
               try {
-                const reply = run(node, command, key as string);
+                const reply = run(node, command, key as string, rest);
                 transaction?.push(reply);
                 replies.push([null, transaction ? 'QUEUED' : reply]);
               } catch (err) {
@@ -187,6 +225,7 @@ function makeCluster(opts: {
       clusterEnabled: opts.clusterEnabled ?? true,
       hasVectorSearch: opts.indexes !== undefined,
       dbType: opts.dbType ?? 'valkey',
+      isProxy: opts.proxy === true,
     }),
     getVectorIndexInfo: async (name: string) =>
       parseVectorIndexInfo(name, run(seed, 'FT.INFO', name) as unknown[]),
@@ -218,7 +257,10 @@ function makeCluster(opts: {
     forgetTopology: jest.fn(() => {
       current = topologies.shift() ?? current;
     }),
-    getNodeConnection: jest.fn(async (nodeId: string) => (clients[nodeId] ??= raw(nodeId))),
+    getNodeConnection: jest.fn(async (nodeId: string) => {
+      if (opts.down?.includes(nodeId)) throw new Error('connect ECONNREFUSED');
+      return (clients[nodeId] ??= raw(nodeId));
+    }),
   } as unknown as ClusterDiscoveryService;
 
   const keys = new AiKeyRouter(registry, clusterDiscovery);
@@ -237,6 +279,8 @@ function makeCluster(opts: {
     calls,
     databases,
     selected,
+    writes,
+    data,
     reconnect,
   };
 }
@@ -459,7 +503,22 @@ describe('AiKeyRouter.commandsFor', () => {
     ]);
   });
 
-  it.each(['SCAN', 'DEL', 'MULTI', 'EXEC', 'unlink'])(
+  it('splits a DEL of keys in several slots, one for each slot on its primary', async () => {
+    const { keys, writes, data } = makeCluster({ seed: 'n1' });
+
+    const deleted = await keys
+      .commandsFor('seed')
+      .call('DEL', REGISTRY_KEY, HEARTBEAT, STATS, 'gone');
+
+    expect(deleted).toBe(3);
+    expect(Object.keys(data)).toEqual([]);
+    expect(writes.map((w) => `${w.node} ${w.command} ${w.keys.join(' ')}`)).toEqual(
+      expect.arrayContaining([`n1 DEL ${HEARTBEAT}`, `n2 DEL ${REGISTRY_KEY}`, `n3 DEL ${STATS}`]),
+    );
+    expect(writes).toHaveLength(4);
+  });
+
+  it.each(['SCAN', 'MGET', 'MULTI', 'EXEC', 'keys'])(
     'refuses %s, which one node answers for a part of the cluster only',
     async (command) => {
       const { keys, calls } = makeCluster({ seed: 'n1' });
@@ -470,6 +529,169 @@ describe('AiKeyRouter.commandsFor', () => {
       expect(calls).toEqual([]);
     },
   );
+});
+
+describe('AiKeyRouter.writerFor', () => {
+  it('writes each key on the primary that owns it', async () => {
+    const { keys, writes } = makeCluster({ seed: 'n1' });
+    const client = keys.writerFor('seed');
+
+    await client.hset(STATS, 'llm:hits', '8');
+    await client.lpush(REGISTRY_KEY, 'x');
+    await client.ltrim(REGISTRY_KEY, 0, 9);
+
+    expect(writes).toEqual([
+      { node: 'n3', command: 'HSET', keys: [STATS] },
+      { node: 'n2', command: 'LPUSH', keys: [REGISTRY_KEY] },
+      { node: 'n2', command: 'LTRIM', keys: [REGISTRY_KEY] },
+    ]);
+  });
+
+  it('deletes keys in several slots with one DEL for each slot', async () => {
+    const sameSlot = ['{tag}a', '{tag}b'];
+    const data = {
+      [REGISTRY_KEY]: 1,
+      [HEARTBEAT]: 1,
+      [STATS]: 1,
+      [sameSlot[0]]: 1,
+      [sameSlot[1]]: 1,
+    };
+    const { keys, writes } = makeCluster({ seed: 'n1', data });
+
+    await expect(
+      keys.writerFor('seed').del(REGISTRY_KEY, sameSlot[0], HEARTBEAT, sameSlot[1], STATS),
+    ).resolves.toBe(5);
+
+    expect(writes).toHaveLength(4);
+    expect(writes).toContainEqual(expect.objectContaining({ command: 'DEL', keys: sameSlot }));
+    expect(Object.keys(data)).toEqual([]);
+  });
+
+  it('follows MOVED and answers ASK on a write', async () => {
+    const moved = makeCluster({ seed: 'n1', servedBy: () => 'n3' });
+    await moved.keys.writerFor('seed').hset(REGISTRY_KEY, 'f', 'v');
+    expect(moved.writes).toEqual([{ node: 'n3', command: 'HSET', keys: [REGISTRY_KEY] }]);
+
+    const asking = makeCluster({ seed: 'n1', asking: { [REGISTRY_KEY]: 'n3' } });
+    await asking.keys.writerFor('seed').hset(REGISTRY_KEY, 'f', 'v');
+    expect(asking.writes).toEqual([{ node: 'n3', command: 'HSET', keys: [REGISTRY_KEY] }]);
+  });
+
+  it('says how many keys were deleted when a later slot fails', async () => {
+    const cluster = makeCluster({ seed: 'n1', down: ['n3'] });
+
+    await expect(cluster.keys.writerFor('seed').del(REGISTRY_KEY, STATS)).rejects.toThrow(
+      'DEL failed with 1 of 2 keys already deleted: connect ECONNREFUSED',
+    );
+  });
+
+  it("writes in the seed's database on the other primaries", async () => {
+    const { keys, databases, selected } = makeCluster({ seed: 'n1', database: 2 });
+
+    await keys.writerFor('seed').hset(STATS, 'f', 'v');
+
+    expect(databases).toEqual([{ node: 'n3', command: 'HSET', database: 2 }]);
+    expect(selected).toEqual({ n1: 2, n3: 0 });
+  });
+
+  it("is the connection's own client outside cluster mode and through an agent", () => {
+    for (const opts of [{ clusterEnabled: false }, { agent: true }]) {
+      const { keys, seedClient } = makeCluster(opts);
+      expect(keys.writerFor('seed')).toBe(seedClient.getClient());
+    }
+  });
+});
+
+describe('ahead of a change on every primary', () => {
+  it('passes when each primary answers', async () => {
+    const primaries = await makeCluster({ seed: 'n1' }).keys.assertPrimariesAnswer('seed');
+
+    expect(primaries.map((primary) => primary.address)).toEqual(Object.values(ADDRESS));
+  });
+
+  it('includes a primary that is newer than the topology kept', async () => {
+    const kept = topology('n1').filter((node) => node.id !== 'n3');
+    const { keys } = makeCluster({ seed: 'n1', topologies: [kept, topology('n1')] });
+
+    await expect(keys.primariesOf('seed')).resolves.toHaveLength(2);
+    await expect(keys.assertPrimariesAnswer('seed')).resolves.toHaveLength(3);
+  });
+
+  it('names the primary that does not answer', async () => {
+    const { keys, writes } = makeCluster({ seed: 'n1', down: ['n3'] });
+
+    await expect(keys.assertPrimariesAnswer('seed')).rejects.toThrow(
+      'Primary 10.0.0.3:6379 of the cluster does not answer (connect ECONNREFUSED), so nothing was changed',
+    );
+    expect(writes).toEqual([]);
+  });
+
+  it('refuses a search that answers for one node, with the coordinator off', async () => {
+    const off = makeCluster({ seed: 'n1', coordinator: false, indexes: {} });
+    await expect(off.keys.assertSearchCoversCluster('seed', 'app:idx')).rejects.toThrow(
+      'The search coordinator is off on this cluster, so a search of app:idx answers for one node only',
+    );
+
+    const on = makeCluster({ seed: 'n1', indexes: {} });
+    await expect(on.keys.assertSearchCoversCluster('seed', 'app:idx')).resolves.toBe(undefined);
+  });
+
+  it('refuses a search module that does not say whether the coordinator is on', async () => {
+    // valkey-search 1.0.3 answers this with the coordinator on and off.
+    const old = makeCluster({ seed: 'n1', clusterInfo: ['index_name', 'app:idx', 'num_docs', 4] });
+    await expect(old.keys.assertSearchCoversCluster('seed', 'app:idx')).rejects.toThrow(
+      'does not say whether its coordinator is on',
+    );
+
+    const denied = makeCluster({ seed: 'n1', clusterInfo: new Error('NOPERM no permissions') });
+    await expect(denied.keys.assertSearchCoversCluster('seed', 'app:idx')).rejects.toThrow(
+      'Could not check that a search of app:idx covers the cluster (NOPERM no permissions)',
+    );
+  });
+
+  it('refuses while a node does not answer on its search port', async () => {
+    // Only with ALLSHARDS; without it the reply is as when all answer.
+    const { keys, seedClient } = makeCluster({
+      seed: 'n1',
+      clusterInfo: new Error('Unable to contact all cluster members'),
+    });
+    const call = jest.spyOn(seedClient.getClient(), 'call');
+
+    await expect(keys.assertSearchCoversCluster('seed', 'app:idx')).rejects.toThrow(
+      'covers the cluster (Unable to contact all cluster members)',
+    );
+    expect(call).toHaveBeenCalledWith('FT.INFO', 'app:idx', 'CLUSTER', 'ALLSHARDS');
+  });
+
+  it('checks through valkey-proxy too, which reads as one server', async () => {
+    const proxy = { proxy: true, clusterEnabled: false };
+    const off = makeCluster({ ...proxy, coordinator: false });
+    await expect(off.keys.assertSearchCoversCluster('seed', 'app:idx')).rejects.toThrow(
+      'The search coordinator is off on this cluster',
+    );
+
+    await expect(
+      makeCluster(proxy).keys.assertSearchCoversCluster('seed', 'app:idx'),
+    ).resolves.toBe(undefined);
+  });
+
+  it('leaves a missing index to the search', async () => {
+    const none = makeCluster({
+      seed: 'n1',
+      clusterInfo: new Error("Index with name 'app:idx' not found in database 0"),
+    });
+    await expect(none.keys.assertSearchCoversCluster('seed', 'app:idx')).resolves.toBe(undefined);
+  });
+
+  it('asks nothing of Redis, or outside cluster mode', async () => {
+    for (const opts of [{ dbType: 'redis' as const }, { clusterEnabled: false }]) {
+      const cluster = makeCluster({ ...opts, coordinator: false, indexes: {} });
+      await expect(cluster.keys.assertSearchCoversCluster('seed', 'app:idx')).resolves.toBe(
+        undefined,
+      );
+      expect(cluster.databases).toEqual([]);
+    }
+  });
 });
 
 describe("the seed's database on the other primaries", () => {
