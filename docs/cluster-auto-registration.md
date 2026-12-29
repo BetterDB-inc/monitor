@@ -271,9 +271,9 @@ Approving a cache or memory proposal writes the same way: each key is
 changed on the primary that owns it, and a `DEL` of keys in several slots
 is sent as one `DEL` for each slot. An invalidation that removes entries
 from every primary (a tool's entries, a key prefix, a session, the entries
-or memories a search finds) first checks that every primary answers, and
-on Valkey that the search coordinator is on. When one does not answer, or
-the coordinator is off, the proposal fails with the reason and nothing is
+or memories a search finds) first checks that every primary answers. One
+that goes by a search also checks on Valkey that the search coordinator is
+on. When a check fails, the proposal fails with the reason and nothing is
 deleted. When a delete fails part-way, the failure says how many keys
 were already deleted.
 

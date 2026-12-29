@@ -581,9 +581,17 @@ describe('AiKeyRouter.writerFor', () => {
 
 describe('ahead of a change on every primary', () => {
   it('passes when each primary answers', async () => {
-    await expect(makeCluster({ seed: 'n1' }).keys.assertPrimariesAnswer('seed')).resolves.toBe(
-      undefined,
-    );
+    const primaries = await makeCluster({ seed: 'n1' }).keys.assertPrimariesAnswer('seed');
+
+    expect(primaries.map((primary) => primary.address)).toEqual(Object.values(ADDRESS));
+  });
+
+  it('includes a primary that is newer than the topology kept', async () => {
+    const kept = topology('n1').filter((node) => node.id !== 'n3');
+    const { keys } = makeCluster({ seed: 'n1', topologies: [kept, topology('n1')] });
+
+    await expect(keys.primariesOf('seed')).resolves.toHaveLength(2);
+    await expect(keys.assertPrimariesAnswer('seed')).resolves.toHaveLength(3);
   });
 
   it('names the primary that does not answer', async () => {

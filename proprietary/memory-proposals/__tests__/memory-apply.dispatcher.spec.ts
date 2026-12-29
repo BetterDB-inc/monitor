@@ -13,6 +13,7 @@ jest.mock('@betterdb/agent-memory', () => ({
   })),
 }));
 
+import { MemoryStore } from '@betterdb/agent-memory';
 import { MemoryApplyDispatcher } from '../memory-apply.dispatcher';
 import { MemoryApplyTimeoutError } from '../apply-timing';
 
@@ -80,7 +81,7 @@ describe('MemoryApplyDispatcher', () => {
     const keysWith = (checks: Partial<AiKeyRouter>) =>
       ({
         commandsFor: () => ({}),
-        assertPrimariesAnswer: jest.fn(async () => undefined),
+        assertPrimariesAnswer: jest.fn(async () => []),
         assertSearchCoversCluster: jest.fn(async () => undefined),
         ...checks,
       }) as unknown as AiKeyRouter;
@@ -94,6 +95,23 @@ describe('MemoryApplyDispatcher', () => {
       expect(outcome.actualAffected).toBe(3);
       expect(keys.assertPrimariesAnswer).toHaveBeenCalledWith('conn-1');
       expect(keys.assertSearchCoversCluster).toHaveBeenCalledWith('conn-1', 'betterdb_ac:mem:idx');
+    });
+
+    it('says how many memories the batches before the failed one deleted', async () => {
+      const call = jest
+        .fn()
+        .mockResolvedValueOnce(500)
+        .mockRejectedValueOnce(new Error('DEL failed with 121 of 500 keys already deleted'));
+      const keys = keysWith({ commandsFor: () => ({ call }) });
+      mockForgetByScope.mockImplementation(async () => {
+        const { client } = jest.mocked(MemoryStore).mock.lastCall![0];
+        await client.call('DEL', 'a');
+        await client.call('DEL', 'b');
+      });
+
+      await expect(new MemoryApplyDispatcher(keys).dispatch(byScope)).rejects.toThrow(
+        'DEL failed with 121 of 500 keys already deleted (500 memories deleted before it)',
+      );
     });
 
     it.each([

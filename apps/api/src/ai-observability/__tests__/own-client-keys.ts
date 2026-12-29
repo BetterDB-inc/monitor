@@ -13,7 +13,7 @@ export function ownClientKeys(
     clientFor: own,
     commandsFor: own,
     writerFor: own,
-    assertPrimariesAnswer: async () => undefined,
+    assertPrimariesAnswer: async () => [],
     assertSearchCoversCluster: async () => undefined,
   } as unknown as AiKeyRouter;
 }

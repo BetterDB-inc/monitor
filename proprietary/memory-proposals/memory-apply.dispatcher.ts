@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { MemoryStore } from '@betterdb/agent-memory';
 import type { StoredMemoryProposal } from '@betterdb/shared';
-import { AiKeyRouter } from '@app/ai-observability/ai-key-router.service';
+import { AiKeyRouter, type KeyCommands } from '@app/ai-observability/ai-key-router.service';
 import { APPLY_DISPATCH_TIMEOUT_MS, MemoryApplyTimeoutError } from './apply-timing';
 
 export interface ApplyOutcome {
@@ -43,10 +43,10 @@ export class MemoryApplyDispatcher {
     const start = Date.now();
     // On a cluster each key's command goes to the primary that owns it.
     const client = this.keys.commandsFor(proposal.connection_id);
-    const store = new MemoryStore({ client, name: proposal.store_name });
     const payload = proposal.proposal_payload;
 
     if (payload.target_kind === 'id') {
+      const store = new MemoryStore({ client, name: proposal.store_name });
       const removed = await store.forget(payload.memory_id);
       return {
         actualAffected: removed ? 1 : 0,
@@ -62,7 +62,17 @@ export class MemoryApplyDispatcher {
       proposal.connection_id,
       `${proposal.store_name}:mem:idx`,
     );
-    const removed = await store.forgetByScope({ ...(payload.scope ?? {}), tags: payload.tags });
+    const counted = countingDeletes(client);
+    const store = new MemoryStore({ client: counted.client, name: proposal.store_name });
+    let removed: number;
+    try {
+      removed = await store.forgetByScope({ ...(payload.scope ?? {}), tags: payload.tags });
+    } catch (err) {
+      if (counted.deleted() === 0) throw err;
+      throw new Error(
+        `${err instanceof Error ? err.message : err} (${counted.deleted()} memories deleted before it)`,
+      );
+    }
     return {
       actualAffected: removed,
       durationMs: Date.now() - start,
@@ -74,4 +84,19 @@ export class MemoryApplyDispatcher {
       },
     };
   }
+}
+
+// The store deletes in batches and throws away its count when one fails.
+function countingDeletes(client: KeyCommands): { client: KeyCommands; deleted: () => number } {
+  let deleted = 0;
+  return {
+    client: {
+      call: async (command, ...args) => {
+        const reply = await client.call(command, ...args);
+        if (command.toUpperCase() === 'DEL') deleted += Number(reply);
+        return reply;
+      },
+    },
+    deleted: () => deleted,
+  };
 }

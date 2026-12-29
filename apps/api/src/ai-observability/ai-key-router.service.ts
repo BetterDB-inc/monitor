@@ -335,12 +335,17 @@ export class AiKeyRouter {
   }
 
   /**
-   * Fails unless every primary of the connection's cluster answers, naming
-   * the first that does not: ahead of a change that touches each of them, so
-   * it is not made on some and missed on the others.
+   * Every primary of the connection's cluster, ahead of a change that touches
+   * each of them. The topology is read again for it, since the kept one can
+   * miss a primary that was just added or promoted. Fails unless every one
+   * answers, naming the first that does not, so the change is not made on some
+   * and missed on the others.
    */
-  async assertPrimariesAnswer(connectionId?: string): Promise<void> {
-    for (const primary of await this.primariesOf(connectionId)) {
+  async assertPrimariesAnswer(connectionId?: string): Promise<PrimaryCommands[]> {
+    const id = this.routedId(connectionId, this.registry.get(connectionId));
+    if (id) this.clusterDiscovery.forgetTopology(id);
+    const primaries = await this.primariesOf(connectionId);
+    for (const primary of primaries) {
       try {
         await primary.call('PING');
       } catch (err) {
@@ -349,6 +354,7 @@ export class AiKeyRouter {
         );
       }
     }
+    return primaries;
   }
 
   /**

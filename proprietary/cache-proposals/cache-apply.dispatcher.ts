@@ -309,8 +309,7 @@ export class CacheApplyDispatcher {
     // each is scanned, and none unless all of them answer.
     let primaries: PrimaryCommands[];
     try {
-      await this.keys.assertPrimariesAnswer(connectionId);
-      primaries = await this.keys.primariesOf(connectionId);
+      primaries = await this.keys.assertPrimariesAnswer(connectionId);
     } catch (err) {
       throw new ApplyFailedError(proposalId, `Invalidate of ${cache.name} cannot cover the cluster`, {
         reason: 'cluster_not_covered',
