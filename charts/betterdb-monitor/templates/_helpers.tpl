@@ -95,3 +95,38 @@ intact. Call with (dict "ctx" $ "extra" <map>).
 {{ toYaml . }}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Whether BetterDB reads the memory limit of the pods it monitors. An upgrade with
+--reuse-values from a release before the podMemoryLimits block has none, and
+keeps what it had: no access.
+*/}}
+{{- define "betterdb-monitor.podMemoryLimits.enabled" -}}
+{{- if (.Values.podMemoryLimits | default dict).enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Whether anything BetterDB does here calls the Kubernetes API, so the pod needs
+its ServiceAccount's token: "true" or "false".
+*/}}
+{{- define "betterdb-monitor.callsKubernetes" -}}
+{{- if or (include "betterdb-monitor.podMemoryLimits.enabled" .) (.Values.hyperspikeOperator | default dict).enabled -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{/*
+The namespaces BetterDB may read pods in, comma-separated and each once: the
+release namespace when none is listed.
+*/}}
+{{- define "betterdb-monitor.podMemoryLimits.namespaces" -}}
+{{- $names := list -}}
+{{- range (.Values.podMemoryLimits | default dict).namespaces -}}
+{{- $names = append $names (toString .) -}}
+{{- end -}}
+{{- $names | default (list .Release.Namespace) | uniq | sortAlpha | join "," -}}
+{{- end -}}

@@ -8,6 +8,9 @@ import * as https from 'https';
 
 const SA_DIR = '/var/run/secrets/kubernetes.io/serviceaccount';
 export const KUBE_TIMEOUT_MS = 10_000;
+// Connections kept open to the API server. Calls beyond them wait for one, so a burst does not
+// open a TLS connection per call.
+export const KUBE_MAX_SOCKETS = 4;
 
 export class KubeApiError extends Error {
   constructor(
@@ -22,12 +25,33 @@ export class KubeApiError extends Error {
 // No ServiceAccount is mounted: BetterDB does not run in a pod, or automounting is off.
 export class KubeNotInClusterError extends Error {}
 
-// The API server could not be reached or did not answer in time.
-export class KubeUnreachableError extends Error {}
+// The API server could not be reached or did not answer in time. `code` is Node's, such as
+// ECONNREFUSED, when there is one.
+export class KubeUnreachableError extends Error {
+  constructor(
+    message: string,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+const unreachable = (err: NodeJS.ErrnoException) => new KubeUnreachableError(err.message, err.code);
 
 export interface KubePort {
   get<T>(path: string): Promise<T>;
   mergePatch<T>(path: string, body: unknown): Promise<T>;
+}
+
+// The namespace BetterDB's own pod runs in, or null outside a pod.
+export function inClusterNamespace(
+  read: (path: string) => Buffer = (path) => readFileSync(path),
+): string | null {
+  try {
+    return read(`${SA_DIR}/namespace`).toString('utf8').trim() || null;
+  } catch {
+    return null;
+  }
 }
 
 export function hostForUrl(host: string): string {
@@ -57,7 +81,12 @@ export class InClusterKubeClient implements KubePort {
   private secret(name: string): Buffer {
     try {
       return this.read(`${SA_DIR}/${name}`);
-    } catch {
+    } catch (err) {
+      const { code, message } = err as NodeJS.ErrnoException;
+      // Mounted, and not readable now, as when no file descriptor is free: that may pass.
+      if (code !== undefined && code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw new KubeUnreachableError(`Could not read ${SA_DIR}/${name}: ${message}`, code);
+      }
       throw new KubeNotInClusterError(
         `No ServiceAccount ${name} is mounted at ${SA_DIR}. Set automountServiceAccountToken on the BetterDB pod.`,
       );
@@ -72,6 +101,7 @@ export class InClusterKubeClient implements KubePort {
     this.agent ??= new https.Agent({
       ca: this.secret('ca.crt'),
       keepAlive: true,
+      maxSockets: KUBE_MAX_SOCKETS,
       rejectUnauthorized: true,
     });
     const payload = body === undefined ? undefined : JSON.stringify(body);
@@ -96,7 +126,7 @@ export class InClusterKubeClient implements KubePort {
         (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (chunk: Buffer) => chunks.push(chunk));
-          res.on('error', (err) => reject(new KubeUnreachableError(err.message)));
+          res.on('error', (err) => reject(unreachable(err)));
           res.on('end', () => {
             const text = Buffer.concat(chunks).toString('utf8');
             const status = res.statusCode ?? 0;
@@ -115,7 +145,7 @@ export class InClusterKubeClient implements KubePort {
       req.on('timeout', () =>
         req.destroy(new Error(`no answer within ${Math.round(this.timeoutMs / 1000)}s`)),
       );
-      req.on('error', (err) => reject(new KubeUnreachableError(err.message)));
+      req.on('error', (err) => reject(unreachable(err)));
       if (payload !== undefined) req.write(payload);
       req.end();
     });
