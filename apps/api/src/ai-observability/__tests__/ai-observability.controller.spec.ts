@@ -28,11 +28,26 @@ describe('AiObservabilityController', () => {
         latest: null,
       },
     ];
-    const ctrl = makeController({ getInstances: jest.fn(async () => instances) });
+    const ctrl = makeController({
+      getInstances: jest.fn(async () => instances),
+      registryUnread: jest.fn(() => null),
+    });
 
     const res = await ctrl.getInstances('c1');
 
-    expect(res.instances).toBe(instances);
+    expect(res).toEqual({ instances });
+  });
+
+  it('says that the instances could not be read, apart from there being none', async () => {
+    const ctrl = makeController({
+      getInstances: jest.fn(async () => []),
+      registryUnread: jest.fn(() => 'Command timed out'),
+    });
+
+    await expect(ctrl.getInstances('c1')).resolves.toEqual({
+      instances: [],
+      unread: 'Command timed out',
+    });
   });
 
   it('defaults history window to 24h and clamps invalid input', async () => {

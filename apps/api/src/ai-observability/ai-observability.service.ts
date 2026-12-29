@@ -15,6 +15,7 @@ import type { DatabasePort } from '../common/interfaces/database-port.interface'
 import { RetentionPolicyService } from '../retention/retention-policy.service';
 import { isCloudMode } from '../common/utils/cloud-mode';
 import { DiscoveryReaderService } from './discovery-reader.service';
+import { AiKeyRouter, type KeyReader } from './ai-key-router.service';
 
 /** An instance plus its most recent polled sample (for the API). */
 export interface AiInstanceWithSample {
@@ -48,6 +49,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
     private readonly discovery: DiscoveryReaderService,
     private readonly retentionPolicy: RetentionPolicyService,
+    private readonly keys: AiKeyRouter,
   ) {
     super(connectionRegistry);
     // Validate the env override: an empty, zero, negative, or non-numeric value
@@ -76,14 +78,21 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
     // on self-hosted even when this connection currently has no AI instances.
     await this.maybePruneLocally(now);
 
-    const instances = await this.discovery.discoverWithClient(ctx.client);
+    // A member a cluster seed registered reaches the same registry as its
+    // seed, which samples it: polling here too would store each sample twice.
+    if (this.keys.ownedBySeed(ctx.connectionId)) return;
+
+    // On a cluster the registry, heartbeat and stats keys live on different
+    // primaries; the reader sends each read to the one that owns the key.
+    const reader = this.keys.readerFor(ctx.connectionId, ctx.client);
+    const instances = await this.discovery.discoverWithClient(reader);
     if (instances.length === 0) return;
 
     const samples: Omit<StoredAiCacheSample, 'id' | 'connectionId'>[] = [];
 
     for (const inst of instances) {
       try {
-        const sample = await this.sampleInstance(ctx.client, inst, now);
+        const sample = await this.sampleInstance(ctx.client, reader, inst, now);
         if (sample) samples.push(sample);
       } catch (err) {
         this.logger.debug(
@@ -95,6 +104,10 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
     if (samples.length > 0) {
       await this.storage.saveAiCacheSamples(samples, ctx.connectionId);
     }
+  }
+
+  protected onConnectionRemoved(connectionId: string): void {
+    this.keys.forget(connectionId);
   }
 
   /** Local prune for self-hosted, only when a window is configured (cloud uses the tier-based sweep). */
@@ -126,8 +139,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
     // Resolve the effective connection so storage reads are scoped to the SAME
     // connection discovery ran against (the poller writes samples per connection).
     const resolvedId = connectionId ?? this.connectionRegistry.getDefaultId() ?? undefined;
-    const client = this.connectionRegistry.get(resolvedId);
-    const instances = await this.discovery.discoverWithClient(client);
+    const instances = await this.discovery.discover(resolvedId);
     const out: AiInstanceWithSample[] = [];
     for (const instance of instances) {
       const history = await this.storage.getAiCacheHistory({
@@ -138,6 +150,13 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
       out.push({ instance, latest: history.length ? history[history.length - 1] : null });
     }
     return out;
+  }
+
+  /** Why the instances could not be read on the last try, or null when they were. */
+  registryUnread(connectionId?: string): string | null {
+    return this.discovery.unreadReason(
+      connectionId ?? this.connectionRegistry.getDefaultId() ?? undefined,
+    );
   }
 
   async getHistory(
@@ -179,6 +198,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
 
   private async sampleInstance(
     client: DatabasePort,
+    keys: KeyReader,
     inst: AiInstance,
     now: number,
   ): Promise<Omit<StoredAiCacheSample, 'id' | 'connectionId'> | null> {
@@ -194,7 +214,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
     const statsKey = inst.statsKey ?? `${inst.name}:__stats`;
 
     if (inst.kind === 'agent_cache') {
-      const s = await this.readHash(client, statsKey);
+      const s = await this.readHash(keys, statsKey);
       const llmHits = num(s['llm:hits']);
       const llmMiss = num(s['llm:misses']);
       const toolHits = num(s['tool:hits']);
@@ -208,20 +228,20 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
         session: { reads: num(s['session:reads']), writes: num(s['session:writes']) },
       };
     } else if (inst.kind === 'semantic_cache') {
-      const s = await this.readHash(client, statsKey);
+      const s = await this.readHash(keys, statsKey);
       hits = num(s['hits']);
       misses = num(s['misses']);
       costSavedMicros = num(s['cost_saved_micros']);
-      const cfg = await this.readHash(client, `${inst.name}:__config`);
+      const cfg = await this.readHash(keys, `${inst.name}:__config`);
       threshold = 'threshold' in cfg ? num(cfg['threshold']) : null;
-      extra = { similarity: await this.readSimilarityWindow(client, `${inst.name}:__similarity_window`) };
+      extra = { similarity: await this.readSimilarityWindow(keys, `${inst.name}:__similarity_window`) };
       const idx = await this.readIndex(client, inst.indexName);
       items = idx.items;
       indexBytes = idx.indexBytes;
     } else if (inst.kind === 'agent_memory') {
-      const s = await this.readHash(client, statsKey);
+      const s = await this.readHash(keys, statsKey);
       evictions = num(s['evictions']);
-      const cfg = await this.readHash(client, `${inst.name}:__mem_config`);
+      const cfg = await this.readHash(keys, `${inst.name}:__mem_config`);
       threshold = 'recall.threshold' in cfg ? num(cfg['recall.threshold']) : null;
       const idx = await this.readIndex(client, inst.indexName ?? `${inst.name}:mem:idx`);
       items = idx.items;
@@ -273,7 +293,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
   }
 
   private async readSimilarityWindow(
-    client: DatabasePort,
+    client: KeyReader,
     key: string,
   ): Promise<{ count: number; hits: number; avgScore: number | null }> {
     try {
@@ -300,7 +320,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
     }
   }
 
-  private async readHash(client: DatabasePort, key: string): Promise<Record<string, string>> {
+  private async readHash(client: KeyReader, key: string): Promise<Record<string, string>> {
     const raw = await client.call('HGETALL', [key]);
     return parseHashReply(raw);
   }

@@ -12,10 +12,15 @@ export interface AiInstanceWithSample {
   latest: StoredAiCacheSample | null;
 }
 
+export interface AiInstancesResponse {
+  instances: AiInstanceWithSample[];
+  /** Why the instances could not be read. Absent when they were, also when there are none. */
+  unread?: string;
+}
+
 export const aiObservabilityApi = {
   /** Discovered AI cache/memory instances on the current connection + their latest sample. */
-  getInstances: () =>
-    fetchApi<{ instances: AiInstanceWithSample[] }>('/ai/instances').then((r) => r.instances),
+  getInstances: () => fetchApi<AiInstancesResponse>('/ai/instances'),
 
   /** Time-series history for one instance. */
   getHistory: (field: string, hours = 24) =>

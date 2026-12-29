@@ -664,6 +664,8 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         // leaking one ESTABLISHED connection to the monitored node per stale
         // reuse. Active liveness is validated separately by healthCheckNode.
         existingConnection.lastHealthCheck = Date.now();
+        // The client came back by itself: the next outage is said again.
+        if (!existingConnection.healthy) this.clearNodeErrors(key);
         existingConnection.healthy = true;
         return existingConnection.client;
       }
@@ -674,9 +676,13 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         await existingConnection.client.connect();
         existingConnection.lastHealthCheck = Date.now();
         existingConnection.healthy = true;
+        this.clearNodeErrors(key);
         return existingConnection.client;
       } catch (error) {
-        this.logger.warn(`Failed to reconnect to node ${key}: ${error}`);
+        // Once for an outage: some callers ask for the node on every poll.
+        if (this.firstConnectionError(`reconnect-${key}`)) {
+          this.logger.warn(`Failed to reconnect to node ${key}: ${error}`);
+        }
         existingConnection.healthy = false;
       }
     }
@@ -861,18 +867,12 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
           : connectError;
 
       // Only log each unique connection error once to avoid spam
-      const errorKey = `connect-${key}`;
-      if (!this.loggedGetConnectionErrors.has(errorKey)) {
+      if (this.firstConnectionError(`connect-${key}`)) {
         // The reply itself, not the wrapped message, which repeats this prefix.
         const reason = lastError ?? connectError;
         this.logger.debug(
           `Failed to connect to node ${key} at ${host}:${port}: ${reason instanceof Error ? reason.message : reason}`,
         );
-        // Prevent unbounded growth
-        if (this.loggedGetConnectionErrors.size >= this.MAX_LOGGED_ERRORS) {
-          this.loggedGetConnectionErrors.clear();
-        }
-        this.loggedGetConnectionErrors.add(errorKey);
       }
 
       await this.closeNodeClient(client);
@@ -913,6 +913,17 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
     }
   }
 
+  // Whether this error was not logged yet since the node last connected.
+  private firstConnectionError(errorKey: string): boolean {
+    if (this.loggedGetConnectionErrors.has(errorKey)) return false;
+    // Prevent unbounded growth
+    if (this.loggedGetConnectionErrors.size >= this.MAX_LOGGED_ERRORS) {
+      this.loggedGetConnectionErrors.clear();
+    }
+    this.loggedGetConnectionErrors.add(errorKey);
+    return true;
+  }
+
   private clearNodeErrors(nodeId: string): void {
     // Remove all logged errors for this node
     for (const key of this.loggedConnectionErrors) {
@@ -921,6 +932,7 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
       }
     }
     this.loggedGetConnectionErrors.delete(`connect-${nodeId}`);
+    this.loggedGetConnectionErrors.delete(`reconnect-${nodeId}`);
   }
 
   async healthCheckAll(): Promise<NodeHealth[]> {
