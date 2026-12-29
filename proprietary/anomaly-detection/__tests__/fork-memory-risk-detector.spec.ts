@@ -9,6 +9,7 @@ import {
   createForkMemoryState,
   evaluateForkMemoryRisk,
   forkLimitSetting,
+  noteForkEventResolved,
 } from '../fork-memory-risk-detector';
 
 const GB = 1024 * 1024 * 1024;
@@ -396,6 +397,33 @@ describe('evaluateForkMemoryRisk', () => {
       expect(state.level).toBe('critical');
       raised([idle(base + 1000)], state);
       expect(state).toMatchObject({ level: 'none', ackedLevel: 'critical' });
+    });
+
+    it('re-arms at the first lower read once the user resolved the event', () => {
+      const state = createForkMemoryState();
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base));
+      acknowledgeForkMemoryFinding(state, crit!, 'e-1');
+
+      noteForkEventResolved(state, 'another');
+      expect(raised([idle(base + 1000), liveCrit(base + 2000)], state)).toEqual([]);
+
+      noteForkEventResolved(state, 'e-1');
+      // The same save, still at CRITICAL: the user has just seen it.
+      expect(raised([liveCrit(base + 3000)], state)).toEqual([]);
+      expect(raised([idle(base + 4000), liveCrit(base + 5000)], state)).toEqual([
+        'critical live-cow-oom',
+      ]);
+      // That one is open again, so the next save raises nothing.
+      expect(raised([idle(base + 6000), liveCrit(base + 7000)], state)).toEqual([]);
+    });
+
+    it('raises the next save when the event was resolved between two saves', () => {
+      const state = createForkMemoryState();
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base));
+      acknowledgeForkMemoryFinding(state, crit!, 'e-1');
+      raised([idle(base + 1000)], state);
+      noteForkEventResolved(state, 'e-1');
+      expect(raised([liveCrit(base + 2000)], state)).toEqual(['critical live-cow-oom']);
     });
 
     it('re-returns an un-acknowledged finding on the next poll', () => {

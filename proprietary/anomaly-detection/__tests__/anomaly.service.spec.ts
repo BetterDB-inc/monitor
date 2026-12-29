@@ -33692,6 +33692,30 @@ describe('AnomalyService', () => {
         expectRaisedAgain(MetricType.FORK_MEMORY_RISK, first);
       });
 
+      it.each(['event', 'group'])(
+        'raises the next save once the user resolved the %s of the last one',
+        async (what) => {
+          const idle = { ...risky, persistence: { rdb_bgsave_in_progress: '0' } };
+          await pollWith(risky, 2);
+          await pollWith(idle);
+          await pollWith(risky);
+          expect(events()).toHaveLength(1);
+
+          const [first] = events();
+          if (what === 'group') {
+            (service as any).recentGroups = [{ correlationId: 'g', anomalies: [first] }];
+            await service.resolveGroup('g');
+          } else {
+            await service.resolveAnomaly(first.id);
+          }
+          await pollWith(idle);
+          await pollWith(risky, 2);
+
+          expect(events().filter((event) => !event.resolved)).toHaveLength(1);
+          expect(events()).toHaveLength(2);
+        },
+      );
+
       describe('under a memory limit', () => {
         const MiB = 1024 * 1024;
         // A 768 MiB container on a host with 7.72 GiB, maxmemory 512 MiB.

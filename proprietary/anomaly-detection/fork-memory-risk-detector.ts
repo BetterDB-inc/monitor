@@ -31,7 +31,9 @@
  * poll), and re-arms — dropping the acknowledged level — once the risk has stayed
  * lower for FORK_REARM_MS. Not at once: the live path reads nothing between two
  * saves and the projected one nothing when the write rate dips for a poll, so a
- * node that stays at risk would raise the same alert again and again.
+ * node that stays at risk would raise the same alert again and again. An alert
+ * the user resolves no longer stands for the risk, so then the next lower read
+ * re-arms it.
  * vm.overcommit_memory is not exposed by INFO, so the advisory always flags it
  * as a host-side thing to verify rather than asserting it is misconfigured.
  *
@@ -99,6 +101,10 @@ export interface ForkMemoryState {
   level: ForkRiskLevel;
   /** Since when the risk reads below the acknowledged severity, and the highest it read since. */
   below: { since: number; level: ForkRiskLevel; kind: ForkRiskKind } | null;
+  /** The event raised for the acknowledged level. */
+  eventId: string | null;
+  /** That event was resolved by the user: the next lower read re-arms without the wait. */
+  resolvedByUser: boolean;
 }
 
 export interface ForkMemoryFinding {
@@ -131,15 +137,30 @@ export function forkAlertScore(state: ForkMemoryState): number {
 }
 
 export function createForkMemoryState(): ForkMemoryState {
-  return { ackedLevel: 'none', ackedKind: 'projected-fork-oom', level: 'none', below: null };
+  return {
+    ackedLevel: 'none',
+    ackedKind: 'projected-fork-oom',
+    level: 'none',
+    below: null,
+    eventId: null,
+    resolvedByUser: false,
+  };
 }
 
 /** The state of a node whose finding was raised before a restart. */
 export function restoredForkMemoryState(
   level: ForkMemoryFinding['level'],
   kind: ForkRiskKind,
+  eventId: string,
 ): ForkMemoryState {
-  return { ackedLevel: level, ackedKind: kind, level, below: null };
+  return {
+    ackedLevel: level,
+    ackedKind: kind,
+    level,
+    below: null,
+    eventId,
+    resolvedByUser: false,
+  };
 }
 
 function formatBytes(bytes: number): string {
@@ -326,9 +347,20 @@ function assess(input: ForkMemoryInput): Assessment {
  * A lower combined severity — whether a level drop OR a live->projected kind drop
  * at the same level — lowers the acknowledged one once it has lasted FORK_REARM_MS,
  * to the highest read in that time, so a later rise escalates and alerts again.
+ * With the alert resolved by the user it does so at the first lower read, or at
+ * once when the risk reads lower already.
  */
 function rearmAfterLastingDrop(state: ForkMemoryState, now: Assessment, timestamp: number): void {
   const score = severityScore(now.level, now.kind);
+  if (state.resolvedByUser) {
+    const lower = score < severityScore(state.ackedLevel, state.ackedKind) ? now : state.below;
+    if (lower === null) return;
+    state.ackedLevel = lower.level;
+    state.ackedKind = lower.kind;
+    state.below = null;
+    state.resolvedByUser = false;
+    return;
+  }
   if (score >= severityScore(state.ackedLevel, state.ackedKind)) {
     state.below = null;
     return;
@@ -391,10 +423,17 @@ export function evaluateForkMemoryRisk(
 export function acknowledgeForkMemoryFinding(
   state: ForkMemoryState,
   finding: ForkMemoryFinding,
+  eventId: string | null = null,
 ): void {
   state.ackedLevel = finding.level;
   state.ackedKind = finding.kind;
   state.below = null;
+  state.eventId = eventId;
+  state.resolvedByUser = false;
+}
+
+export function noteForkEventResolved(state: ForkMemoryState, eventId: string): void {
+  if (state.eventId === eventId) state.resolvedByUser = true;
 }
 
 export function forkMemoryRearm(state: ForkMemoryState): () => void {
