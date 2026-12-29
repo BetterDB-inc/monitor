@@ -231,6 +231,36 @@ child is scanned on its own. The sample size applies per primary. Without
 auto-registration a cluster connection still scans only the node it is
 connected to.
 
+The AI cache and agent memory panels are on the seed too. The registry
+(`__betterdb:caches`), each instance's heartbeat and its stats keys hash to
+different slots, so they live on different primaries: the seed reads each
+key on the primary that owns its slot, follows `MOVED`, and during a slot
+move answers `ASK` with `ASKING` on the target. The instances and their
+history are stored once, under the seed. A connection the seed registered
+or adopted lists no AI instances and takes no samples; history it stored
+before this stays under it and is not moved to the seed. While the seed is
+not connected, each of these connections reads for itself, and the samples
+taken then are stored under the connection that took them. A retired
+adopted connection also reads for itself.
+
+When the registry cannot be read, for example because the primary that owns
+it is down, the AI Cache & Memory page says so and why. It is not shown as a
+connection with no instances. `GET /api/ai/instances` gives the reason in
+`unread`.
+
+This does not need auto-registration: a cluster connection opens its own
+connections to the other primaries, with its own credentials. With
+auto-registration off, several connections to one cluster have no seed
+among them, so each reads the whole cluster and each stores the samples. A
+cluster reached through an agent cannot open connections to the other
+primaries and reads only the keys on the node the agent is attached to.
+
+When the registry sits on a node the connection cannot reach, or that
+denies the read, the API log names the node and the reason, since that is
+not the same as no instance being registered. It says so once for each
+reason, and again only after the registry has been read in between. Vector
+index sizes (`FT.INFO`) are still read on the connection's own node.
+
 ## See also
 
 [Sentinel Node Auto-Registration](sentinel-auto-registration.md) covers
