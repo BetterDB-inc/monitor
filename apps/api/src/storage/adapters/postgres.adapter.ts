@@ -8,6 +8,7 @@ import { POSTGRES_LEGACY_ANOMALY_BACKFILL } from './anomaly-kind-backfill';
 import { toIncidentBoundary } from './incident-boundary-row';
 import { otelSpanCap, otelSpanCapCheckInterval, otelSpanLowWaterMark } from '../otel-span-cap';
 import { randomUUID } from 'crypto';
+import { normalizeMemoryLimitBytes } from '../../connections/memory-limit';
 import {
   parseSshTunnel,
   parseMembership,
@@ -2793,6 +2794,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS membership TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_availability_zones TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS managed_by TEXT;
+      ALTER TABLE connections ADD COLUMN IF NOT EXISTS memory_limit_bytes BIGINT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_username TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_password TEXT;
       ALTER TABLE connections ADD COLUMN IF NOT EXISTS node_password_encrypted BOOLEAN;
@@ -8104,8 +8106,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
     await this.pool.query(
       `
-      INSERT INTO connections (id, name, host, port, username, password, password_encrypted, node_username, node_password, node_password_encrypted, db_index, tls, tls_config, auth_mode, ssh_tunnel, connection_type, auto_register_nodes, membership, node_availability_zones, managed_by, is_default, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+      INSERT INTO connections (id, name, host, port, username, password, password_encrypted, node_username, node_password, node_password_encrypted, db_index, tls, tls_config, auth_mode, ssh_tunnel, connection_type, auto_register_nodes, membership, node_availability_zones, managed_by, memory_limit_bytes, is_default, created_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
       ON CONFLICT(id) DO UPDATE SET
         name = EXCLUDED.name,
         host = EXCLUDED.host,
@@ -8126,6 +8128,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         membership = EXCLUDED.membership,
         node_availability_zones = EXCLUDED.node_availability_zones,
         managed_by = EXCLUDED.managed_by,
+        memory_limit_bytes = EXCLUDED.memory_limit_bytes,
         is_default = EXCLUDED.is_default,
         updated_at = EXCLUDED.updated_at
     `,
@@ -8151,6 +8154,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         config.membership ? JSON.stringify(config.membership) : null,
         config.nodeAvailabilityZones ? JSON.stringify(config.nodeAvailabilityZones) : null,
         config.managedBy ? JSON.stringify(config.managedBy) : null,
+        config.memoryLimitBytes ?? null,
         config.isDefault || false,
         config.createdAt,
         config.updatedAt || null,
@@ -8187,6 +8191,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       membership: parseMembership(row.membership),
       nodeAvailabilityZones: parseNodeAvailabilityZones(row.node_availability_zones),
       managedBy: parseManagedBy(row.managed_by),
+      // BIGINT comes back as text.
+      memoryLimitBytes: normalizeMemoryLimitBytes(row.memory_limit_bytes) ?? undefined,
       isDefault: row.is_default,
       createdAt: Number(row.created_at),
       updatedAt: row.updated_at ? Number(row.updated_at) : undefined,
@@ -8224,6 +8230,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       membership: parseMembership(row.membership),
       nodeAvailabilityZones: parseNodeAvailabilityZones(row.node_availability_zones),
       managedBy: parseManagedBy(row.managed_by),
+      // BIGINT comes back as text.
+      memoryLimitBytes: normalizeMemoryLimitBytes(row.memory_limit_bytes) ?? undefined,
       isDefault: row.is_default,
       createdAt: Number(row.created_at),
       updatedAt: row.updated_at ? Number(row.updated_at) : undefined,
@@ -8299,6 +8307,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     if ('managedBy' in updates) {
       setClauses.push(`managed_by = $${paramIndex++}`);
       params.push(updates.managedBy ? JSON.stringify(updates.managedBy) : null);
+    }
+    if ('memoryLimitBytes' in updates) {
+      setClauses.push(`memory_limit_bytes = $${paramIndex++}`);
+      params.push(updates.memoryLimitBytes ?? null);
     }
 
     if (setClauses.length === 0) return;

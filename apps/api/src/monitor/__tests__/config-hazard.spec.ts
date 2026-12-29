@@ -5,6 +5,7 @@ import {
   evaluateAclAofHazard,
   evaluateAppendfsyncHazard,
   evaluateClusterCrcHazard,
+  evaluateForkCheckBasisHazard,
   evaluateSentinelDnsResolutionHazard,
 } from '../config-hazard';
 
@@ -367,5 +368,54 @@ describe('evaluateSentinelDnsResolutionHazard', () => {
         announceHostnames: 'yes',
       }),
     ).toBeNull();
+  });
+});
+
+describe('evaluateForkCheckBasisHazard', () => {
+  const MiB = 1024 * 1024;
+  const GiB = 1024 * MiB;
+  const container = { maxmemory: 512 * MiB, totalSystemMemory: 8_287_539_200, limitKnown: false };
+
+  it('advises when maxmemory is a small part of the host memory and no limit is known', () => {
+    const finding = evaluateForkCheckBasisHazard(container);
+
+    expect(finding).toMatchObject({
+      id: 'fork-check-host-memory',
+      severity: 'info',
+      status: 'advisory',
+    });
+    expect(finding?.message).toContain("judged against the host's memory (7.7GB)");
+    expect(finding?.message).toContain('maxmemory (512MB)');
+    expect(finding?.message).toContain("set the connection's memory limit");
+    expect(finding?.message).toContain('DB_MEMORY_LIMIT_BYTES');
+  });
+
+  it('says that it is a guess, and how to clear it on a host', () => {
+    const finding = evaluateForkCheckBasisHazard(container);
+
+    expect(finding?.message).toContain('so this is a guess');
+    expect(finding?.message).toContain(
+      "set the limit to the host's memory or above to clear this: the check stays judged against the host's memory",
+    );
+  });
+
+  it('is quiet once a memory limit is known', () => {
+    expect(evaluateForkCheckBasisHazard({ ...container, limitKnown: true })).toBeNull();
+  });
+
+  it('is quiet on a host sized for its maxmemory', () => {
+    expect(
+      evaluateForkCheckBasisHazard({
+        maxmemory: 6 * GiB,
+        totalSystemMemory: 16 * GiB,
+        limitKnown: false,
+      }),
+    ).toBeNull();
+  });
+
+  it('is quiet without a maxmemory, and when INFO memory was not read', () => {
+    expect(evaluateForkCheckBasisHazard({ ...container, maxmemory: 0 })).toBeNull();
+    expect(evaluateForkCheckBasisHazard({ ...container, maxmemory: null })).toBeNull();
+    expect(evaluateForkCheckBasisHazard({ ...container, totalSystemMemory: null })).toBeNull();
   });
 });

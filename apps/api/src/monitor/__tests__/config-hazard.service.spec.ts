@@ -440,4 +440,99 @@ describe('ConfigHazardService', () => {
       expect(masters).toBe(2);
     });
   });
+
+  describe('fork memory check basis', () => {
+    const MiB = 1024 * 1024;
+    const INFO_MEMORY = `# Memory\r\nmaxmemory:${512 * MiB}\r\ntotal_system_memory:8287539200\r\n`;
+    let knownMemoryLimit: jest.Mock;
+
+    beforeEach(() => {
+      knownMemoryLimit = jest.fn().mockReturnValue(null);
+      registry = {
+        get: jest.fn().mockReturnValue(client),
+        getConfig: jest.fn().mockReturnValue({ id: 'conn-1', host: '10.0.0.1', port: 6379 }),
+        knownMemoryLimit,
+      } as unknown as ConnectionRegistry;
+      service = new ConfigHazardService(registry as ConnectionRegistry);
+      // AOF off and not a cluster, so only this advisory can be raised.
+      client.getConfigValue.mockResolvedValue('no');
+      client.call.mockImplementation((cmd: string, args: string[]) => {
+        if (cmd === 'INFO' && args[0] === 'memory') return Promise.resolve(INFO_MEMORY);
+        if (cmd === 'INFO') return Promise.resolve('# Server\r\nserver_mode:standalone\r\n');
+        return Promise.resolve(null);
+      });
+    });
+
+    it('advises on a node judged against a host memory that looks shared', async () => {
+      const findings = await service.getHazards('conn-1');
+
+      expect(findings.map((finding) => finding.id)).toEqual(['fork-check-host-memory']);
+      expect(knownMemoryLimit).toHaveBeenCalledWith('conn-1', '10.0.0.1:6379');
+    });
+
+    it('is quiet once the connection or the platform gives a limit', async () => {
+      knownMemoryLimit.mockReturnValue({ bytes: 768 * MiB, basis: 'explicit' });
+
+      expect(await service.getHazards('conn-1')).toEqual([]);
+    });
+
+    it('is quiet on an agent connection, which takes no limit to clear it with', async () => {
+      const { getConfig } = registry as unknown as { getConfig: jest.Mock };
+      getConfig.mockReturnValue({ id: 'conn-1', host: 'agent', port: 0 });
+
+      expect(await service.getHazards('conn-1')).toEqual([]);
+    });
+
+    it('is quiet with a limit of the whole host, which the check does not divide by', async () => {
+      knownMemoryLimit.mockReturnValue({ bytes: 8 * 1024 * MiB, basis: 'explicit' });
+
+      expect(await service.getHazards('conn-1')).toEqual([]);
+    });
+
+    it('clears as soon as the limit is set, with the probe still cached', async () => {
+      expect(await service.getHazards('conn-1')).toHaveLength(1);
+      const reads = client.call.mock.calls.length;
+
+      knownMemoryLimit.mockReturnValue({ bytes: 768 * MiB, basis: 'explicit' });
+
+      expect(await service.getHazards('conn-1')).toEqual([]);
+      expect(client.call.mock.calls).toHaveLength(reads);
+    });
+
+    it('keeps the other cached findings when the limit is set', async () => {
+      client.getConfigValue.mockImplementation((param: string) =>
+        Promise.resolve(param === 'cluster-enabled' ? 'yes' : 'no'),
+      );
+      const ids = async () => (await service.getHazards('conn-1')).map((finding) => finding.id);
+      expect(await ids()).toEqual(['fork-check-host-memory', 'cluster-crc-disabled']);
+
+      knownMemoryLimit.mockReturnValue({ bytes: 768 * MiB, basis: 'explicit' });
+
+      expect(await ids()).toEqual(['cluster-crc-disabled']);
+    });
+
+    it('advises a user without CONFIG GET, which it does not need', async () => {
+      client.getConfigValue.mockRejectedValue(new Error('NOPERM config|get'));
+
+      const findings = await service.getHazards('conn-1');
+
+      expect(findings.map((finding) => finding.id)).toEqual(['fork-check-host-memory']);
+    });
+
+    it('gives no advisory, and keeps the others, when INFO memory cannot be read', async () => {
+      client.getConfigValue.mockImplementation((param: string) => {
+        if (param === 'cluster-enabled') return Promise.resolve('yes');
+        if (param === 'cluster-crc-enabled') return Promise.resolve('no');
+        return Promise.resolve('no');
+      });
+      client.call.mockImplementation((cmd: string, args: string[]) => {
+        if (cmd === 'INFO' && args[0] === 'memory') return Promise.reject(new Error('NOPERM'));
+        return Promise.resolve('# Server\r\nserver_mode:standalone\r\n');
+      });
+
+      const findings = await service.getHazards('conn-1');
+
+      expect(findings.map((finding) => finding.id)).toEqual(['cluster-crc-disabled']);
+    });
+  });
 });

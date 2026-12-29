@@ -216,6 +216,12 @@ export interface DatabaseConnectionConfig {
   nodeAvailabilityZones?: NodeAvailabilityZones;
   /** The Kubernetes operator that runs this Valkey; absent when none does. */
   managedBy?: ConnectionManagedBy;
+  /**
+   * The memory the node may use before it is killed, in bytes: its container
+   * limit. Absent when not set; a cluster or Sentinel member without one takes
+   * its seed's.
+   */
+  memoryLimitBytes?: number;
   /** Status of credential validation (not persisted, set at runtime) */
   credentialStatus?: CredentialStatus;
   /** Error message when credentials are invalid */
@@ -466,6 +472,13 @@ export interface SshTunnelStatus {
   hostKeyPinned?: boolean;
 }
 
+/** A memory limit that applies to a connection with none of its own, and where it is set. */
+export interface InheritedMemoryLimit {
+  bytes: number;
+  /** The seed connection, DB_MEMORY_LIMIT_BYTES, or the platform that runs the node. */
+  source: 'seed' | 'environment' | 'platform';
+}
+
 /**
  * Connection status returned by the registry
  */
@@ -503,6 +516,10 @@ export interface ConnectionStatus {
   /** The Kubernetes operator that runs this Valkey, set on the seed. */
   managedBy?: ConnectionManagedBy;
   nodeAvailabilityZones?: NodeAvailabilityZones;
+  /** The connection's own memory limit in bytes. */
+  memoryLimitBytes?: number;
+  /** The limit that applies while the connection has none of its own; absent when it has. */
+  inheritedMemoryLimit?: InheritedMemoryLimit;
   capabilities?: ConnectionCapabilities;
   runtimeCapabilities?: import('./health').RuntimeCapabilities;
   /** Status of credential validation */
