@@ -80,6 +80,8 @@ function makeCluster(opts: {
   down?: string[];
   // False when the search module's coordinator is off.
   coordinator?: boolean;
+  // Through valkey-proxy, with clusterEnabled false.
+  proxy?: boolean;
   // What FT.INFO ... CLUSTER answers instead: a reply, or an error.
   clusterInfo?: unknown[] | Error;
 }) {
@@ -223,6 +225,7 @@ function makeCluster(opts: {
       clusterEnabled: opts.clusterEnabled ?? true,
       hasVectorSearch: opts.indexes !== undefined,
       dbType: opts.dbType ?? 'valkey',
+      isProxy: opts.proxy === true,
     }),
     getVectorIndexInfo: async (name: string) =>
       parseVectorIndexInfo(name, run(seed, 'FT.INFO', name) as unknown[]),
@@ -658,6 +661,18 @@ describe('ahead of a change on every primary', () => {
       'covers the cluster (Unable to contact all cluster members)',
     );
     expect(call).toHaveBeenCalledWith('FT.INFO', 'app:idx', 'CLUSTER', 'ALLSHARDS');
+  });
+
+  it('checks through valkey-proxy too, which reads as one server', async () => {
+    const proxy = { proxy: true, clusterEnabled: false };
+    const off = makeCluster({ ...proxy, coordinator: false });
+    await expect(off.keys.assertSearchCoversCluster('seed', 'app:idx')).rejects.toThrow(
+      'The search coordinator is off on this cluster',
+    );
+
+    await expect(
+      makeCluster(proxy).keys.assertSearchCoversCluster('seed', 'app:idx'),
+    ).resolves.toBe(undefined);
   });
 
   it('leaves a missing index to the search', async () => {

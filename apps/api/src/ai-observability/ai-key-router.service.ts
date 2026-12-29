@@ -365,14 +365,19 @@ export class AiKeyRouter {
    * the argument and answers as without it either way, so there it fails too:
    * nothing is lost, as it has no search by filter alone. ALLSHARDS: without it
    * the reply is the same when a node's search port does not answer, and a
-   * search then leaves that node's keys out without an error.
+   * search then leaves that node's keys out without an error. valkey-proxy
+   * reads as one server, but sends a search to one node all the same.
    */
   async assertSearchCoversCluster(
     connectionId: string | undefined,
     indexName: string,
   ): Promise<void> {
     const seed = this.registry.get(connectionId);
-    if (!this.routedId(connectionId, seed) || !valkeySearchInParts(seed)) return;
+    const { isProxy, dbType } = seed.getCapabilities();
+    const inParts = this.routedId(connectionId, seed)
+      ? valkeySearchInParts(seed)
+      : isProxy === true && dbType === 'valkey';
+    if (!inParts) return;
     let info: unknown;
     try {
       info = await seed.getClient().call('FT.INFO', indexName, 'CLUSTER', 'ALLSHARDS');
