@@ -631,8 +631,22 @@ describe('ahead of a change on every primary', () => {
 
     const denied = makeCluster({ seed: 'n1', clusterInfo: new Error('NOPERM no permissions') });
     await expect(denied.keys.assertSearchCoversCluster('seed', 'app:idx')).rejects.toThrow(
-      'Could not read whether the search coordinator is on (NOPERM no permissions)',
+      'Could not check that a search of app:idx covers the cluster (NOPERM no permissions)',
     );
+  });
+
+  it('refuses while a node does not answer on its search port', async () => {
+    // Only with ALLSHARDS; without it the reply is as when all answer.
+    const { keys, seedClient } = makeCluster({
+      seed: 'n1',
+      clusterInfo: new Error('Unable to contact all cluster members'),
+    });
+    const call = jest.spyOn(seedClient.getClient(), 'call');
+
+    await expect(keys.assertSearchCoversCluster('seed', 'app:idx')).rejects.toThrow(
+      'covers the cluster (Unable to contact all cluster members)',
+    );
+    expect(call).toHaveBeenCalledWith('FT.INFO', 'app:idx', 'CLUSTER', 'ALLSHARDS');
   });
 
   it('leaves a missing index to the search', async () => {

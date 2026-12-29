@@ -363,7 +363,9 @@ export class AiKeyRouter {
    * a change made from it would cover a part of the cluster. FT.INFO ... CLUSTER
    * answers `mode cluster` only with the coordinator on. valkey-search 1.0 takes
    * the argument and answers as without it either way, so there it fails too:
-   * nothing is lost, as it has no search by filter alone.
+   * nothing is lost, as it has no search by filter alone. ALLSHARDS: without it
+   * the reply is the same when a node's search port does not answer, and a
+   * search then leaves that node's keys out without an error.
    */
   async assertSearchCoversCluster(
     connectionId: string | undefined,
@@ -373,7 +375,7 @@ export class AiKeyRouter {
     if (!this.routedId(connectionId, seed) || !valkeySearchInParts(seed)) return;
     let info: unknown;
     try {
-      info = await seed.getClient().call('FT.INFO', indexName, 'CLUSTER');
+      info = await seed.getClient().call('FT.INFO', indexName, 'CLUSTER', 'ALLSHARDS');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       // No such index is the search's own error to give.
@@ -381,7 +383,7 @@ export class AiKeyRouter {
       throw new Error(
         COORDINATOR_OFF.test(message)
           ? `The search coordinator is off on this cluster, so a search of ${indexName} answers for one node only`
-          : `Could not read whether the search coordinator is on (${message}), so a search of ${indexName} may answer for one node only`,
+          : `Could not check that a search of ${indexName} covers the cluster (${message})`,
       );
     }
     if (Array.isArray(info) && info[info.indexOf('mode') + 1] === 'cluster') return;

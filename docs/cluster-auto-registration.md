@@ -277,7 +277,7 @@ is sent as one `DEL` for each slot. An invalidation that removes entries
 from every primary (a tool's entries, a key prefix, a session, the entries
 or memories a search finds) first checks that every primary answers. One
 that goes by a search (a semantic cache's entries, memories by scope) also
-checks on Valkey that the search coordinator is on. valkey-search 1.0, as in
+checks on Valkey that the search coordinator is on and reaches every node. valkey-search 1.0, as in
 the Valkey 8.1 and 9.0 bundles, does not say, so there it is always refused;
 that version has no search by filter alone, so it could not run it either. When a check fails, the proposal fails with the reason and nothing is
 deleted. When a delete fails part-way, the failure says how many keys
