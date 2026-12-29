@@ -537,7 +537,8 @@ export class AiKeyRouter {
   }
 }
 
-const NO_SUCH_INDEX = /not found|unknown index|no such index/i;
+// Not a bare `not found`: a node that left the topology is reported that way too.
+const NO_SUCH_INDEX = /index .*not found|unknown index|no such index/i;
 const COORDINATOR_OFF = /not valid in this configuration/i;
 
 /**
@@ -560,6 +561,18 @@ function withDocsSummed(parts: unknown[][]): unknown[] {
   return summed;
 }
 
+// The database each node client was seen to have.
+const databaseSeen = new WeakMap<Valkey, number>();
+
+// Fails unless the node has this database: `cluster-databases` can differ
+// between nodes. In one pipeline with the switch back, as in onNode().
+async function assertHasDatabase(client: Valkey, database: number): Promise<void> {
+  if (databaseSeen.get(client) === database) return;
+  const replies = await client.pipeline().call('SELECT', database).call('SELECT', 0).exec();
+  for (const [error] of replies ?? []) if (error) throw error;
+  databaseSeen.set(client, database);
+}
+
 // The database the connection reads: the one its own client selected.
 function databaseOf(seed: DatabasePort): number {
   return seed.getActiveDbIndex?.() ?? seed.getClient().options?.db ?? 0;
@@ -570,8 +583,10 @@ function databaseOf(seed: DatabasePort): number {
  * client is in database 0 (a pooled node client), and `asking` puts ASKING
  * ahead of it. Both go in one pipeline, so nothing else on this shared client
  * lands in between, and the database switch is inside MULTI/EXEC with the
- * switch back: the server runs all of it or none, and the client is in
- * database 0 again for its other users whatever the command answers.
+ * switch back: the client is in database 0 again for its other users whatever
+ * the command answers. A SELECT that fails inside EXEC does not stop the
+ * command after it, which would then run in database 0, so assertHasDatabase()
+ * comes first.
  */
 async function onNode(
   client: Valkey,
@@ -581,6 +596,7 @@ async function onNode(
   args: Arg[],
 ): Promise<unknown> {
   if (!asking && database === 0) return client.call(command, ...args);
+  if (database !== 0) await assertHasDatabase(client, database);
   let batch = client.pipeline();
   if (asking) batch = batch.call('ASKING');
   if (database !== 0) batch = batch.call('MULTI').call('SELECT', database);

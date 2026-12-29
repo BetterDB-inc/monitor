@@ -263,6 +263,9 @@ export interface BgsaveRetryPayload {
   attempt: number;
   // Set on a replica, retried before its primary: it would stop on the primary's next write.
   primaryAddress?: string;
+  // The primary that replica followed when proposed, as its own INFO names it: the name can
+  // differ from primaryAddress.
+  follows?: string;
 }
 
 // How a bgsave_retry run that left the snapshot running starts its message: the run is not

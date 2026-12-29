@@ -13,7 +13,7 @@ The plugin adds a **BetterDB** tab to every Valkey instance (`provider-valkey`).
 ## Permissions
 
 - **To enable monitoring on an instance** a user needs the `read-connection` permission on it. The plugin checks this by calling OpenEverest's `/connection` endpoint with the user's own session token; a 403 refuses the request.
-- **The plugin's ServiceAccount** reads `instances.core.openeverest.io` and the connection Secrets they point at (`get`, `list`, `watch`), cluster-wide by default or limited by the `watchNamespaces` value. It writes only its own ConfigMap in its namespace, never creates or writes a Secret, and never modifies a database CR.
+- **The plugin's ServiceAccount** reads `instances.core.openeverest.io` and the connection Secrets they point at (`get`, `list`, `watch`), cluster-wide by default or limited by the `watchNamespaces` value. From chart 0.3.0 it also lists the pods there (`list`), to send BetterDB the memory limit of each Valkey node's pod, which Valkey does not report itself; `--set rbac.readPods=false` turns that off, and the nodes are then monitored without a limit. It writes only its own ConfigMap in its namespace, never creates or writes a Secret, and never modifies a database CR.
 
 ## Credentials and read-only mode
 

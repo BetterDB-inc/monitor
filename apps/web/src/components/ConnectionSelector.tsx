@@ -556,6 +556,9 @@ export function ConnectionSelector({ isCloudMode }: { isCloudMode?: boolean }) {
             {!retired && conn.connectionType !== 'external' && conn.connectionType !== 'agent' && (
               <MemoryLimitSetting connection={conn} onSave={handleSetMemoryLimit} />
             )}
+            {conn.connectionType === 'agent' && conn.inheritedMemoryLimit && (
+              <MemoryLimitSetting connection={conn} />
+            )}
           </div>
         </div>
         <div className="flex items-center gap-2 flex-shrink-0">

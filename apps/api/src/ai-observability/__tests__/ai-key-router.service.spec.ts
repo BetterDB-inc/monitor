@@ -71,6 +71,8 @@ function makeCluster(opts: {
   topologies?: DiscoveredNode[][];
   // The database the seed's client selected; the other nodes' clients are in 0.
   database?: number;
+  // Nodes with database 0 only (`cluster-databases 1`).
+  oneDatabase?: string[];
   dbType?: 'valkey' | 'redis';
   // FT.INFO replies by node and index name; a node without one has no such index.
   indexes?: Record<string, Record<string, unknown[]>>;
@@ -179,9 +181,12 @@ function makeCluster(opts: {
               replies.push(discarded ? [new Error('EXECABORT'), null] : [null, transaction]);
               transaction = null;
             } else if (command === 'SELECT') {
-              selected[node] = Number(key);
-              transaction?.push('OK');
-              replies.push([null, transaction ? 'QUEUED' : 'OK']);
+              const refused = opts.oneDatabase?.includes(node) && Number(key) !== 0;
+              const reply = refused ? new Error('ERR DB index is out of range') : 'OK';
+              if (!refused) selected[node] = Number(key);
+              transaction?.push(reply);
+              if (transaction) replies.push([null, 'QUEUED']);
+              else replies.push(refused ? [reply, null] : [null, reply]);
             } else {
               try {
                 const reply = run(node, command, key as string, rest);
@@ -677,6 +682,21 @@ describe("the seed's database on the other primaries", () => {
     expect(selected.n3).toBe(0);
   });
 
+  it('runs nothing on a node that does not have that database', async () => {
+    const { keys, databases, selected } = makeCluster({
+      seed: 'n1',
+      database: 2,
+      oneDatabase: ['n2'],
+    });
+
+    await expect(keys.clientFor('seed').hgetall(REGISTRY_KEY)).rejects.toThrow(
+      'DB index is out of range',
+    );
+
+    expect(databases).toEqual([]);
+    expect(selected.n2 ?? 0).toBe(0);
+  });
+
   it('sends no SELECT when the seed is in database 0', async () => {
     const { keys, clusterDiscovery } = makeCluster({ seed: 'n1' });
     const pipelines: string[] = [];
@@ -743,6 +763,16 @@ describe('readAiIndex', () => {
     );
     await expect(readAiIndex(down.keys, 'seed', down.seedClient as never, 'idx')).rejects.toThrow(
       'ECONNREFUSED',
+    );
+  });
+
+  it('fails when a primary left the topology, which is no missing index', async () => {
+    const gone = makeCluster({ seed: 'n1', indexes: { n1: { idx: info(5, 1) } } });
+    (gone.clusterDiscovery.getNodeConnection as jest.Mock).mockRejectedValue(
+      new Error('Node n2 not found in cluster'),
+    );
+    await expect(readAiIndex(gone.keys, 'seed', gone.seedClient as never, 'idx')).rejects.toThrow(
+      'not found in cluster',
     );
   });
 

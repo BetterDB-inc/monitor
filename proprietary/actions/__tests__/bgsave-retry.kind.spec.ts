@@ -22,6 +22,8 @@ const ADDRESS = '10.0.0.3:6379';
 const RUN_ID = 'a'.repeat(40);
 const REPLICA = '10.0.0.6:6379';
 const REPLICA_RUN_ID = 'f'.repeat(40);
+// The primary the replica follows after a failover.
+const NEW_PRIMARY = '10.0.0.7:6379';
 // The last snapshot that succeeded: 10 minutes before NOW.
 const LAST_SAVE = NOW / 1000 - 600;
 
@@ -31,6 +33,8 @@ interface NodeState {
   status: 'ok' | 'err';
   inProgress: boolean;
   aofRewrite: boolean;
+  // It loads its dataset after a restart: a primary lists no replica until it is done.
+  loading: boolean;
   lastSaveAt: number;
   pending: number;
   lastSaveDurationSec: number;
@@ -51,6 +55,10 @@ interface Options {
   replica?: Partial<NodeState>;
   // The primary lists the replica, which does not answer.
   replicaDown?: boolean;
+  // The primary does not answer from this clock time on.
+  primaryFailsAt?: number;
+  // The name the replica has for its primary, when it is not ADDRESS.
+  primaryAlias?: string;
   finding?: Partial<FailedSnapshotHeld>;
   findings?: FailedSnapshotHeld[];
   history?: Action[];
@@ -73,6 +81,7 @@ function setup(options: Options = {}) {
     status: 'err',
     inProgress: false,
     aofRewrite: false,
+    loading: false,
     lastSaveAt: LAST_SAVE,
     pending: 3,
     lastSaveDurationSec: 1,
@@ -91,6 +100,11 @@ function setup(options: Options = {}) {
     : null;
   if (replica) nodes.set(REPLICA, replica);
   if (options.replicaDown) nodes.delete(REPLICA);
+  // The primary the replica follows, and whether its link to it is up. The primary lists the
+  // replica while it follows it with the link up.
+  let follows = options.primaryAlias ?? ADDRESS;
+  const attached = follows;
+  let linkUp = true;
   // A snapshot that started ends when the clock passes its end.
   const saves = new Map<NodeState, { endsAt: number; ends: 'ok' | 'err'; savedSec: number }>();
   const settle = () => {
@@ -112,6 +126,7 @@ function setup(options: Options = {}) {
       `run_id:${each.runId}`,
       `server_time_usec:${clock * 1000}`,
       '# Persistence',
+      `loading:${each.loading ? 1 : 0}`,
       `rdb_changes_since_last_save:${each.pending}`,
       `rdb_bgsave_in_progress:${each.inProgress ? 1 : 0}`,
       `rdb_last_save_time:${each.lastSaveAt}`,
@@ -122,7 +137,14 @@ function setup(options: Options = {}) {
       `cluster_enabled:${each.clusterId !== null ? 1 : 0}`,
       '# Replication',
       `role:${each.role}`,
-      ...(each === node && replica
+      ...(each === replica
+        ? [
+            `master_host:${follows.split(':')[0]}`,
+            `master_port:${follows.split(':')[1]}`,
+            `master_link_status:${linkUp ? 'up' : 'down'}`,
+          ]
+        : []),
+      ...(each === node && replica && follows === attached && linkUp && !node.loading
         ? [`slave0:ip=10.0.0.6,port=6379,state=online,offset=100,lag=0`]
         : []),
     ].join('\r\n');
@@ -163,7 +185,10 @@ function setup(options: Options = {}) {
         if (args[0] === 'INFO') {
           if (
             options.infoUnreadable ||
-            (options.infoFailsAt !== undefined && clock >= options.infoFailsAt)
+            (options.infoFailsAt !== undefined && clock >= options.infoFailsAt) ||
+            (each === node &&
+              options.primaryFailsAt !== undefined &&
+              clock >= options.primaryFailsAt)
           )
             return { status: 'not_sent', message: 'connect ECONNREFUSED' };
           return { status: 'replied', reply: info(each) };
@@ -246,6 +271,15 @@ function setup(options: Options = {}) {
     context,
     advance: (ms: number) => {
       clock += ms;
+    },
+    // The replica follows another primary, with its link up.
+    reparent: () => {
+      follows = NEW_PRIMARY;
+      linkUp = true;
+    },
+    // The replica's link to its primary drops, or comes back.
+    link: (up: boolean) => {
+      linkUp = up;
     },
   };
 }
@@ -596,6 +630,7 @@ describe('BgsaveRetryKind', () => {
         lastSaveAt: LAST_SAVE,
         attempt: 1,
         primaryAddress: ADDRESS,
+        follows: ADDRESS,
       });
       expect(draft.reason).toContain(`${REPLICA} stops on the first one it applies`);
       expect(draft.reason).toContain('replica-ignore-disk-write-errors');
@@ -661,6 +696,192 @@ describe('BgsaveRetryKind', () => {
       replica!.role = 'master';
       const [blocker] = await kind.validate(action);
       expect(blocker).toEqual({ kind: 'stale', detail: `${REPLICA} is not a replica now.` });
+    });
+
+    it('is stale once the replica follows another primary, and sends nothing', async () => {
+      const { kind, context, sent, reparent } = setup({ replica: {} });
+      const action = await proposed(kind);
+      expect(await kind.validate(action)).toEqual([]);
+      reparent();
+      const stale = `${REPLICA} is not a replica of ${ADDRESS} now.`;
+      expect(await kind.validate(action)).toEqual([{ kind: 'stale', detail: stale }]);
+      const result = await kind.execute(action, context);
+      expect(result.nodes[0]).toEqual(
+        expect.objectContaining({ status: 'not_sent', message: `${stale} Nothing was sent.` }),
+      );
+      expect(bgsaves(sent)).toEqual([]);
+    });
+
+    // A primary whose snapshot failed answers the replica's PING with MISCONF, so a link that
+    // dropped does not come back before the primary's own retry.
+    it('holds while the link is down and the replica follows the same primary', async () => {
+      const { kind, context, sent, link } = setup({ replica: {} });
+      const action = await proposed(kind);
+      link(false);
+      expect(await kind.validate(action)).toEqual([]);
+      await kind.execute(action, context);
+      expect(bgsaves(sent)).toEqual([`${REPLICA} BGSAVE`]);
+    });
+
+    it('is stale once the replica follows another primary, also with its link down', async () => {
+      const { kind, context, sent, link, reparent } = setup({ replica: {} });
+      const action = await proposed(kind);
+      reparent();
+      link(false);
+      expect(await kind.validate(action)).toEqual([
+        { kind: 'stale', detail: `${REPLICA} follows ${NEW_PRIMARY} now.` },
+      ]);
+      await kind.execute(action, context);
+      expect(bgsaves(sent)).toEqual([]);
+    });
+
+    it('waits while the link is down on a proposal stored without what the replica followed', async () => {
+      const { kind, context, sent, link } = setup({ replica: {} });
+      const stored = await proposed(kind);
+      const { follows: _follows, ...payload } = stored.payload as BgsaveRetryPayload;
+      const action = { ...stored, payload };
+      link(false);
+      expect(await kind.validate(action)).toEqual([
+        {
+          kind: 'unknown',
+          detail: `${ADDRESS} does not list ${REPLICA}, whose link to its primary is down.`,
+        },
+      ]);
+      await kind.execute(action, context);
+      expect(bgsaves(sent)).toEqual([]);
+      link(true);
+      expect(await kind.validate(action)).toEqual([]);
+    });
+
+    it('waits through a restart of its primary, and holds once it is attached again', async () => {
+      const { kind, node, link } = setup({ replica: {} });
+      const action = await proposed(kind);
+      const blockers = async () => (await kind.validate(action)).map((blocker) => blocker.kind);
+      // The primary restarted: another run_id, its snapshot status reset, and no replica listed
+      // while it loads. The replica reads its link as up until it notices.
+      node.runId = 'b'.repeat(40);
+      node.status = 'ok';
+      node.loading = true;
+      expect(await kind.validate(action)).toEqual([
+        { kind: 'unknown', detail: `${ADDRESS} is loading its dataset and lists no replica yet.` },
+      ]);
+      link(false);
+      expect(await blockers()).toEqual(['unknown']);
+      // Loaded, and the replica is not attached yet: it still follows this primary.
+      node.loading = false;
+      expect(await blockers()).toEqual([]);
+      link(true);
+      expect(await blockers()).toEqual([]);
+    });
+
+    it('is stale once its primary is a replica itself', async () => {
+      const { kind, node } = setup({ replica: {} });
+      const action = await proposed(kind);
+      node.role = 'slave';
+      const [blocker] = await kind.validate(action);
+      expect(blocker).toEqual({
+        kind: 'stale',
+        detail: `${REPLICA} is not a replica of ${ADDRESS} now.`,
+      });
+    });
+
+    it('waits while its primary cannot be read', async () => {
+      const { kind, context, sent, advance } = setup({ replica: {}, primaryFailsAt: NOW + 1 });
+      const action = await proposed(kind);
+      advance(1);
+      const [blocker] = await kind.validate(action);
+      expect(blocker.kind).toBe('unknown');
+      expect(blocker.detail).toContain(`Could not read INFO on ${ADDRESS}`);
+      await kind.execute(action, context);
+      expect(bgsaves(sent)).toEqual([]);
+    });
+
+    it('is stale once the replica follows another primary and the old one cannot be read', async () => {
+      const { kind, context, sent, advance, reparent, link } = setup({
+        replica: {},
+        primaryFailsAt: NOW + 1,
+      });
+      const action = await proposed(kind);
+      advance(1);
+      reparent();
+      // Still syncing from the new primary: not known yet.
+      link(false);
+      const [blocker] = await kind.validate(action);
+      expect(blocker.kind).toBe('unknown');
+      expect(blocker.detail).toContain(`Could not read INFO on ${ADDRESS}`);
+      link(true);
+      const stale = `${REPLICA} follows ${NEW_PRIMARY} now, and ${ADDRESS} cannot be read.`;
+      expect(await kind.validate(action)).toEqual([{ kind: 'stale', detail: stale }]);
+      const result = await kind.execute(action, context);
+      expect(result.nodes[0]).toEqual(
+        expect.objectContaining({ status: 'not_sent', message: `${stale} Nothing was sent.` }),
+      );
+      expect(bgsaves(sent)).toEqual([]);
+    });
+
+    it('waits while its primary cannot be read and the replica knows it by another name', async () => {
+      const { kind, context, sent, advance, reparent } = setup({
+        replica: {},
+        primaryAlias: 'primary.example:6379',
+        primaryFailsAt: NOW + 1,
+      });
+      const action = await proposed(kind);
+      advance(1);
+      const [blocker] = await kind.validate(action);
+      expect(blocker.kind).toBe('unknown');
+      expect(blocker.detail).toContain(`Could not read INFO on ${ADDRESS}`);
+      await kind.execute(action, context);
+      expect(bgsaves(sent)).toEqual([]);
+      reparent();
+      const [moved] = await kind.validate(action);
+      expect(moved.kind).toBe('stale');
+    });
+
+    it('is proposed again for the primary it moved to, in place of the open proposal', async () => {
+      const { kind, cluster } = setup({ replica: {} });
+      const action = await proposed(kind);
+      expect((await kind.discover('conn-1'))[0].findingKey).toBe(action.findingKey);
+      // The new primary lists the replica, and its snapshot failed too.
+      const call = cluster.callNode.getMockImplementation()!;
+      cluster.callNode.mockImplementation((id, target, ...rest) =>
+        call(id, target.address === NEW_PRIMARY ? { ...target, address: ADDRESS } : target, ...rest),
+      );
+      cluster.failedSnapshots.mockReturnValue([
+        { nodeAddr: NEW_PRIMARY, since: NOW - BGSAVE_RETRY_FIRST_MS, lastAt: NOW },
+      ]);
+      const [draft] = await kind.discover('conn-1');
+      expect(draft.payload).toMatchObject({ address: REPLICA, primaryAddress: NEW_PRIMARY });
+      expect(draft.findingKey).not.toBe(action.findingKey);
+      expect(kind.replaces(action, draft)).toBe(true);
+    });
+
+    it('waits on a proposal stored without the primary the replica followed', async () => {
+      const { kind, advance, reparent } = setup({ replica: {}, primaryFailsAt: NOW + 1 });
+      const action = await proposed(kind);
+      const { follows: _follows, ...payload } = action.payload as BgsaveRetryPayload;
+      advance(1);
+      reparent();
+      const [blocker] = await kind.validate({ ...action, payload });
+      expect(blocker.kind).toBe('unknown');
+    });
+
+    it('waits while neither its primary can be read nor the link of the replica is up', async () => {
+      const { kind, advance, link } = setup({ replica: {}, primaryFailsAt: NOW + 1 });
+      const action = await proposed(kind);
+      advance(1);
+      link(false);
+      const [blocker] = await kind.validate(action);
+      expect(blocker.kind).toBe('unknown');
+      expect(blocker.detail).toContain(`Could not read INFO on ${ADDRESS}`);
+    });
+
+    it('still runs once the primary accepts writes again', async () => {
+      const { kind, context, node, sent } = setup({ replica: {} });
+      const action = await proposed(kind);
+      node.status = 'ok';
+      const result = await kind.execute(action, context);
+      expect(result.verified).toBe(true);
+      expect(bgsaves(sent)).toEqual([`${REPLICA} BGSAVE`]);
     });
   });
 
