@@ -183,6 +183,11 @@ tests:
           path: metadata.name
           value: RELEASE-NAME-betterdb-monitor
         template: templates/serviceaccount.yaml
+      # A rollback to a chart without it would delete it, and the Deployment keeps its name.
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+        template: templates/serviceaccount.yaml
       - equal:
           path: spec.template.spec.serviceAccountName
           value: RELEASE-NAME-betterdb-monitor
