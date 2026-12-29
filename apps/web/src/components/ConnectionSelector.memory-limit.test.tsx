@@ -168,6 +168,17 @@ describe('ConnectionSelector - memory limit', () => {
     );
   });
 
+  it('only shows the limit an agent reported, which cannot be overridden', () => {
+    connectionState.connections = [
+      { ...agent, inheritedMemoryLimit: { bytes: 768 * MIB, source: 'platform' } },
+    ];
+    openManage();
+
+    const line = row('agent-1').getByTestId('memory-limit-agent-1');
+    expect(line.textContent).toContain('768 MiB');
+    expect(row('agent-1').queryByRole('button', { name: 'Override' })).toBeNull();
+  });
+
   it('shows none on an agent connection, an OTLP push connection and a retired member', () => {
     openManage();
 

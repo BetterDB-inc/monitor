@@ -32,6 +32,12 @@ export interface OpenEverestConfig {
   cloudCa?: string;
   /** How often each instance re-runs node discovery, to follow scaling and failover. */
   rediscoverIntervalMs: number;
+  /**
+   * Whether to read the pods of the instances' namespaces, for the memory
+   * limit of each node's pod. Off (the chart's rbac.readPods=false) the
+   * Kubernetes API is never asked for them.
+   */
+  readPods: boolean;
   /** Fallback BetterDB settings when the Secret is absent (local development). */
   fallbackSettings?: CloudSettings;
   fallbackDashboard?: Pick<CloudSettings, 'dashboardUrl' | 'dashboardUrlRejected'>;
@@ -55,6 +61,16 @@ export function integerSetting(env: NodeJS.ProcessEnv, name: string, fallback: n
     throw new Error(`${name} must be an integer between ${min} and ${max} (got "${raw}")`);
   }
   return value;
+}
+
+/** A true/false setting from the environment; anything else fails startup, as in integerSetting. */
+export function booleanSetting(env: NodeJS.ProcessEnv, name: string, fallback: boolean): boolean {
+  const raw = env[name]?.trim().toLowerCase();
+  if (raw === undefined || raw === '') return fallback;
+  if (raw !== 'true' && raw !== 'false') {
+    throw new Error(`${name} must be true or false (got "${env[name]}")`);
+  }
+  return raw === 'true';
 }
 
 export function plainHttpUrl(raw: string): string | undefined {
@@ -94,6 +110,7 @@ export function loadOpenEverestConfig(env: NodeJS.ProcessEnv = process.env): Ope
     localCluster: env.OPENEVEREST_CLUSTER_NAME || 'main',
     cloudCa: caFile ? readFileSync(caFile, 'utf8') : undefined,
     rediscoverIntervalMs: integerSetting(env, 'BETTERDB_REDISCOVER_INTERVAL_MS', 60_000, MIN_REDISCOVER_INTERVAL_MS, MAX_REDISCOVER_INTERVAL_MS),
+    readPods: booleanSetting(env, 'BETTERDB_READ_PODS', true),
     fallbackSettings: url && token ? { url, token, ...fallbackDashboard } : undefined,
     fallbackDashboard,
   };

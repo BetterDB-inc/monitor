@@ -1,4 +1,4 @@
-import { loadOpenEverestConfig, integerSetting } from '../config';
+import { loadOpenEverestConfig, integerSetting, booleanSetting } from '../config';
 
 const base = { KUBERNETES_SERVICE_HOST: '10.0.0.1' };
 
@@ -25,6 +25,17 @@ describe('loadOpenEverestConfig', () => {
     ['BETTERDB_REDISCOVER_INTERVAL_MS', 'soon'],
   ])('fails fast, naming the variable, for %s=%s', (name, value) => {
     expect(() => loadOpenEverestConfig({ ...base, [name]: value })).toThrow(new RegExp(`^${name} must be an integer between`));
+  });
+
+  it('reads pods unless BETTERDB_READ_PODS says false', () => {
+    expect(loadOpenEverestConfig(base).readPods).toBe(true);
+    expect(loadOpenEverestConfig({ ...base, BETTERDB_READ_PODS: '' }).readPods).toBe(true);
+    expect(loadOpenEverestConfig({ ...base, BETTERDB_READ_PODS: 'true' }).readPods).toBe(true);
+    expect(loadOpenEverestConfig({ ...base, BETTERDB_READ_PODS: 'false' }).readPods).toBe(false);
+  });
+
+  it('fails fast, naming the variable, for a BETTERDB_READ_PODS that is neither', () => {
+    expect(() => loadOpenEverestConfig({ ...base, BETTERDB_READ_PODS: 'no' })).toThrow('BETTERDB_READ_PODS must be true or false (got "no")');
   });
 
   it('reads the fallback settings only when both URL and token are present', () => {
@@ -56,5 +67,14 @@ describe('integerSetting', () => {
   it('trims and bounds', () => {
     expect(integerSetting({ X: ' 42 ' }, 'X', 1, 0, 100)).toBe(42);
     expect(() => integerSetting({ X: '-1' }, 'X', 1, 0, 100)).toThrow('X must be an integer between 0 and 100 (got "-1")');
+  });
+});
+
+describe('booleanSetting', () => {
+  it('trims, ignores case and falls back when unset', () => {
+    expect(booleanSetting({ X: ' False ' }, 'X', true)).toBe(false);
+    expect(booleanSetting({ X: 'TRUE' }, 'X', false)).toBe(true);
+    expect(booleanSetting({}, 'X', false)).toBe(false);
+    expect(booleanSetting({ X: ' ' }, 'X', true)).toBe(true);
   });
 });
