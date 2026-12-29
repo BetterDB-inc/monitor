@@ -1321,6 +1321,8 @@ export class ProvisioningService {
                       { name: 'STORAGE_TYPE', value: 'postgres' },
                       { name: 'DB_SCHEMA', value: dbSchema },
                       { name: 'NODE_TLS_REJECT_UNAUTHORIZED', value: '0' },
+                      // The app may not read pods here: its limit comes from valkeyEnv.
+                      { name: 'POD_MEMORY_LIMIT_LOOKUP', value: 'false' },
                       ...(isDemo
                         ? [
                             { name: 'DEMO_HOSTNAME', value: this.demoHostname() },

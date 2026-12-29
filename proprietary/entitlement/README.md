@@ -212,7 +212,21 @@ Deprovisioning reverses: drop schema (via K8s Job) → delete namespace (cascade
 
 Creating a Valkey instance sets `CLOUD_VALKEY_HOST` and `CLOUD_VALKEY_MEMORY_LIMIT_BYTES` on the tenant's Monitor app, so its fork memory check is judged against the instance's pod limit and not the RAM of the EKS node. That restarts the app once per new instance.
 
-An instance created before this has neither. Set them by hand, once the app runs a version that reads them (512 MiB, or twice `maxmemory` when that is more):
+An instance created before this has neither. Set them by hand, once the app runs a version that reads them. Read the limit from the instance's StatefulSet, not from its `maxmemory`: the sizing changed over time.
+
+```bash
+kubectl get statefulset -n tenant-<subdomain> -l app.kubernetes.io/instance=valkey-<instance name> \
+  -o jsonpath='{.items[0].spec.template.spec.containers[*].resources.limits.memory}'
+```
+
+| Limit | Bytes |
+|---|---|
+| `512Mi` | `536870912` |
+| `1536Mi` | `1610612736` |
+| `2Gi` | `2147483648` |
+| `4Gi` | `4294967296` |
+
+The next command restarts the tenant's app at once. The value has to be a plain number of bytes: with anything else, such as `512Mi`, the app refuses to start and the workspace stays down until it is corrected. Check it with `kubectl rollout status -n tenant-<subdomain> deployment/betterdb`.
 
 ```bash
 kubectl set env -n tenant-<subdomain> deployment/betterdb \
