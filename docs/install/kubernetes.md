@@ -247,7 +247,7 @@ after an update can exceed, restarting the pod again and again. Check with
 
 Upgrading from a chart that did not read pod memory limits. With
 `hyperspikeOperator.enabled=true` the pod already ran as the chart's
-ServiceAccount, and only the first point and the one on uninstalling apply:
+ServiceAccount, and only the first point applies:
 
 - It needs the right to create ServiceAccounts, Roles and RoleBindings. With
   `podMemoryLimits.enabled=false` it needs only the first.
@@ -258,9 +258,6 @@ ServiceAccount, and only the first point and the one on uninstalling apply:
 - With `podMemoryLimits.enabled=false` and `hyperspikeOperator.enabled=false`
   the pod has no ServiceAccount token. A sidecar that signs in with that token,
   such as the Vault agent injector's, no longer finds it.
-- `helm rollback` to the earlier chart keeps that ServiceAccount
-  (`helm.sh/resource-policy: keep`), and `helm uninstall` leaves it behind: delete it
-  with `kubectl delete serviceaccount betterdb-monitor -n betterdb`.
 
 The default image tag is pinned to the chart's `appVersion` (the `-no-ai`
 variant), so `helm upgrade` after a `repo update` moves you to the release the
