@@ -11,6 +11,12 @@ function makeRegistry(call: CallFn): ConnectionRegistry {
   } as unknown as ConnectionRegistry;
 }
 
+// One client for the connection, as the real registry gives.
+function makeStableRegistry(call: CallFn): ConnectionRegistry {
+  const client = { call };
+  return { get: () => client } as unknown as ConnectionRegistry;
+}
+
 // Outside cluster mode the router hands the connection's own client back.
 function makeKeys(ownedBySeed = false): AiKeyRouter {
   return {
@@ -162,6 +168,40 @@ describe('DiscoveryReaderService.discover', () => {
     expect(warn).toHaveBeenCalledWith(
       'Failed to read discovery registry: WRONGTYPE Operation against a key',
     );
+  });
+
+  it('gives the reason of a failed read until the registry is read again', async () => {
+    let reply: () => unknown = () => [];
+    const svc = new DiscoveryReaderService(makeStableRegistry(() => reply()), makeKeys());
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const reasonAfter = async (next: () => unknown) => {
+      reply = next;
+      expect(await svc.discover('c1')).toEqual([]);
+      return svc.unreadReason('c1');
+    };
+
+    expect(await reasonAfter(() => [])).toBeNull();
+    expect(
+      await reasonAfter(() => {
+        throw new Error('MOVED 8209 10.0.0.2:6379');
+      }),
+    ).toBe(
+      'it is on a cluster node this connection could not read (MOVED 8209 10.0.0.2:6379)',
+    );
+    expect(
+      await reasonAfter(() => {
+        throw new Error('Command timed out');
+      }),
+    ).toBe('Command timed out');
+    expect(await reasonAfter(() => [])).toBeNull();
+    log.mockRestore();
+    warn.mockRestore();
+  });
+
+  it('has no reason for a member its cluster seed reads for', () => {
+    const svc = new DiscoveryReaderService(makeStableRegistry(() => []), makeKeys(true));
+    expect(svc.unreadReason('member')).toBeNull();
   });
 
   it('says nothing about an empty registry', async () => {

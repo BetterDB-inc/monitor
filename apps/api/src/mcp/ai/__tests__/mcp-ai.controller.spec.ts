@@ -11,6 +11,7 @@ describe('McpAiController', () => {
   let controller: McpAiController;
   const aiSvc = {
     getInstances: jest.fn(),
+    registryUnread: jest.fn(),
     getHistory: jest.fn(),
     getTraces: jest.fn(),
     getTraceSpans: jest.fn(),
@@ -47,6 +48,16 @@ describe('McpAiController', () => {
     const res = await controller.getInstances('inst1');
     expect(res.instances).toHaveLength(1);
     expect(aiSvc.getInstances).toHaveBeenCalledWith('inst1');
+  });
+
+  it('GET instances says why the instances could not be read', async () => {
+    aiSvc.getInstances.mockResolvedValueOnce([]);
+    aiSvc.registryUnread.mockReturnValueOnce('Command timed out');
+    await expect(controller.getInstances('inst1')).resolves.toEqual({
+      instances: [],
+      unread: 'Command timed out',
+    });
+    expect(aiSvc.registryUnread).toHaveBeenCalledWith('inst1');
   });
 
   it('GET history forwards parsed hours', async () => {

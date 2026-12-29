@@ -31,12 +31,25 @@ describe('AiObservabilityController', () => {
     const ctrl = makeController({
       getInstances: jest.fn(async () => instances),
       shownOn: jest.fn(() => null),
+      registryUnread: jest.fn(() => null),
     });
 
     const res = await ctrl.getInstances('c1');
 
     expect(res).toEqual({ instances });
-    expect(res.instances).toBe(instances);
+  });
+
+  it('says that the instances could not be read, apart from there being none', async () => {
+    const ctrl = makeController({
+      getInstances: jest.fn(async () => []),
+      shownOn: jest.fn(() => null),
+      registryUnread: jest.fn(() => 'Command timed out'),
+    });
+
+    await expect(ctrl.getInstances('c1')).resolves.toEqual({
+      instances: [],
+      unread: 'Command timed out',
+    });
   });
 
   it('names the seed connection for a cluster member, which lists none', async () => {
@@ -44,6 +57,7 @@ describe('AiObservabilityController', () => {
     const ctrl = makeController({
       getInstances: jest.fn(async () => []),
       shownOn: jest.fn(() => shownOn),
+      registryUnread: jest.fn(() => null),
     });
 
     await expect(ctrl.getInstances('member')).resolves.toEqual({ instances: [], shownOn });

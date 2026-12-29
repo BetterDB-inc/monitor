@@ -664,6 +664,8 @@ export class ClusterDiscoveryService implements OnModuleDestroy {
         // leaking one ESTABLISHED connection to the monitored node per stale
         // reuse. Active liveness is validated separately by healthCheckNode.
         existingConnection.lastHealthCheck = Date.now();
+        // The client came back by itself: the next outage is said again.
+        if (!existingConnection.healthy) this.clearNodeErrors(key);
         existingConnection.healthy = true;
         return existingConnection.client;
       }
