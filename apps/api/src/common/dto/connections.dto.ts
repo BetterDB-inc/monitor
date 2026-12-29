@@ -2,6 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsString, IsNumber, IsInt, IsBoolean, IsObject, IsOptional, IsIn, Min, Max, MinLength, MaxLength, ValidateNested, ValidateIf } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ENV_DEFAULT_ID } from '../../connections/connection.constants';
+import { MEMORY_LIMIT_MAX_BYTES, MEMORY_LIMIT_MIN_BYTES } from '../../connections/memory-limit';
 import type {
   ConnectionStatus,
   ConnectionCapabilities,
@@ -22,6 +23,7 @@ import type {
   TopologyKind,
   TopologyRole,
   AgentIdentity,
+  InheritedMemoryLimit,
 } from '@betterdb/shared';
 
 /**
@@ -250,6 +252,19 @@ export class ConnectionManagedByDto {
   refreshSeconds?: number;
 }
 
+export class InheritedMemoryLimitDto implements InheritedMemoryLimit {
+  @ApiProperty({ description: 'The limit, in bytes', example: 805306368 })
+  bytes: number;
+
+  @ApiProperty({
+    description:
+      'Where it is set: on the seed connection, in DB_MEMORY_LIMIT_BYTES (environment), or by the platform that runs the node',
+    enum: ['seed', 'environment', 'platform'],
+    example: 'environment',
+  })
+  source: InheritedMemoryLimit['source'];
+}
+
 /**
  * DTO for connection status
  */
@@ -331,6 +346,20 @@ export class ConnectionStatusDto implements ConnectionStatus {
     type: ConnectionManagedByDto,
   })
   managedBy?: ConnectionManagedByDto;
+
+  @ApiPropertyOptional({
+    description:
+      'The memory the node may use before it is killed (its container limit), in bytes, as set on this connection; absent when not set',
+    example: 805306368,
+  })
+  memoryLimitBytes?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'The memory limit that applies while none is set on this connection; absent when one is, or when none is known',
+    type: InheritedMemoryLimitDto,
+  })
+  inheritedMemoryLimit?: InheritedMemoryLimitDto;
 }
 
 /**
@@ -533,6 +562,21 @@ export class SetManagedByDto {
   @ValidateIf((_, value) => value !== null)
   @IsObject()
   managedBy: ConnectionManagedByDto | null;
+}
+
+export class SetMemoryLimitDto {
+  @ApiProperty({
+    description:
+      'The memory the node may use before it is killed (its container limit), in bytes, from 1 MiB (1048576) up; null clears it',
+    nullable: true,
+    type: Number,
+    example: 805306368,
+  })
+  @ValidateIf((_, value) => value !== null)
+  @IsInt()
+  @Min(MEMORY_LIMIT_MIN_BYTES)
+  @Max(MEMORY_LIMIT_MAX_BYTES)
+  memoryLimitBytes: number | null;
 }
 
 /**

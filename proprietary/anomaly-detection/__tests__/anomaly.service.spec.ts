@@ -74,7 +74,7 @@ import { DETECTOR_DEFAULTS } from '@app/anomaly/anomaly.types';
 import { OtelEventDispatcherService } from '@app/otel-telemetry/otel-event-dispatcher.service';
 import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import { defaultPlacementSettings } from '@betterdb/shared';
-import { PlacementRunner } from '../../placement/placement-runner';
+import { PLACEMENT_CANCELLED, PlacementRunner } from '../../placement/placement-runner';
 import { SYSTEM_PLACEMENT_ACTOR } from '../../placement/placement-actor';
 import { actionRunView, stepAsRun } from '../../placement/placement-steps';
 import type { ConfirmedMove } from '../slot-rebalance-run';
@@ -180,6 +180,7 @@ describe('AnomalyService', () => {
       dispatchPlacementActionProposed: jest.fn().mockResolvedValue(undefined),
       dispatchPlacementActionCompleted: jest.fn().mockResolvedValue(undefined),
       dispatchPlacementActionRolledBack: jest.fn().mockResolvedValue(undefined),
+      dispatchPlacementActionStopped: jest.fn().mockResolvedValue(undefined),
     };
 
     otelEvents = { dispatch: jest.fn() };
@@ -226,6 +227,7 @@ describe('AnomalyService', () => {
             list: jest.fn().mockReturnValue([]),
             get: jest.fn(),
             getConfig: jest.fn().mockReturnValue(null),
+            knownMemoryLimit: jest.fn().mockReturnValue(null),
             getDefaultId: jest.fn().mockReturnValue(null),
             isAutoRegistered: jest.fn().mockReturnValue(false),
             listMembers: jest.fn().mockReturnValue([]),
@@ -10477,6 +10479,78 @@ describe('AnomalyService', () => {
       expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(true);
       (service as any).forkMemoryState.set('conn-1@10.0.0.7:6379', { ackedLevel: 'warning', ackedKind: 'live-fork-oom' });
       expect(service.forkRiskCritical('conn-1', '10.0.0.7:6379')).toBe(false);
+    });
+
+    it('holds a jemalloc node fragmented past both thresholds from its first read', async () => {
+      const memoryWith = async (memory: Record<string, string>) => {
+        mockPersistence({});
+        const base = await (dbClient.getInfoParsed as jest.Mock)();
+        (dbClient.getInfoParsed as jest.Mock).mockResolvedValue({
+          ...base,
+          memory: { ...base.memory, mem_allocator: 'jemalloc-5.3.0', used_memory_rss: '1181116006', ...memory },
+        });
+        await poll();
+      };
+      const MIB = 1024 * 1024;
+      const fragmented = { allocator_frag_ratio: '4.44', allocator_frag_bytes: String(845 * MIB) };
+
+      await memoryWith(fragmented);
+      const first = now;
+      now += 60_000;
+      await memoryWith(fragmented);
+      expect(service.fragmentedNodes('conn-1')).toEqual([
+        expect.objectContaining({ nodeAddr: 'localhost:6379', since: first, lastAt: now, ratio: 4.44, fragBytes: 845 * MIB }),
+      ]);
+
+      // Either threshold alone is not enough, and a read under it starts over.
+      now += 60_000;
+      await memoryWith({ allocator_frag_ratio: '4.44', allocator_frag_bytes: String(100 * MIB) });
+      expect(service.fragmentedNodes('conn-1')).toEqual([]);
+      await memoryWith({ allocator_frag_ratio: '1.2', allocator_frag_bytes: String(900 * MIB) });
+      expect(service.fragmentedNodes('conn-1')).toEqual([]);
+      // Another allocator is never held: active defrag needs jemalloc.
+      await memoryWith({ ...fragmented, mem_allocator: 'libc' });
+      expect(service.fragmentedNodes('conn-1')).toEqual([]);
+
+      await memoryWith(fragmented);
+      expect(service.fragmentedNodes('conn-1')).toEqual([expect.objectContaining({ since: now })]);
+      // Not read for 10 minutes: nothing held.
+      now += 10 * 60_000 + 1;
+      expect(service.fragmentedNodes('conn-1')).toEqual([]);
+      (service as any).onConnectionRemoved('conn-1');
+      expect((service as any).fragmentedHeld.size).toBe(0);
+    });
+
+    it('reports a CPU or load check of the cluster at CRITICAL, for 10 minutes', () => {
+      expect(service.cpuCritical('conn-1')).toBe(false);
+      (service as any).loadSaturationState.set('conn-1', { ackedLevel: 'critical' });
+      expect(service.cpuCritical('conn-1')).toBe(true);
+      (service as any).loadSaturationState.set('conn-1', { ackedLevel: 'warning' });
+      const event = (overrides: Record<string, unknown>) => ({
+        metricType: MetricType.CPU_UTILIZATION,
+        severity: AnomalySeverity.CRITICAL,
+        resolved: false,
+        timestamp: now,
+        syntheticPattern: AnomalyPattern.CONTROL_PLANE_SATURATION,
+        ...overrides,
+      });
+      const withEvents = (...events: Record<string, unknown>[]) =>
+        (service as any).recentAnomaliesByConnection.set('conn-1', events);
+      withEvents(event({}));
+      expect(service.cpuCritical('conn-1')).toBe(true);
+      withEvents(event({ metricType: MetricType.LOAD_SATURATION, syntheticPattern: undefined }));
+      expect(service.cpuCritical('conn-1')).toBe(true);
+      // Resolved, older than 10 minutes (nothing resolves them when the load passes), or a
+      // relative CPU spike: none counts.
+      withEvents(
+        event({ resolved: true }),
+        event({ timestamp: now - 10 * 60_000 - 1 }),
+        event({ syntheticPattern: undefined }),
+      );
+      expect(service.cpuCritical('conn-1')).toBe(false);
+      // A control-plane saturation episode still running counts after its one event is old.
+      (service as any).controlPlaneState.set('conn-1', { episodeActive: true });
+      expect(service.cpuCritical('conn-1')).toBe(true);
     });
 
     it('holds no failed snapshot for a replica, and drops it with the connection', async () => {
@@ -23254,6 +23328,7 @@ describe('AnomalyService', () => {
               list: jest.fn().mockReturnValue([]),
               get: jest.fn(),
               getConfig: jest.fn(),
+              knownMemoryLimit: jest.fn().mockReturnValue(null),
               noteObservedNodeId: jest.fn(),
               getObservedNodeId: jest.fn(),
               noteOutsideCluster: jest.fn(),
@@ -27034,6 +27109,39 @@ describe('AnomalyService', () => {
       expect(forkEntry(aged)?.values).toEqual(expected);
     });
 
+    it('leaves a fork target on the memory limit out of a match whose text does not name it', async () => {
+      const GB = 1024 ** 3;
+      const forking = {
+        bytes: 2000,
+        syncFull: 1,
+        replicaState: 'send_bulk',
+        memory: {
+          used_memory: String(9 * GB),
+          used_memory_rss: String(9 * GB),
+          total_system_memory: String(64 * GB),
+        },
+        persistence: { rdb_bgsave_in_progress: '1', current_cow_size: '0' },
+      };
+      (service as any).connectionRegistry.knownMemoryLimit.mockReturnValue({
+        bytes: 10 * GB,
+        basis: 'explicit',
+      });
+      await pollPrimary({ bytes: 2000 });
+      await pollPrimary({ bytes: 2000, replica: false });
+      await pollPrimary({ bytes: 2000, syncFull: 1, replicaState: 'wait_bgsave' });
+      await pollPrimary(forking);
+      await pollPrimary(forking);
+      await (service as any).tickIncidentTimelines(clock);
+
+      const expected = [
+        { setting: 'container_memory_limit', current: 10240, target: 13166, unit: 'MB' },
+      ];
+      const [incident] = (service as any).liveIncidents;
+      expect(events(MetricType.FORK_MEMORY_RISK)[0].values).toEqual(expected);
+      expect(incident.matchedPatterns).toEqual([AnomalyPattern.RECOVERY_AMPLIFICATION]);
+      expect(incident.sequenceMatches[0].values).toBeUndefined();
+    });
+
     it('keeps values after the emitting connection leaves the scope', async () => {
       const registry = (service as any).connectionRegistry;
       registry.getConfig.mockImplementation((id: string) =>
@@ -28008,6 +28116,99 @@ describe('AnomalyService', () => {
           expect.objectContaining({ connectionId: 'conn-1', nodeAddr: NODE }),
         ]);
         expect((service as any).forkMemoryState.has('conn-1')).toBe(false);
+      });
+
+      describe('under a memory limit', () => {
+        const MiB = 1024 * 1024;
+        // A node in a container on a host with 64 GiB, saving with 480 MiB resident.
+        const SAVING = {
+          memory: {
+            used_memory: String(480 * MiB),
+            used_memory_rss: String(480 * MiB),
+            total_system_memory: String(64 * 1024 * MiB),
+          },
+          persistence: { rdb_bgsave_in_progress: '1', current_cow_size: '0' },
+        };
+
+        // The registry's own lookup behind the mock: conn-1 is the seed, and `member` is the
+        // connection registered for the node the fan-out reads, which is down.
+        function register(seedLimit: number, member?: { host: string; limit: number }): void {
+          const real = new ConnectionRegistry(
+            {} as never,
+            { get: jest.fn() } as never,
+            {} as never,
+            {} as never,
+            new ExternalMetricsStore(),
+          );
+          const configs = (real as any).configs as Map<string, unknown>;
+          const base = { isDefault: false, createdAt: 1 };
+          configs.set('conn-1', {
+            ...base,
+            id: 'conn-1',
+            name: 'seed',
+            host: 'localhost',
+            port: 6379,
+            memoryLimitBytes: seedLimit,
+          });
+          if (member) {
+            configs.set('m1', {
+              ...base,
+              id: 'm1',
+              name: 'member',
+              host: member.host,
+              port: 6379,
+              memoryLimitBytes: member.limit,
+              membership: { seedId: 'conn-1', nodeId: 'node-b', origin: 'auto', source: 'cluster' },
+            });
+          }
+          (service as any).connectionRegistry.knownMemoryLimit.mockImplementation(
+            (...args: [string, string, string?]) => real.knownMemoryLimit(...args),
+          );
+        }
+
+        it('judges a node on the limit of the seed that reads it', async () => {
+          register(512 * MiB);
+
+          await pollNode(SAVING);
+          await pollNode(SAVING);
+
+          const [fork, ...rest] = events(MetricType.FORK_MEMORY_RISK);
+          expect(rest).toEqual([]);
+          expect(fork).toMatchObject({ severity: AnomalySeverity.CRITICAL, nodeAddr: NODE });
+          expect(fork.message).toContain("93.8% of the connection's memory limit (512MB)");
+          expect(service.forkRiskCritical('conn-1', NODE)).toBe(true);
+        });
+
+        it('stays quiet on a node well under the limit of the seed', async () => {
+          register(768 * MiB);
+
+          await pollNode(SAVING);
+          await pollNode(SAVING);
+
+          expect(events(MetricType.FORK_MEMORY_RISK)).toEqual([]);
+        });
+
+        it('judges a node on the limit of its own connection while that is down', async () => {
+          register(768 * MiB, { host: '10.0.1.5', limit: 512 * MiB });
+
+          await pollNode(SAVING);
+          await pollNode(SAVING);
+
+          const [fork] = events(MetricType.FORK_MEMORY_RISK);
+          expect(fork).toMatchObject({ severity: AnomalySeverity.CRITICAL, nodeAddr: NODE });
+          expect(fork.message).toContain("93.8% of the connection's memory limit (512MB)");
+        });
+
+        it('finds that connection by the node id when it is registered under a hostname', async () => {
+          register(768 * MiB, { host: 'node-b.internal', limit: 512 * MiB });
+
+          await pollNode(SAVING);
+          await pollNode(SAVING);
+
+          expect(events(MetricType.FORK_MEMORY_RISK)).toEqual([
+            expect.objectContaining({ severity: AnomalySeverity.CRITICAL, nodeAddr: NODE }),
+          ]);
+        });
       });
 
       it('raises output-buffer pressure on a fan-out primary without touching the seed gauge', async () => {
@@ -33682,6 +33883,126 @@ describe('AnomalyService', () => {
         await pollWith(risky);
 
         expectRaisedAgain(MetricType.FORK_MEMORY_RISK, first);
+      });
+
+      describe('under a memory limit', () => {
+        const MiB = 1024 * 1024;
+        // A 768 MiB container on a host with 7.72 GiB, maxmemory 512 MiB.
+        const container = (cowMiB: number) => ({
+          memory: {
+            used_memory: String(500 * MiB),
+            used_memory_rss: String(500 * MiB),
+            total_system_memory: '8287539200',
+            maxmemory: String(512 * MiB),
+          },
+          persistence: { rdb_bgsave_in_progress: '1', current_cow_size: String(cowMiB * MiB) },
+        });
+        const registry = () => (service as any).connectionRegistry;
+        const limit = (bytes: number, basis: 'explicit' | 'platform') =>
+          registry().knownMemoryLimit.mockReturnValue({ bytes, basis });
+
+        beforeEach(() => {
+          registry().getConfig.mockImplementation((id: string) =>
+            id === 'conn-1' ? { id, host: 'localhost', port: 6379 } : null,
+          );
+        });
+
+        it('raises nothing against the host memory, and marks the check as a guess', async () => {
+          await pollWith(container(200), 2);
+
+          expect(events()).toEqual([]);
+          expect(registry().knownMemoryLimit).toHaveBeenCalledWith(
+            'conn-1',
+            'localhost:6379',
+            undefined,
+          );
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(true);
+          expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it("warns against the connection's limit, with the limit as the value to raise", async () => {
+          limit(768 * MiB, 'explicit');
+          await pollWith(container(150), 2);
+
+          expect(events()).toHaveLength(1);
+          expect(events()[0]).toMatchObject({
+            severity: AnomalySeverity.WARNING,
+            value: 85,
+            // 650 MiB projected peak / 0.7 = 928.6 MiB, rounded up
+            values: [{ setting: 'container_memory_limit', current: 768, target: 929, unit: 'MB' }],
+          });
+          expect(events()[0].message).toContain("84.6% of the connection's memory limit (768MB)");
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it("is critical against the platform's limit, which holds a snapshot retry", async () => {
+          limit(768 * MiB, 'platform');
+          await pollWith(container(200), 2);
+
+          expect(events()).toHaveLength(1);
+          expect(events()[0].severity).toBe(AnomalySeverity.CRITICAL);
+          expect(events()[0].message).toContain("91.1% of the platform's memory limit (768MB)");
+          expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(true);
+        });
+
+        it('raises the level once a limit is set on a node that read as safe', async () => {
+          await pollWith(container(200), 2);
+          expect(events()).toEqual([]);
+
+          limit(768 * MiB, 'explicit');
+          await pollWith(container(200));
+
+          expect(events()).toHaveLength(1);
+          expect(events()[0].severity).toBe(AnomalySeverity.CRITICAL);
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it('is judged against the host, and is no guess, with a limit of the whole host', async () => {
+          limit(8 * 1024 * MiB, 'explicit');
+          const full = container(0);
+          full.memory.used_memory_rss = String(7000 * MiB);
+          await pollWith(full, 2);
+
+          expect(events()).toHaveLength(1);
+          expect(events()[0].message).toContain('of total system memory');
+          expect(events()[0].message).toContain('vm.overcommit_memory=1');
+          expect(events()[0].values?.[0].setting).toBe('total_system_memory');
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it('is not marked as a guess on a host sized for its maxmemory', async () => {
+          const sized = container(0);
+          sized.memory.maxmemory = String(4096 * MiB);
+          await pollWith(sized, 2);
+
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it('stays off for a valkey-proxy connection, whose read sums its shards', async () => {
+          // Three shards at 400 MiB each under 768 MiB: the proxy's INFO adds up
+          // used_memory_rss and leaves total_system_memory out.
+          (dbClient as any).getCapabilities = jest.fn().mockReturnValue({ isProxy: true });
+          limit(768 * MiB, 'explicit');
+          const summed = {
+            memory: { used_memory: String(1140 * MiB), used_memory_rss: String(1200 * MiB) },
+            persistence: { rdb_bgsave_in_progress: '1', current_cow_size: '0' },
+          };
+
+          await pollWith(summed, 2);
+
+          expect(events()).toEqual([]);
+          expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(false);
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(false);
+        });
+
+        it('forgets the mark with the connection', async () => {
+          await pollWith(container(0), 2);
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(true);
+
+          (service as any).onConnectionRemoved('conn-1');
+
+          expect((service as any).forkMemoryOnSharedHost.size).toBe(0);
+        });
       });
     });
 
@@ -40992,6 +41313,283 @@ describe('AnomalyService', () => {
               'Stopped the slot move off 10.0.0.1:6379: The PING of 10.0.0.2:6379 is over 50 ms.',
           }),
         );
+      });
+    });
+
+    describe('placement.action.stopped', () => {
+      const stepOf = (over: Partial<PlacementStep>): PlacementStep =>
+        ({
+          index: 0,
+          state: 'done',
+          targetShardId: 'b0000000',
+          targetAddr: '10.0.0.2:6379',
+          ranges: [[0, 9]],
+          job: { state: 'succeeded' },
+          startedAt: 1_000,
+          ...over,
+        }) as PlacementStep;
+      const secondStep = (over: Partial<PlacementStep>): PlacementStep =>
+        stepOf({
+          index: 1,
+          targetShardId: 'c0000000',
+          targetAddr: '10.0.0.3:6379',
+          ranges: [[10, 21]],
+          ...over,
+        });
+      const stopped = () =>
+        (webhookEventsProService.dispatchPlacementActionStopped as jest.Mock).mock.calls.map(
+          ([data]) => data,
+        );
+      const connectionGone = () => {
+        const registry = (service as any).connectionRegistry;
+        registry.list.mockReturnValue([]);
+        registry.get.mockImplementation(() => {
+          throw new Error('Connection not found');
+        });
+      };
+
+      it('says how far a failed move got, step by step', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'failed',
+            message: 'ERR Target node is busy',
+            startedAt: 1_000,
+            endedAt: 5_000,
+          }),
+          undefined,
+          [
+            secondStep({
+              state: 'failed',
+              job: { state: 'failed', message: 'ERR Target node is busy' },
+            }),
+            stepOf({}),
+          ],
+        );
+
+        expect(stopped()).toEqual([
+          {
+            actionId: 'action-1',
+            kind: 'spread',
+            mode: 'approve',
+            approvedBy: 'ui',
+            state: 'failed',
+            reason: 'ERR Target node is busy',
+            sourceShardId: 'a0000000',
+            moves: [
+              { targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10, state: 'done' },
+              {
+                targetShardId: 'c0000000',
+                targetAddr: '10.0.0.3:6379',
+                slots: 12,
+                state: 'failed',
+                message: 'ERR Target node is busy',
+              },
+            ],
+            slots: 22,
+            slotsMoved: 10,
+            message:
+              'Slot move off 10.0.0.1:6379 failed after moving 10 of 22 slots: 10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 failed. ERR Target node is busy',
+            startedAt: 1_000,
+            timestamp: 5_000,
+            instance: { host: '10.0.0.1', port: 6379 },
+            connectionId: 'conn-1',
+          },
+        ]);
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).not.toHaveBeenCalled();
+        expect(webhookEventsProService.dispatchPlacementActionCompleted).not.toHaveBeenCalled();
+        expect(anomalyWebhookSink.dispatchAnomalyWebhook).not.toHaveBeenCalled();
+      });
+
+      it('tells a step cancelled while it ran from one that was never sent, and does not repeat the cancel', async () => {
+        await service.placementActionOutcome(
+          action({ state: 'aborted', message: PLACEMENT_CANCELLED, endedAt: 5_000 }),
+          undefined,
+          [
+            stepOf({}),
+            secondStep({
+              state: 'cancelled',
+              startedAt: null,
+              job: { state: 'cancelled', message: 'Cancelled before this step was sent.' },
+            }),
+          ],
+        );
+        await service.placementActionOutcome(
+          action({ id: 'action-2', state: 'aborted', message: PLACEMENT_CANCELLED, endedAt: 6_000 }),
+          undefined,
+          [stepOf({ state: 'cancelled', job: { state: 'cancelled' } })],
+        );
+
+        expect(stopped().map((data) => [data.state, data.slotsMoved, data.message])).toEqual([
+          [
+            'aborted',
+            10,
+            'Slot move off 10.0.0.1:6379 was cancelled after moving 10 of 22 slots: 10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 not sent.',
+          ],
+          [
+            'aborted',
+            0,
+            'Slot move off 10.0.0.1:6379 was cancelled after moving 0 of 10 slots: 10 to 10.0.0.2:6379 cancelled.',
+          ],
+        ]);
+      });
+
+      it('says a running step may still move, and a sending step may have been sent', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'failed',
+            message: 'The connection was removed while this action was open.',
+            endedAt: 5_000,
+          }),
+          undefined,
+          [
+            stepOf({ state: 'running', job: { state: 'running', jobName: 'job-1' } }),
+            secondStep({ state: 'sending', startedAt: null, job: null }),
+          ],
+        );
+
+        expect(stopped()[0].message).toBe(
+          'Slot move off 10.0.0.1:6379 failed after moving 0 of 22 slots: 10 to 10.0.0.2:6379 still running, 12 to 10.0.0.3:6379 may have been sent. The connection was removed while this action was open.',
+        );
+        expect(stopped()[0].moves.map((move: { state: string }) => move.state)).toEqual([
+          'running',
+          'sending',
+        ]);
+      });
+
+      it('sends nothing without steps, for an open or verified action, or for a rollback', async () => {
+        await service.placementActionOutcome(action({ state: 'failed' }));
+        for (const state of ['running', 'verifying', 'succeeded'] as const) {
+          await service.placementActionOutcome(action({ state }), undefined, [stepOf({})]);
+        }
+        await service.placementActionOutcome(
+          action({ kind: 'rollback', rollbackOf: 'action-0', state: 'failed' }),
+          undefined,
+          [stepOf({ state: 'failed' })],
+        );
+
+        expect(stopped()).toEqual([]);
+      });
+
+      it('sends nothing when every step finished, as when the connection is removed during verification', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'failed',
+            message: 'The connection was removed while this action was open.',
+          }),
+          undefined,
+          [stepOf({}), secondStep({})],
+        );
+
+        expect(stopped()).toEqual([]);
+      });
+
+      it('leaves a guard abort to placement.action.rolled_back', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'aborted',
+            message: 'The PING of 10.0.0.2:6379 is over 50 ms.',
+            gateDecisions: [
+              {
+                at: 1,
+                stepIndex: 1,
+                result: { allowed: false, blockers: [], warnings: [] },
+                tripped: true,
+              },
+            ],
+          }),
+          undefined,
+          [stepOf({}), secondStep({ state: 'cancelled' })],
+        );
+
+        expect(stopped()).toEqual([]);
+        expect(webhookEventsProService.dispatchPlacementActionRolledBack).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actionId: 'action-1',
+            trigger: 'guard',
+            state: 'aborted',
+            moves: [
+              { targetShardId: 'b0000000', targetAddr: '10.0.0.2:6379', slots: 10, state: 'done' },
+              {
+                targetShardId: 'c0000000',
+                targetAddr: '10.0.0.3:6379',
+                slots: 12,
+                state: 'cancelled',
+              },
+            ],
+            slots: 22,
+            slotsMoved: 10,
+            message:
+              'Stopped the slot move off 10.0.0.1:6379 after moving 10 of 22 slots (10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 cancelled): The PING of 10.0.0.2:6379 is over 50 ms.',
+          }),
+        );
+      });
+
+      it('reports the plan for a guard abort that comes without steps', async () => {
+        await service.placementActionOutcome(
+          action({
+            state: 'aborted',
+            message: 'The PING of 10.0.0.2:6379 is over 50 ms.',
+            gateDecisions: [
+              {
+                at: 1,
+                stepIndex: 0,
+                result: { allowed: false, blockers: [], warnings: [] },
+                tripped: true,
+              },
+            ],
+          }),
+        );
+
+        const [sent] = (
+          webhookEventsProService.dispatchPlacementActionRolledBack as jest.Mock
+        ).mock.calls.map(([data]) => data);
+        expect(sent).not.toHaveProperty('slotsMoved');
+        expect(sent.moves.every((move: { state?: string }) => move.state === undefined)).toBe(true);
+        expect(sent.message).toBe(
+          'Stopped the slot move off 10.0.0.1:6379: The PING of 10.0.0.2:6379 is over 50 ms.',
+        );
+      });
+
+      it('finds a saved start event for a monitor that did not raise it, and none for a move that never started', async () => {
+        storage.getAnomalyEvents.mockResolvedValueOnce([{ id: 'event-1' }]);
+        expect(await service.placementStartSaved(action())).toBe(true);
+        expect(storage.getAnomalyEvents).toHaveBeenLastCalledWith(
+          expect.objectContaining({ dedupeKeys: ['placement:action-1'], connectionId: 'conn-1' }),
+        );
+        expect(storage.getAnomalyEvents.mock.calls.at(-1)[0]).not.toHaveProperty('resolved');
+        expect(await service.placementStartSaved(action({ id: 'action-9' }))).toBe(false);
+      });
+      it('names the hot shard when the connection was removed before the action ended', async () => {
+        connectionGone();
+
+        await service.placementActionOutcome(
+          action({ state: 'failed', message: 'The connection was removed while this action was open.' }),
+          undefined,
+          [stepOf({ state: 'running', job: { state: 'running', jobName: 'job-1' } })],
+        );
+
+        expect(stopped()).toHaveLength(1);
+        expect(stopped()[0]).toMatchObject({
+          actionId: 'action-1',
+          state: 'failed',
+          instance: { host: '10.0.0.1', port: 6379 },
+          connectionId: 'conn-1',
+        });
+      });
+
+      it('sends nothing when the connection is gone and the plan names no source address', async () => {
+        connectionGone();
+
+        await service.placementActionOutcome(
+          action({
+            state: 'failed',
+            plan: { sourceShardId: 'a0000000', moves: [], projection: [] } as never,
+          }),
+          undefined,
+          [stepOf({ state: 'failed' })],
+        );
+
+        expect(stopped()).toEqual([]);
       });
     });
 

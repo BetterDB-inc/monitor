@@ -54,6 +54,8 @@ Limitations
 * Responses with neither text nor a tool call (e.g. reasoning-only, empty text)
   are never stored, on either path. An existing entry with no answer is treated
   as a miss and overwritten.
+* Responses the model marked as not the end of the turn (agents 0.30+:
+  ``end_turn=False`` or a ``checkpoint_reason``) are never stored, on either path.
 * Requests that reference server-side context (``previous_response_id``,
   ``conversation_id`` or a stored ``prompt``) bypass the cache on both paths:
   no lookup and no store, since the visible input is not the whole prompt.
@@ -432,6 +434,22 @@ def _is_cacheable_terminal(event_type: str | None, response: Any) -> bool:
     return status in (None, "completed")
 
 
+def _leaves_turn_open(decision: Any) -> bool:
+    """True when the model marked a completed response as not the end of the turn.
+
+    agents >= 0.30 reads the decision from ``ModelResponse`` or, on a stream, from
+    ``_agents_control`` on the terminal event: ``end_turn=False`` asks for another
+    turn, ``checkpoint_reason`` pauses the run and ``rejected`` refuses the output.
+    A cache entry does not keep the decision, so a hit would replay a progress
+    message as the final answer.
+    """
+    return (
+        getattr(decision, "end_turn", None) is False
+        or bool(getattr(decision, "checkpoint_reason", None))
+        or getattr(decision, "rejected", False) is True
+    )
+
+
 # Output item types that represent a finished answer. Anything else
 # (function_call, file_search_call, web_search_call, computer_call, mcp_call,
 # code_interpreter_call, image_generation_call, local_shell_call, ...) is a
@@ -764,6 +782,26 @@ class CachedModel(_ModelBase):
             implicit_fields=implicit_fields if implicit_fields is not None else set(),
         )
 
+    def get_live_input_mode(self) -> Any:
+        """Forward to the wrapped model (agents >= 0.30). The base answers ``"steer"``,
+        which lets the runner cancel a request that the wrapped model may need to finish."""
+        mode = getattr(self._model, "get_live_input_mode", None)
+        return mode() if mode is not None else "steer"
+
+    def with_turn_decision(self, event: Any, **decision: Any) -> Any:
+        """Forward to the wrapped model (agents >= 0.30), else use the SDK's own."""
+        tag = getattr(self._model, "with_turn_decision", None)
+        if tag is None:
+            tag = super().with_turn_decision
+        return tag(event, **decision)
+
+    def _reports_dispatch(self, *, stream: bool) -> bool:
+        """Always False, not forwarded (agents >= 0.30). On True the runner leaves the
+        turn uncharged until the model it called claims a callback registered for that
+        exact object: the wrapped model cannot claim one registered for this wrapper,
+        and a cache hit sends nothing. On False the runner charges the turn up front."""
+        return False
+
     async def stream_response(
         self,
         system_instructions: str | None,
@@ -838,6 +876,7 @@ class CachedModel(_ModelBase):
 
         terminal_type: str | None = None
         terminal_response: Any = None
+        terminal_control: Any = None
         done_items: list[Any] = []
 
         async with _aclosing(upstream_call()) as upstream:
@@ -851,6 +890,7 @@ class CachedModel(_ModelBase):
                 if resp is not None:
                     terminal_type = etype
                     terminal_response = resp
+                    terminal_control = getattr(event, "_agents_control", None)
                 yield event
 
         # Reached only after a normal, complete drain. Early exit / cancellation
@@ -859,6 +899,8 @@ class CachedModel(_ModelBase):
         if terminal_response is None or not _is_cacheable_terminal(
             terminal_type, terminal_response,
         ):
+            return
+        if _leaves_turn_open(terminal_control):
             return
         # Providers may send response.completed with an empty output; fall back to
         # the items streamed via output_item.done rather than relying on the
@@ -962,7 +1004,9 @@ class CachedModel(_ModelBase):
         # the live response — same fail-open convention llm_cache._inc_stats uses.
         try:
             store_blocks = _extract_blocks(response)
-            if not _has_answer_block(store_blocks):
+            if _leaves_turn_open(response):
+                _LOGGER.debug("agent-cache: response does not end the turn; not storing")
+            elif not _has_answer_block(store_blocks):
                 _LOGGER.debug("agent-cache: response has no text or tool-call output; not storing")
             else:
                 usage = getattr(response, "usage", None)

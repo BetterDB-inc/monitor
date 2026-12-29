@@ -19,7 +19,7 @@ import {
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
 import { ActivityService } from '@app/activity/activity.service';
 import { SYSTEM_ACTIONS_ACTOR } from './action-actor';
-import { ACTION_SENDING_NOTE } from './action-kind';
+import { ACTION_SENDING_NOTE, type ActionKindHandler } from './action-kind';
 import { ACTION_RECOVERED_UNSENT } from './actions-auto';
 import { ActionsService } from './actions.service';
 
@@ -29,6 +29,24 @@ export const ACTION_MESSAGE_MAX = 500;
 export const ACTION_RUN_READ_LIMIT = 200;
 export const ACTION_END_ATTEMPTS = 3;
 export const ACTION_END_RETRY_MS = 500;
+// How long a stopping API waits for the action it is running. Inside docker stop's 10 s
+// and Kubernetes' 30 s grace periods; a run still going after it is left to recovery.
+export const ACTION_SHUTDOWN_WAIT_MS = 8_000;
+
+// Waits for a pass in flight, at most ACTION_SHUTDOWN_WAIT_MS; true when the wait ran out.
+export async function waitForShutdown(ticking: Promise<void> | null): Promise<boolean> {
+  if (!ticking) return false;
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = await Promise.race([
+    ticking.then(() => false),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), ACTION_SHUTDOWN_WAIT_MS);
+      timer.unref?.();
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+  return timedOut;
+}
 
 function errorText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, ACTION_MESSAGE_MAX);
@@ -88,6 +106,8 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
   private timer: NodeJS.Timeout | null = null;
   private ticking: Promise<void> | null = null;
   private freedAt = 0;
+  private stopping = false;
+  private runningId: string | null = null;
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   constructor(
@@ -102,13 +122,23 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
     this.timer.unref?.();
   }
 
-  onModuleDestroy(): void {
+  // Starts nothing more and waits, bounded, for the run in flight to end and be stored, as
+  // the placement runner's stop() does; a run still going after that is left to recovery.
+  async onModuleDestroy(): Promise<void> {
+    this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    const timedOut = await waitForShutdown(this.ticking);
+    if (timedOut && this.runningId) {
+      this.logger.warn(
+        `Stopping while action ${this.runningId} still runs; recovery ends it after the restart.`,
+      );
+    }
   }
 
   tick(now: number = Date.now()): Promise<void> {
     if (this.ticking) return this.ticking;
+    if (this.stopping) return Promise.resolve();
     const ticking = this.tickOnce(now)
       .catch((err: unknown) => this.logger.warn(`Action runner tick failed: ${errorText(err)}`))
       .finally(() => {
@@ -136,7 +166,8 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
       open.push(...page.items);
       cursor = page.nextCursor ?? undefined;
     } while (cursor);
-    for (const action of open) {
+    // Recovery after a restart is the new process's job.
+    for (const action of this.stopping ? [] : open) {
       if (action.state !== 'running' || lastProgressOf(action) >= now - ACTION_RUNNING_STALE_MS) {
         continue;
       }
@@ -149,6 +180,7 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
       .filter((action) => action.state === 'approved')
       .sort((a, b) => (a.approvedAt ?? a.createdAt) - (b.approvedAt ?? b.createdAt));
     for (const action of approved) {
+      if (this.stopping) return;
       const ran = await this.tryRun(action, now).catch((err: unknown) => {
         this.logger.warn(`Could not run action ${action.id}: ${errorText(err)}`);
         return false;
@@ -239,16 +271,29 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
       if (expired) await this.recordEnd(expired);
       return false;
     }
+    // Stopping before the start keeps the action approved; the restarted runner gates and runs it.
+    if (this.stopping) return false;
     const started = await this.storage.transitionAction(action.id, ['approved'], {
       state: 'running',
       startedAt: Date.now(),
       gateDecisions,
     });
     if (!started) return false;
+    this.runningId = started.id;
+    try {
+      await this.run(started, handler);
+    } finally {
+      this.runningId = null;
+    }
+    return true;
+  }
+
+  private async run(started: Action, handler: ActionKindHandler): Promise<void> {
     this.record(started, 'action.start', {});
     const notes: ActionNodeResult[] = [];
     const context = {
       now: () => Date.now(),
+      stopping: () => this.stopping,
       note: async (result: ActionNodeResult) => {
         const at = notes.findIndex((each) => each.nodeId === result.nodeId);
         if (at === -1) notes.push(result);
@@ -278,7 +323,6 @@ export class ActionRunnerService implements OnModuleInit, OnModuleDestroy {
     }
     const ended = await this.end(started.id, patch);
     if (ended) await this.recordEnd(ended);
-    return true;
   }
 
   // A storage error here must not turn a finished run into a failed one, so the write is

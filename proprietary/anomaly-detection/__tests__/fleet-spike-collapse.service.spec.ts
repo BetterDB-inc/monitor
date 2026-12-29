@@ -76,6 +76,7 @@ describe('AnomalyService: cluster-wide spike collapse', () => {
       getConfig: jest.fn((id: string) =>
         ids.includes(id) ? { id, host: '10.0.0.1', port: 6379, name: id, ...membership(id) } : null,
       ),
+      knownMemoryLimit: jest.fn().mockReturnValue(null),
       getDefaultId: jest.fn().mockReturnValue(null),
       isAutoRegistered: jest.fn().mockReturnValue(false),
       listMembers: jest.fn((id: string) =>

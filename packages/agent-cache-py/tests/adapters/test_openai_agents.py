@@ -1060,6 +1060,145 @@ def test_get_retry_advice_without_wrapped_impl_returns_none():
     assert CachedModel(_Bare(), _make_cache()).get_retry_advice(object()) is None
 
 
+def test_get_live_input_mode_is_forwarded():
+    class _QueueingModel(_StreamingFakeModel):
+        def get_live_input_mode(self):
+            return "queue"
+
+    assert CachedModel(_QueueingModel(events=[]), _make_cache()).get_live_input_mode() == "queue"
+
+
+def test_get_live_input_mode_without_wrapped_impl_is_the_sdk_default():
+    assert CachedModel(_StreamingFakeModel(events=[]), _make_cache()).get_live_input_mode() == "steer"
+
+
+def test_with_turn_decision_is_forwarded():
+    sentinel = object()
+    seen: list[tuple] = []
+
+    class _DecidingModel(_StreamingFakeModel):
+        def with_turn_decision(self, event, **decision):
+            seen.append((event, decision))
+            return sentinel
+
+    event = object()
+    cached = CachedModel(_DecidingModel(events=[]), _make_cache())
+    assert cached.with_turn_decision(event, end_turn=False) is sentinel
+    assert seen == [(event, {"end_turn": False})]
+
+
+def test_with_turn_decision_without_wrapped_impl_uses_the_sdk():
+    from agents.models.interface import Model
+
+    if not hasattr(Model, "with_turn_decision"):
+        pytest.skip("installed agents has no with_turn_decision")
+
+    event = _real_text_events("hi")[-1]
+    cached = CachedModel(_StreamingFakeModel(events=[]), _make_cache())
+    tagged = cached.with_turn_decision(event, checkpoint_reason="paused")
+    assert tagged._agents_control.checkpoint_reason == "paused"
+
+
+def test_reports_dispatch_is_false_even_when_the_wrapped_model_reports():
+    """The runner registers its charge callback for the CachedModel, so the wrapped
+    model can never claim it: answering True would leave the turn uncharged."""
+
+    class _ReportingModel(_StreamingFakeModel):
+        def _reports_dispatch(self, *, stream):
+            return True
+
+    cached = CachedModel(_ReportingModel(events=[]), _make_cache())
+    assert cached._reports_dispatch(stream=True) is False
+    assert cached._reports_dispatch(stream=False) is False
+
+
+_OPEN_TURN_DECISIONS = [{"end_turn": False}, {"checkpoint_reason": "paused"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", _OPEN_TURN_DECISIONS)
+async def test_get_response_that_leaves_the_turn_open_is_not_stored(decision):
+    response = _make_text_response("still working")
+    vars(response).update(decision)
+    model = _FakeModel(response)
+    cached = CachedModel(model, _make_cache())
+
+    for _ in range(2):
+        assert await cached.get_response(
+            None, "prompt", None, **_DEFAULT_KWARGS,
+        ) is response
+    assert model.calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", [*_OPEN_TURN_DECISIONS, {"rejected": True}])
+async def test_stream_that_leaves_the_turn_open_is_passed_through_and_not_stored(decision):
+    events = _real_text_events("still working")
+    control = SimpleNamespace(**decision)
+    object.__setattr__(events[-1], "_agents_control", control)
+    model = _StreamingFakeModel(events)
+    cached = CachedModel(model, _make_cache())
+
+    for _ in range(2):
+        got = await _drain(cached.stream_response(
+            None, "prompt", None, **_DEFAULT_KWARGS,
+        ))
+        assert got[-1]._agents_control is control
+    assert model.stream_calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_runner_continues_past_a_progress_message_on_every_run(streamed):
+    """A progress message (end_turn=False) replayed from the cache would lose its
+    decision and end the run early, with the progress text as the final output."""
+    from agents import Agent, ModelResponse, RunConfig, Runner, Usage
+    from agents.models.interface import Model
+
+    if not hasattr(Model, "with_turn_decision"):
+        pytest.skip("installed agents has no turn decisions")
+
+    class _ProgressThenAnswer(Model):
+        model = "fake-model"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def _next(self):
+            self.calls += 1
+            done = self.calls % 2 == 0
+            return _real_text_events("answer" if done else "working"), done
+
+        async def get_response(self, *args, **kwargs):
+            events, done = self._next()
+            return ModelResponse(
+                output=events[-1].response.output, usage=Usage(), response_id=None,
+                end_turn=None if done else False,
+            )
+
+        async def stream_response(self, *args, **kwargs):
+            events, done = self._next()
+            for event in events[:-1]:
+                yield event
+            yield events[-1] if done else self.with_turn_decision(events[-1], end_turn=False)
+
+    model = _ProgressThenAnswer()
+    agent = Agent(name="A", model=CachedModel(model, _make_cache()))
+    outputs = []
+    for _ in range(2):
+        if streamed:
+            result = Runner.run_streamed(agent, "go", run_config=RunConfig(tracing_disabled=True))
+            async for _event in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(agent, "go", run_config=RunConfig(tracing_disabled=True))
+        outputs.append(result.final_output)
+
+    assert outputs == ["answer", "answer"]
+    # Run 1: both turns. Run 2: the progress turn again, then the cached answer.
+    assert model.calls == 3
+
+
 def test_every_concrete_model_method_is_forwarded():
     """Any concrete method on the SDK Model would shadow __getattr__; CachedModel must define each."""
     from agents.models.interface import Model

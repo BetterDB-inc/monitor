@@ -192,6 +192,9 @@ class FakePort implements SlotMovePort {
     this.raised.push({ connectionId, actionId: action.id, step: step.index });
     return `event-${this.raised.length}`;
   }
+  async placementStartSaved(action: PlacementAction) {
+    return this.raised.some((each) => each.actionId === action.id);
+  }
   async placementActionEnded(action: PlacementAction) {
     this.endedActions.push(action.id);
     if (action.anomalyEventIds.length > 0) this.resolved.push(action.anomalyEventIds);

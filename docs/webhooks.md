@@ -89,6 +89,7 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
 | `placement.action.completed` | Slot move verified | A finished slot move was measured: it helped, did not help as projected, could not be judged, or made things worse and was kept |
 | `placement.action.rolled_back` | Slot move rolled back | The rollback of a slot move ended, or the guard stopped a slot move |
+| `placement.action.stopped` | Slot move stopped before it finished | A slot move that raised its `placement_action` event failed, was cancelled by an admin or expired with some of its steps not done, so some of its slots may not have moved |
 | `placement.mode.changed` | Placement mode changed | An admin changed the placement mode of a cluster or paused it in Auto, Auto paused itself, or the monitor dropped Auto to Approve |
 | `action.auto.dropped` | Auto dropped for a kind of action | The monitor set a kind of action on the Actions page from Auto back to Approve |
 | `scale.recommended` | Scaling recommended | A cluster's [scaling recommendation](scaling-recommendation) to add shards or remove one opened, or its target shard count moved past any target it had |
@@ -109,14 +110,20 @@ Compliance and audit events for regulated environments:
 
 ## Payload Format
 
-Set `payloadFormat` per webhook (`generic` default, `slack`, or `discord`).
+Set `payloadFormat` per webhook (`generic` default, `slack`, `discord`,
+`pagerduty`, `teams`, or `google_chat`).
 `generic` sends the raw BetterDB event JSON below; `slack` sends Block Kit
-blocks and `discord` sends an embed with the same fields (instance, metric,
-value/baseline, link back to `/anomalies` or `/dashboard`). For
-`anomaly.detected` and `anomaly.sequence.detected` the link opens the incident
-that holds the event. A `message` too long for the title is shown in full
-below it.
-HMAC headers are still sent for all formats; Slack/Discord ignore them.
+blocks, `discord` an embed, `teams` an Adaptive Card and `google_chat` a
+`cardsV2` card with the same fields
+(instance, metric, value/baseline, node, link back to `/anomalies` or
+`/dashboard`).
+For `anomaly.detected` and `anomaly.sequence.detected` the link opens the
+incident that holds the event. A `message` too long for the title is shown in
+full below it.
+`pagerduty` sends a PagerDuty Events API v2 event (see
+[PagerDuty](#pagerduty) below).
+HMAC headers are still sent for all formats; Slack, Discord, Teams, Google
+Chat and PagerDuty ignore them.
 
 Getting the webhook URL: Slack — create an app and enable an **Incoming
 Webhook** in its configuration; Discord — **Channel Settings → Integrations
@@ -276,7 +283,7 @@ Which alerts carry it:
 | `failover.started`, `failover.completed` | The node that changed role, with the role it changed to |
 | `data.loss.detected` | The node that was read |
 | `retry_amplification.detected` | The primary the finding was read on |
-| `placement.action.started` | The hot shard the action moves slots off |
+| `placement.action.started`, `placement.action.stopped` | The hot shard the action moves slots off |
 | `replication.divergence`, `replication.recovered` | The replica in `replica`, not the primary in `instance`. `replication.recovered` names the node stored on the divergence event it closes, so both name the same node and role when the replica's address was reused or its role changed in between. This holds while BetterDB still has that event in memory (the recent events and incidents of the connection) and for an event a restart left open. For an older event it names the node at the replica's address in the current cluster view, with `role` `unknown` when that view is old |
 
 `node` is left out on a standalone or Sentinel connection, and when the node cannot be found in the cluster view. `replication.lag`, `cluster.failover`, `cluster.demoted.writes` and `cluster.bus.corruption` do not carry it yet.
@@ -843,7 +850,7 @@ Fires when a finished slot move has been measured on node CPU over `verifyMinute
 
 #### placement.action.rolled_back (Pro)
 
-Fires when a rollback ends and when the guard stops a slot move. `actionId` is the move that was rolled back or stopped and `rollbackActionId` the action that moved its slots back (`null` for a guard stop; an automatic rollback that moved nothing, because it was not started within 30 minutes of the verdict, every range was already back, or some moved again since, is stored as a rollback action that ended without moving anything, and `rollbackActionId` names it). `trigger` is `verdict` for a rollback started by a `worse` verdict, with the nodes that got worse in `worse`; `admin` for a rollback an admin asked for; and `guard` for a move the guard stopped because a node it moves slots between got slow. `state` is `rolled_back` when every range is back on its source, `rollback_failed` when the rollback failed, was cancelled, or the guard stopped it, when its connection was removed, whether it was running or still waiting to start, or when an automatic rollback could not be started within 30 minutes of the verdict, `rollback_blocked` when the safety checks held it for 30 minutes, it did not start in time, or another action held its nodes, and `aborted` for a guard stop; `message` gives the reason. Only the monitor whose write ended the rollback, or stopped the move, sends it, once. The source shard of a rollback takes no automatic moves for 24 hours. `moves` lists the ranges the rollback moved back, per target, and `slots` is their sum, which is also `value`; both are empty for a rollback that moved nothing. For a guard stop they are the moves of the stopped action.
+Fires when a rollback ends and when the guard stops a slot move. `actionId` is the move that was rolled back or stopped and `rollbackActionId` the action that moved its slots back (`null` for a guard stop; an automatic rollback that moved nothing, because it was not started within 30 minutes of the verdict, every range was already back, or some moved again since, is stored as a rollback action that ended without moving anything, and `rollbackActionId` names it). `trigger` is `verdict` for a rollback started by a `worse` verdict, with the nodes that got worse in `worse`; `admin` for a rollback an admin asked for; and `guard` for a move the guard stopped because a node it moves slots between got slow. `state` is `rolled_back` when every range is back on its source, `rollback_failed` when the rollback failed, was cancelled, or the guard stopped it, when its connection was removed, whether it was running or still waiting to start, or when an automatic rollback could not be started within 30 minutes of the verdict, `rollback_blocked` when the safety checks held it for 30 minutes, it did not start in time, or another action held its nodes, and `aborted` for a guard stop; `message` gives the reason. Only the monitor whose write ended the rollback, or stopped the move, sends it, once. The source shard of a rollback takes no automatic moves for 24 hours. `moves` lists the ranges the rollback moved back, per target, and `slots` is their sum, which is also `value`; both are empty for a rollback that moved nothing. For a guard stop `moves` lists every step of the stopped move in order, each with the `state` it ended in (`done` moved; see [`placement.action.stopped`](#placementactionstopped-pro) for the others) and the job's `message` when it has one, `slots` is what the plan meant to move, and `slotsMoved` sums the `done` steps; the `message` says the same. A guard stop of a move whose `placement_action` event was never raised carries the moves of the plan, without `state` and without `slotsMoved`.
 
 ```json
 {
@@ -861,6 +868,42 @@ Fires when a rollback ends and when the guard stops a slot move. `actionId` is t
   "slots": 10,
   "message": "Rolled back the slot move off 10.0.0.1:6379.",
   "timestamp": 1735691100000,
+  "instance": { "host": "valkey.example.com", "port": 6379 }
+}
+```
+
+#### placement.action.stopped (Pro)
+
+Fires when a slot move that raised its [`placement_action`](./anomaly-detection.md#placement_action) event ends before every step finished, so the cluster may be left with only some of the slots moved. `state` says how it ended:
+
+- `failed`: a step failed, the server refused a later step, the monitor could not find the step's job, or the connection was removed.
+- `aborted`: an admin cancelled it. A move the guard stopped is sent as [`placement.action.rolled_back`](#placementactionrolled_back-pro) with `trigger` `guard` instead, not as this event; it carries the same per-step `moves` and `slotsMoved`.
+- `expired`: a later step was held back for 30 minutes and no step had finished.
+
+`reason` is the action's message. `moves` lists every step in order, with its target, its slots and the state it ended in: `done` moved, `failed` failed, `cancelled` was cancelled or never sent, `running` was still running when the action ended (when its connection was removed), so its slots may still move, and `sending` was being sent when the action ended, so it may or may not have reached the server. For both, read who owns the step's slots (`CLUSTER SHARDS` or `CLUSTER NODES`) as well as `CLUSTER GETSLOTMIGRATIONS` on the hot shard: a short migration can finish before any read lists its job, so a job missing from that list does not mean its slots did not move. A failed step's `message` is the server's or the job's text. `slotsMoved` sums the `done` steps and is also `value`; `slots` is what the plan meant to move. `node` names the hot shard's node, resolved when the event is sent.
+
+It is sent once per action, by the monitor whose write ended it, also when several monitors share the storage. That monitor reads the saved `placement_action` event to tell that the move started, so this holds when another monitor sent the first step, or restarted after it. One case is left: when a monitor ends the action while another is still saving that event for the first step, the first finds no saved event and sends nothing, and `placement.action.started` then goes out with no `placement.action.stopped` after it. `moves` holds the steps as they were stored when the action ended: the write that ends the action applies only while the steps are as that monitor read them, so a step another monitor finished just before the end is `done`, and a step written after the end is reported as the end left it. It follows the same `placement_action` event as `placement.action.started`, so it normally comes after it. When the first save of that event failed and the action ended before a later save, `placement.action.started` is not sent (see above) and this event can arrive without it. A move whose first step the server refused, or that was never started, sends neither. When the saved event cannot be read, a move with a step that was sent, or was being sent, counts as started, so this event can then arrive without `placement.action.started`, as "failed after moving 0 of N slots". A move whose every step finished is verified instead and sends `placement.action.completed`. If its connection is removed while it is verified, the action ends `failed` and neither this event nor `placement.action.completed` is sent. A move that ran out of time with some steps done is verified too, not stopped; if its connection is removed while it is verified, this event is sent, with the steps that finished as `done` and the others as `cancelled`. A rollback never sends this event. When the connection was removed before the action ended, `data.instance` is the hot shard's address from the plan, while the top-level `instance` of the webhook falls back to the monitor's own source address, since the connection is gone; read the hot shard from `data.instance`.
+
+```json
+{
+  "metricType": "placement_action",
+  "value": 10,
+  "actionId": "5b0f2c1e-8a4d-4c55-9f0e-1d2a3b4c5d6e",
+  "kind": "spread",
+  "mode": "approve",
+  "approvedBy": "ui",
+  "state": "failed",
+  "reason": "ERR Target node is busy",
+  "sourceShardId": "8f3c1d5e0a7b6c4d2e1f0a9b8c7d6e5f4a3b2c1d",
+  "moves": [
+    { "targetShardId": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "targetAddr": "10.0.0.2:6379", "slots": 10, "state": "done" },
+    { "targetShardId": "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c", "targetAddr": "10.0.0.3:6379", "slots": 12, "state": "failed", "message": "ERR Target node is busy" }
+  ],
+  "slots": 22,
+  "slotsMoved": 10,
+  "message": "Slot move off 10.0.0.1:6379 failed after moving 10 of 22 slots: 10 to 10.0.0.2:6379 moved, 12 to 10.0.0.3:6379 failed. ERR Target node is busy",
+  "startedAt": 1735689600000,
+  "timestamp": 1735689900000,
   "instance": { "host": "valkey.example.com", "port": 6379 }
 }
 ```
@@ -1273,7 +1316,11 @@ A webhook delivery is considered successful when:
 - HTTP response status is 2xx (200-299)
 - Response received within timeout (default: 30 seconds)
 
-Any other response (4xx, 5xx, timeout, network error) triggers a retry.
+Server errors (5xx), `429 Too Many Requests`, timeouts and network errors are retried with the policy above. Other client errors (4xx) and redirects (3xx) fail immediately: the receiver rejected the request, so sending it again would fail the same way.
+
+A `429` waits at least as long as the receiver's `Retry-After` header (capped at 10 minutes) and does not count toward `maxRetries`. A delivery still rate-limited after 1 hour fails.
+
+A retried PagerDuty trigger is skipped if the recovery event for its condition (for example `instance.up` for `instance.down`) was already delivered to the same webhook. Within one BetterDB process, PagerDuty sends for one webhook and incident go out one at a time, so a trigger retry queued behind its recovery sees the recovery and is skipped. The reverse also holds: a retried recovery is skipped if a newer trigger for the same incident was already delivered, so it cannot close an incident that is live again. This is best effort: sends are not serialized across replicas, and a stored delivery is only checked when its retry runs, so in rare cases PagerDuty can still receive the two out of order and the incident has to be resolved by hand.
 
 ## Per-Webhook Configuration
 
@@ -1753,6 +1800,7 @@ curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks/{i
 3. **Secret mismatch**
    - Verify secret matches exactly (no trailing whitespace)
    - Check secret wasn't redacted when retrieving webhook details
+   - Updates that send back the redacted secret from a GET response (for example `whsec_abcd***`) keep the stored secret. Older versions saved the redacted value instead, so a webhook edited in the web UI before this fix may now sign with `whsec_abcd***`; set the secret again to recover
 
 4. **Character encoding issues**
    - Ensure UTF-8 encoding for all strings
@@ -1843,20 +1891,23 @@ BetterDB blocks private IP addresses to prevent SSRF attacks:
 
 ### Slack
 
+Create a Slack app, enable **Incoming Webhooks** and add one to a channel, then:
+
 ```bash
 curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Slack Notifications",
     "url": "https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK",
+    "payloadFormat": "slack",
     "events": ["instance.down", "memory.critical"],
     "enabled": true
   }'
 ```
 
-Your endpoint should transform BetterDB payloads to Slack's format.
-
 ### PagerDuty
+
+In PagerDuty open the service, then **Integrations → Add an integration → Events API v2**, and copy the 32-character **Integration Key**. Pass it as `routingKey` (the URL is the same for every service; use `https://events.eu.pagerduty.com/v2/enqueue` for an EU account):
 
 ```bash
 curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
@@ -1864,15 +1915,33 @@ curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
   -d '{
     "name": "PagerDuty Incidents",
     "url": "https://events.pagerduty.com/v2/enqueue",
-    "headers": {
-      "Authorization": "Token token=YOUR_INTEGRATION_KEY"
-    },
-    "events": ["instance.down", "cluster.failover"],
+    "payloadFormat": "pagerduty",
+    "routingKey": "YOUR_32_CHARACTER_INTEGRATION_KEY",
+    "events": ["instance.down", "instance.up", "writes.rejected", "writes.recovered", "memory.critical"],
     "enabled": true
   }'
 ```
 
+How events map to incidents:
+
+- Every event carries a `dedup_key` of the form `betterdb:<connectionId>:<event>` (anomalies add the metric: `betterdb:<connectionId>:anomaly.detected:<metricType>`). PagerDuty folds repeats of the same condition into the open incident instead of paging again.
+- Recovery events **resolve** the incident their opener raised, through the same key: `instance.up` resolves `instance.down`, `writes.recovered` resolves `writes.rejected`, `failover.completed` resolves `failover.started`, `replication.recovered` resolves `replication.divergence`, `scale.recommendation_cleared` resolves `scale.recommended`. Divergence keys also include the replica address, so each diverging replica gets its own incident and is resolved only when that replica recovers. Subscribe to both events of a pair to get auto-resolve.
+- Some incidents have to be resolved by hand, because no recovery event is sent:
+  - `replication.recovered` is sent only when the replica catches up. If the replica disappears from the primary's `INFO` (restarted or replaced), the primary is demoted, or a topology change retires the pair, BetterDB closes the divergence without an event. Until you resolve the incident in PagerDuty, it also absorbs the next divergence on that replica.
+  - `failover.completed` resolves `failover.started` only when the same connection sees both. For a connection pinned to one node, the demoted node's incident stays open until that node is promoted again.
+- Severity is `critical`, `error`, `warning` or `info` per event (for example `instance.down` and `data.loss.detected` are `critical`, `replication.lag` is `error`, `latency.spike` is `warning`). Events that grade themselves (`anomaly.detected`, `writes.rejected`, `cluster.demoted.writes`) use their own `severity`.
+- `summary` is the event message, `source` is `host:port`, `custom_details` holds the full event data, and the incident links back to BetterDB when `FRONTEND_URL` is set.
+- `config.changed` and `acl.modified` (Enterprise) are sent to PagerDuty's [Change Events API](https://developer.pagerduty.com/docs/events-api-v2/send-change-events/) instead (`/v2/change/enqueue` on the same host). They appear on the service's timeline next to the incidents they may explain, and never page anyone. When the webhook URL is not PagerDuty's own `/v2/enqueue` (for example a relay), they are sent as `info` alerts.
+
+`POST /webhooks/:id/test` on a PagerDuty webhook sends an `info` event on a separate test key (`betterdb:test:<webhookId>`) and then attempts to resolve it, so a test never touches a real incident. `testIncidentResolved` reports whether that resolve was accepted. The resolve is attempted after a 2xx, a 5xx or a timeout. It is skipped when the request never reached PagerDuty or was rejected with a 4xx (including 429). If `testIncidentResolved` is `false`, the test incident may still be open on the test key; the next successful test closes it.
+
+When editing a webhook, `''`, `null` or the stored value's own redacted form (exactly what a GET returns, for example `whsec_abcd***` or `R012***`) for `secret` and `routingKey` mean "keep the stored value". Any other value is treated as new: a `secret` is saved as sent, and a `routingKey` must be a valid key. Switching a webhook to the PagerDuty format replaces a Slack, Discord, Teams or Google Chat URL with the PagerDuty endpoint; a custom relay URL is kept, with a warning that the integration key is sent to it. Use an `https://` relay URL: the PagerDuty body, including the integration key, is sent in the request.
+
+The routing key is redacted in API responses (`R012***`). Sending that same redacted value back in an update keeps the stored key, as it does for `secret`.
+
 ### Discord
+
+**Channel Settings → Integrations → Webhooks → New Webhook**, then:
 
 ```bash
 curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
@@ -1880,6 +1949,7 @@ curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
   -d '{
     "name": "Discord Alerts",
     "url": "https://discord.com/api/webhooks/YOUR/DISCORD/WEBHOOK",
+    "payloadFormat": "discord",
     "events": ["instance.down", "instance.up"],
     "enabled": true
   }'
@@ -1887,16 +1957,39 @@ curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
 
 ### Microsoft Teams
 
+Microsoft is retiring Office 365 connectors in Teams, so create the webhook with **Workflows**: in the channel, **⋯ → Workflows → Post to a channel when a webhook request is received**, finish the wizard and copy the URL it shows (it looks like `https://….logic.azure.com/workflows/…` or `https://….api.powerplatform.com/…/workflows/…`). Then:
+
 ```bash
 curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Teams Notifications",
-    "url": "https://outlook.office.com/webhook/YOUR/TEAMS/WEBHOOK",
+    "url": "https://prod-00.westus.logic.azure.com:443/workflows/YOUR/WORKFLOW/URL",
+    "payloadFormat": "teams",
     "events": ["memory.critical", "connection.critical"],
     "enabled": true
   }'
 ```
+
+The body is a message with one Adaptive Card (version 1.4) attachment, the format the Workflows template posts to the channel. The card title is coloured by severity (green for recovery events) and lists event, instance, metric, value/baseline and time. Existing `*.webhook.office.com` incoming webhooks accept the same body.
+
+### Google Chat
+
+In the space, open **Apps & integrations → Webhooks → Add webhook** and copy the URL (`https://chat.googleapis.com/v1/spaces/…/messages?key=…&token=…`). Then:
+
+```bash
+curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Google Chat Alerts",
+    "url": "https://chat.googleapis.com/v1/spaces/YOUR_SPACE/messages?key=KEY&token=TOKEN",
+    "payloadFormat": "google_chat",
+    "events": ["instance.down", "instance.up"],
+    "enabled": true
+  }'
+```
+
+The message has notification `text` plus one `cardsV2` card with event, instance, metric, value/baseline, time and a "View in BetterDB" button. Angle brackets in event text are replaced with `‹ ›`, so a client name or ACL username cannot mention `<users/all>` or add a masked link.
 
 ### Custom HTTP Endpoint
 

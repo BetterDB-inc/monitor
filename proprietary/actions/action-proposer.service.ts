@@ -10,6 +10,7 @@ import type { StoragePort } from '@app/common/interfaces/storage-port.interface'
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
 import { Feature } from '@proprietary/licenses';
 import type { ActionDraft, ActionKindHandler } from './action-kind';
+import { waitForShutdown } from './action-runner.service';
 import { ACTION_IGNORED_MESSAGE, ActionsService, newAction } from './actions.service';
 import { listAllActions } from './list-all-actions';
 
@@ -29,6 +30,7 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ActionProposerService.name);
   private timer: NodeJS.Timeout | null = null;
   private ticking: Promise<void> | null = null;
+  private stopping = false;
 
   constructor(
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
@@ -42,13 +44,20 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
     this.timer.unref?.();
   }
 
-  onModuleDestroy(): void {
+  // Starts no pass and no Auto approval once stopping, and waits, bounded, for the pass in
+  // flight so its storage calls do not meet a closing pool.
+  async onModuleDestroy(): Promise<void> {
+    this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (await waitForShutdown(this.ticking)) {
+      this.logger.warn('Stopping while a proposal pass still runs.');
+    }
   }
 
   tick(now: number = Date.now()): Promise<void> {
     if (this.ticking) return this.ticking;
+    if (this.stopping) return Promise.resolve();
     const ticking = this.tickOnce(now)
       .catch((err: unknown) => this.logger.warn(`Action proposer tick failed: ${errorText(err)}`))
       .finally(() => {
@@ -67,6 +76,7 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
       .filter((id) => this.actions.seedOf(id) === id);
     for (const connectionId of seeds) {
       for (const handler of this.actions.handlerList()) {
+        if (this.stopping) return;
         try {
           await this.proposeFor(connectionId, handler, now);
         } catch (err) {
@@ -148,6 +158,8 @@ export class ActionProposerService implements OnModuleInit, OnModuleDestroy {
         message: 'Nobody decided in time.',
       });
     }
+    // Auto approves nothing while the process is going away.
+    if (this.stopping) return;
     if (autoChecked && effective === 'auto' && record.autoOptIn) {
       await this.autoStart(connectionId, handler, record.autoOptIn.at, now);
     }

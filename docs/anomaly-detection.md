@@ -830,6 +830,7 @@ Default noise floors (see [Spike/Drop Detection](#3-spikedrop-detection)):
 **Source**: `INFO memory.allocator_frag_ratio` (fallback: `INFO memory.mem_fragmentation_ratio`)
 **Config**: Custom thresholds (WARNING: 1.5, CRITICAL: 2.0, 5 consecutive, 120s cooldown)
 **Note**: `allocator_frag_ratio` isolates true allocator fragmentation, whereas `mem_fragmentation_ratio` (RSS / used_memory) is skewed by swap and OS-level memory management, leading to false positives. Older Redis versions that don't expose `allocator_frag_ratio` fall back to `mem_fragmentation_ratio` automatically.
+**Per node, for Actions**: separately from this spike detector, a jemalloc node whose `allocator_frag_ratio` is at 1.5 or more and `allocator_frag_bytes` at 256 MiB or more is held per node, the connection's own and the primaries the fan-out reads, from the first such read until a read under either threshold, or 10 minutes without a read. After 30 minutes it is what [Active defragmentation](actions.md#raise-a-limit-a-detector-names) turns `activedefrag` on for. The byte floor keeps small nodes out: defrag leaves less than 100 MB alone.
 
 ### replication_role
 **What it measures**: Replication role of the node (master=1, replica=0)
@@ -844,6 +845,21 @@ Default noise floors (see [Spike/Drop Detection](#3-spikedrop-detection)):
 **Typical baseline**: Idle (no save in progress) most of the time
 **Source**: `INFO persistence` (`rdb_bgsave_in_progress`, `current_save_keys_processed`/`current_save_keys_total`, `rdb_current_bgsave_time_sec`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, `aof_current_rewrite_time_sec`, `aof_last_bgrewrite_status`)
 **Detection method**: State-based detector (not z-score based). Emits CRITICAL on frozen key progress, an elapsed-time ceiling, or an `ok` to `err` status transition, and WARNING on a long-running-but-advancing child. See the [PERSISTENCE_STALL pattern](#persistence_stall) for thresholds. A primary whose `rdb_last_bgsave_status` reads `err` is also held per node, the connection's own and the other primaries of its cluster, from the first such read until it reads `ok`, the node is read as a replica, or it has not been read for 5 minutes. That hold is what [Retry a failed snapshot](actions.md#retry-a-failed-snapshot) acts on; the event itself is unchanged.
+
+### fork_memory_risk
+**What it measures**: The memory a node reaches while a BGSAVE or AOF rewrite runs, as a share of what it may use
+**Why anomalies matter**: The save forks the server, and every page written while the child runs is copied. Under write load the server grows toward twice its size, and when that passes the memory it may use, the kernel kills it mid-save
+**Typical baseline**: Well under 80%
+**Source**: `INFO memory` (`used_memory_rss`, `total_system_memory`, `maxmemory`), `INFO persistence` (`rdb_bgsave_in_progress`, `aof_rewrite_in_progress`, `current_cow_size`, `rdb_last_cow_size`, `aof_last_cow_size`, `rdb_changes_since_last_save`), `latest_fork_usec` from `INFO stats`, and the [memory limit](configuration.md#memory-limit-of-a-connection) of the connection
+**Detection method**: State-based detector (not z-score based). While a save runs, the projected peak is `used_memory_rss + current_cow_size`: WARNING from 80% of the memory the node may use, CRITICAL from 90%. With no save running and at least 1,000 writes per second, the next save is projected as `used_memory_rss` plus the copy-on-write size of the last save: WARNING from 80%, never CRITICAL. The level is raised once and re-arms when it drops.
+
+The memory the node may use is its memory limit when one is known and below `total_system_memory`, and `total_system_memory` otherwise. In a container `total_system_memory` is the host's RAM, not the container's limit, so without a limit a save that would be killed at the container's limit reads as safe: a 768 MiB container on a host with 7.7 GiB projecting 700 MiB reads 9%, not 91%. The peak itself is the same either way, only what it is divided by changes. Each event names its basis:
+
+```
+CRITICAL: BGSAVE in progress: projected peak RSS ~700MB (current RSS 500MB + COW 200MB) is 91.1% of the connection's memory limit (768MB). ...
+```
+
+It reads `the connection's memory limit`, `the platform's memory limit` or `total system memory`. See [Memory limit of a connection](configuration.md#memory-limit-of-a-connection) for how the limit is set, which one is used, and the advisory shown when the check may be judged against a host that is not the limit.
 
 ### replication_divergence
 **What it measures**: Bytes each connected replica is behind the primary, and how many seconds that is at the current write rate
@@ -1232,7 +1248,7 @@ BetterDB never cancels or restarts a migration.
 **What it measures**: A slot move started from this monitor, from the first step that is sent until the action ends
 **Why it matters**: It puts the move on the timeline, so a latency or load event that happens while slots move can be read next to it
 **Source**: The stored placement action
-**Detection method**: Not a detector. An INFO event opens when the first step of the action is sent and resolves when the action ends, however it ended. A step the server refuses opens none. The event sends `placement.action.started` instead of `anomaly.detected` (see [Webhooks](webhooks.md)). Open incidents with this entry do not hold back a slot move.
+**Detection method**: Not a detector. An INFO event opens when the first step of the action is sent and resolves when the action ends, however it ended. A step the server refuses opens none. The event sends `placement.action.started` instead of `anomaly.detected` (see [Webhooks](webhooks.md)). When the action then fails, is cancelled by an admin or expires before every step finished, `placement.action.stopped` says how far it got; a guard stop sends `placement.action.rolled_back` instead. Open incidents with this entry do not hold back a slot move.
 
 ```
 INFO: Moving 22 slots off 10.0.0.1:6379 in 2 steps: 10 to 10.0.0.2:6379, 12 to 10.0.0.3:6379.
@@ -1602,7 +1618,7 @@ Three detectors work out a target for the setting their recommendation names. Th
 | --- | --- | --- |
 | `backlog_coverage_risk` | `repl-backlog-size` | The size that covers 75s of writes (the 60s warning plus 25%) at the write rate the coverage was measured with |
 | `repl_buffer_pressure` | `client-output-buffer-limit replica hard`, and `soft` when the soft limit is enabled and this buffer is already past 60% of it (a sustained soft-limit breach carries `soft` only) | Twice the replica's observed output buffer, so the same burst sits at 50% of each of those limits |
-| `fork_memory_risk` | `total_system_memory` | The RAM at which the projected fork peak sits at 70%, ten points under the 80% warning |
+| `fork_memory_risk` | `total_system_memory`, or `container_memory_limit` when the event was judged against the node's [memory limit](configuration.md#memory-limit-of-a-connection): the limit of the container or pod itself, not the figure given to BetterDB | The RAM, or the container's memory limit, at which the projected fork peak sits at 70%, ten points under the 80% warning |
 
 On a cluster, [Raise a limit a detector names](actions.md#raise-a-limit-a-detector-names) can set `repl-backlog-size` on every node once `backlog_coverage_risk` has held for 10 minutes. It works out its own size, from the highest write rate in that time, rounded up to a power of two, so it can be larger than the target here.
 

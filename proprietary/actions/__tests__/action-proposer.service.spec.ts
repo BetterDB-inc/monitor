@@ -13,6 +13,16 @@ async function stored(k: Kit) {
 }
 
 describe('ActionProposerService', () => {
+  it('starts no pass and no Auto approval once stopping', async () => {
+    const k = await kit();
+    k.handlers[0].discover.mockResolvedValue([draft('config:p')]);
+    const run = proposer(k);
+    await run.onModuleDestroy();
+    await run.tick(1_000);
+    expect(k.handlers[0].discover).not.toHaveBeenCalled();
+    expect(await stored(k)).toHaveLength(0);
+  });
+
   it('proposes once per finding, with the effective mode', async () => {
     const k = await kit();
     k.handlers[0].discover.mockResolvedValue([draft('config:p')]);

@@ -10,6 +10,7 @@ import {
   MAX_SLOT_STATS_TOP_N,
 } from '../prometheus/export-profile';
 import { parseActivityRetentionDays } from '../activity/activity-config';
+import { MEMORY_LIMIT_MAX_BYTES, MEMORY_LIMIT_MIN_BYTES } from '../connections/memory-limit';
 import { isCloudModeValue } from '../common/utils/cloud-mode';
 import { isNegativeEnvValue } from '../common/utils/env-bool';
 import { DEFAULT_MAX_BYTE_CAP, DEFAULT_MAX_LINE_CAP } from '../monitor/capture-limits';
@@ -189,6 +190,13 @@ export const envSchema = z
     // `certificate` sends no AUTH; the server maps the client certificate to an
     // ACL user (Valkey tls-auth-clients-user). Requires DB_TLS and a cert + key.
     DB_AUTH_MODE: dbAuthModeSchema,
+    // The memory limit of the DB_HOST node (its container limit), in bytes, from 1 MiB up.
+    DB_MEMORY_LIMIT_BYTES: z.coerce
+      .number()
+      .int()
+      .min(MEMORY_LIMIT_MIN_BYTES)
+      .max(MEMORY_LIMIT_MAX_BYTES)
+      .optional(),
     // Directory that server-side TLS files referenced by UI-added connections
     // must live in (mirrors BETTERDB_SSH_KEY_DIR). Unset disables file paths.
     BETTERDB_TLS_CERT_DIR: z.string().optional(),

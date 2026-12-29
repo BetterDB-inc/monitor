@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { render, screen } from '@testing-library/react';
+import { WebhookPayloadFormat } from '@betterdb/shared';
 import { WebhookList } from './WebhookList';
 import type { Webhook } from '../../types/webhooks';
 
@@ -20,6 +21,16 @@ function makeWebhook(overrides: Partial<Webhook> = {}): Webhook {
 const noop = () => {};
 
 describe('WebhookList', () => {
+  it('shows the display name of the payload format', () => {
+    const webhooks = [
+      makeWebhook({ id: 'wh-1', payloadFormat: WebhookPayloadFormat.GOOGLE_CHAT }),
+      makeWebhook({ id: 'wh-2', payloadFormat: undefined }),
+    ];
+    render(<WebhookList webhooks={webhooks} onEdit={noop} onDelete={noop} onTest={noop} onViewDeliveries={noop} />);
+    expect(screen.getByText('Google Chat (card)')).toBeInTheDocument();
+    expect(screen.getByText('Generic JSON')).toBeInTheDocument();
+  });
+
   it('a long name cannot push the action buttons out of the card', () => {
     const webhook = makeWebhook({ name: 'a'.repeat(300) });
     const { container } = render(

@@ -81,7 +81,8 @@ export interface ConfigHazardFinding {
     | 'appendfsync-always-blocking'
     | 'appendfsync-everysec-backlog'
     | 'cluster-crc-disabled'
-    | 'sentinel-dns-resolution-blocking';
+    | 'sentinel-dns-resolution-blocking'
+    | 'fork-check-host-memory';
   severity: 'info' | 'warning';
   /**
    * 'hazard' = dangerous config confirmed (symptoms observed where applicable);

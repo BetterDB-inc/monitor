@@ -30,7 +30,7 @@ ACL SETUSER betterdb reset on >CHANGE_ME -@all +ping +info +select +client|setna
 
 This user can still see and change some things:
 
-- `CONFIG GET` returns every setting, including `requirepass` and `masterauth` in plain text. BetterDB reads all settings with `CONFIG GET *`, and ACLs can't hide single parameters. Leave out `+config|get` if that is a concern; config drift, config hazard checks and the detectors that read config then skip the connection.
+- `CONFIG GET` returns every setting, including `requirepass` and `masterauth` in plain text. BetterDB reads all settings with `CONFIG GET *`, and ACLs can't hide single parameters. Leave out `+config|get` if that is a concern; config drift, config hazard checks and the detectors that read config then skip the connection. The advisory on a node without a [memory limit](configuration.md#memory-limit-of-a-connection) reads `INFO` only and is still shown.
 - `ACL LOG` also allows `ACL LOG RESET`, which clears the ACL log. `RESET` is an argument, not a subcommand, and ACLs can't allow a subcommand without its arguments.
 - `SLOWLOG`, `COMMANDLOG` and `CLIENT LIST` return command arguments, which can include key names and values.
 
@@ -77,6 +77,14 @@ The AI cache and agent memory panels, and cache proposals. BetterDB reads the `_
 ```
 %R~__betterdb:* %R~*:__* +get +hget +hgetall +lrange +zrange +zrangebyscore
 ```
+
+On a cluster these keys live on different primaries, and the seed connection reads each one on the primary that owns its slot, so the user needs the same rules on every primary. Add `+asking` there for the reads to keep working while a slot is being moved:
+
+```
++asking
+```
+
+An agent connection reads only the node the agent is attached to. A registry on another primary is not discovered through it, and granting these rules on every primary does not change that. A node connection that a cluster seed adopted shows no instances itself: the seed shows them.
 
 ### ACL auditing
 

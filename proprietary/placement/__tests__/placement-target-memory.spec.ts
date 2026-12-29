@@ -443,6 +443,9 @@ describe('a slot move whose targets fill up', () => {
       return `event-${action.id}`;
     }
     async placementActionEnded() {}
+    async placementStartSaved() {
+      return false;
+    }
     async placementActionOutcome() {}
     slotCpuOf() {
       return null;

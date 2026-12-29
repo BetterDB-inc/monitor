@@ -678,6 +678,12 @@ export interface PlacementActionExpect {
   gateDecisions?: number;
   anomalyEventIds?: number;
   rolledBackBy?: string | null;
+  /**
+   * The action's steps as `index:state`, one per step: the write applies only while
+   * the stored steps are exactly these, so the caller knows the steps the write
+   * committed with. Postgres locks the step rows for the write.
+   */
+  stepStates?: readonly string[];
 }
 
 export interface PlacementCreateOptions {
@@ -688,6 +694,11 @@ export interface PlacementRollbackLink {
   from: readonly PlacementActionState[];
   rolledBackBy: string | null;
 }
+
+/** Webhook update; `routingKey: null` clears the stored key. */
+export type WebhookUpdate = Partial<Omit<Webhook, 'id' | 'createdAt' | 'updatedAt' | 'routingKey'>> & {
+  routingKey?: string | null;
+};
 
 export interface StoragePort {
   initialize(): Promise<void>;
@@ -894,7 +905,7 @@ export interface StoragePort {
   getScopedWebhooksByEvent(event: WebhookEventType): Promise<Webhook[]>;
   updateWebhook(
     id: string,
-    updates: Partial<Omit<Webhook, 'id' | 'createdAt' | 'updatedAt'>>,
+    updates: WebhookUpdate,
   ): Promise<Webhook | null>;
   deleteWebhook(id: string): Promise<boolean>;
 

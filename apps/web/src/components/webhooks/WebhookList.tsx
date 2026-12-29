@@ -2,6 +2,7 @@ import { Webhook } from '../../types/webhooks';
 import { Badge } from '../ui/badge';
 import { Card } from '../ui/card';
 import { EmptyState } from '../ui/empty-state';
+import { formatLabel } from './formatLabels';
 
 interface WebhookListProps {
   webhooks: Webhook[];
@@ -32,8 +33,8 @@ export function WebhookList({ webhooks, onEdit, onDelete, onTest, onViewDeliveri
                 <Badge variant={webhook.enabled ? 'success' : 'secondary'}>
                   {webhook.enabled ? 'Enabled' : 'Disabled'}
                 </Badge>
-                <Badge variant="outline" className="text-xs capitalize">
-                  {webhook.payloadFormat ?? 'generic'}
+                <Badge variant="outline" className="text-xs">
+                  {formatLabel(webhook.payloadFormat)}
                 </Badge>
               </div>
 
