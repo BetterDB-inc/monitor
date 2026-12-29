@@ -231,6 +231,7 @@ describe('AiKeyRouter: a refused ASKING', () => {
     expect(log).toHaveBeenCalledTimes(1);
     expect(log.mock.calls[0][0]).toContain("'asking'");
     expect(log.mock.calls[0][0]).toContain('10.0.0.3:6379');
+    expect(discovery.unreadReason('seed')).toContain('10.0.0.3:6379, which denied the read');
     expect(warn).not.toHaveBeenCalled();
   });
 });

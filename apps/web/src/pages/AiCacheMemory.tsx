@@ -247,6 +247,7 @@ export function AiCacheMemory() {
   });
   const instances = data?.instances ?? [];
   const shownOn = data?.shownOn;
+  const unread = data?.unread;
   const isLoading = loading;
 
   const selectedRow =
@@ -287,7 +288,19 @@ export function AiCacheMemory() {
         />
       )}
 
-      {!error && !isLoading && instances.length === 0 && !shownOn && (
+      {!error && !isLoading && instances.length === 0 && unread && (
+        <EmptyState
+          title="The AI caches and memory stores on this connection could not be read"
+          description={
+            <>
+              This does not mean that there are none. BetterDB could not read the registry they
+              are listed in: {unread}
+            </>
+          }
+        />
+      )}
+
+      {!error && !isLoading && instances.length === 0 && !shownOn && !unread && (
         <EmptyState
           title="No BetterDB AI caches or memory stores found on this connection"
           description={
