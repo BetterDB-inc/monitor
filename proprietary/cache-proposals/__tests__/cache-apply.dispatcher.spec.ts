@@ -187,6 +187,25 @@ describe('CacheApplyDispatcher', () => {
     expect(client.scanCalls).toEqual(['ac:prod:memo:*']);
   });
 
+  it('agent invalidate by session leaves the sessions whose id starts the same', async () => {
+    const client = new FakeClient();
+    const dispatcher = buildDispatcher(AGENT_CACHE, client);
+    await dispatcher.dispatch(
+      proposal({
+        cache_name: 'ac:prod',
+        cache_type: 'agent_cache',
+        proposal_type: 'invalidate',
+        proposal_payload: {
+          filter_kind: 'session',
+          filter_value: 'user-1',
+          estimated_affected: 5,
+        },
+      }),
+    );
+    // Not `user-1*`, which also matches user-10 and user-123.
+    expect(client.scanCalls).toEqual(['ac:prod:session:user-1:*']);
+  });
+
   it('uses cache.prefix (not cache.name) when constructing Valkey keys', async () => {
     const client = new FakeClient();
     const renamedCache: ResolvedCache = {

@@ -303,7 +303,7 @@ export class CacheApplyDispatcher {
       };
     }
     if (payload.filter_kind === 'session') {
-      const pattern = `${escapeGlob(cache.prefix)}:session:${escapeGlob(payload.filter_value)}*`;
+      const pattern = `${escapeGlob(cache.prefix)}:session:${escapeGlob(payload.filter_value)}:*`;
       const deleted = await scanAndDelete(client, pattern);
       return {
         actualAffected: deleted,
