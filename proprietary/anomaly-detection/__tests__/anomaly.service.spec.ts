@@ -33752,6 +33752,21 @@ describe('AnomalyService', () => {
           expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(true);
         });
 
+        it("takes no platform limit the server is already above, as a proxy's is", async () => {
+          limit(128 * MiB, 'platform');
+          await pollWith(container(200), 2);
+
+          expect(events()).toEqual([]);
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(true);
+        });
+
+        it("keeps the connection's own limit when the server is above it", async () => {
+          limit(400 * MiB, 'explicit');
+          await pollWith(container(200), 2);
+
+          expect(events()[0].message).toContain("of the connection's memory limit (400MB)");
+        });
+
         it('raises the level once a limit is set on a node that read as safe', async () => {
           await pollWith(container(200), 2);
           expect(events()).toEqual([]);
