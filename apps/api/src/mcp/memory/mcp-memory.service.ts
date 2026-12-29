@@ -9,7 +9,7 @@ import {
   type RecallOptions,
   type MemoryHit,
 } from '@betterdb/agent-memory';
-import { ConnectionRegistry } from '../../connections/connection-registry.service';
+import { AiKeyRouter } from '../../ai-observability/ai-key-router.service';
 
 const REGISTRY_KEY = '__betterdb:caches';
 const AGENT_MEMORY_TYPE = 'agent_memory';
@@ -32,10 +32,11 @@ interface AgentMemoryMarker {
 
 @Injectable()
 export class McpMemoryService {
-  constructor(private readonly registry: ConnectionRegistry) {}
+  constructor(private readonly keys: AiKeyRouter) {}
 
+  // On a cluster each key's command goes to the primary that owns it.
   private rawClient(id: string): MemoryStoreClient {
-    return this.registry.get(id).getClient() as unknown as MemoryStoreClient;
+    return this.keys.commandsFor(id);
   }
 
   buildStore(id: string, name: string): MemoryStore {

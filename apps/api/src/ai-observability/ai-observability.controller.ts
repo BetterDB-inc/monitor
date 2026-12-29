@@ -28,12 +28,18 @@ export class AiObservabilityController {
   @ApiHeader({ name: 'x-connection-id', required: false, description: 'Connection ID to target' })
   async getInstances(
     @ConnectionId() connectionId?: string,
-  ): Promise<{ instances: AiInstanceWithSample[]; unread?: string }> {
+  ): Promise<{
+    instances: AiInstanceWithSample[];
+    shownOn?: { connectionId: string; name: string };
+    unread?: string;
+  }> {
     try {
       const instances = await this.service.getInstances(connectionId);
+      // A cluster member lists none: its seed reads them for the cluster.
+      const shownOn = this.service.shownOn(connectionId);
       // An empty list because the registry could not be read is not an empty registry.
       const unread = this.service.registryUnread(connectionId);
-      return unread ? { instances, unread } : { instances };
+      return { instances, ...(shownOn && { shownOn }), ...(unread && { unread }) };
     } catch (error) {
       throw this.mapError(error, 'Failed to list AI instances');
     }

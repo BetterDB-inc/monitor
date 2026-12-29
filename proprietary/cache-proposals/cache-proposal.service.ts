@@ -35,6 +35,7 @@ import { CacheResolverService, type ResolvedCache } from './cache-resolver.servi
 import { SlidingWindowRateLimiter } from './rate-limiter';
 import { CacheApplyService, type ApplyContext } from './cache-apply.service';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { AiKeyRouter, type AiKeyClient } from '@app/ai-observability/ai-key-router.service';
 
 const REASONING_MIN_LENGTH = 20;
 const PROPOSAL_RATE_LIMIT = 30;
@@ -112,11 +113,19 @@ export class CacheProposalService {
     private readonly resolver: CacheResolverService,
     @Optional() private readonly applyService?: CacheApplyService,
     @Optional() private readonly registry?: ConnectionRegistry,
+    @Optional() private readonly keys?: AiKeyRouter,
   ) {
     this.rateLimiter = new SlidingWindowRateLimiter(
       PROPOSAL_RATE_LIMIT,
       PROPOSAL_RATE_WINDOW_MS,
     );
+  }
+
+  // Each key on the primary that owns it, on a cluster.
+  private clientOf(connectionId: string, registry: ConnectionRegistry): AiKeyClient {
+    return this.keys
+      ? this.keys.clientFor(connectionId)
+      : (registry.get(connectionId).getClient() as unknown as AiKeyClient);
   }
 
   async proposeThresholdAdjust(
@@ -390,7 +399,7 @@ export class CacheProposalService {
       return 0;
     }
     try {
-      const client = this.registry.get(connectionId).getClient();
+      const client = this.clientOf(connectionId, this.registry);
       const raw = (await client.hgetall(`${cache.prefix}:__config`)) ?? {};
       // Prefer dispatcher-written override fields (threshold / threshold:<category>),
       // which reflect the actually effective value after a prior apply. Fall back
@@ -439,7 +448,7 @@ export class CacheProposalService {
       return 0;
     }
     try {
-      const client = this.registry.get(connectionId).getClient();
+      const client = this.clientOf(connectionId, this.registry);
       const raw = await client.hget(`${cache.prefix}:__tool_policies`, toolName);
       if (raw !== null) {
         try {

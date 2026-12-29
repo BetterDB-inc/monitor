@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { CacheType } from '@betterdb/shared';
 import { REGISTRY_KEY, heartbeatKeyFor, AGENT_CACHE, SEMANTIC_CACHE } from '@betterdb/shared';
-import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { AiKeyRouter } from '@app/ai-observability/ai-key-router.service';
 
 const DEFAULT_TTL_MS = 30_000;
 const DEFAULT_NEGATIVE_TTL_MS = 2_000;
@@ -35,7 +35,7 @@ export class CacheResolverService {
   private negativeTtlMs = DEFAULT_NEGATIVE_TTL_MS;
   private now: () => number = Date.now;
 
-  constructor(private readonly registry: ConnectionRegistry) {}
+  constructor(private readonly keys: AiKeyRouter) {}
 
   configureForTesting(options: {
     ttlMs?: number;
@@ -86,8 +86,8 @@ export class CacheResolverService {
     connectionId: string,
     name: string,
   ): Promise<ResolvedCache | null> {
-    const adapter = this.registry.get(connectionId);
-    const client = adapter.getClient();
+    // On a cluster the registry and the heartbeat are on different primaries.
+    const client = this.keys.clientFor(connectionId);
 
     const raw = await client.hget(REGISTRY_KEY, name);
     if (raw === null) {

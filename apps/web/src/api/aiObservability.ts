@@ -14,6 +14,8 @@ export interface AiInstanceWithSample {
 
 export interface AiInstancesResponse {
   instances: AiInstanceWithSample[];
+  /** Set on a cluster member: the seed connection that shows the cluster's instances. */
+  shownOn?: { connectionId: string; name: string };
   /** Why the instances could not be read. Absent when they were, also when there are none. */
   unread?: string;
 }
