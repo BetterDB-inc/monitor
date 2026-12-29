@@ -750,6 +750,24 @@ describe('BgsaveRetryKind', () => {
       expect(moved.kind).toBe('stale');
     });
 
+    it('is proposed again for the primary it moved to, in place of the open proposal', async () => {
+      const { kind, cluster } = setup({ replica: {} });
+      const action = await proposed(kind);
+      expect((await kind.discover('conn-1'))[0].findingKey).toBe(action.findingKey);
+      // The new primary lists the replica, and its snapshot failed too.
+      const call = cluster.callNode.getMockImplementation()!;
+      cluster.callNode.mockImplementation((id, target, ...rest) =>
+        call(id, target.address === NEW_PRIMARY ? { ...target, address: ADDRESS } : target, ...rest),
+      );
+      cluster.failedSnapshots.mockReturnValue([
+        { nodeAddr: NEW_PRIMARY, since: NOW - BGSAVE_RETRY_FIRST_MS, lastAt: NOW },
+      ]);
+      const [draft] = await kind.discover('conn-1');
+      expect(draft.payload).toMatchObject({ address: REPLICA, primaryAddress: NEW_PRIMARY });
+      expect(draft.findingKey).not.toBe(action.findingKey);
+      expect(kind.replaces(action, draft)).toBe(true);
+    });
+
     it('waits on a proposal stored without the primary the replica followed', async () => {
       const { kind, advance, reparent } = setup({ replica: {}, primaryFailsAt: NOW + 1 });
       const action = await proposed(kind);

@@ -625,7 +625,9 @@ export class BgsaveRetryKind implements ActionKindHandler {
       ...(read.follows !== null && { follows: read.follows }),
     };
     return {
-      findingKey: `bgsave:${address}:${read.runId}:${read.lastSaveAt}:${attempt}`,
+      // With the primary: once the replica follows another whose snapshot failed too, the open
+      // proposal names the old one and has to be replaced.
+      findingKey: `bgsave:${address}:${read.runId}:${read.lastSaveAt}:${attempt}:${primary}`,
       title: `Retry the snapshot on ${address}, a replica of ${primary}`,
       reason:
         `${primary} has refused writes with MISCONF since BetterDB first read it at ${new Date(finding.since).toISOString()}, because its last snapshot failed. ` +
