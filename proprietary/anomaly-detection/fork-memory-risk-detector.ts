@@ -437,13 +437,15 @@ export function noteForkEventResolved(state: ForkMemoryState, eventId: string): 
 }
 
 export function forkMemoryRearm(state: ForkMemoryState): () => void {
-  const { ackedLevel: previousLevel, ackedKind: previousKind } = state;
+  const { ackedLevel: previousLevel, ackedKind: previousKind, eventId, resolvedByUser } = state;
   return () => {
     if (
       severityScore(previousLevel, previousKind) < severityScore(state.ackedLevel, state.ackedKind)
     ) {
       state.ackedLevel = previousLevel;
       state.ackedKind = previousKind;
+      state.eventId = eventId;
+      state.resolvedByUser = resolvedByUser;
     }
   };
 }

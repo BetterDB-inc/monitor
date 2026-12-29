@@ -9,6 +9,7 @@ import {
   createForkMemoryState,
   evaluateForkMemoryRisk,
   forkLimitSetting,
+  forkMemoryRearm,
   noteForkEventResolved,
 } from '../fork-memory-risk-detector';
 
@@ -415,6 +416,20 @@ describe('evaluateForkMemoryRisk', () => {
       ]);
       // That one is open again, so the next save raises nothing.
       expect(raised([idle(base + 6000), liveCrit(base + 7000)], state)).toEqual([]);
+    });
+
+    it('is back to the earlier event when the save of a higher one is given up', () => {
+      const state = createForkMemoryState();
+      acknowledgeForkMemoryFinding(state, evaluateForkMemoryRisk(state, liveWarn(base))!, 'warn');
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base + 1000))!;
+      const rearm = forkMemoryRearm(state);
+      acknowledgeForkMemoryFinding(state, crit, 'crit');
+      rearm();
+
+      noteForkEventResolved(state, 'warn');
+      expect(raised([idle(base + 2000), liveWarn(base + 3000)], state)).toEqual([
+        'warning live-cow-oom',
+      ]);
     });
 
     it('raises the next save when the event was resolved between two saves', () => {

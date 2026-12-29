@@ -6294,10 +6294,12 @@ export class AnomalyService
     };
     this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
     if (nodeAddr) this.trackFanoutNodeEvent(key, event.id, `${event.metricType}:${event.dedupeKey}`);
-    await this.addLatchedAnomaly(event, ctx, key, forkMemoryRearm(state), () =>
+    // Acknowledged ahead of the save: the user can resolve the event while it runs.
+    const rearm = forkMemoryRearm(state);
+    acknowledgeForkMemoryFinding(state, finding, event.id);
+    await this.addLatchedAnomaly(event, ctx, key, rearm, () =>
       this.untrackFanoutNodeEvent(key, event.id),
     );
-    acknowledgeForkMemoryFinding(state, finding, event.id);
   }
 
   /**
@@ -7226,6 +7228,7 @@ export class AnomalyService
 
   private async closeLanded(id: string): Promise<void> {
     this.endHoldOfClosed(id);
+    this.noteForkResolved(id);
     const close = this.raftCloses.get(id);
     this.raftCloses.delete(id);
     if (close?.leaderId) await this.recheckRaftLeader(close.leaderId, close.connectionId);
@@ -17787,15 +17790,21 @@ export class AnomalyService
     if (resolved) {
       this.untrackTopologyEvent(anomalyId);
       this.fleetSpikes.endHoldLedBy(anomalyId);
+      this.noteForkResolved(anomalyId);
     } else {
       this.noteDismissal(anomalyId);
     }
-    this.noteForkResolved(anomalyId);
     return resolved;
   }
 
   private noteForkResolved(anomalyId: string): void {
     for (const state of this.forkMemoryState.values()) noteForkEventResolved(state, anomalyId);
+    // After a restart an open event waits here until its node is read.
+    for (const byNode of this.pendingNodeOpenEvents.values()) {
+      for (const pending of byNode.values()) {
+        pending.fork = pending.fork.filter((event) => event.id !== anomalyId);
+      }
+    }
   }
 
   private noteDismissal(anomalyId: string): void {

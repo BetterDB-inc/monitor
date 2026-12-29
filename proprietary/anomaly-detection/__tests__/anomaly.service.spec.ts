@@ -27879,6 +27879,21 @@ describe('AnomalyService', () => {
         ]);
       });
 
+      it('raises a new one when its open fork row was resolved before the node was read', async () => {
+        openRows({
+          [MetricType.FORK_MEMORY_RISK]: [
+            { id: 'f-1', nodeAddr: NODE, severity: AnomalySeverity.CRITICAL, timestamp: clock },
+          ],
+        });
+        await adoptSeed();
+        storage.resolveAnomaly.mockResolvedValue(true);
+        expect(await service.resolveAnomaly('f-1')).toBe(true);
+
+        await pollNode(FORKING);
+        await pollNode(FORKING);
+        expect(events(MetricType.FORK_MEMORY_RISK)).toHaveLength(1);
+      });
+
       it('closes earlier fork and output-buffer rows of a node that is no longer in the topology', async () => {
         openRows({
           [MetricType.FORK_MEMORY_RISK]: [
@@ -33883,6 +33898,41 @@ describe('AnomalyService', () => {
         await pollWith(risky);
 
         expectRaisedAgain(MetricType.FORK_MEMORY_RISK, first);
+      });
+
+      describe('resolved by the user', () => {
+        const idle = { ...risky, persistence: { rdb_bgsave_in_progress: '0' } };
+        const open = () => events().filter((event) => !event.resolved);
+
+        it('raises the next save when the event was resolved while it was being saved', async () => {
+          storage.saveAnomalyEvent.mockImplementationOnce(async (event: { id: string }) => {
+            await service.resolveAnomaly(event.id);
+            return event.id;
+          });
+          await pollWith(risky, 2);
+          expect(open()).toEqual([]);
+
+          await pollWith(idle);
+          await pollWith(risky);
+          expect(open()).toHaveLength(1);
+        });
+
+        it('waits with the next event until a resolve that failed is stored', async () => {
+          await pollWith(risky, 2);
+          storage.resolveAnomaly.mockRejectedValue(new Error('storage down'));
+          expect(await service.resolveAnomaly(events()[0].id)).toBe(false);
+          await pollWith(idle);
+          await pollWith(risky);
+          expect(events()).toHaveLength(1);
+
+          storage.resolveAnomaly.mockResolvedValue(true);
+          now += 120_000;
+          await (service as any).outboxTick();
+          expect(open()).toEqual([]);
+          await pollWith(idle);
+          await pollWith(risky);
+          expect(open()).toHaveLength(1);
+        });
       });
 
       it.each(['event', 'group'])(
