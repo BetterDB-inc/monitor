@@ -353,8 +353,13 @@ function assess(input: ForkMemoryInput): Assessment {
 function rearmAfterLastingDrop(state: ForkMemoryState, now: Assessment, timestamp: number): void {
   const score = severityScore(now.level, now.kind);
   if (state.resolvedByUser) {
-    const lower = score < severityScore(state.ackedLevel, state.ackedKind) ? now : state.below;
-    if (lower === null) return;
+    const { below } = state;
+    const lower = below !== null && severityScore(below.level, below.kind) < score ? below : now;
+    if (
+      severityScore(lower.level, lower.kind) >= severityScore(state.ackedLevel, state.ackedKind)
+    ) {
+      return;
+    }
     state.ackedLevel = lower.level;
     state.ackedKind = lower.kind;
     state.below = null;

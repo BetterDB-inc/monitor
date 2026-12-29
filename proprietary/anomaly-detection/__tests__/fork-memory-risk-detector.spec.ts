@@ -445,6 +445,16 @@ describe('evaluateForkMemoryRisk', () => {
       ]);
     });
 
+    it('raises a WARNING save read right after a CRITICAL event was resolved between saves', () => {
+      const state = createForkMemoryState();
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base))!;
+      acknowledgeForkMemoryFinding(state, crit, 'crit');
+      raised([idle(base + 1000)], state);
+      noteForkEventResolved(state, 'crit');
+
+      expect(raised([liveWarn(base + 2000)], state)).toEqual(['warning live-cow-oom']);
+    });
+
     it('is back to the earlier event when the save of a higher one is given up', () => {
       const state = createForkMemoryState();
       acknowledgeForkMemoryFinding(state, evaluateForkMemoryRisk(state, liveWarn(base))!, 'warn');
