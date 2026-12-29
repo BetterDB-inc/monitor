@@ -140,10 +140,10 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   private connections = new Map<string, DatabasePort>();
   private configs = new Map<string, DatabaseConnectionConfig>();
   private readonly memoryLimitSources: MemoryLimitSource[] = [];
-  // Limits a platform reported that are another container's, by connection and node address.
-  private readonly foreignMemoryLimits = new Map<string, Map<string, number>>();
   private serverlessAgentIds = new Set<string>();
   private defaultId: string | null = null;
+  // Limits a platform reported that are another container's, by connection and node address.
+  private readonly foreignMemoryLimits = new Map<string, Map<string, number>>();
   private readonly encryption: EnvelopeEncryptionService | null;
   private startupConnectionErrors: Array<{ name: string; host: string; port: number; error: string }> = [];
   private readonly seedLocks = new Map<string, Promise<unknown>>();
