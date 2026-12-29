@@ -51,6 +51,12 @@ const topNEnv = (max: number, def: number) =>
       .catch(def),
   );
 
+// Empty is unset, as a compose file passes a variable that is not set on the host.
+const memoryLimitEnv = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  z.coerce.number().int().min(MEMORY_LIMIT_MIN_BYTES).max(MEMORY_LIMIT_MAX_BYTES).optional(),
+);
+
 type BootstrapOwnerEnv = {
   AUTH_BOOTSTRAP_EMAIL?: string;
   AUTH_BOOTSTRAP_EMAIL_FILE?: string;
@@ -191,12 +197,11 @@ export const envSchema = z
     // ACL user (Valkey tls-auth-clients-user). Requires DB_TLS and a cert + key.
     DB_AUTH_MODE: dbAuthModeSchema,
     // The memory limit of the DB_HOST node (its container limit), in bytes, from 1 MiB up.
-    DB_MEMORY_LIMIT_BYTES: z.coerce
-      .number()
-      .int()
-      .min(MEMORY_LIMIT_MIN_BYTES)
-      .max(MEMORY_LIMIT_MAX_BYTES)
-      .optional(),
+    DB_MEMORY_LIMIT_BYTES: memoryLimitEnv,
+    // Set by BetterDB Cloud on a tenant's app: the host of the Valkey instance it
+    // provisioned and the memory limit of that instance's pod, in bytes.
+    CLOUD_VALKEY_HOST: z.string().optional(),
+    CLOUD_VALKEY_MEMORY_LIMIT_BYTES: memoryLimitEnv,
     // Directory that server-side TLS files referenced by UI-added connections
     // must live in (mirrors BETTERDB_SSH_KEY_DIR). Unset disables file paths.
     BETTERDB_TLS_CERT_DIR: z.string().optional(),

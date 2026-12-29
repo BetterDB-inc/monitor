@@ -76,6 +76,25 @@ export function valkeyMemoryLimitMi(maxmemory: string | null): number {
 }
 
 /**
+ * The env that tells the tenant's Monitor app the memory limit of the Valkey
+ * instance provisioned for it. Valkey reports the RAM of its host, so the app
+ * cannot read the limit itself. Plain values: they are the ones the chart is
+ * rendered with, and change only with a new instance.
+ */
+export function cloudValkeyEnv(
+  host: string,
+  maxmemory: string | null,
+): { name: string; value: string }[] {
+  return [
+    { name: 'CLOUD_VALKEY_HOST', value: host },
+    {
+      name: 'CLOUD_VALKEY_MEMORY_LIMIT_BYTES',
+      value: String(valkeyMemoryLimitMi(maxmemory) * 1024 * 1024),
+    },
+  ];
+}
+
+/**
  * Derives pod and volume sizing from the requested Valkey maxmemory so the
  * container limit scales with the instance size instead of staying at the
  * chart default (512Mi).

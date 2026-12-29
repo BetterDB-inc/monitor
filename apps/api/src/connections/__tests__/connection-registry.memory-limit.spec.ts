@@ -72,6 +72,8 @@ describe('ConnectionRegistry memory limit', () => {
   afterEach(() => {
     if (savedHost === undefined) delete process.env.DB_HOST;
     else process.env.DB_HOST = savedHost;
+    delete process.env.CLOUD_VALKEY_HOST;
+    delete process.env.CLOUD_VALKEY_MEMORY_LIMIT_BYTES;
   });
 
   describe('setMemoryLimit', () => {
@@ -519,6 +521,23 @@ describe('ConnectionRegistry memory limit', () => {
         basis: 'explicit',
       });
       expect(source.limitBytes).not.toHaveBeenCalled();
+    });
+
+    it('knows the limit of the instance BetterDB Cloud provisioned, and of no other', () => {
+      process.env.CLOUD_VALKEY_HOST = 'vk1.valkey.example';
+      process.env.CLOUD_VALKEY_MEMORY_LIMIT_BYTES = String(1536 * MiB);
+      const { registry } = build();
+      put(registry, { id: 'cloud', host: 'VK1.valkey.example', port: 6379 });
+      put(registry, { id: 'own', host: 'redis.example', port: 6379 });
+
+      expect(registry.knownMemoryLimit('cloud', 'VK1.valkey.example:6379')).toEqual({
+        bytes: 1536 * MiB,
+        basis: 'platform',
+      });
+      expect(registry.knownMemoryLimit('own', 'redis.example:6379')).toBeNull();
+
+      delete process.env.CLOUD_VALKEY_HOST;
+      expect(registry.knownMemoryLimit('cloud', 'VK1.valkey.example:6379')).toBeNull();
     });
 
     it('asks the platforms in the order added and skips one with no usable answer', () => {

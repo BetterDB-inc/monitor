@@ -53,12 +53,4 @@ subjects:
     name: {{ include "betterdb-monitor.fullname" $ }}
     namespace: {{ $.Release.Namespace | quote }}
 {{- end }}
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ include "betterdb-monitor.fullname" . }}
-  labels:
-    {{- include "betterdb-monitor.labels" . | nindent 4 }}
-automountServiceAccountToken: true
 {{- end }}

@@ -238,6 +238,25 @@ ALTER TABLE command_log_entries ADD CONSTRAINT command_log_entries_legacy_key
 
   Updating again drops these constraints automatically.
 
+## The chart's ServiceAccount (Kubernetes)
+
+The Helm chart now runs the pod as a ServiceAccount of its own, named after the
+release, and by default gives it a Role that may list pods, to read the
+[memory limits of the monitored pods](kubernetes#memory-limits-of-the-monitored-pods).
+A release that had `hyperspikeOperator.enabled=true` already ran as that
+ServiceAccount, and only the first point applies to it. Upgrading to
+this chart:
+
+- **Needs the right to create ServiceAccounts, Roles and RoleBindings.** With
+  `podMemoryLimits.enabled=false` it needs only the first.
+- **Moves the pod off the namespace's `default` ServiceAccount.** Image pull
+  secrets or security context constraints bound to `default` no longer apply
+  to it: bind them to the chart's ServiceAccount.
+- **Mounts no API token when nothing needs it.** With
+  `podMemoryLimits.enabled=false` and `hyperspikeOperator.enabled=false` the pod
+  has no ServiceAccount token. A sidecar that signs in with that token, such as
+  the Vault agent injector's, no longer finds it.
+
 ## Release notes
 
 Every banner links to the release notes for the target version. You can also

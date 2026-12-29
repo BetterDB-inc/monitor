@@ -480,9 +480,11 @@ import {
   ForkMemoryState,
   acknowledgeForkMemoryFinding,
   forkMemoryRearm,
+  noteForkEventResolved,
   createForkMemoryState,
   evaluateForkMemoryRisk,
   forkAlertScore,
+  restoredForkMemoryState,
   forkLimitSetting,
 } from './fork-memory-risk-detector';
 import { ReplicationStreamSample, ReplicationStreamTracker } from './replication-stream';
@@ -3474,10 +3476,13 @@ export class AnomalyService
   private adoptNodeForkEvents(key: string, open: StoredAnomalyEvent[]): void {
     if (open.length === 0) return;
     const restored = open
-      .map((event) => ({
-        ackedLevel: event.severity === AnomalySeverity.CRITICAL ? ('critical' as const) : ('warning' as const),
-        ackedKind: event.dedupeKey === 'projected-fork-oom' ? ('projected-fork-oom' as const) : ('live-cow-oom' as const),
-      }))
+      .map((event) =>
+        restoredForkMemoryState(
+          event.severity === AnomalySeverity.CRITICAL ? 'critical' : 'warning',
+          event.dedupeKey === 'projected-fork-oom' ? 'projected-fork-oom' : 'live-cow-oom',
+          event.id,
+        ),
+      )
       .reduce((a, b) => (forkAlertScore(b) > forkAlertScore(a) ? b : a));
     this.forkMemoryState.set(key, restored);
     this.trackAdoptedNodeEvents(key, open);
@@ -6177,8 +6182,8 @@ export class AnomalyService
    * pressure makes the next save imminent.
    *
    * State-based with escalation-only hysteresis (mirrors detectClientSaturation /
-   * detectCobPressure): the finding is emitted on escalation and it re-arms as
-   * the risk recedes.
+   * detectCobPressure): the finding is emitted on escalation and it re-arms once
+   * the risk has stayed lower for FORK_REARM_MS, or reads lower after the user resolved it.
    */
   private async detectForkMemoryRisk(
     info: Record<string, string>,
@@ -6289,10 +6294,12 @@ export class AnomalyService
     };
     this.logger.warn(`Anomaly detected for ${ctx.connectionName}: ${event.message}`);
     if (nodeAddr) this.trackFanoutNodeEvent(key, event.id, `${event.metricType}:${event.dedupeKey}`);
-    await this.addLatchedAnomaly(event, ctx, key, forkMemoryRearm(state), () =>
+    // Acknowledged ahead of the save: the user can resolve the event while it runs.
+    const rearm = forkMemoryRearm(state);
+    acknowledgeForkMemoryFinding(state, finding, event.id);
+    await this.addLatchedAnomaly(event, ctx, key, rearm, () =>
       this.untrackFanoutNodeEvent(key, event.id),
     );
-    acknowledgeForkMemoryFinding(state, finding);
   }
 
   /**
@@ -6720,7 +6727,7 @@ export class AnomalyService
         topologyStateKey(peer, nodeAddr),
         ...(config && `${config.host}:${config.port}` === nodeAddr ? [peer] : []),
       ];
-      return keys.some((key) => this.forkMemoryState.get(key)?.ackedLevel === 'critical');
+      return keys.some((key) => this.forkMemoryState.get(key)?.level === 'critical');
     });
   }
 
@@ -7221,6 +7228,7 @@ export class AnomalyService
 
   private async closeLanded(id: string): Promise<void> {
     this.endHoldOfClosed(id);
+    this.noteForkResolved(id);
     const close = this.raftCloses.get(id);
     this.raftCloses.delete(id);
     if (close?.leaderId) await this.recheckRaftLeader(close.leaderId, close.connectionId);
@@ -17782,10 +17790,21 @@ export class AnomalyService
     if (resolved) {
       this.untrackTopologyEvent(anomalyId);
       this.fleetSpikes.endHoldLedBy(anomalyId);
+      this.noteForkResolved(anomalyId);
     } else {
       this.noteDismissal(anomalyId);
     }
     return resolved;
+  }
+
+  private noteForkResolved(anomalyId: string): void {
+    for (const state of this.forkMemoryState.values()) noteForkEventResolved(state, anomalyId);
+    // After a restart an open event waits here until its node is read.
+    for (const byNode of this.pendingNodeOpenEvents.values()) {
+      for (const pending of byNode.values()) {
+        pending.fork = pending.fork.filter((event) => event.id !== anomalyId);
+      }
+    }
   }
 
   private noteDismissal(anomalyId: string): void {
@@ -17919,6 +17938,7 @@ export class AnomalyService
         anomaly.resolvedAt ??= resolvedAt;
         this.untrackTopologyEvent(anomaly.id);
         this.fleetSpikes.endHoldLedBy(anomaly.id);
+        this.noteForkResolved(anomaly.id);
         continue;
       }
       let persisted = false;
@@ -17933,6 +17953,7 @@ export class AnomalyService
         anomaly.resolvedAt ??= resolvedAt;
         this.untrackTopologyEvent(anomaly.id);
         this.fleetSpikes.endHoldLedBy(anomaly.id);
+        this.noteForkResolved(anomaly.id);
       } else {
         allResolved = false;
       }

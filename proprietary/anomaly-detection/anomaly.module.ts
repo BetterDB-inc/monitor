@@ -15,6 +15,11 @@ import { PrometheusModule } from '@app/prometheus/prometheus.module';
 import { SlowLogAnalyticsModule } from '@app/slowlog-analytics/slowlog-analytics.module';
 import { CommandLogAnalyticsModule } from '@app/commandlog-analytics/commandlog-analytics.module';
 import { ClusterModule } from '@app/cluster/cluster.module';
+import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import {
+  PodMemoryLimitService,
+  podMemoryLimitSource,
+} from '../actions/operators/pod-memory-limit';
 
 const logger = new Logger('AnomalyModule');
 const tokenProviders = createAgentTokenProviders(logger, () => {
@@ -37,6 +42,18 @@ const tokenProviders = createAgentTokenProviders(logger, () => {
     PlacementService,
     AgentTokenGuard,
     ...tokenProviders,
+    {
+      // The memory limit of a node's pod, for the checks that divide by the node's limit.
+      provide: PodMemoryLimitService,
+      useFactory: (registry: ConnectionRegistry) => {
+        const pods = new PodMemoryLimitService();
+        registry.registerMemoryLimitSource(
+          podMemoryLimitSource(pods, (id) => registry.getConfig(id)),
+        );
+        return pods;
+      },
+      inject: [ConnectionRegistry],
+    },
     {
       provide: ANOMALY_SERVICE,
       useExisting: AnomalyService,

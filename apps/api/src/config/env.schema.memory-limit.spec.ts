@@ -23,6 +23,16 @@ describe('DB_MEMORY_LIMIT_BYTES', () => {
     expect(configured()).toBeUndefined();
   });
 
+  it.each(['', ' '])('is not set when it is %p', (value) => {
+    const parsed = envSchema.parse({
+      DB_MEMORY_LIMIT_BYTES: value,
+      CLOUD_VALKEY_MEMORY_LIMIT_BYTES: value,
+    });
+    expect(parsed.DB_MEMORY_LIMIT_BYTES).toBeUndefined();
+    expect(parsed.CLOUD_VALKEY_MEMORY_LIMIT_BYTES).toBeUndefined();
+    expect(configured(value)).toBeUndefined();
+  });
+
   it('reaches the database config as a number of bytes', () => {
     expect(envSchema.parse({ DB_MEMORY_LIMIT_BYTES: '805306368' }).DB_MEMORY_LIMIT_BYTES).toBe(
       805306368,
