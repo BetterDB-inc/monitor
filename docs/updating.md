@@ -255,14 +255,10 @@ ServiceAccount. For any other, upgrading to this chart:
   `podMemoryLimits.enabled=false` and `hyperspikeOperator.enabled=false` the pod
   has no ServiceAccount token. A sidecar that signs in with that token, such as
   the Vault agent injector's, no longer finds it.
-- **Rolling back**: `helm rollback` to a chart from before this change removes
-  the ServiceAccount, but Kubernetes keeps its name on the Deployment, so no
-  new pod can be created. Set the Deployment back to `default`:
-
-```bash
-kubectl patch deployment betterdb-monitor -n betterdb --type merge \
-  -p '{"spec":{"template":{"spec":{"serviceAccountName":"default","serviceAccount":"default"}}}}'
-```
+- **Leaves the ServiceAccount behind on a rollback or an uninstall.** The
+  Deployment keeps its name after `helm rollback` to a chart from before this
+  change, and could create no pod without it. After `helm uninstall`, delete it
+  with `kubectl delete serviceaccount betterdb-monitor -n betterdb`.
 
 ## Release notes
 
