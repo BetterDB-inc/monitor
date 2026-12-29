@@ -28,10 +28,12 @@ export class AiObservabilityController {
   @ApiHeader({ name: 'x-connection-id', required: false, description: 'Connection ID to target' })
   async getInstances(
     @ConnectionId() connectionId?: string,
-  ): Promise<{ instances: AiInstanceWithSample[] }> {
+  ): Promise<{ instances: AiInstanceWithSample[]; unread?: string }> {
     try {
       const instances = await this.service.getInstances(connectionId);
-      return { instances };
+      // An empty list because the registry could not be read is not an empty registry.
+      const unread = this.service.registryUnread(connectionId);
+      return unread ? { instances, unread } : { instances };
     } catch (error) {
       throw this.mapError(error, 'Failed to list AI instances');
     }
