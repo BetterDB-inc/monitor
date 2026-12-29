@@ -25,7 +25,9 @@ The plugin ships as one Helm chart, `betterdb-openeverest`, installed next to Op
     understand multi-node agents and never acknowledge a node, so the tab reports every node as
     "BetterDB did not acknowledge this node" while it keeps reconnecting. The agent URL is
     `wss://<monitor-host>/api/agent/ws`; for a Monitor in the same cluster the Service works
-    too, e.g. `ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws`.
+    too, e.g. `ws://betterdb-monitor.betterdb.svc:3001/api/agent/ws`. The memory limit the plugin
+    reads from each node's pod (see [Permissions](#permissions)) is used by a Monitor release
+    after 0.62.0; an older one ignores it and judges memory against the host's RAM.
 - An **agent token**. In BetterDB, open Connections → Via Agent → **OpenEverest**: it issues the
   token and prints the `helm install` command below with the agent URL filled in.
 
@@ -106,8 +108,8 @@ The Monitor's ingress must pass WebSocket upgrades on `/api/agent/ws`; see the
 
 ### Limiting what the plugin can read
 
-By default the plugin's ServiceAccount may read Instances and Secrets cluster-wide (the same model
-as OpenEverest's user-management plugin). To narrow it:
+By default the plugin's ServiceAccount may read Instances, Secrets and pods cluster-wide (the same
+model as OpenEverest's user-management plugin). To narrow it:
 
 ```bash
 --set 'watchNamespaces={databases,staging}'
@@ -115,6 +117,19 @@ as OpenEverest's user-management plugin). To narrow it:
 
 This replaces the cluster-wide ClusterRole with a Role in each listed namespace; instances
 elsewhere cannot be enabled.
+
+Pods are read only for their memory limit (see [Permissions](#permissions)). A pod's spec can hold
+values you may not want read, such as inline environment variables, so the read can be turned off:
+
+```bash
+--set rbac.readPods=false
+```
+
+The rule is left out, the plugin does not ask the Kubernetes API for pods, and the nodes are still
+monitored, without a memory limit. Only `false` turns it off: an upgrade from chart 0.2.0 with
+`--reuse-values`, whose values have no `rbac.readPods`, grants the rule and reads the pods. With
+`rbac.create=false` and RBAC of your own that leaves pods out, the plugin logs the refusal once
+per instance and asks again every 15 minutes.
 
 ## Permissions
 
@@ -133,6 +148,7 @@ plugin for every POST/PUT reaching the backend.
 |---|---|---|---|
 | cluster-wide or `watchNamespaces` | `instances.core.openeverest.io` | get, list, watch | Follow `status.connectionSecretRef`; drop instances that are deleted. |
 | cluster-wide or `watchNamespaces` | `secrets` | get, list, watch | Read each enabled instance's connection Secret and re-read it on rotation. |
+| cluster-wide or `watchNamespaces` | `pods` | list | Read the memory limit of each Valkey node's pod (the limit of the container that serves the node's port, or the pod's own) and send it to BetterDB with the node. Valkey reports the host's RAM as `total_system_memory`, not its container's limit. Only namespaces with an enabled instance are listed, once per rediscovery whatever the number of instances in them, and again when a node is new or has moved; off with `rbac.readPods=false`. |
 | cluster-wide | `namespaces` (`kube-system` only) | get | Take the namespace UID as a stable cluster id. |
 | plugin namespace | its targets ConfigMap | get, list, watch, update, patch (+ create, which cannot be scoped by name) | Remember which instances are enabled. |
 | plugin namespace | its settings Secret | get, list, watch | Read the BetterDB URL and token. Helm writes this Secret (`betterdb.url`/`betterdb.token`, or your own `betterdb.existingSecret`); the plugin never does. |

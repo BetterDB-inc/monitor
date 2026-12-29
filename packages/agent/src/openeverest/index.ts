@@ -23,6 +23,7 @@ export async function runOpenEverest(): Promise<void> {
 
   log(`plugin "${config.pluginName}" in namespace ${kube.namespace}, OpenEverest API ${config.everestApiUrl}`);
   log(config.watchNamespaces.length > 0 ? `watching namespaces: ${config.watchNamespaces.join(', ')}` : 'watching all namespaces');
+  if (!config.readPods) log('not reading pods (BETTERDB_READ_PODS=false): nodes are reported without a memory limit');
 
   // Listen first: the liveness probe only needs the process up, and the
   // manager's start may take a while (retrying the cluster id, a slow API

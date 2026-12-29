@@ -58,6 +58,47 @@ tests:
       - notExists:
           path: spec.template.spec.volumes
 
+  - it: tells the agent to read pods by default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BETTERDB_READ_PODS
+            value: "true"
+
+  # helm upgrade --reuse-values from a chart older than rbac.readPods carries
+  # values without the key; null removes it here the same way.
+  - it: tells the agent to read pods when the values have no rbac.readPods key
+    set:
+      rbac.readPods: null
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BETTERDB_READ_PODS
+            value: "true"
+
+  - it: tells the agent not to read pods when rbac.readPods is off, also without chart-made RBAC
+    set:
+      rbac.readPods: false
+      rbac.create: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BETTERDB_READ_PODS
+            value: "false"
+
+  - it: tells the agent not to read pods when rbac.readPods is the string "false"
+    set:
+      rbac.readPods: "false"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BETTERDB_READ_PODS
+            value: "false"
+
   - it: uses an existing settings Secret when given
     set:
       betterdb.existingSecret: my-betterdb

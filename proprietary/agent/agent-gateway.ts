@@ -6,6 +6,7 @@ import { createHash } from 'crypto';
 import { AgentTokensService } from './agent-tokens.service';
 import { AgentDatabaseAdapter } from './agent-database-adapter';
 import { ConnectionRegistry } from '../../apps/api/src/connections/connection-registry.service';
+import { MEMORY_LIMIT_MAX_BYTES } from '../../apps/api/src/connections/memory-limit';
 import type { AgentHelloMessage, AgentConnectionInfo, AgentIdentity, AgentWelcomeMessage } from '@betterdb/shared';
 
 const LIVENESS_CHECK_MS = 5000;
@@ -53,6 +54,16 @@ export function validateIdentity(raw: unknown): AgentIdentity | null {
   if (value.clusterId !== undefined) identity.clusterId = value.clusterId;
   if (value.nodeName !== undefined) identity.nodeName = value.nodeName;
   if (value.role === 'primary' || value.role === 'replica') identity.role = value.role;
+  // As with the role, a limit that is not one is dropped, not a reason to turn the agent away.
+  // The maximum is the registry's, which ignores a larger one.
+  if (
+    typeof value.memoryLimitBytes === 'number' &&
+    Number.isInteger(value.memoryLimitBytes) &&
+    value.memoryLimitBytes > 0 &&
+    value.memoryLimitBytes <= MEMORY_LIMIT_MAX_BYTES
+  ) {
+    identity.memoryLimitBytes = value.memoryLimitBytes;
+  }
   return identity;
 }
 
