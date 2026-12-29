@@ -241,7 +241,7 @@ ALTER TABLE command_log_entries ADD CONSTRAINT command_log_entries_legacy_key
 ## The chart's ServiceAccount (Kubernetes)
 
 The Helm chart now runs the pod as a ServiceAccount of its own, named after the
-release, and by default gives it a Role that may list pods, to read the
+release, and by default gives it a Role that may list pods and endpoint slices, to read the
 [memory limits of the monitored pods](kubernetes#memory-limits-of-the-monitored-pods).
 A release that had `hyperspikeOperator.enabled=true` already ran as that
 ServiceAccount, and only the first point applies to it. Upgrading to

@@ -32,12 +32,11 @@ BetterDB reads the memory limit of the Valkey pods it monitors, looking in
   --set "podMemoryLimits.namespaces={valkey}"
 {{- end }}
 It finds the pod of a node addressed by its pod IP (the nodes of a cluster or
-Sentinel connection, found from the topology) or by a pod's name behind a
-headless Service. The name of a ClusterIP Service, such as
-my-valkey.default.svc.cluster.local, resolves to the Service's IP, which is no
-pod's: set the memory limit of that connection yourself, under Manage
-connections. In a cluster reached through a Service name, that is the seed's
-own node: without a limit it keeps the host's RAM.
+Sentinel connection, found from the topology), by a pod's name behind a headless
+Service, or by the name of its Service, such as
+my-valkey.default.svc.cluster.local. When the pods behind a Service do not all
+have the same limit, set the memory limit of that connection yourself, under
+Manage connections.
 {{- end }}
 
 {{- if eq .Values.storage.type "memory" }}

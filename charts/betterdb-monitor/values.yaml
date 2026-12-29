@@ -255,13 +255,12 @@ hyperspikeOperator:
 # run in. Valkey reports the host's RAM also in a container, so without this
 # the fork memory check (see docs/anomaly-detection.md) is judged against the
 # host's RAM. The chart gives BetterDB's ServiceAccount a Role with list on
-# pods, nothing else: in the release namespace by default, in each namespace
-# listed, or in every namespace with a ClusterRole. A node that is not a pod
-# where BetterDB may look keeps the host's RAM. A pod is found by the node's
-# pod IP or its name behind a headless Service. The name of a ClusterIP Service
-# resolves to the Service's IP, which is no pod's: set the memory limit of such
-# a connection yourself. Installing a Role needs the right to create RBAC
-# objects: set enabled to false where the installer has none.
+# pods and endpoint slices, nothing else: in the release namespace by default,
+# in each namespace listed, or in every namespace with a ClusterRole. A node
+# that is not a pod where BetterDB may look keeps the host's RAM. A pod is found
+# by the node's pod IP, its name behind a headless Service, or the name of its
+# Service. Installing a Role needs the right to create RBAC objects: set enabled
+# to false where the installer has none.
 podMemoryLimits:
   enabled: true
   # Read pods in every namespace. Takes the place of `namespaces`.

@@ -228,6 +228,7 @@ describe('AnomalyService', () => {
             get: jest.fn(),
             getConfig: jest.fn().mockReturnValue(null),
             knownMemoryLimit: jest.fn().mockReturnValue(null),
+            rejectPlatformMemoryLimit: jest.fn(),
             getDefaultId: jest.fn().mockReturnValue(null),
             isAutoRegistered: jest.fn().mockReturnValue(false),
             listMembers: jest.fn().mockReturnValue([]),
@@ -34017,6 +34018,39 @@ describe('AnomalyService', () => {
           expect(events()[0].severity).toBe(AnomalySeverity.CRITICAL);
           expect(events()[0].message).toContain("91.1% of the platform's memory limit (768MB)");
           expect(service.forkRiskCritical('conn-1', 'localhost:6379')).toBe(true);
+        });
+
+        it("takes no platform limit the server is already above, as a proxy's is", async () => {
+          limit(128 * MiB, 'platform');
+          await pollWith(container(200), 2);
+
+          expect(events()).toEqual([]);
+          expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(true);
+          expect(registry().rejectPlatformMemoryLimit).toHaveBeenCalledWith(
+            'conn-1',
+            'localhost:6379',
+            128 * MiB,
+          );
+        });
+
+        it("keeps a pod's limit when only the resident set is above it", async () => {
+          // As measured: 256 MiB limit, 225 MiB of data, resident set 263 MiB.
+          limit(256 * MiB, 'platform');
+          const close = container(5);
+          close.memory.used_memory = String(225 * MiB);
+          close.memory.used_memory_rss = String(263 * MiB);
+          await pollWith(close, 2);
+
+          expect(events()).toHaveLength(1);
+          expect(events()[0].severity).toBe(AnomalySeverity.CRITICAL);
+          expect(registry().rejectPlatformMemoryLimit).not.toHaveBeenCalled();
+        });
+
+        it("keeps the connection's own limit when the server is above it", async () => {
+          limit(400 * MiB, 'explicit');
+          await pollWith(container(200), 2);
+
+          expect(events()[0].message).toContain("of the connection's memory limit (400MB)");
         });
 
         it('raises the level once a limit is set on a node that read as safe', async () => {

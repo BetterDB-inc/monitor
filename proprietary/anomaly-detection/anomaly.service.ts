@@ -6226,14 +6226,29 @@ export class AnomalyService
     // sums used_memory_rss over its shards and has no total_system_memory, so the limit of one
     // node is not taken for it and the check stays off.
     const systemMemory = this.parseNumber(info.total_system_memory);
-    const memoryLimit =
+    const limitAddr = nodeAddr ?? `${ctx.host}:${ctx.port}`;
+    let memoryLimit =
       !nodeAddr && isProxyClient(ctx.client)
         ? null
-        : this.connectionRegistry.knownMemoryLimit(
-            ctx.connectionId,
-            nodeAddr ?? `${ctx.host}:${ctx.port}`,
-            nodeId,
-          );
+        : this.connectionRegistry.knownMemoryLimit(ctx.connectionId, limitAddr, nodeId);
+    // The kernel kills a server whose data passes its limit, so a platform's limit below that is
+    // another container's: a TCP proxy's in front of it. The resident set alone does not say so:
+    // it counts pages of the binary that are charged to another container, and reads above the
+    // limit on a server that is only close to it.
+    const usedByData = this.parseNumber(info.used_memory);
+    if (
+      memoryLimit?.basis === 'platform' &&
+      usedByData !== null &&
+      usedMemoryRss !== null &&
+      memoryLimit.bytes < Math.min(usedByData, usedMemoryRss)
+    ) {
+      this.connectionRegistry.rejectPlatformMemoryLimit(
+        ctx.connectionId,
+        limitAddr,
+        memoryLimit.bytes,
+      );
+      memoryLimit = null;
+    }
     if (
       memoryLimitLooksMissing(memoryLimit !== null, this.parseNumber(info.maxmemory), systemMemory)
     ) {
