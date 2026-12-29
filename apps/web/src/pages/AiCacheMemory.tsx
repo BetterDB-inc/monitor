@@ -12,7 +12,11 @@ import { usePolling } from '../hooks/usePolling';
 import { useConnection } from '../hooks/useConnection';
 import { Card, CardHeader, CardTitle, CardContent } from '../components/ui/card';
 import { EmptyState } from '../components/ui/empty-state';
-import { aiObservabilityApi, type AiInstanceWithSample } from '../api/aiObservability';
+import {
+  aiObservabilityApi,
+  type AiInstanceWithSample,
+  type AiInstancesResponse,
+} from '../api/aiObservability';
 import type { AiInstanceKind, StoredAiCacheSample } from '@betterdb/shared';
 
 const INSTANCES_POLL_MS = 10_000;
@@ -236,12 +240,13 @@ export function AiCacheMemory() {
   const [rangeHours, setRangeHours] = useState<number>(24);
   const rangeLabel = RANGES.find((r) => r.hours === rangeHours)?.label ?? '24h';
 
-  const { data, loading, error } = usePolling<AiInstanceWithSample[]>({
+  const { data, loading, error } = usePolling<AiInstancesResponse>({
     fetcher: () => aiObservabilityApi.getInstances(),
     interval: INSTANCES_POLL_MS,
     refetchKey: currentConnection?.id,
   });
-  const instances = data ?? [];
+  const instances = data?.instances ?? [];
+  const unread = data?.unread;
   const isLoading = loading;
 
   const selectedRow =
@@ -269,7 +274,19 @@ export function AiCacheMemory() {
         <div className="text-sm text-muted-foreground">Scanning for AI caches &amp; memory…</div>
       )}
 
-      {!error && !isLoading && instances.length === 0 && (
+      {!error && !isLoading && instances.length === 0 && unread && (
+        <EmptyState
+          title="The AI caches and memory stores on this connection could not be read"
+          description={
+            <>
+              This does not mean that there are none. BetterDB could not read the registry they
+              are listed in: {unread}
+            </>
+          }
+        />
+      )}
+
+      {!error && !isLoading && instances.length === 0 && !unread && (
         <EmptyState
           title="No BetterDB AI caches or memory stores found on this connection"
           description={

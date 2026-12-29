@@ -31,6 +31,8 @@ export class DiscoveryReaderService {
   // What each reader was already told about a registry it could not read on
   // its cluster node: the causes, each logged once.
   private readonly noticed = new WeakMap<KeyReader, Set<string>>();
+  // Why the last read of the registry through each reader failed.
+  private readonly unread = new WeakMap<KeyReader, string>();
 
   constructor(
     private readonly registry: ConnectionRegistry,
@@ -48,6 +50,16 @@ export class DiscoveryReaderService {
     return this.discoverWithClient(this.keys.readerFor(connectionId, client));
   }
 
+  /**
+   * Why the registry could not be read on this connection the last time, or
+   * null when it was read: no instances does not mean none are registered.
+   */
+  unreadReason(connectionId?: string): string | null {
+    if (this.keys.ownedBySeed(connectionId)) return null;
+    const client = this.registry.get(connectionId);
+    return this.unread.get(this.keys.readerFor(connectionId, client)) ?? null;
+  }
+
   /** Same as discover(), but against an explicit reader (used by the poller). */
   async discoverWithClient(client: KeyReader): Promise<AiInstance[]> {
     let fields: Record<string, string>;
@@ -56,6 +68,7 @@ export class DiscoveryReaderService {
       fields = parseHashReply(raw);
       // Read again: a later read that fails on its node is news once more.
       this.noticed.delete(client);
+      this.unread.delete(client);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       // The registry key hashes to whichever cluster node owns its slot. A
@@ -65,6 +78,7 @@ export class DiscoveryReaderService {
       // it, or was denied there. Neither is an empty registry, so say so,
       // once for each cause instead of on every poll.
       const unread = unreadOnNode(err, message);
+      this.unread.set(client, unread ? `it is on ${unread.node} (${message})` : message);
       if (unread) {
         const causes = this.noticed.get(client) ?? new Set<string>();
         if (!causes.has(unread.cause)) {

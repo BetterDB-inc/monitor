@@ -152,6 +152,13 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
     return out;
   }
 
+  /** Why the instances could not be read on the last try, or null when they were. */
+  registryUnread(connectionId?: string): string | null {
+    return this.discovery.unreadReason(
+      connectionId ?? this.connectionRegistry.getDefaultId() ?? undefined,
+    );
+  }
+
   async getHistory(
     connectionId: string | undefined,
     instanceField: string,

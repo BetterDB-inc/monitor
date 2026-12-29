@@ -243,6 +243,11 @@ not connected, each of these connections reads for itself, and the samples
 taken then are stored under the connection that took them. A retired
 adopted connection also reads for itself.
 
+When the registry cannot be read, for example because the primary that owns
+it is down, the AI Cache & Memory page says so and why. It is not shown as a
+connection with no instances. `GET /api/ai/instances` gives the reason in
+`unread`.
+
 This does not need auto-registration: a cluster connection opens its own
 connections to the other primaries, with its own credentials. With
 auto-registration off, several connections to one cluster have no seed
