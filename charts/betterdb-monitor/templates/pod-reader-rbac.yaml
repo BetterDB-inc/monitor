@@ -1,7 +1,8 @@
 {{- /*
 BetterDB reads the memory limit of the pods the Valkey nodes it monitors run
 in, so the fork memory check is judged against the container's limit and not
-the host's RAM. It may list pods only: in the release namespace by default, in
+the host's RAM. It may list pods, and the endpoint slices that say which pods
+are behind a Service, and nothing else: in the release namespace by default, in
 the namespaces listed, or in every namespace.
 */ -}}
 {{- if include "betterdb-monitor.podMemoryLimits.enabled" . }}
@@ -20,6 +21,9 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
     verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -51,6 +55,9 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
     verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

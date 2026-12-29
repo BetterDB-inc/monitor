@@ -36,10 +36,9 @@ kubectl port-forward -n betterdb svc/betterdb-monitor 3001:3001
 one in the UI. Inside a cluster, use the Kubernetes service DNS name of your
 database (`<service>.<namespace>.svc.cluster.local`), not `localhost`.
 
-The name of a ClusterIP Service, as above, does not tell BetterDB which pod is
-behind it, so it cannot read that pod's memory limit: set the memory limit of
-such a connection yourself. Where Valkey runs in another namespace than
-BetterDB's, also list that namespace in `podMemoryLimits.namespaces`. See
+BetterDB also uses that name to find the pods behind the Service and read their
+memory limit. Where Valkey runs in another namespace than BetterDB's, list that
+namespace in `podMemoryLimits.namespaces`. See
 [Memory limits of the monitored pods](#memory-limits-of-the-monitored-pods).
 
 ## Override default values
@@ -173,8 +172,8 @@ for the token Secret and dashboard folder details.
 
 Valkey reports the host's RAM as `total_system_memory`, also in a container, so
 the memory limit that gets a Valkey pod killed has to be read from the pod. The
-chart gives BetterDB's ServiceAccount a Role with `list` on pods, and nothing
-else, in the release namespace. BetterDB finds the pod of a monitored node by
+chart gives BetterDB's ServiceAccount a Role with `list` on pods and endpoint
+slices, and nothing else, in the release namespace. BetterDB finds the pod of a monitored node by
 its IP and reads the memory limit of the container that exposes the node's
 port.
 
@@ -194,21 +193,24 @@ The lookup works for a node addressed by:
 - **its pod's IP**, as the nodes of a cluster or Sentinel connection are, which
   BetterDB finds from the topology;
 - **a pod's name behind a headless Service**, such as
-  `valkey-0.valkey-headless.valkey.svc.cluster.local`.
+  `valkey-0.valkey-headless.valkey.svc.cluster.local`;
+- **the name of its Service**, such as `my-valkey.default.svc.cluster.local` in
+  the install above. BetterDB finds the pods behind the Service from its
+  endpoint slices.
 
-It does not work for the name of a ClusterIP Service, such as
-`my-valkey.default.svc.cluster.local` in the install above: that name resolves
-to the Service's IP, which is no pod's. For such a connection set the
+When several pods are behind a Service, their limit is used only when they all
+have the same one. When they do not, or the connection names the Service by its
+IP and not its name, set the
 [memory limit of the connection](../configuration.md#memory-limit-of-a-connection)
-yourself. In a cluster reached through a Service name, the other nodes are
-read by IP, but the seed's own node is read by that name and keeps the host's
-RAM unless the limit is set. BetterDB logs once when a name resolves to no pod.
+yourself. A Service with several ports has to use the port the pod listens on,
+unless the pod has a single container. BetterDB logs once when a name is of no
+pod or Service where it looks.
 
 Installing it needs the right to create Roles (a ClusterRole for
 `clusterWide`). Where the installer has none, set `podMemoryLimits.enabled`
 to `false`. The chart creates its ServiceAccount either way. A node that is not a pod where BetterDB may look, a pod without a
-memory limit, and a node reached through a ClusterIP Service name, a load
-balancer or a NodePort keep the host's RAM. A release upgraded with
+memory limit, and a node reached through a load balancer or a NodePort keep the
+host's RAM. A release upgraded with
 `--reuse-values` from a chart before this block keeps no access until
 `podMemoryLimits.enabled=true` is set.
 

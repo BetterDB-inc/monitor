@@ -71,6 +71,12 @@ interface PodObject {
   };
 }
 
+interface EndpointSlice {
+  // The ports the pods listen on, not the Service's own.
+  ports?: { port?: number }[];
+  endpoints?: { addresses?: string[]; conditions?: { ready?: boolean } }[];
+}
+
 const BINARY: Record<string, bigint> = {
   Ki: 2n ** 10n,
   Mi: 2n ** 20n,
@@ -180,6 +186,18 @@ export function podLimitFor(
   };
 }
 
+// The Service a name stands for in the cluster's DNS: `name` in BetterDB's own namespace,
+// `name.namespace`, or `name.namespace.svc` with any cluster domain after it. Null for a name
+// that cannot be a Service's.
+export function serviceOf(
+  host: string,
+  ownNamespace: string | null,
+): { name: string; namespace: string } | null {
+  const [name, namespace = ownNamespace, kind = 'svc'] =
+    host.toLowerCase().replace(/\.$/, '').split('.');
+  return name && namespace && kind === 'svc' ? { name, namespace } : null;
+}
+
 const running = (pod: PodObject) =>
   pod.status?.phase === 'Running' && pod.metadata?.deletionTimestamp === undefined;
 
@@ -188,10 +206,27 @@ const ipsOf = (pod: PodObject) => [
   ...(pod.status?.podIP ? [pod.status.podIP] : []),
 ];
 
-// One limit for the pods that answer at the node's address. A name that resolves to several
-// pods (a headless Service) has a limit only when they all have the same one.
-export function limitAmong(pods: PodObject[], port: number): PodMemoryLimit | null {
-  const judged = pods.filter(running).map((pod) => ({ pod, ...podLimitFor(pod, port) }));
+// Whether every one of these addresses is one of the pods'.
+const ipsCovered = (pods: PodObject[], ips: string[]) => {
+  const known = new Set(pods.flatMap(ipsOf));
+  return ips.every((ip) => known.has(ip));
+};
+
+// Where the pods of a namespace are listed, and how a log line names it.
+const podsOf = (namespace: string) => ({
+  where: `namespace ${namespace}`,
+  path: `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods`,
+});
+
+// One limit for the pods that answer at the node's address. A name that stands for several
+// pods (a Service) has a limit only when they all have the same one. `port` is the one the node
+// listens on in its pod, which behind a Service may differ from pod to pod.
+export function limitAmong(
+  pods: PodObject[],
+  port: number | ((pod: PodObject) => number),
+): PodMemoryLimit | null {
+  const portOf = typeof port === 'number' ? () => port : port;
+  const judged = pods.filter(running).map((pod) => ({ pod, ...podLimitFor(pod, portOf(pod)) }));
   const byPort = judged.filter((each) => each.matched);
   const considered = byPort.length > 0 ? byPort : judged;
   const [first] = considered;
@@ -243,6 +278,7 @@ function dropOldest(map: Map<string, unknown>, max: number): void {
 export class PodMemoryLimitService {
   private readonly kube: Pick<KubePort, 'get'>;
   private readonly scope: PodLimitScope;
+  private readonly ownNamespace: () => string | null;
   private readonly resolve: (host: string) => Promise<string[]>;
   private readonly now: () => number;
   private readonly random: () => number;
@@ -260,7 +296,8 @@ export class PodMemoryLimitService {
   constructor(deps: PodMemoryLimitDeps = {}) {
     const logger = new Logger(PodMemoryLimitService.name);
     this.kube = deps.kube ?? new InClusterKubeClient(deps.env);
-    this.scope = podLimitScope(deps.env ?? process.env, deps.ownNamespace ?? inClusterNamespace);
+    this.ownNamespace = deps.ownNamespace ?? inClusterNamespace;
+    this.scope = podLimitScope(deps.env ?? process.env, this.ownNamespace);
     this.resolve = deps.resolve ?? resolveHost;
     this.now = deps.now ?? Date.now;
     this.random = deps.random ?? Math.random;
@@ -375,43 +412,61 @@ export class PodMemoryLimitService {
       this.scope.kind === 'cluster'
         ? [{ where: 'every namespace', path: '/api/v1/pods' }]
         : this.scope.kind === 'namespaces'
-          ? this.scope.namespaces.map((namespace) => ({
-              where: `namespace ${namespace}`,
-              path: `/api/v1/namespaces/${encodeURIComponent(namespace)}/pods`,
-            }))
+          ? this.scope.namespaces.map((namespace) => podsOf(namespace))
           : [];
+    const direct = await this.podsAt(ips, paths);
+    if (this.outside) return { ok: false, limit: null };
+    let { ok, refused } = direct;
+    let limit = limitAmong(direct.pods, port);
+    let found = direct.pods.length > 0;
+    // The address of no pod: the name of a ClusterIP Service resolves to the Service's own IP.
+    if (!found && !isIP(host)) {
+      const behind = await this.podsBehind(host, port);
+      if (behind) {
+        ok = ok && behind.ok;
+        refused = refused || behind.refused;
+        limit = limitAmong(behind.pods, behind.portOf);
+        found = behind.found;
+      }
+    }
+    // Its pod is elsewhere, or no pod's.
+    if (!found && ok && !refused && !isIP(host)) {
+      this.once(
+        `service:${host}`,
+        `${host} resolves to ${ips.join(', ')}, which is the address of no pod and of no Service with pods in ${paths.map(({ where }) => where).join(', ')}. ` +
+          (this.scope.kind === 'namespaces'
+            ? 'If its pod is in another namespace, list that one in POD_MEMORY_LIMIT_NAMESPACES (podMemoryLimits.namespaces in the Helm chart). '
+            : '') +
+          "Otherwise set the connection's memory limit instead. A server that is not a pod needs neither.",
+        Infinity,
+      );
+    }
+    // A limit found is the answer whatever else failed; none found while a place could not be
+    // read is not known to be none.
+    return { ok: ok || limit !== null, limit };
+  }
+
+  // The pods with one of these IPs in the places given, each once.
+  private async podsAt(
+    ips: string[],
+    places: { where: string; path: string }[],
+  ): Promise<{ ok: boolean; refused: boolean; pods: PodObject[] }> {
     const pods: PodObject[] = [];
-    // A missing Role is an answer: it is not asked for again every minute. Anything else may
-    // pass, also a token the API does not take (401).
     let ok = true;
     let refused = false;
-    for (const { where, path } of paths) {
+    for (const { where, path } of places) {
       for (const ip of new Set(ips)) {
         // One pod per answer, not the namespace: the API filters by the pod's IP. With
         // resourceVersion=0 it answers from its cache, a moment old, and does not ask etcd.
         const query = `${path}?fieldSelector=${encodeURIComponent(`status.podIP=${ip}`)}&resourceVersion=0`;
-        try {
-          const list = await this.kube.get<{ items?: PodObject[] }>(query);
-          pods.push(...(list.items ?? []));
-        } catch (err) {
-          if (err instanceof KubeNotInClusterError) {
-            this.outside = true;
-            this.once('outside', `Pod memory limits are not read: ${err.message}`);
-            return { ok: false, limit: null };
-          }
-          const forbidden = err instanceof KubeApiError && err.status === 403;
-          if (forbidden) refused = true;
-          else ok = false;
-          this.once(
-            `read:${where}:${kindOf(err)}`,
-            forbidden
-              ? `BetterDB may not list pods in ${where} (Kubernetes API 403), so the memory limit of pods there is not read. The Helm chart grants it with podMemoryLimits.`
-              : `Could not list pods in ${where}, so the memory limit of pods there is not read: ${reasonOf(err)}`,
-          );
-          // The same refusal or outage answers every other IP of this place.
-          break;
-        }
+        const list = await this.list<PodObject>(query, 'pods', where);
+        pods.push(...list.items);
+        ok = ok && list.ok;
+        refused = refused || list.refused;
+        // The same refusal or outage answers every other IP of this place.
+        if (!list.ok || list.refused) break;
       }
+      if (this.outside) break;
     }
     const seen = new Set<string>();
     const matching = pods.filter((pod) => {
@@ -420,22 +475,89 @@ export class PodMemoryLimitService {
       seen.add(id);
       return true;
     });
-    const limit = limitAmong(matching, port);
-    // Its pod is elsewhere, or the name is a Service's, whose own IP is no pod's, or no pod's.
-    if (matching.length === 0 && ok && !refused && !isIP(host)) {
-      this.once(
-        `service:${host}`,
-        `${host} resolves to ${ips.join(', ')}, which is the address of no pod in ${paths.map(({ where }) => where).join(', ')}. ` +
-          (this.scope.kind === 'namespaces'
-            ? 'If its pod is in another namespace, list that one in POD_MEMORY_LIMIT_NAMESPACES (podMemoryLimits.namespaces in the Helm chart). '
-            : '') +
-          "If this is the name of a ClusterIP Service, set the connection's memory limit instead. A server that is not a pod needs neither.",
-        Infinity,
-      );
+    return { ok, refused, pods: matching };
+  }
+
+  // The ready pods of the Service with this name, and the port each listens on for it. Null when
+  // the name is no Service's or its namespace is not one BetterDB looks in.
+  private async podsBehind(
+    host: string,
+    port: number,
+  ): Promise<{
+    ok: boolean;
+    refused: boolean;
+    found: boolean;
+    pods: PodObject[];
+    portOf: (pod: PodObject) => number;
+  } | null> {
+    const service = serviceOf(host, this.ownNamespace());
+    if (!service || !this.looksIn(service.namespace)) return null;
+    const { where, path } = podsOf(service.namespace);
+    const slices = await this.list<EndpointSlice>(
+      `/apis/discovery.k8s.io/v1/namespaces/${encodeURIComponent(service.namespace)}/endpointslices` +
+        `?labelSelector=${encodeURIComponent(`kubernetes.io/service-name=${service.name}`)}&resourceVersion=0`,
+      'endpointslices',
+      where,
+    );
+    const ports = new Map<string, number>();
+    for (const slice of slices.items) {
+      // A slice names the pods' port. Of several it is not known which one the Service's port
+      // leads to, so the container is told apart by the port of the connection, if at all.
+      const [only, ...others] = slice.ports ?? [];
+      const target = others.length === 0 && only?.port ? only.port : port;
+      for (const endpoint of slice.endpoints ?? []) {
+        if (endpoint.conditions?.ready === false) continue;
+        for (const ip of endpoint.addresses ?? []) ports.set(ip, target);
+      }
     }
-    // A limit found is the answer whatever else failed; none found while a place could not be
-    // read is not known to be none.
-    return { ok: ok || limit !== null, limit };
+    const read = await this.podsAt([...ports.keys()], [{ where, path }]);
+    return {
+      ok: slices.ok && read.ok,
+      refused: slices.refused || read.refused,
+      // A Service without a ready pod, as during a restart, is still the right name.
+      found: slices.items.length > 0,
+      // An endpoint that is no pod's is a server whose limit is not known.
+      pods: ipsCovered(read.pods, [...ports.keys()]) ? read.pods : [],
+      portOf: (pod) => ipsOf(pod).flatMap((ip) => ports.get(ip) ?? [])[0] ?? port,
+    };
+  }
+
+  private looksIn(namespace: string): boolean {
+    return (
+      this.scope.kind === 'cluster' ||
+      (this.scope.kind === 'namespaces' && this.scope.namespaces.includes(namespace))
+    );
+  }
+
+  // One list call. A missing Role is an answer (`refused`, still `ok`): it is not asked for again
+  // every minute. Anything else may pass, also a token the API does not take (401).
+  private async list<T>(
+    path: string,
+    what: 'pods' | 'endpointslices',
+    where: string,
+  ): Promise<{ ok: boolean; refused: boolean; items: T[] }> {
+    try {
+      const list = await this.kube.get<{ items?: T[] }>(path);
+      return { ok: true, refused: false, items: list.items ?? [] };
+    } catch (err) {
+      if (err instanceof KubeNotInClusterError) {
+        this.outside = true;
+        this.once('outside', `Pod memory limits are not read: ${err.message}`);
+        return { ok: false, refused: false, items: [] };
+      }
+      const forbidden = err instanceof KubeApiError && err.status === 403;
+      const unread =
+        what === 'pods'
+          ? 'the memory limit of pods there is not read'
+          : 'the pods behind a Service there are not found';
+      this.once(
+        `read:${what}:${where}:${kindOf(err)}`,
+        forbidden
+          ? `BetterDB may not list ${what} in ${where} (Kubernetes API 403), so ${unread}. The Helm chart grants it with podMemoryLimits.`
+          : `Could not list ${what} in ${where}, so ${unread}: ${reasonOf(err)}`,
+      );
+      return { ok: forbidden, refused: forbidden, items: [] };
+    }
   }
 }
 

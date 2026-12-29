@@ -16,6 +16,7 @@ import {
   parseMemoryQuantity,
   podLimitFor,
   podLimitScope,
+  serviceOf,
 } from '../operators/pod-memory-limit';
 
 const MI = 2 ** 20;
@@ -183,6 +184,24 @@ describe('inClusterNamespace', () => {
         throw new Error('ENOENT');
       }),
     ).toBeNull();
+  });
+});
+
+describe('serviceOf', () => {
+  it.each([
+    ['valkey', { name: 'valkey', namespace: 'betterdb' }],
+    ['valkey.db', { name: 'valkey', namespace: 'db' }],
+    ['valkey.db.svc', { name: 'valkey', namespace: 'db' }],
+    ['valkey.db.svc.cluster.local', { name: 'valkey', namespace: 'db' }],
+    ['Valkey.db.svc.k8s.example.', { name: 'valkey', namespace: 'db' }],
+    ['valkey-0.valkey-headless.db.svc.cluster.local', null],
+    ['my-cache.abc123.use1.cache.amazonaws.com', null],
+  ])('reads %s', (host, service) => {
+    expect(serviceOf(host, 'betterdb')).toEqual(service);
+  });
+
+  it('needs a namespace', () => {
+    expect(serviceOf('valkey', null)).toBeNull();
   });
 });
 
@@ -464,6 +483,141 @@ describe('PodMemoryLimitService', () => {
     expect(
       await setup({ answer: () => ({ items: [unlimited] }) }).service.limitOf(IP, 6379),
     ).toBeNull();
+  });
+
+  describe('a node named by its Service', () => {
+    const CLUSTER_IP = '10.96.12.34';
+    const SECOND = '10.244.2.9';
+    const NAME = 'my-valkey.db.svc.cluster.local';
+    const SLICES = `/apis/discovery.k8s.io/v1/namespaces/db/endpointslices?labelSelector=${encodeURIComponent('kubernetes.io/service-name=my-valkey')}&resourceVersion=0`;
+
+    const slice = (ips: string[], ports = [6379], ready = true) => ({
+      ports: ports.map((port) => ({ port })),
+      endpoints: ips.map((ip) => ({ addresses: [ip], conditions: { ready } })),
+    });
+
+    // Answers for the slices of the Service, and for each pod by its IP.
+    function behind(
+      slices: Answer,
+      pods: Record<string, ReturnType<typeof pod>>,
+      env: NodeJS.ProcessEnv = {},
+    ) {
+      return setup({
+        env,
+        resolve: async () => [CLUSTER_IP],
+        answer: (path) => {
+          if (path.includes('/endpointslices?')) return slices;
+          const ip = Object.keys(pods).find((each) => path.includes(`podIP%3D${each}&`));
+          return { items: ip ? [pods[ip]] : [] };
+        },
+      });
+    }
+
+    it('finds the pod behind it, after no pod had the address itself', async () => {
+      const { service, paths, logs } = behind({ items: [slice([IP])] }, { [IP]: pod() });
+      expect(await service.limitOf(NAME, 6379)).toEqual(LIMIT);
+      expect(paths).toEqual([
+        `/api/v1/namespaces/db/pods?${selector(CLUSTER_IP)}`,
+        SLICES,
+        `/api/v1/namespaces/db/pods?${selector(IP)}`,
+      ]);
+      expect(logs).toEqual([]);
+    });
+
+    it('takes the port the pod listens on when the Service has another', async () => {
+      const node = pod({
+        containers: [
+          { name: 'valkey', port: 6379, limit: '768Mi' },
+          { name: 'proxy', port: 7000, limit: '64Mi' },
+        ],
+      });
+      const { service } = behind({ items: [slice([IP])] }, { [IP]: node });
+      expect(await service.limitOf(NAME, 7000)).toEqual(LIMIT);
+    });
+
+    it('goes by the port of the connection when the Service has several', async () => {
+      const node = pod({
+        containers: [
+          { name: 'valkey', port: 6379, limit: '768Mi' },
+          { name: 'metrics', port: 9121, limit: '64Mi' },
+        ],
+      });
+      const several = { items: [slice([IP], [6379, 9121])] };
+      expect(await behind(several, { [IP]: node }).service.limitOf(NAME, 6379)).toEqual(LIMIT);
+      expect(await behind(several, { [IP]: node }).service.limitOf(NAME, 7000)).toBeNull();
+    });
+
+    it('takes one limit for several pods when they all have it, and none otherwise', async () => {
+      const both = { items: [slice([IP, SECOND])] };
+      const same = { [IP]: pod(), [SECOND]: pod({ name: 'valkey-1', ip: SECOND }) };
+      expect((await behind(both, same).service.limitOf(NAME, 6379))?.bytes).toBe(768 * MI);
+      const larger = [{ name: 'valkey', port: 6379, limit: '1Gi' }];
+      const differ = {
+        [IP]: pod(),
+        [SECOND]: pod({ name: 'valkey-1', ip: SECOND, containers: larger }),
+      };
+      expect(await behind(both, differ).service.limitOf(NAME, 6379)).toBeNull();
+    });
+
+    it('has none when one of the endpoints is no pod', async () => {
+      const both = { items: [slice([IP, SECOND])] };
+      expect(await behind(both, { [IP]: pod() }).service.limitOf(NAME, 6379)).toBeNull();
+    });
+
+    it('counts a dual-stack pod once, found by its first address', async () => {
+      const node = pod();
+      node.status.podIPs.push({ ip: 'fd00::7' });
+      const { service } = behind({ items: [slice([IP]), slice(['fd00::7'])] }, { [IP]: node });
+      expect(await service.limitOf(NAME, 6379)).toEqual(LIMIT);
+    });
+
+    it('leaves out an endpoint that is not ready, without saying the name is unknown', async () => {
+      const { service, logs } = behind({ items: [slice([IP], [6379], false)] }, { [IP]: pod() });
+      expect(await service.limitOf(NAME, 6379)).toBeNull();
+      expect(logs).toEqual([]);
+    });
+
+    it('does not look in a namespace it was not given', async () => {
+      const { service, paths } = behind({ items: [slice([IP])] }, { [IP]: pod() });
+      expect(await service.limitOf('my-valkey.cache.svc.cluster.local', 6379)).toBeNull();
+      expect(paths).toHaveLength(1);
+    });
+
+    it('looks in the namespace of the name alone when it may read every one', async () => {
+      const { service, paths } = behind(
+        { items: [slice([IP])] },
+        { [IP]: pod() },
+        { POD_MEMORY_LIMIT_NAMESPACES: '*' },
+      );
+      expect(await service.limitOf(NAME, 6379)).toEqual(LIMIT);
+      expect(paths[1]).toBe(SLICES);
+      expect(paths[2]).toBe(`/api/v1/namespaces/db/pods?${selector(IP)}`);
+    });
+
+    it('says once that it may not list the endpoints, as with a Role from an earlier chart', async () => {
+      const { service, logs, advance } = behind(
+        new KubeApiError(403, SLICES, 'endpointslices is forbidden'),
+        {},
+      );
+      expect(await service.limitOf(NAME, 6379)).toBeNull();
+      advance(POD_LIMIT_TTL_MS);
+      expect(await service.limitOf(NAME, 6379)).toBeNull();
+      expect(logs).toEqual([
+        'BetterDB may not list endpointslices in namespace db (Kubernetes API 403), so the pods behind a Service there are not found. The Helm chart grants it with podMemoryLimits.',
+      ]);
+    });
+
+    it('keeps the limit it knew while the endpoints cannot be read', async () => {
+      const { service, state, advance } = behind({ items: [slice([IP])] }, { [IP]: pod() });
+      expect(await service.limitOf(NAME, 6379)).toEqual(LIMIT);
+      const answer = state.answer;
+      state.answer = (path) =>
+        path.includes('/endpointslices?')
+          ? new KubeUnreachableError('no answer within 10s')
+          : answer(path);
+      advance(POD_LIMIT_TTL_MS);
+      expect(await service.limitOf(NAME, 6379)).toEqual(LIMIT);
+    });
   });
 
   describe('caching', () => {
@@ -813,7 +967,7 @@ describe('PodMemoryLimitService', () => {
       ]);
     });
 
-    it('says once that a name which resolves to no pod, as a Service does, cannot be matched', async () => {
+    it('says once that a name is of no pod or Service where it looks', async () => {
       const name = 'my-valkey.default.svc.cluster.local';
       const { service, logs, advance } = setup({
         resolve: async () => ['10.96.12.34'],
@@ -823,7 +977,7 @@ describe('PodMemoryLimitService', () => {
       advance(24 * POD_LIMIT_SAY_AGAIN_MS);
       expect(await service.limitOf(name, 6379)).toBeNull();
       expect(logs).toEqual([
-        `${name} resolves to 10.96.12.34, which is the address of no pod in namespace db. If its pod is in another namespace, list that one in POD_MEMORY_LIMIT_NAMESPACES (podMemoryLimits.namespaces in the Helm chart). If this is the name of a ClusterIP Service, set the connection's memory limit instead. A server that is not a pod needs neither.`,
+        `${name} resolves to 10.96.12.34, which is the address of no pod and of no Service with pods in namespace db. If its pod is in another namespace, list that one in POD_MEMORY_LIMIT_NAMESPACES (podMemoryLimits.namespaces in the Helm chart). Otherwise set the connection's memory limit instead. A server that is not a pod needs neither.`,
       ]);
     });
 
@@ -836,7 +990,7 @@ describe('PodMemoryLimitService', () => {
       await service.limitOf('cache.example', 6379);
       expect(logs).toHaveLength(1);
       expect(logs[0]).not.toContain('POD_MEMORY_LIMIT_NAMESPACES');
-      expect(logs[0]).toContain('ClusterIP Service');
+      expect(logs[0]).toContain('no Service with pods in every namespace');
     });
 
     it('does not say it for an IP, a name whose pod it found, or a namespace it could not read', async () => {

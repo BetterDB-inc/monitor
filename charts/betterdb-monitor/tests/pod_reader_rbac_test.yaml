@@ -5,7 +5,7 @@ templates:
   - templates/serviceaccount.yaml
   - templates/deployment.yaml
 tests:
-  - it: grants list on pods, and nothing else, in the release namespace by default
+  - it: grants list on pods and endpoint slices, and nothing else, in the release namespace by default
     release:
       namespace: betterdb
     template: templates/pod-reader-rbac.yaml
@@ -24,6 +24,9 @@ tests:
           value:
             - apiGroups: [""]
               resources: ["pods"]
+              verbs: ["list"]
+            - apiGroups: ["discovery.k8s.io"]
+              resources: ["endpointslices"]
               verbs: ["list"]
         documentIndex: 0
       - isKind:
@@ -137,6 +140,9 @@ tests:
           value:
             - apiGroups: [""]
               resources: ["pods"]
+              verbs: ["list"]
+            - apiGroups: ["discovery.k8s.io"]
+              resources: ["endpointslices"]
               verbs: ["list"]
         documentIndex: 0
         template: templates/pod-reader-rbac.yaml
