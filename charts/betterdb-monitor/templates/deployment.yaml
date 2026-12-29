@@ -44,6 +44,9 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "betterdb-monitor.fullname" . }}
+      {{- /* The old name of the same field. Kubernetes fills it in, and it keeps the
+      ServiceAccount on a revert to a chart without either unless it is set here too. */}}
+      serviceAccount: {{ include "betterdb-monitor.fullname" . }}
       automountServiceAccountToken: {{ include "betterdb-monitor.callsKubernetes" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:

@@ -194,6 +194,11 @@ tests:
           path: metadata.annotations["helm.sh/resource-policy"]
           value: keep
         template: templates/serviceaccount.yaml
+      # And a revert clears the name only when both fields are the chart's.
+      - equal:
+          path: spec.template.spec.serviceAccount
+          value: RELEASE-NAME-betterdb-monitor
+        template: templates/deployment.yaml
       - equal:
           path: spec.template.spec.serviceAccountName
           value: RELEASE-NAME-betterdb-monitor
