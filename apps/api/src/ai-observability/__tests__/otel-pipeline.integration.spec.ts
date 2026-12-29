@@ -135,6 +135,7 @@ describe('OTLP pipeline (integration, MemoryAdapter)', () => {
       storage,
       {} as any,
       { getSampleRetentionMs: () => 7 * 24 * 60 * 60 * 1000 } as any,
+      {} as never,
     );
     const traces = await storage.getOtelTraces({});
     expect(traces).toHaveLength(1);
