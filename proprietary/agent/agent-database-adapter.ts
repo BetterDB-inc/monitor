@@ -1,4 +1,5 @@
 import { WebSocket } from 'ws';
+import { noteKeyScanEnd, noteKeyScanStart } from '@app/common/utils/key-scan-activity';
 import { randomUUID } from 'crypto';
 import {
   DatabasePort,
@@ -508,6 +509,22 @@ export class AgentDatabaseAdapter implements DatabasePort {
   }
 
   async collectKeyAnalytics(options: KeyAnalyticsOptions): Promise<KeyAnalyticsResult[]> {
+    // The agent runs the scan, so the server is marked from here: anomaly
+    // detection must not report the scan's own traffic as a spike.
+    const runId = await this.getInfo(['server']).then(
+      (info) => (info.server as Record<string, unknown> | undefined)?.run_id,
+      () => undefined,
+    );
+    if (typeof runId !== 'string' || !runId) return this.requestKeyAnalytics(options);
+    noteKeyScanStart(runId);
+    try {
+      return await this.requestKeyAnalytics(options);
+    } finally {
+      noteKeyScanEnd(runId);
+    }
+  }
+
+  private async requestKeyAnalytics(options: KeyAnalyticsOptions): Promise<KeyAnalyticsResult[]> {
     const response = await this.sendCommand('COLLECT_KEY_ANALYTICS', [JSON.stringify(options)]);
     // The agent scans its single connected database and tags the result with
     // that logical db index; normalize to the one-result-per-database shape of

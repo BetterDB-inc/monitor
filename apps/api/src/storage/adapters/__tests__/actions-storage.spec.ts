@@ -76,6 +76,20 @@ describe('actionsFromRows', () => {
     expect(actionsFromRows([row])[0].payload).toMatchObject({ source: 'hazard', hazardId: 'h' });
   });
 
+  it('keeps the primary a snapshot retry on a replica was proposed for, by both its names', () => {
+    const payload = {
+      address: '10.0.0.6:6379',
+      runId: 'f'.repeat(40),
+      since: 1,
+      lastSaveAt: 1,
+      attempt: 1,
+      primaryAddress: '10.0.0.3:6379',
+      follows: 'primary.example:6379',
+    };
+    const row = rowOf(action('act:retry', { kind: 'bgsave_retry', payload }));
+    expect(actionsFromRows([row])[0].payload).toEqual(payload);
+  });
+
   it('pages from the raw row, so an unreadable last row does not break the cursor', () => {
     const bad = { ...rowOf(action('act:bad', { createdAt: 5_000 })), payload: '{}' };
     expect(actionRowCursor(bad)).toBe(

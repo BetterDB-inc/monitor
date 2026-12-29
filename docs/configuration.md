@@ -77,7 +77,7 @@ Use the connection selector in the top navigation bar to:
 
 A server in a container does not report its memory limit: `total_system_memory` in `INFO` is the RAM of the host the container runs on. The [fork memory check](anomaly-detection.md#fork_memory_risk) needs the limit, since the kernel kills the server at it, long before the host's RAM is used up. So a connection can be told the limit of its node. It is optional, and without one the check is judged against the host's RAM, as before.
 
-- **Web UI:** in **Manage connections**, a connection BetterDB dials itself has a **Memory limit** line. Enter the container's limit in MiB, for example `768`. When none is set but one applies from the seed connection, `DB_MEMORY_LIMIT_BYTES` or the platform, the line shows it and where it comes from. **Override** sets one on the connection, which is used instead until it is cleared. An agent connection, an OTLP push connection and a retired member have no such line.
+- **Web UI:** in **Manage connections**, a connection BetterDB dials itself has a **Memory limit** line. Enter the container's limit in MiB, for example `768`. When none is set but one applies from the seed connection, `DB_MEMORY_LIMIT_BYTES` or the platform, the line shows it and where it comes from. **Override** sets one on the connection, which is used instead until it is cleared. An agent connection takes no limit: its line only shows the one its agent reported, if any. An OTLP push connection and a retired member have no such line.
 - **API:** `PATCH /api/connections/{id}/memory-limit` with `{"memoryLimitBytes": 805306368}`, in bytes and at least 1 MiB (`1048576`), so that MiB sent as bytes are refused; `null` clears it. `GET /api/connections` returns the value as `memoryLimitBytes`, and for a connection without one the limit that applies from elsewhere as `inheritedMemoryLimit`, with its `bytes` and `source` (`seed`, `environment` or `platform`). An agent connection is not stored, so a limit for it is refused with `400`.
 - **Environment:** `DB_MEMORY_LIMIT_BYTES` gives the limit of the `DB_HOST` connection. A limit set on that connection in the UI or the API is used instead while there is one.
 
@@ -89,9 +89,11 @@ curl -b cookies.txt -c cookies.txt -X PATCH http://localhost:3001/api/connection
 
 The limit belongs to the connection it is set on. A node that a cluster or Sentinel connection registered by itself, and a node read through it, uses that connection's limit until it is given one of its own, so one value on the seed covers a cluster whose nodes all have the same limit. A valkey-proxy connection reads its shards as one server with their memory added up, so the fork memory check is not run for it and a limit set on it is not used.
 
-The limit used is, in this order: the one set on the connection (or its seed, or `DB_MEMORY_LIMIT_BYTES`), the one a platform that runs the node reports, and the host's RAM. BetterDB Cloud reports it for the Valkey instance it provisioned for the workspace. A limit at or above the host's RAM says that the node has the whole host: the RAM runs out first, so the check is judged against the host's RAM, with the same wording and advice as without a limit. Every `fork_memory_risk` event names what it was judged against.
+The limit used is, in this order: the one set on the connection (or its seed, or `DB_MEMORY_LIMIT_BYTES`), the one a platform that runs the node reports, and the host's RAM. The OpenEverest plugin reports the limit of each node's pod, from agent 1.11.0 (see [OpenEverest](install/openeverest.md)); a self-hosted Monitor uses it from the release after 0.62.0, and an older one ignores it. A limit at or above the host's RAM says that the node has the whole host: the RAM runs out first, so the check is judged against the host's RAM, with the same wording and advice as without a limit. Every `fork_memory_risk` event names what it was judged against.
 
 When no limit is known and `maxmemory` is set to a quarter of the host's RAM or less, the dashboard shows a **Configuration advisory** saying that the check is judged against the host's memory. A dedicated host is rarely given four times its `maxmemory`, and a container sits on a node with many times its share, but it is a guess: a small cache on a large host reads the same, and a container with no `maxmemory` is not noticed. The advisory reads `INFO` only, so it is shown for a connection without `+config|get` too. Setting a limit clears it. The note on a [snapshot retry](actions.md#retry-a-failed-snapshot) proposal goes by the same test, from the next read of the node: a new proposal has no note, and one that is already open keeps it. On a host that is not a container, set it to the host's RAM or above. The advisory is for the connection's own node only, and is not shown for an agent connection, which takes no limit to clear it with.
+
+In BetterDB Cloud, the platform reports the limit of the Valkey instance it provisioned for the workspace.
 
 ### Connection-Scoped Requests
 
@@ -359,7 +361,7 @@ Stats merged across connections (`GET /client-analytics/stats` without a connect
 
 | Variable                      | Required | Default | Description                                                                                                                     |
 | ------------------------------ | -------- | ------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `CLUSTER_AUTO_REGISTER_NODES` | No       | `false` | Default for whether a cluster connection auto-registers its nodes as child connections; overridable per connection. Set to `true` for cluster mode enabled AWS ElastiCache caches: without it Key Analytics covers only the node behind the Configuration endpoint. See [Cluster Auto-Registration](cluster-auto-registration.md) |
+| `CLUSTER_AUTO_REGISTER_NODES` | No       | `false` | Default for whether a cluster connection auto-registers its nodes as child connections; overridable per connection. Set to `true` for cluster mode enabled AWS ElastiCache caches: without it the Dashboard and per-node views describe only the node behind the Configuration endpoint. See [Cluster Auto-Registration](cluster-auto-registration.md) |
 | `CLUSTER_NODE_COMMAND_TIMEOUT_MS` | No | `5000` | How long BetterDB waits for one command sent directly to a cluster node, in milliseconds (100 to 2147483647). It applies to the client BetterDB keeps open to each node, which is shared by per-node checks, replica reads, slowlog and commandlog reads, CVE probes and cluster-wide bulk delete. When a command or a connect runs out of time, BetterDB closes its client to that node, so other reads on that client fail too, skips the node for 30 seconds and then tries it again in the background. A node that accepts connections but stops answering therefore does not hold up the poll. A command that timed out may still have run on the node |
 | `SENTINEL_AUTO_REGISTER_NODES` | No       | `false` | Default for whether a Sentinel connection auto-registers the primaries and replicas it monitors; overridable per connection. See [Sentinel Auto-Registration](sentinel-auto-registration.md) |
 
@@ -475,6 +477,7 @@ BetterDB Monitor automatically checks for new versions and displays an update ba
 | `KEY_ANALYTICS_SAMPLE_SIZE`     | No       | `10000`  | Number of keys to sample for analytics           |
 | `KEY_ANALYTICS_SCAN_BATCH_SIZE` | No       | `1000`   | Batch size for key scanning operations           |
 | `KEY_ANALYTICS_INTERVAL_MS`     | No       | `300000` | Key analytics collection interval (milliseconds) |
+| `KEY_ANALYTICS_WHOLE_CLUSTER`   | No       | `true`   | On a cluster connection with no registered nodes, scan every primary instead of the connected node alone |
 
 Per-pattern counts come from the sampled keys:
 
@@ -483,7 +486,13 @@ Per-pattern counts come from the sampled keys:
 
 Key analytics history follows the standard retention policy (see [Data Retention](#data-retention)): self-hosted installs keep it until a retention window is configured; BetterDB Cloud prunes it at the tier window (Community 7 days, Pro 90, Enterprise 365).
 
-On a cluster, key analytics scans every primary only when the connection auto-registers its nodes (`CLUSTER_AUTO_REGISTER_NODES=true` or the per-connection toggle, see [Cluster Auto-Registration](cluster-auto-registration.md)). Otherwise it scans only the node the connection reached, and the totals cover that node's shard.
+On a cluster, key analytics scans every primary that serves slots, and `KEY_ANALYTICS_SAMPLE_SIZE` applies per primary: through the registered node connections when the connection auto-registers its nodes (see [Cluster Auto-Registration](cluster-auto-registration.md)), and otherwise through short-lived connections it opens to each primary, up to four at a time. Keys are probed a hundred per round trip, so a scan of a server in another region takes seconds rather than minutes.
+
+A connection pointed at a single cluster node therefore reports the whole cluster too. Set `KEY_ANALYTICS_WHOLE_CLUSTER=false` to scan only the connected node, for example when each node is registered by hand as its own connection. Connections through an SSH tunnel or a proxy always scan only the node they reach.
+
+While a key analytics scan runs on a server, and for five seconds after it, anomaly detection leaves the `ops_per_sec`, `input_kbps` and `output_kbps` samples of every connection to that server out: the scan's own commands are many times a quiet server's traffic and would otherwise be reported as a spike on every collection. A real traffic spike is not reported for those three metrics while the scan lasts either: a few seconds for a sampled collection, and the whole run of a **Deep Scan**, which on a large keyspace takes minutes or longer. A spike that outlasts the scan is reported once it ends. On a cluster that replicates from another one (the secondary of an ElastiCache Global Datastore), the nodes that own slots are scanned although they answer `ROLE` as replicas.
+
+The scan runs on its own connection with `CLIENT NO-TOUCH` (Valkey and Redis 7.2+), so it does not reset the idle time it reports. On an older server, or when the ACL denies `CLIENT NO-TOUCH`, the size probes count as an access: sampled keys then read as idle since the previous scan and **Stale Keys** stays at 0. A refusal is remembered until the connection reconnects, so reconnect after granting `CLIENT NO-TOUCH`. When that extra connection cannot be opened at all (for example at `maxclients`), the scan runs on the monitor's main connection for that round and resets idle times the same way.
 
 **Note**: Key analytics features require a Pro tier license.
 

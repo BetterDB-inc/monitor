@@ -1909,14 +1909,17 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
    * The memory limit known for the node at `nodeAddr`, read through this connection, before
    * the host's RAM is considered: the setting of the connection registered for that node, else
    * its seed's, else DB_MEMORY_LIMIT_BYTES when one of the two is the connection from the
-   * environment; else the same of the seed of the reading connection; else what a platform
-   * reports. A member's own setting counts for its own node only. Null when none is known.
+   * environment; else the same of the seed of the reading connection; else what the
+   * connection's agent or a platform reports. A member's own setting counts for its own node only. Null when none is known.
    */
   knownMemoryLimit(id: string, nodeAddr: string, nodeId?: string): KnownMemoryLimit | null {
     const reader = this.configs.get(id);
     if (!reader) return null;
     const explicit = this.memoryLimitSetting(reader, nodeAddr, nodeId);
     if (explicit) return { bytes: explicit, basis: 'explicit' };
+    // The limit of the node's pod, which the agent that reaches it read from Kubernetes.
+    const reported = normalizeMemoryLimitBytes(reader.agentIdentity?.memoryLimitBytes);
+    if (reported !== null) return { bytes: reported, basis: 'platform' };
     for (const source of this.memoryLimitSources) {
       const bytes = this.platformMemoryLimit(source, id, nodeAddr);
       if (bytes !== null) return { bytes, basis: 'platform' };

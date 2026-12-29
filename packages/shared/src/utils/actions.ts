@@ -92,6 +92,7 @@ export const BgsaveRetryPayloadSchema = z.object({
   lastSaveAt: z.number().int(),
   attempt: z.number().int().min(1),
   primaryAddress: z.string().min(1).optional(),
+  follows: z.string().min(1).optional(),
 });
 
 export const OperatorConfigPayloadSchema = z.object({

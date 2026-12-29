@@ -12,7 +12,17 @@ export const RECOVERY_AMPLIFICATION_MAX_SPAN_MS = 10 * 60_000;
 export const RAISE_REPL_BACKLOG_RECOMMENDATION =
   'Raise repl-backlog-size so a disconnect of this length resumes with a partial sync';
 
-const FULL_SYNC_REPLICA_STATES: ReadonlySet<string> = new Set(['wait_bgsave', 'send_bulk']);
+// bg_transfer and rdb_transmitted are the dual-channel states of Valkey: the primary lists the
+// replica's RDB channel and its main channel as two lines with one address.
+// send_bulk_and_stream is the one of Redis 8: the primary lists the main channel alone, in
+// wait_bgsave and then in this state until the RDB is delivered.
+const FULL_SYNC_REPLICA_STATES: ReadonlySet<string> = new Set([
+  'wait_bgsave',
+  'send_bulk',
+  'bg_transfer',
+  'rdb_transmitted',
+  'send_bulk_and_stream',
+]);
 
 export type BacklogCoverageLevel = 'none' | 'warning' | 'critical';
 
@@ -191,13 +201,18 @@ export function observeResyncEscalation(
   const syncing = new Set<string>();
   const escalations: ResyncEscalation[] = [];
   for (const { addr, state: syncState } of sample.replicas) {
-    if (!FULL_SYNC_REPLICA_STATES.has(syncState)) continue;
+    if (!FULL_SYNC_REPLICA_STATES.has(syncState) || syncing.has(addr)) continue;
     syncing.add(addr);
     if (!state.syncing.has(addr)) state.attributedFullSyncs += 1;
     const disconnect = state.pending.get(addr);
     if (!disconnect) continue;
     state.pending.delete(addr);
-    state.attributedPartialErrors += 1;
+    // A replica that asked for a full sync itself (PSYNC ? -1) fails no partial sync, so it takes
+    // one only when sync_partial_err moved past those already attributed.
+    const unattributed =
+      movedSince(disconnect.counters, counters).partialErr -
+      (state.attributedPartialErrors - disconnect.attributedPartialErrors);
+    if (unattributed > 0) state.attributedPartialErrors += 1;
     escalations.push({
       addr,
       occurredAt: sample.timestamp,
@@ -210,6 +225,8 @@ export function observeResyncEscalation(
   }
 
   for (const addr of online) {
+    // A replica counted above is listed as online too, by its main channel.
+    if (syncing.has(addr)) continue;
     if (!state.online.has(addr) && !state.pending.has(addr) && !state.syncing.has(addr)) {
       state.attributedFullSyncs += 1;
     }
