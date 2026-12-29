@@ -157,6 +157,14 @@ describe('ClusterDiscoveryService unresponsive node', () => {
     await ask();
     await ask();
     expect(reconnects()).toHaveLength(2);
+
+    // This time the client comes back by itself.
+    client.status = 'ready';
+    await ask();
+    drop(client, refused);
+    await ask();
+    await ask();
+    expect(reconnects()).toHaveLength(3);
   });
 
   it('refuses a node at once after one of its commands timed out', async () => {
