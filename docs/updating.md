@@ -244,7 +244,7 @@ The Helm chart now runs the pod as a ServiceAccount of its own, named after the
 release, and by default gives it a Role that may list pods, to read the
 [memory limits of the monitored pods](kubernetes#memory-limits-of-the-monitored-pods).
 A release that had `hyperspikeOperator.enabled=true` already ran as that
-ServiceAccount, and only the first and the last point apply to it. Upgrading to
+ServiceAccount, and only the first point applies to it. Upgrading to
 this chart:
 
 - **Needs the right to create ServiceAccounts, Roles and RoleBindings.** With
@@ -256,8 +256,6 @@ this chart:
   `podMemoryLimits.enabled=false` and `hyperspikeOperator.enabled=false` the pod
   has no ServiceAccount token. A sidecar that signs in with that token, such as
   the Vault agent injector's, no longer finds it.
-- **Leaves the ServiceAccount behind on a rollback or an uninstall.** After
-  `helm uninstall`, delete it with `kubectl delete serviceaccount betterdb-monitor -n betterdb`.
 
 ## Release notes
 
