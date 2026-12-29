@@ -93,6 +93,8 @@ The limit used is, in this order: the one set on the connection (or its seed, or
 
 When no limit is known and `maxmemory` is set to a quarter of the host's RAM or less, the dashboard shows a **Configuration advisory** saying that the check is judged against the host's memory. A dedicated host is rarely given four times its `maxmemory`, and a container sits on a node with many times its share, but it is a guess: a small cache on a large host reads the same, and a container with no `maxmemory` is not noticed. The advisory reads `INFO` only, so it is shown for a connection without `+config|get` too. Setting a limit clears it. The note on a [snapshot retry](actions.md#retry-a-failed-snapshot) proposal goes by the same test, from the next read of the node: a new proposal has no note, and one that is already open keeps it. On a host that is not a container, set it to the host's RAM or above. The advisory is for the connection's own node only, and is not shown for an agent connection, which takes no limit to clear it with.
 
+In BetterDB Cloud, the platform reports the limit of the Valkey instance it provisioned for the workspace.
+
 ### Connection-Scoped Requests
 
 When making API requests, include the `X-Connection-Id` header to target a specific connection:

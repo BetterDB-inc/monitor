@@ -22,6 +22,7 @@ import type { DesiredNode } from '../topology/membership-diff';
 export { ENV_DEFAULT_ID } from './connection.constants';
 import { ENV_DEFAULT_ID } from './connection.constants';
 import {
+  cloudValkeyLimitSource,
   KnownMemoryLimit,
   MEMORY_LIMIT_MAX_BYTES,
   MEMORY_LIMIT_MIN_BYTES,
@@ -139,7 +140,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ConnectionRegistry.name);
   private connections = new Map<string, DatabasePort>();
   private configs = new Map<string, DatabaseConnectionConfig>();
-  private readonly memoryLimitSources: MemoryLimitSource[] = [];
+  private readonly memoryLimitSources: MemoryLimitSource[] = [cloudValkeyLimitSource];
   private serverlessAgentIds = new Set<string>();
   private defaultId: string | null = null;
   private readonly encryption: EnvelopeEncryptionService | null;

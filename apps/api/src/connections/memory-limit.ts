@@ -47,6 +47,15 @@ export function normalizeMemoryLimitBytes(value: unknown): number | null {
   return bytes >= MEMORY_LIMIT_MIN_BYTES && bytes <= MEMORY_LIMIT_MAX_BYTES ? bytes : null;
 }
 
+/** The Valkey instance BetterDB Cloud provisioned for the workspace, as the app's env names it. */
+export const cloudValkeyLimitSource: MemoryLimitSource = {
+  limitBytes(_connectionId, nodeAddr) {
+    const host = process.env.CLOUD_VALKEY_HOST?.toLowerCase();
+    if (!host || nodeAddr.toLowerCase() !== `${host}:6379`) return null;
+    return normalizeMemoryLimitBytes(process.env.CLOUD_VALKEY_MEMORY_LIMIT_BYTES);
+  },
+};
+
 /**
  * The limit a memory check divides by. A known limit at or above the host's
  * RAM says the node has the whole host: the RAM runs out first, so the host's
