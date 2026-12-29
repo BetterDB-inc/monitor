@@ -241,7 +241,7 @@ export class CacheApplyDispatcher {
       await this.keys.assertPrimariesAnswer(connectionId);
       await this.keys.assertSearchCoversCluster(connectionId, indexName);
     } catch (err) {
-      throw new ApplyFailedError(proposalId, `Invalidate of ${cache.name} cannot cover the cluster`, {
+      throw new ApplyFailedError(proposalId, `Invalidate of ${cache.name} cannot cover the cluster: ${reasonOf(err)}`, {
         reason: 'cluster_not_covered',
         cacheName: cache.name,
         underlying: err instanceof Error ? err.message : String(err),
@@ -311,7 +311,7 @@ export class CacheApplyDispatcher {
     try {
       primaries = await this.keys.assertPrimariesAnswer(connectionId);
     } catch (err) {
-      throw new ApplyFailedError(proposalId, `Invalidate of ${cache.name} cannot cover the cluster`, {
+      throw new ApplyFailedError(proposalId, `Invalidate of ${cache.name} cannot cover the cluster: ${reasonOf(err)}`, {
         reason: 'cluster_not_covered',
         cacheName: cache.name,
         underlying: err instanceof Error ? err.message : String(err),
@@ -321,7 +321,7 @@ export class CacheApplyDispatcher {
       try {
         return await scanAndDeleteOn(primaries, client, pattern);
       } catch (err) {
-        throw new ApplyFailedError(proposalId, `SCAN and DEL failed during invalidate`, {
+        throw new ApplyFailedError(proposalId, `SCAN and DEL failed during invalidate: ${reasonOf(err)}`, {
           reason: 'valkey_command_failed',
           cacheName: cache.name,
           underlying: err instanceof Error ? err.message : String(err),
@@ -357,6 +357,11 @@ export class CacheApplyDispatcher {
       `Unknown agent_cache invalidate filter_kind: ${(payload as { filter_kind: string }).filter_kind}`,
     );
   }
+}
+
+// In the message too: it is all the approver sees on the card and in the MCP tool.
+function reasonOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 function parseFtSearchKeys(raw: unknown): string[] {

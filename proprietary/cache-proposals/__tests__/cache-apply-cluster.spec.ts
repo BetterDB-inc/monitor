@@ -176,6 +176,9 @@ describe('CacheApplyDispatcher on a cluster', () => {
       .catch((err) => err);
 
     expect(failure).toBeInstanceOf(ApplyFailedError);
+    expect((failure as ApplyFailedError).message).toContain(
+      'cannot cover the cluster: Primary 10.0.0.3:6379 of the cluster does not answer',
+    );
     expect((failure as ApplyFailedError).details).toMatchObject({
       reason: 'cluster_not_covered',
       underlying:
