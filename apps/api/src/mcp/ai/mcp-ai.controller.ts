@@ -29,7 +29,8 @@ export class McpAiController {
   async getInstances(@Param('id', ValidateInstanceIdPipe) id: string) {
     try {
       const instances = await this.aiObservability.getInstances(id);
-      return { instances };
+      const unread = this.aiObservability.registryUnread(id);
+      return unread ? { instances, unread } : { instances };
     } catch (error) {
       throw mapMcpError(this.logger, error, 'Failed to list AI instances');
     }

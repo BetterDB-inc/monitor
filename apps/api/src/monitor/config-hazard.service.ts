@@ -6,6 +6,7 @@ import {
   evaluateAclAofHazard,
   evaluateAppendfsyncHazard,
   evaluateClusterCrcHazard,
+  evaluateForkCheckBasisHazard,
   evaluateSentinelDnsResolutionHazard,
 } from './config-hazard';
 
@@ -52,7 +53,10 @@ export class ConfigHazardService {
   async getHazards(connectionId: string): Promise<ConfigHazardFinding[]> {
     const cached = this.cache.get(connectionId);
     if (cached !== undefined && cached.expiresAt > Date.now()) {
-      return cached.findings;
+      // The limit is set in BetterDB, so the advice to set one does not wait for the next probe.
+      return cached.findings.filter(
+        (finding) => finding.id !== 'fork-check-host-memory' || !this.limitKnown(connectionId),
+      );
     }
 
     const result = await this.probe(connectionId);
@@ -84,6 +88,9 @@ export class ConfigHazardService {
       return this.probeSentinelDns(connectionId, client);
     }
 
+    // Needs INFO only, so it is given to a user without CONFIG GET too.
+    const forkBasisFinding = await this.probeForkCheckBasis(connectionId, client);
+
     let appendonly: string | null;
     try {
       appendonly = await client.getConfigValue('appendonly');
@@ -91,7 +98,7 @@ export class ConfigHazardService {
       this.logger.debug(
         `CONFIG GET appendonly failed for ${connectionId}: ${(err as Error).message}`,
       );
-      return { findings: [], cacheable: false };
+      return { findings: forkBasisFinding === null ? [] : [forkBasisFinding], cacheable: false };
     }
 
     const findings: ConfigHazardFinding[] = [];
@@ -127,6 +134,10 @@ export class ConfigHazardService {
       }
     } else {
       this.delayedFsyncTrend.delete(connectionId);
+    }
+
+    if (forkBasisFinding !== null) {
+      findings.push(forkBasisFinding);
     }
 
     // valkey#4201: cluster bus accepting unverified messages (cluster-crc-enabled
@@ -275,6 +286,46 @@ export class ConfigHazardService {
       aofLastWriteStatus,
       latencyEvents,
     });
+  }
+
+  /**
+   * Whether the fork memory check of this connection's node is judged against a
+   * host's RAM that looks shared (a container with a lower limit). Best-effort:
+   * a failed INFO read gives no advisory.
+   */
+  private async probeForkCheckBasis(
+    connectionId: string,
+    client: ProbeClientLike,
+  ): Promise<ConfigHazardFinding | null> {
+    try {
+      // An agent connection takes no memory limit, so nothing could clear the advisory.
+      if (this.connectionRegistry.getConfig(connectionId)?.host === 'agent') return null;
+      const raw = await client.call('INFO', ['memory']);
+      if (typeof raw !== 'string') return null;
+      const fields = this.parseInfoFields(raw);
+      const bytes = (field: string) => {
+        const value = Number(fields[field]);
+        return fields[field] !== undefined && Number.isFinite(value) ? value : null;
+      };
+      return evaluateForkCheckBasisHazard({
+        maxmemory: bytes('maxmemory'),
+        totalSystemMemory: bytes('total_system_memory'),
+        limitKnown: this.limitKnown(connectionId),
+      });
+    } catch (err) {
+      this.logger.debug(
+        `Fork memory basis probe failed for ${connectionId}: ${(err as Error).message}`,
+      );
+      return null;
+    }
+  }
+
+  /** Whether a memory limit is known for the connection's own node. */
+  private limitKnown(connectionId: string): boolean {
+    const config = this.connectionRegistry.getConfig(connectionId);
+    if (!config) return false;
+    const nodeAddr = `${config.host}:${config.port}`;
+    return this.connectionRegistry.knownMemoryLimit(connectionId, nodeAddr) !== null;
   }
 
   /**

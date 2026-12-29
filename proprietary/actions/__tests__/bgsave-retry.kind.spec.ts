@@ -2,6 +2,7 @@ import type { Action, ActionNodeResult, BgsaveRetryPayload } from '@betterdb/sha
 import type { FailedSnapshotHeld, NodeCommandCall } from '../../anomaly-detection/anomaly.service';
 import type { SlotMoveNode } from '../../placement/placement-runner';
 import {
+  BGSAVE_FORK_CHECK_ON_HOST_NOTE,
   BGSAVE_LAST_READ_FAILED,
   BGSAVE_RETRY_FIRST_MS,
   BGSAVE_RETRY_WATCH_EVERY_MS,
@@ -66,6 +67,8 @@ interface Options {
   infoUnreadable?: boolean;
   // Addresses whose fork memory check is at CRITICAL.
   forkRisk?: string[];
+  // Addresses whose fork memory check is judged against a host memory that looks shared.
+  sharedHost?: string[];
   // INFO fails from this clock time on.
   infoFailsAt?: number;
 }
@@ -160,6 +163,9 @@ function setup(options: Options = {}) {
     ),
     forkRiskCritical: jest.fn((_connectionId: string, address: string) =>
       (options.forkRisk ?? []).includes(address),
+    ),
+    forkRiskOnSharedHost: jest.fn((_connectionId: string, address: string) =>
+      (options.sharedHost ?? []).includes(address),
     ),
     callNode: jest.fn(
       async (
@@ -447,6 +453,62 @@ describe('BgsaveRetryKind', () => {
         const { kind } = setup(options);
         expect(await kind.discover('conn-1')).toEqual([]);
       }
+    });
+
+    describe('a fork memory check judged against a host memory that looks shared', () => {
+      it('still proposes, and says the check may read lower than it is', async () => {
+        const { kind, cluster } = setup({ sharedHost: [ADDRESS] });
+        const [draft] = await kind.discover('conn-1');
+
+        expect(draft.commands).toEqual([{ nodeId: ADDRESS, address: ADDRESS, command: 'BGSAVE' }]);
+        expect(draft.reason.endsWith(` ${BGSAVE_FORK_CHECK_ON_HOST_NOTE}`)).toBe(true);
+        expect(cluster.forkRiskOnSharedHost).toHaveBeenCalledWith('conn-1', ADDRESS);
+      });
+
+      it('sends BGSAVE as for any other node', async () => {
+        const { kind, context, sent } = setup({ sharedHost: [ADDRESS] });
+        const action = await proposed(kind);
+
+        expect(await kind.validate(action)).toEqual([]);
+        const result = await kind.execute(action, context);
+
+        expect(result.verified).toBe(true);
+        expect(bgsaves(sent)).toEqual([`${ADDRESS} BGSAVE`]);
+      });
+
+      it('says it for the replica the proposal is for, not for its primary', async () => {
+        const [onReplica] = await setup({ replica: {}, sharedHost: [REPLICA] }).kind.discover(
+          'conn-1',
+        );
+        const [onPrimary] = await setup({ replica: {}, sharedHost: [ADDRESS] }).kind.discover(
+          'conn-1',
+        );
+
+        expect(onReplica.title).toContain(REPLICA);
+        expect(onReplica.reason).toContain(BGSAVE_FORK_CHECK_ON_HOST_NOTE);
+        expect(onPrimary.title).toContain(REPLICA);
+        expect(onPrimary.reason).not.toContain(BGSAVE_FORK_CHECK_ON_HOST_NOTE);
+      });
+
+      it('adds nothing for a node judged against a known limit or a host of its own', async () => {
+        const [draft] = await setup().kind.discover('conn-1');
+
+        expect(draft.reason).not.toContain(BGSAVE_FORK_CHECK_ON_HOST_NOTE);
+      });
+
+      it('adds nothing when the cluster port does not answer the question', async () => {
+        const { kind, cluster } = setup({ sharedHost: [ADDRESS] });
+        delete (cluster as Partial<typeof cluster>).forkRiskOnSharedHost;
+        const [draft] = await kind.discover('conn-1');
+
+        expect(draft.reason).not.toContain(BGSAVE_FORK_CHECK_ON_HOST_NOTE);
+      });
+
+      it('still holds a node whose check is at CRITICAL', async () => {
+        expect(
+          await setup({ sharedHost: [ADDRESS], forkRisk: [ADDRESS] }).kind.discover('conn-1'),
+        ).toEqual([]);
+      });
     });
 
     it('proposes one per node, also when two reads report it', async () => {
