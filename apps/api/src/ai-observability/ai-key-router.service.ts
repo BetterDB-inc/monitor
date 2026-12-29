@@ -358,9 +358,12 @@ export class AiKeyRouter {
   }
 
   /**
-   * Fails when a search on this Valkey cluster answers for one node only: the
-   * search module's coordinator is off, which FT.INFO ... CLUSTER says. A
-   * change made from such a search would cover a part of the cluster.
+   * Fails unless a search on this Valkey cluster is known to answer for all of
+   * it: with the search module's coordinator off it answers for one node, and
+   * a change made from it would cover a part of the cluster. FT.INFO ... CLUSTER
+   * answers `mode cluster` only with the coordinator on. valkey-search 1.0 takes
+   * the argument and answers as without it either way, so there it fails too:
+   * nothing is lost, as it has no search by filter alone.
    */
   async assertSearchCoversCluster(
     connectionId: string | undefined,
@@ -368,15 +371,23 @@ export class AiKeyRouter {
   ): Promise<void> {
     const seed = this.registry.get(connectionId);
     if (!this.routedId(connectionId, seed) || !valkeySearchInParts(seed)) return;
+    let info: unknown;
     try {
-      await seed.getClient().call('FT.INFO', indexName, 'CLUSTER');
+      info = await seed.getClient().call('FT.INFO', indexName, 'CLUSTER');
     } catch (err) {
-      // Any other error (no such index, an older module) is the search's own to give.
-      if (!COORDINATOR_OFF.test(err instanceof Error ? err.message : String(err))) return;
+      const message = err instanceof Error ? err.message : String(err);
+      // No such index is the search's own error to give.
+      if (NO_SUCH_INDEX.test(message)) return;
       throw new Error(
-        `The search coordinator is off on this cluster, so a search of ${indexName} answers for one node only`,
+        COORDINATOR_OFF.test(message)
+          ? `The search coordinator is off on this cluster, so a search of ${indexName} answers for one node only`
+          : `Could not read whether the search coordinator is on (${message}), so a search of ${indexName} may answer for one node only`,
       );
     }
+    if (Array.isArray(info) && info[info.indexOf('mode') + 1] === 'cluster') return;
+    throw new Error(
+      `The search module of this cluster does not say whether its coordinator is on (valkey-search 1.0 does not), so a search of ${indexName} may answer for one node only`,
+    );
   }
 
   // DEL or UNLINK of keys in any slots: one command for each slot, on the

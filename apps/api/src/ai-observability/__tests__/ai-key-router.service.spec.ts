@@ -80,6 +80,8 @@ function makeCluster(opts: {
   down?: string[];
   // False when the search module's coordinator is off.
   coordinator?: boolean;
+  // What FT.INFO ... CLUSTER answers instead: a reply, or an error.
+  clusterInfo?: unknown[] | Error;
 }) {
   const seed = opts.seed ?? 'n1';
   const data: Record<string, unknown> = opts.data ?? {
@@ -120,6 +122,8 @@ function makeCluster(opts: {
     if (command === 'PING') return 'PONG';
     databases.push({ node, command, database: selected[node] ?? 0 });
     if (command === 'FT.INFO' && rest[0] === 'CLUSTER') {
+      if (opts.clusterInfo instanceof Error) throw opts.clusterInfo;
+      if (opts.clusterInfo) return opts.clusterInfo;
       if (opts.coordinator === false) {
         throw new Error('ERR CLUSTER option is not valid in this configuration');
       }
@@ -616,6 +620,27 @@ describe('ahead of a change on every primary', () => {
 
     const on = makeCluster({ seed: 'n1', indexes: {} });
     await expect(on.keys.assertSearchCoversCluster('seed', 'app:idx')).resolves.toBe(undefined);
+  });
+
+  it('refuses a search module that does not say whether the coordinator is on', async () => {
+    // valkey-search 1.0.3 answers this with the coordinator on and off.
+    const old = makeCluster({ seed: 'n1', clusterInfo: ['index_name', 'app:idx', 'num_docs', 4] });
+    await expect(old.keys.assertSearchCoversCluster('seed', 'app:idx')).rejects.toThrow(
+      'does not say whether its coordinator is on',
+    );
+
+    const denied = makeCluster({ seed: 'n1', clusterInfo: new Error('NOPERM no permissions') });
+    await expect(denied.keys.assertSearchCoversCluster('seed', 'app:idx')).rejects.toThrow(
+      'Could not read whether the search coordinator is on (NOPERM no permissions)',
+    );
+  });
+
+  it('leaves a missing index to the search', async () => {
+    const none = makeCluster({
+      seed: 'n1',
+      clusterInfo: new Error("Index with name 'app:idx' not found in database 0"),
+    });
+    await expect(none.keys.assertSearchCoversCluster('seed', 'app:idx')).resolves.toBe(undefined);
   });
 
   it('asks nothing of Redis, or outside cluster mode', async () => {
