@@ -97,6 +97,16 @@ true
 {{- end -}}
 
 {{/*
+Whether the plugin reads pods, for their memory limit: "true" or "false". Only
+an explicit false, the boolean or the string, turns it off. A release upgraded
+with --reuse-values from a chart older than rbac.readPods has no such key, and
+--set-string gives a string, which is never empty.
+*/}}
+{{- define "betterdb-openeverest.readPods" -}}
+{{- ne (lower (toString .Values.rbac.readPods)) "false" -}}
+{{- end -}}
+
+{{/*
 ConfigMap recording which instances are enabled; created by the backend.
 */}}
 {{- define "betterdb-openeverest.targetsConfigMapName" -}}

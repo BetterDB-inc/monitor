@@ -97,9 +97,10 @@ betterdb:
   # extraVolumes/extraVolumeMounts. Ignored when `ca` or existingCaSecret is set.
   caFile: ""
 
-# Namespaces whose Instances and connection Secrets the plugin may read. Empty
-# grants cluster-wide get/list/watch on both (the plugin-user-management
-# model); a list narrows it to Roles in those namespaces.
+# Namespaces whose Instances, connection Secrets and pods (see rbac.readPods)
+# the plugin may read. Empty grants cluster-wide get/list/watch on the first
+# two and list on pods (the plugin-user-management model); a list narrows it
+# to Roles in those namespaces.
 watchNamespaces: []
 
 serviceAccount:
@@ -109,6 +110,12 @@ serviceAccount:
 
 rbac:
   create: true
+  # List the pods in the namespaces above, for the memory limit of each Valkey
+  # node's pod: Valkey reports the host's RAM, so without it BetterDB judges
+  # fork and memory risk against the host. Only `false` turns it off: the rule
+  # is left out and the plugin does not ask for pods (also with create: false
+  # and RBAC of your own); the nodes are still monitored, without a limit.
+  readPods: true
 
 service:
   port: 8080

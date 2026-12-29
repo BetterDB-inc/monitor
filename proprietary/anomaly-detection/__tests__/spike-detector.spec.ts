@@ -922,6 +922,29 @@ describe('SpikeDetector', () => {
       expect(fired.some((i) => i >= start)).toBe(true);
     });
 
+    it.each(['skipSample', 'resetRun'] as const)(
+      'with samples left out by %s while a level shift is confirmed',
+      (method) => {
+        const buffer = new MetricBuffer(MetricType.OPS_PER_SEC);
+        const detector = new SpikeDetector(MetricType.OPS_PER_SEC, {});
+        const values = [...idle, ...Array.from({ length: 200 }, () => 2000)];
+        const fired: number[] = [];
+        values.forEach((value, i) => {
+          // Samples 310..324 are left out, as during the monitor's own key scan.
+          if (i >= 310 && i < 325) {
+            detector[method]();
+            return;
+          }
+          buffer.addSample(value, i * 1000);
+          if (detector.detect(buffer, value, i * 1000)) fired.push(i);
+        });
+
+        // One sustained change is one alert; resetRun drops the shift being
+        // confirmed and reports it a second time.
+        expect(fired.length).toBe(method === 'skipSample' ? 1 : 2);
+      },
+    );
+
     const opsFloors = { minAbsoluteChange: 100, minRelativeChange: 0.5 };
 
     it('fires on a smaller second step that clears the noise floors', () => {

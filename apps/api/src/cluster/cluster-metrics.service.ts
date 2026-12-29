@@ -127,6 +127,28 @@ export interface ClusterCommandlogEntry extends CommandLogEntry {
   nodeAddress: string;
 }
 
+const UPSTREAM_INFO_TIMEOUT_MS = 2000;
+
+/**
+ * The node a cluster primary itself replicates from, when that node is outside
+ * the cluster: the primaries of an ElastiCache Global Datastore secondary
+ * follow the primary region's nodes this way.
+ */
+export interface ExternalUpstream {
+  /** `host:port` of the upstream, from the node's `INFO replication`. */
+  address: string;
+  linkStatus?: string;
+  lastIoSecondsAgo?: number;
+  /** The registered connection for the upstream node, when there is one. */
+  connectionId?: string;
+  /**
+   * Bytes the upstream has written that this node has not received. Needs the
+   * upstream registered as a connection and on the same replication history;
+   * the two offsets come from separate reads, so a busy link never reads zero.
+   */
+  offsetBehind?: number;
+}
+
 export interface NodeStats {
   nodeId: string;
   nodeAddress: string;
@@ -138,6 +160,8 @@ export interface NodeStats {
    * Absent when the node reports no role at all.
    */
   selfReportedRole?: 'master' | 'replica';
+  /** Set when the cluster lists the node as a primary but it follows a node outside the cluster. */
+  externalUpstream?: ExternalUpstream;
   memoryUsed: number;
   memoryPeak: number;
   memoryFragmentationRatio: number;
@@ -505,7 +529,7 @@ export class ClusterMetricsService {
   ): Promise<NodeStats[]> {
     const nodes = await this.discoveryService.discoverNodes(connectionId);
     const wanted = selectNodes(nodes, options?.nodeIds);
-    const statsPromises = wanted.map((node) => this.getNodeStats(node, connectionId, options));
+    const statsPromises = wanted.map((node) => this.getNodeStats(node, connectionId, options, nodes));
 
     const results = await Promise.allSettled(statsPromises);
 
@@ -524,6 +548,7 @@ export class ClusterMetricsService {
     node: DiscoveredNode,
     connectionId?: string,
     options?: NodeStatsOptions,
+    clusterNodes: ReadonlyArray<DiscoveredNode> = [],
   ): Promise<NodeStats | null> {
     try {
       const client = await this.discoveryService.getNodeConnection(node.id, connectionId);
@@ -558,6 +583,10 @@ export class ClusterMetricsService {
       const uptimeSeconds = this.parseInfoValue(info, 'server.uptime_in_seconds');
 
       const selfReportedRole = this.getSelfReportedRole(info);
+      const externalUpstream =
+        node.role === 'master' && selfReportedRole === 'replica'
+          ? await this.getExternalUpstream(info, clusterNodes)
+          : undefined;
       const writeCommandCalls =
         options?.includeCommandStats === true
           ? await this.getWriteCommandCalls(client, node.id)
@@ -571,6 +600,7 @@ export class ClusterMetricsService {
         nodeAddress: node.address,
         role: node.role,
         selfReportedRole,
+        externalUpstream,
         memoryUsed: memoryUsed ?? 0,
         memoryPeak: memoryPeak ?? 0,
         memoryFragmentationRatio: memoryFragmentationRatio ?? 1.0,
@@ -1339,6 +1369,73 @@ export class ClusterMetricsService {
       return 'replica';
     }
     return undefined;
+  }
+
+  /**
+   * A primary that follows another node of the same cluster is a failover in
+   * progress, not an external upstream, so those are left out.
+   */
+  private async getExternalUpstream(
+    info: Record<string, unknown>,
+    clusterNodes: ReadonlyArray<DiscoveredNode>,
+  ): Promise<ExternalUpstream | undefined> {
+    const host = this.getInfoString(info, 'replication.master_host');
+    const port = this.parseInfoValue(info, 'replication.master_port');
+    if (!host || port === undefined) {
+      return undefined;
+    }
+    // Matched on the host alone: replication may use another port than the one
+    // the cluster announces to clients, and reading a failover as a foreign
+    // upstream is the worse mistake.
+    const inCluster = clusterNodes.some((node) => {
+      const names = [parseNodeAddress(node.address)?.host, node.hostname];
+      return names.some((name) => name?.toLowerCase() === host.toLowerCase());
+    });
+    if (inCluster) {
+      return undefined;
+    }
+
+    const upstream: ExternalUpstream = {
+      address: `${host}:${port}`,
+      linkStatus: this.getInfoString(info, 'replication.master_link_status'),
+      lastIoSecondsAgo: this.parseInfoValue(info, 'replication.master_last_io_seconds_ago'),
+    };
+    const registered = this.connectionRegistry.findConfigByHostPort(host, port);
+    if (registered) {
+      upstream.connectionId = registered.id;
+      upstream.offsetBehind = await this.getOffsetBehind(registered.id, info);
+    }
+    return upstream;
+  }
+
+  private async getOffsetBehind(
+    upstreamConnectionId: string,
+    info: Record<string, unknown>,
+  ): Promise<number | undefined> {
+    try {
+      // Bounded: an upstream that stops answering must not hold back the
+      // stats of the nodes that did answer.
+      const upstreamInfo = await withTimeout(
+        this.connectionRegistry.get(upstreamConnectionId).getInfo(['replication']),
+        UPSTREAM_INFO_TIMEOUT_MS,
+        'upstream INFO replication',
+      );
+      const replid = this.getInfoString(info, 'replication.master_replid');
+      if (!replid || this.getInfoString(upstreamInfo, 'replication.master_replid') !== replid) {
+        return undefined;
+      }
+      const written = this.parseInfoValue(upstreamInfo, 'replication.master_repl_offset');
+      const received = this.parseInfoValue(info, 'replication.slave_repl_offset');
+      if (written === undefined || received === undefined) {
+        return undefined;
+      }
+      return Math.max(0, written - received);
+    } catch (error) {
+      this.logger.debug(
+        `Could not read the replication offset of upstream ${upstreamConnectionId}: ${error instanceof Error ? error.message : error}`,
+      );
+      return undefined;
+    }
   }
 
   /**

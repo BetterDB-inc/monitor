@@ -149,6 +149,13 @@ export const METRICS_HANDLED_OUTSIDE_EXTRACTOR: ReadonlySet<MetricType> = new Se
  * on steady load; AnomalyService feeds these detectors the per-second rate since
  * the previous poll instead, and their readings print with a /s unit.
  */
+/** Metrics the monitor's own key scan moves; see key-scan-activity. */
+export const KEY_SCAN_TRAFFIC_METRICS: ReadonlySet<MetricType> = new Set([
+  MetricType.OPS_PER_SEC,
+  MetricType.INPUT_KBPS,
+  MetricType.OUTPUT_KBPS,
+]);
+
 export const COUNTER_RATE_METRICS: ReadonlySet<MetricType> = new Set([
   MetricType.ACL_DENIED,
   MetricType.EVICTED_KEYS,
