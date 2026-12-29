@@ -1397,6 +1397,8 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       if (results) return results;
     }
 
+    const replica = clusterEnabled && (await this.onReplica());
+
     // Sibling databases share ONE scratch client that SELECTs between them, so
     // an N-database instance opens one extra connection per scan rather than
     // one per database.
@@ -1435,7 +1437,7 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
         });
         try {
           await scratch.connect();
-          scratchNoTouch = await this.prepareKeyScanClient(scratch, clusterEnabled);
+          scratchNoTouch = await this.prepareKeyScanClient(scratch, replica);
         } catch (error) {
           // A half-prepared client must not be reused without NO-TOUCH.
           await closeClient(scratch);
@@ -1472,14 +1474,14 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
     // client: every sampled key would read as idle since the previous scan and
     // never as stale. The connection's own database is therefore read on the
     // scratch client whenever that one can leave access times alone. A cluster
-    // node is read there too, for READONLY: without it a replica answers every
-    // key command with MOVED.
+    // replica is read there too, for READONLY: without it a replica answers
+    // every key command with MOVED.
     const ownDbClient = async (db: number): Promise<Valkey> => {
       const tunnelDown = this.usesTunnel && !this.tunnelActive;
-      if (tunnelDown || (this.keyScanNoTouch === false && !clusterEnabled)) return this.client;
+      if (tunnelDown || (this.keyScanNoTouch === false && !replica)) return this.client;
       try {
         const client = await openScratch(db);
-        return scratchNoTouch || clusterEnabled ? client : this.client;
+        return scratchNoTouch || replica ? client : this.client;
       } catch (error) {
         this.logger.debug(
           `Key analytics reads db${db} on the shared connection: ${error instanceof Error ? error.message : error}`,
@@ -1513,23 +1515,36 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
   /**
    * `CLIENT NO-TOUCH` (Valkey and Redis 7.2+) keeps the scan from resetting the
    * idle time it reports. A server that refuses it is remembered, so later
-   * scans do not open a connection for nothing.
+   * scans do not open a connection for nothing, and do not ask again: a command
+   * the ACL refuses is an entry in the server's ACL LOG each time.
    */
-  private async prepareKeyScanClient(client: Valkey, clusterEnabled: boolean): Promise<boolean> {
-    const noTouch = await client.call('CLIENT', 'NO-TOUCH', 'ON').then(
-      () => true,
-      (err: Error) => {
-        if (err.name !== 'ReplyError') throw err;
-        return false;
-      },
-    );
+  private async prepareKeyScanClient(client: Valkey, replica: boolean): Promise<boolean> {
+    const noTouch =
+      this.keyScanNoTouch !== false &&
+      (await client.call('CLIENT', 'NO-TOUCH', 'ON').then(
+        () => true,
+        (err: Error) => {
+          if (err.name !== 'ReplyError') throw err;
+          return false;
+        },
+      ));
     this.keyScanNoTouch = noTouch;
-    if (clusterEnabled) {
+    if (replica) {
       await client.call('READONLY').catch((err: Error) => {
         this.logger.debug(`READONLY refused on the key scan connection: ${err.message}`);
       });
     }
     return noTouch;
+  }
+
+  /** Whether the node this connection reached is a replica. One that cannot be told counts as one. */
+  private async onReplica(): Promise<boolean> {
+    try {
+      const { replication } = await this.getInfo(['replication']);
+      return (replication as Record<string, unknown> | undefined)?.role !== 'master';
+    } catch {
+      return true;
+    }
   }
 
   /**
@@ -1563,11 +1578,17 @@ export class UnifiedDatabaseAdapter implements DatabasePort {
       const batch = primaries.slice(start, start + CLUSTER_KEY_SCAN_CONCURRENCY);
       // getClient() re-reads rotated TLS files, which the readers copy.
       const parent = this.getClient();
-      const readers = await Promise.all(
+      const opened = await Promise.all(
         batch.map((node) =>
-          openNodeReader(parent, node, ownDb, connectionName, KEY_SCAN_COMMAND_TIMEOUT_MS),
+          openNodeReader(parent, node, ownDb, {
+            connectionName,
+            commandTimeout: KEY_SCAN_COMMAND_TIMEOUT_MS,
+            noTouch: this.keyScanNoTouch !== false,
+          }),
         ),
       );
+      if (opened.some((reader) => reader?.noTouch === false)) this.keyScanNoTouch = false;
+      const readers = opened.map((reader) => reader?.client ?? null);
       try {
         const open = readers.filter((reader): reader is Valkey => reader !== null);
         reached += open.length;

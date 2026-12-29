@@ -101,25 +101,31 @@ function nodeClient(
   return client;
 }
 
-interface Reader {
+export interface Reader {
   client: Valkey;
   noTouch: boolean;
 }
 
-async function openReader(label: string, create: () => Valkey | null): Promise<Reader | null> {
+async function openReader(
+  label: string,
+  create: () => Valkey | null,
+  askNoTouch = true,
+): Promise<Reader | null> {
   let client: Valkey | null = null;
   try {
     client = create();
     if (!client) throw new Error('unparseable node address');
     client.on('error', () => undefined);
     await client.connect();
-    const noTouch = await client.call('CLIENT', 'NO-TOUCH', 'ON').then(
-      () => true,
-      (err: Error) => {
-        if (err.name !== 'ReplyError') throw err;
-        return false;
-      },
-    );
+    const noTouch =
+      askNoTouch &&
+      (await client.call('CLIENT', 'NO-TOUCH', 'ON').then(
+        () => true,
+        (err: Error) => {
+          if (err.name !== 'ReplyError') throw err;
+          return false;
+        },
+      ));
     if (!noTouch) await client.ping();
     return { client, noTouch };
   } catch (err) {
@@ -129,28 +135,26 @@ async function openReader(label: string, create: () => Valkey | null): Promise<R
   }
 }
 
-const connectNode = (
-  parent: Valkey,
-  node: ClusterNode,
-  dbIndex: number,
-  connectionName?: string,
-  commandTimeout?: number,
-) => openReader(node.address, () => nodeClient(parent, node, dbIndex, connectionName, commandTimeout));
+const connectNode = (parent: Valkey, node: ClusterNode, dbIndex: number) =>
+  openReader(node.address, () => nodeClient(parent, node, dbIndex));
 
 /**
  * A read connection to one cluster node at the address the cluster announces
- * for it, with the parent's credentials and TLS settings. Null when the node
- * cannot be reached; the caller disconnects it when done.
+ * for it, with the parent's credentials and TLS settings. `noTouch` false
+ * skips CLIENT NO-TOUCH, for a user known to be refused it; the reader says
+ * whether it is on. Null when the node cannot be reached; the caller
+ * disconnects it when done.
  */
 export async function openNodeReader(
   parent: Valkey,
   node: ClusterNode,
   dbIndex: number,
-  connectionName: string,
-  commandTimeout?: number,
-): Promise<Valkey | null> {
-  return (
-    (await connectNode(parent, node, dbIndex, connectionName, commandTimeout))?.client ?? null
+  options: { connectionName: string; commandTimeout?: number; noTouch: boolean },
+): Promise<Reader | null> {
+  return openReader(
+    node.address,
+    () => nodeClient(parent, node, dbIndex, options.connectionName, options.commandTimeout),
+    options.noTouch,
   );
 }
 

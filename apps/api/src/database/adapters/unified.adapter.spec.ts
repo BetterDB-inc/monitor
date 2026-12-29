@@ -799,6 +799,37 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — scan connection', () =>
     expect(shared.scan).not.toHaveBeenCalled();
   });
 
+  describe('on a cluster primary', () => {
+    const primaryInfo = async (section?: string) =>
+      section === 'replication'
+        ? '# Replication\r\nrole:master\r\n'
+        : '# Keyspace\r\ndb0:keys=2,expires=0,avg_ttl=0';
+
+    it('sends no READONLY, which a restricted user is refused at every scan', async () => {
+      const { adapter, shared, scratch } = makeAdapter({ clusterEnabled: true });
+      shared.info.mockImplementation(primaryInfo);
+
+      await adapter.collectKeyAnalytics(scanOptions);
+
+      expect(scratch.call.mock.calls).toEqual([['CLIENT', 'NO-TOUCH', 'ON']]);
+      expect(scratch.scan).toHaveBeenCalled();
+    });
+
+    it('stays on the shared connection once NO-TOUCH was refused, and does not ask again', async () => {
+      const { adapter, shared, scratch } = makeAdapter({
+        clusterEnabled: true,
+        scratchCall: jest.fn().mockRejectedValue(replyError('NOPERM')),
+      });
+      shared.info.mockImplementation(primaryInfo);
+
+      await adapter.collectKeyAnalytics(scanOptions);
+      await adapter.collectKeyAnalytics(scanOptions);
+
+      expect(scratch.call).toHaveBeenCalledTimes(1);
+      expect(shared.scan).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('dials the node the shared connection is on, without reconnecting', async () => {
     const { adapter, shared, createValkeyClient } = makeAdapter();
     Object.assign(shared, { stream: { remoteAddress: '::ffff:10.0.0.7', remotePort: 6379 } });
@@ -931,7 +962,10 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — scan connection', () =>
       const queue = [...readers];
       return jest
         .spyOn(primaryNodes, 'openNodeReader')
-        .mockImplementation(async () => (queue.shift() ?? null) as never);
+        .mockImplementation(async (_parent, _node, _db, { noTouch }) => {
+          const client = queue.shift();
+          return client ? ({ client, noTouch } as never) : null;
+        });
     }
 
     it('scans every primary that serves slots and closes each connection', async () => {
@@ -947,7 +981,7 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — scan connection', () =>
         [0, 3, 3],
       ]);
       expect(open).toHaveBeenCalledTimes(2);
-      expect(open.mock.calls[0][3]).toBe('BetterDB-Monitor-keyscan');
+      expect(open.mock.calls[0][3].connectionName).toBe('BetterDB-Monitor-keyscan');
       expect(shared.scan).not.toHaveBeenCalled();
       expect(createValkeyClient).not.toHaveBeenCalled();
       expect(first.disconnect).toHaveBeenCalled();
@@ -983,6 +1017,22 @@ describe('UnifiedDatabaseAdapter.collectKeyAnalytics — scan connection', () =>
 
       expect(results.map((r) => r.scanned)).toEqual([2]);
       expect(failing.disconnect).toHaveBeenCalled();
+    });
+
+    it('does not ask the primaries for NO-TOUCH again once one refused it', async () => {
+      const { adapter } = makeAdapter({ clusterEnabled: true });
+      const open = cluster(adapter, []);
+      (adapter as unknown as { getClusterNodes: unknown }).getClusterNodes = jest
+        .fn()
+        .mockResolvedValue([primaryNode(7000)]);
+      open.mockImplementation(
+        async () => ({ client: fakeClient(['user:1']), noTouch: false }) as never,
+      );
+
+      await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+      await adapter.collectKeyAnalytics({ ...scanOptions, wholeCluster: true });
+
+      expect(open.mock.calls.map(([, , , options]) => options.noTouch)).toEqual([true, false]);
     });
 
     it('reads db0 on each primary without SELECT', async () => {

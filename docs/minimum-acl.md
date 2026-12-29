@@ -52,7 +52,7 @@ Key analytics, KV cache monitoring and the cache simulator. `%R~*` grants read-o
 %R~* +scan +type +ttl +pttl +exists +memory|usage +object|freq +object|idletime +strlen +llen +hlen +scard +zcard +xlen +readonly
 ```
 
-`READONLY` matters on a cluster: without it, a key analytics scan that can only reach a replica gets `MOVED` for every key it probes.
+`READONLY` matters on a cluster: without it, a key analytics scan that can only reach a replica gets `MOVED` for every key it probes. It is sent to replicas only.
 
 ### Hot shard keys
 
