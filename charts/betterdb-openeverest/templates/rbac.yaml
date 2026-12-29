@@ -8,11 +8,16 @@ Secrets the instances point at. No write access to any database CR. With
 watchNamespaces empty this is cluster-wide, the plugin-user-management model;
 with a list it becomes one Role per namespace. The kube-system namespace is
 readable only to take its UID as the cluster id BetterDB keys history on.
+Pods are listed for the memory limit of each Valkey node's pod, which the
+server itself does not report; rbac.readPods=false turns that off.
 */ -}}
 {{- $readRules := list
   (dict "apiGroups" (list "core.openeverest.io") "resources" (list "instances") "verbs" (list "get" "list" "watch"))
   (dict "apiGroups" (list "") "resources" (list "secrets") "verbs" (list "get" "list" "watch"))
 -}}
+{{- if eq (include "betterdb-openeverest.readPods" .) "true" }}
+{{- $readRules = append $readRules (dict "apiGroups" (list "") "resources" (list "pods") "verbs" (list "list")) }}
+{{- end }}
 {{- if .Values.watchNamespaces }}
 {{- range .Values.watchNamespaces }}
 ---

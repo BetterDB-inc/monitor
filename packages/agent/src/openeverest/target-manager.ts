@@ -3,6 +3,7 @@ import { Informer, KubeApiError, KubeClient, KubeObject, sleep } from './kube-cl
 import { InstanceTarget, CloudSettings, TargetStatus } from './instance-target';
 import { TargetStore, targetKey } from './target-store';
 import { loadFingerprintKey } from './fingerprint-key';
+import { PodReader } from './pod-memory';
 import { HttpError, InstanceView, PluginBackend, SettingsView } from './plugin-server';
 import { dashboardUrlSettings, type OpenEverestConfig } from './config';
 import { decodeSecretValue, SecretLike } from './connection-secret';
@@ -38,6 +39,7 @@ export interface TargetManagerOptions {
 export class TargetManager implements PluginBackend {
   private readonly targets = new Map<string, InstanceTarget>();
   private readonly store: TargetStore;
+  private readonly pods: PodReader;
   private instanceInformers: Informer<Instance>[] = [];
   private readonly syncedInformers = new Set<Informer<Instance>>();
   private settingsInformer: Informer<Secret> | null = null;
@@ -53,6 +55,9 @@ export class TargetManager implements PluginBackend {
 
   constructor(private readonly options: TargetManagerOptions) {
     this.store = new TargetStore(options.kube, options.config.targetsConfigMap);
+    // A read is reused for a little under one rediscovery interval: the
+    // instances of a namespace share it, and none works from an older one.
+    this.pods = new PodReader(options.kube, { enabled: options.config.readPods, reuseMs: options.config.rediscoverIntervalMs * 0.9 });
     const fallback = options.config.fallbackSettings;
     if (fallback) this.streamKey = streamKeyOf(fallback);
     if (options.config.fallbackDashboard?.dashboardUrlRejected) options.log('BetterDB settings: BETTERDB_DASHBOARD_URL is not an http(s) URL without credentials, ignored');
@@ -245,6 +250,7 @@ export class TargetManager implements PluginBackend {
       target = new InstanceTarget({
         ref,
         kube: this.options.kube,
+        pods: this.pods,
         settings: () => this.currentSettings(),
         clusterId: this.clusterId,
         cloudCa: this.options.config.cloudCa,

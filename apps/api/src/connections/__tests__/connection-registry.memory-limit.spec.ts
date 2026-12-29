@@ -478,6 +478,34 @@ describe('ConnectionRegistry memory limit', () => {
       expect(source.limitBytes).toHaveBeenCalledWith('a', '10.0.0.1:6379');
     });
 
+    it("takes the limit the connection's agent read from the node's pod", () => {
+      const { registry } = build();
+      const identity = {
+        platform: 'openeverest' as const,
+        cluster: 'main',
+        namespace: 'db',
+        instance: 'cache',
+        node: 'cache-0',
+      };
+      put(registry, { id: 'a', agentIdentity: { ...identity, memoryLimitBytes: 768 * MiB } });
+      put(registry, { id: 'b', agentIdentity: identity });
+      put(registry, {
+        id: 'c',
+        memoryLimitBytes: 512 * MiB,
+        agentIdentity: { ...identity, memoryLimitBytes: 768 * MiB },
+      });
+
+      expect(registry.knownMemoryLimit('a', 'h:1')).toEqual({
+        bytes: 768 * MiB,
+        basis: 'platform',
+      });
+      expect(registry.knownMemoryLimit('b', 'h:1')).toBeNull();
+      expect(registry.knownMemoryLimit('c', 'h:1')).toEqual({
+        bytes: 512 * MiB,
+        basis: 'explicit',
+      });
+    });
+
     it("takes the connection's limit ahead of the platform's, also when it comes from the seed", () => {
       const { registry } = build();
       put(registry, { id: 'seed', memoryLimitBytes: 768 * MiB });

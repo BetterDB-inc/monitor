@@ -34,10 +34,20 @@ export interface DiscoveredNode {
   connectionId?: string;
 }
 
+export interface ExternalUpstream {
+  address: string;
+  linkStatus?: string;
+  lastIoSecondsAgo?: number;
+  connectionId?: string;
+  offsetBehind?: number;
+}
+
 export interface NodeStats {
   nodeId: string;
   nodeAddress: string;
   role: 'master' | 'replica';
+  selfReportedRole?: 'master' | 'replica';
+  externalUpstream?: ExternalUpstream;
   memoryUsed: number;
   memoryPeak: number;
   memoryFragmentationRatio: number;
