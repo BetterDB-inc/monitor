@@ -644,6 +644,41 @@ export function withReplicaView(window: DivergenceWindow): Required<DivergenceWi
   return { ...window, replicaGapBytes: window.replicaGapBytes ?? null, replicaView: window.replicaView ?? null };
 }
 
+const OBSERVED_RANK: Record<ReplicaObservedLevel, number> = {
+  unobserved: 0,
+  none: 1,
+  behind: 2,
+  warning: 3,
+  critical: 4,
+};
+
+export function mergeReplicaHistories(histories: ReplicaDivergenceHistory[][]): ReplicaDivergenceHistory[] {
+  const byReplica = new Map<string, ReplicaDivergenceHistory[]>();
+  for (const entry of histories.flat()) {
+    byReplica.set(entry.replica, [...(byReplica.get(entry.replica) ?? []), entry]);
+  }
+  return [...byReplica.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([replica, entries]) => {
+      const current = entries.reduce((best, entry) => {
+        const rank = OBSERVED_RANK[entry.level] - OBSERVED_RANK[best.level];
+        const newer = (entry.latest?.end ?? -Infinity) > (best.latest?.end ?? -Infinity);
+        return rank > 0 || (rank === 0 && newer) ? entry : best;
+      });
+      // Two connections can track one replica over the same period (a seed and
+      // its own node registered beside it), which would double the series.
+      // Taking every tracker's windows by earliest end and keeping those that
+      // start at or after the last kept end gives the longest series without
+      // overlap, whatever order the trackers came in.
+      const windows: Required<DivergenceWindow>[] = [];
+      for (const window of entries.flatMap((entry) => entry.windows).sort((a, b) => a.end - b.end)) {
+        const last = windows[windows.length - 1];
+        if (!last || window.start >= last.end) windows.push(window);
+      }
+      return { replica, level: current.level, latest: current.latest, windows };
+    });
+}
+
 export function divergenceWindowsHeld(
   state: DivergenceConnectionState | undefined,
   startTime: number,
