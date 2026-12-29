@@ -1,6 +1,7 @@
 import { Global, Logger, Module } from '@nestjs/common';
 import { StorageModule } from '@app/storage/storage.module';
 import { ConnectionsModule } from '@app/connections/connections.module';
+import { ClusterModule } from '@app/cluster/cluster.module';
 import { AgentTokenGuard } from '@app/common/guards/agent-token.guard';
 import { createAgentTokenProviders } from '@app/common/guards/agent-token-providers';
 import { CacheProposalService } from './cache-proposal.service';
@@ -21,7 +22,7 @@ const tokenProviders = createAgentTokenProviders(logger, () => {
 
 @Global()
 @Module({
-  imports: [StorageModule, ConnectionsModule],
+  imports: [StorageModule, ConnectionsModule, ClusterModule],
   controllers: [CacheProposalController, CacheProposalMcpController],
   providers: [
     AgentTokenGuard,

@@ -84,6 +84,14 @@ On a cluster these keys live on different primaries, and the seed connection rea
 +asking
 ```
 
+When the seed connection uses a database other than 0, the reads on the other primaries switch to it inside a transaction, which also needs:
+
+```
++select +multi +exec
+```
+
+A user limited to some databases (Valkey 9.0 and later) needs database 0 on them as well: the connections there are shared and go back to it after each read.
+
 An agent connection reads only the node the agent is attached to. A registry on another primary is not discovered through it, and granting these rules on every primary does not change that. A node connection that a cluster seed adopted shows no instances itself: the seed shows them.
 
 ### ACL auditing

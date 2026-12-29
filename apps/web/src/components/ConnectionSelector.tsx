@@ -2017,7 +2017,8 @@ function ValkeyInstancesTab({
           </div>
           <p className="text-xs text-muted-foreground">
             The name becomes the public hostname, so it must be unique and at most{' '}
-            {VALKEY_NAME_MAX_LENGTH} characters. One instance per workspace for now.
+            {VALKEY_NAME_MAX_LENGTH} characters. One instance per workspace for now. Creating it
+            restarts your workspace, which does not answer for a short time.
           </p>
         </form>
       )}

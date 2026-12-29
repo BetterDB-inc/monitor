@@ -11,6 +11,10 @@ import type {
 import type { StoragePort } from '../../common/interfaces/storage-port.interface';
 import type { ConnectionContext } from '../../common/services/multi-connection-poller';
 import { Logger } from '@nestjs/common';
+import { parseVectorIndexInfo } from '../../database/parsers/vector-index.parser';
+import { readAiIndex } from '../cluster-index-info';
+import { TraceCorrelationService } from '../trace-correlation.service';
+import type { StoredOtelSpan } from '@betterdb/shared';
 
 const loggerOf = (svc: DiscoveryReaderService) => (svc as unknown as { logger: Logger }).logger;
 const poll = (svc: AiObservabilityService, ctx: ConnectionContext) =>
@@ -65,6 +69,13 @@ function makeCluster(opts: {
   // Keys already moved to the node a slot is migrating to: ASK from the owner.
   asking?: Record<string, string>;
   topologies?: DiscoveredNode[][];
+  // The database the seed's client selected; the other nodes' clients are in 0.
+  database?: number;
+  // Nodes with database 0 only (`cluster-databases 1`).
+  oneDatabase?: string[];
+  dbType?: 'valkey' | 'redis';
+  // FT.INFO replies by node and index name; a node without one has no such index.
+  indexes?: Record<string, Record<string, unknown[]>>;
 }) {
   const seed = opts.seed ?? 'n1';
   const data: Record<string, unknown> = opts.data ?? {
@@ -95,46 +106,94 @@ function makeCluster(opts: {
     return data[key] ?? null;
   };
 
+  // The database each command was answered in, by node.
+  const databases: Array<{ node: string; command: string; database: number }> = [];
+  const selected: Record<string, number> = { [seed]: opts.database ?? 0 };
+  const run = (node: string, command: string, key: string): unknown => {
+    databases.push({ node, command, database: selected[node] ?? 0 });
+    if (command.startsWith('FT.')) {
+      calls.push({ node, command, key });
+      const info = opts.indexes?.[node]?.[key];
+      if (!info) throw new Error(`Index with name '${key}' not found in database 0`);
+      return info;
+    }
+    return answer(node, command, key);
+  };
+
+  const closed: Record<string, Array<() => void>> = {};
+  const clients: Record<string, unknown> = {};
   const raw = (node: string) => ({
-    call: async (command: string, key: string) => answer(node, command, key),
+    options: { db: node === seed ? (opts.database ?? 0) : 0 },
+    once: (_event: 'close', listener: () => void) => {
+      closed[node] = [...(closed[node] ?? []), listener];
+    },
+    call: async (command: string, key: string) => run(node, command, key),
     pipeline: () => {
-      const queued: Array<() => unknown> = [];
+      const queued: Array<[string, string | number | undefined]> = [];
       const chain = {
-        call: (command: string, key?: string) => {
-          queued.push(() => {
-            if (command === 'ASKING') {
-              asked.add(node);
-              return 'OK';
-            }
-            return answer(node, command, key as string);
-          });
+        call: (command: string, key?: string | number) => {
+          queued.push([command, key]);
           return chain;
         },
-        exec: async () =>
-          queued.map((run) => {
-            try {
-              return [null, run()];
-            } catch (err) {
-              return [err, null];
+        // As the server answers: inside MULTI a command is queued, or refused
+        // right away with a redirect, which makes EXEC discard the rest.
+        exec: async () => {
+          const replies: Array<[unknown, unknown]> = [];
+          let transaction: unknown[] | null = null;
+          let discarded = false;
+          const before = selected[node] ?? 0;
+          for (const [command, key] of queued) {
+            if (command === 'ASKING') {
+              asked.add(node);
+              replies.push([null, 'OK']);
+            } else if (command === 'MULTI') {
+              transaction = [];
+              replies.push([null, 'OK']);
+            } else if (command === 'EXEC') {
+              if (discarded) selected[node] = before;
+              replies.push(discarded ? [new Error('EXECABORT'), null] : [null, transaction]);
+              transaction = null;
+            } else if (command === 'SELECT') {
+              const refused = opts.oneDatabase?.includes(node) && Number(key) !== 0;
+              const reply = refused ? new Error('ERR DB index is out of range') : 'OK';
+              if (!refused) selected[node] = Number(key);
+              transaction?.push(reply);
+              if (transaction) replies.push([null, 'QUEUED']);
+              else replies.push(refused ? [reply, null] : [null, reply]);
+            } else {
+              try {
+                const reply = run(node, command, key as string);
+                transaction?.push(reply);
+                replies.push([null, transaction ? 'QUEUED' : reply]);
+              } catch (err) {
+                if (transaction) discarded = true;
+                replies.push([err, null]);
+              }
             }
-          }),
+          }
+          return replies;
+        },
       };
       return chain;
     },
   });
 
+  const ownRaw = raw(seed);
   const seedClient = {
     isConnected: () => true,
-    call: async (command: string, args: string[]) => answer(seed, command, args[0]),
-    getClient: () => raw(seed),
+    call: async (command: string, args: string[]) => run(seed, command, args[0]),
+    getClient: () => ownRaw,
     getCapabilities: () => ({
       clusterEnabled: opts.clusterEnabled ?? true,
-      hasVectorSearch: false,
+      hasVectorSearch: opts.indexes !== undefined,
+      dbType: opts.dbType ?? 'valkey',
     }),
+    getVectorIndexInfo: async (name: string) =>
+      parseVectorIndexInfo(name, run(seed, 'FT.INFO', name) as unknown[]),
   };
 
   const configs: Record<string, unknown> = {
-    seed: { id: 'seed', host: opts.agent ? 'agent' : '10.0.0.1' },
+    seed: { id: 'seed', name: 'prod cluster', host: opts.agent ? 'agent' : '10.0.0.1' },
     member: {
       id: 'member',
       host: '10.0.0.2',
@@ -159,12 +218,27 @@ function makeCluster(opts: {
     forgetTopology: jest.fn(() => {
       current = topologies.shift() ?? current;
     }),
-    getNodeConnection: jest.fn(async (nodeId: string) => raw(nodeId)),
+    getNodeConnection: jest.fn(async (nodeId: string) => (clients[nodeId] ??= raw(nodeId))),
   } as unknown as ClusterDiscoveryService;
 
   const keys = new AiKeyRouter(registry, clusterDiscovery);
   const discovery = new DiscoveryReaderService(registry, keys);
-  return { keys, discovery, registry, clusterDiscovery, seedClient, calls };
+  // The node drops its connection; the pool keeps the client, which reconnects.
+  const reconnect = (node: string) => {
+    for (const listener of (closed[node] ?? []).splice(0)) listener();
+    selected[node] = 0;
+  };
+  return {
+    keys,
+    discovery,
+    registry,
+    clusterDiscovery,
+    seedClient,
+    calls,
+    databases,
+    selected,
+    reconnect,
+  };
 }
 
 describe('AiKeyRouter', () => {
@@ -293,6 +367,322 @@ describe('AiKeyRouter', () => {
   });
 });
 
+describe('AiKeyRouter.clientFor', () => {
+  it("reads each key on its own primary, with the raw client's replies", async () => {
+    const { keys, calls } = makeCluster({ seed: 'n1' });
+    const client = keys.clientFor('seed');
+
+    await expect(client.hgetall(REGISTRY_KEY)).resolves.toEqual({ [FIELD]: MARKER });
+    await expect(client.get(HEARTBEAT)).resolves.toBe('2026-12-22T00:00:00.000Z');
+    await expect(client.hgetall(STATS)).resolves.toEqual({ 'llm:hits': '7', 'llm:misses': '3' });
+    await expect(client.hgetall('absent:__stats')).resolves.toEqual({});
+
+    expect(calls.slice(0, 3).map((c) => c.node)).toEqual(['n2', 'n1', 'n3']);
+  });
+
+  it('follows MOVED and answers ASK, as the reader does', async () => {
+    const moved = makeCluster({
+      seed: 'n1',
+      servedBy: (key) => (key === REGISTRY_KEY ? 'n3' : key === HEARTBEAT ? 'n1' : 'n3'),
+    });
+    await expect(moved.keys.clientFor('seed').hgetall(REGISTRY_KEY)).resolves.toEqual({
+      [FIELD]: MARKER,
+    });
+
+    const asking = makeCluster({ seed: 'n1', asking: { [REGISTRY_KEY]: 'n3' } });
+    await expect(asking.keys.clientFor('seed').hgetall(REGISTRY_KEY)).resolves.toEqual({
+      [FIELD]: MARKER,
+    });
+  });
+
+  it("is the connection's own client outside cluster mode and through an agent", () => {
+    for (const opts of [{ clusterEnabled: false }, { agent: true }]) {
+      const { keys, seedClient, clusterDiscovery } = makeCluster(opts);
+      expect(keys.clientFor('seed')).toBe(seedClient.getClient());
+      expect(keys.commandsFor('seed')).toBe(seedClient.getClient());
+      expect(clusterDiscovery.discoverNodes).not.toHaveBeenCalled();
+    }
+  });
+
+  it("reads a member's keys on their primaries too", async () => {
+    const { keys } = makeCluster({ seed: 'n2' });
+
+    await expect(keys.clientFor('member').get(HEARTBEAT)).resolves.toBe('2026-12-22T00:00:00.000Z');
+  });
+});
+
+describe('AiKeyRouter.commandsFor', () => {
+  it('sends a command with a key to the primary that owns it', async () => {
+    const { keys, calls } = makeCluster({ seed: 'n1' });
+
+    await expect(keys.commandsFor('seed').call('HGETALL', STATS)).resolves.toEqual([
+      'llm:hits',
+      '7',
+      'llm:misses',
+      '3',
+    ]);
+    expect(calls).toEqual([{ node: 'n3', command: 'HGETALL', key: STATS }]);
+  });
+
+  it("keeps a search on the connection's own node", async () => {
+    const { keys, calls } = makeCluster({ seed: 'n2', indexes: { n2: { 'mem:idx': [1, 'doc'] } } });
+
+    await expect(keys.commandsFor('seed').call('FT.SEARCH', 'mem:idx', '*')).resolves.toEqual([
+      1,
+      'doc',
+    ]);
+    expect(calls).toEqual([{ node: 'n2', command: 'FT.SEARCH', key: 'mem:idx' }]);
+  });
+
+  it('answers FT.INFO with the documents of every primary of a Valkey cluster', async () => {
+    const indexes = {
+      n1: { 'mem:idx': ['index_name', 'mem:idx', 'num_docs', 1] },
+      n3: { 'mem:idx': ['index_name', 'mem:idx', 'num_docs', 6] },
+    };
+    const valkey = makeCluster({ seed: 'n2', indexes });
+    await expect(valkey.keys.commandsFor('seed').call('FT.INFO', 'mem:idx')).resolves.toEqual([
+      'index_name',
+      'mem:idx',
+      'num_docs',
+      7,
+    ]);
+    await expect(valkey.keys.commandsFor('seed').call('FT.INFO', 'other')).rejects.toThrow(
+      "Index with name 'other' not found",
+    );
+
+    const redis = makeCluster({ seed: 'n1', dbType: 'redis', indexes });
+    await expect(redis.keys.commandsFor('seed').call('FT.INFO', 'mem:idx')).resolves.toEqual([
+      'index_name',
+      'mem:idx',
+      'num_docs',
+      1,
+    ]);
+  });
+
+  it.each(['SCAN', 'DEL', 'MULTI', 'EXEC', 'unlink'])(
+    'refuses %s, which one node answers for a part of the cluster only',
+    async (command) => {
+      const { keys, calls } = makeCluster({ seed: 'n1' });
+
+      await expect(keys.commandsFor('seed').call(command, 'a', 'b')).rejects.toThrow(
+        `${command.toUpperCase()} is not sent to one node of a cluster`,
+      );
+      expect(calls).toEqual([]);
+    },
+  );
+});
+
+describe("the seed's database on the other primaries", () => {
+  it("reads a key there in the seed's database and leaves the client in database 0", async () => {
+    const { keys, databases, selected } = makeCluster({ seed: 'n1', database: 2 });
+    const client = keys.clientFor('seed');
+
+    await expect(client.hgetall(REGISTRY_KEY)).resolves.toEqual({ [FIELD]: MARKER });
+    await expect(client.get(HEARTBEAT)).resolves.toBe('2026-12-22T00:00:00.000Z');
+
+    expect(databases).toEqual([
+      { node: 'n2', command: 'HGETALL', database: 2 },
+      { node: 'n1', command: 'GET', database: 2 },
+    ]);
+    expect(selected).toEqual({ n1: 2, n2: 0 });
+  });
+
+  it('follows a redirect that discards the transaction, and stays in database 0', async () => {
+    const { keys, databases, selected } = makeCluster({
+      seed: 'n1',
+      database: 2,
+      servedBy: (key) => (key === REGISTRY_KEY ? 'n3' : 'n1'),
+    });
+
+    await expect(keys.clientFor('seed').hgetall(REGISTRY_KEY)).resolves.toEqual({
+      [FIELD]: MARKER,
+    });
+
+    expect(databases[databases.length - 1]).toEqual({
+      node: 'n3',
+      command: 'HGETALL',
+      database: 2,
+    });
+    expect(selected).toEqual({ n1: 2, n2: 0, n3: 0 });
+  });
+
+  it("answers ASK in the seed's database", async () => {
+    const { keys, databases, selected } = makeCluster({
+      seed: 'n1',
+      database: 2,
+      asking: { [REGISTRY_KEY]: 'n3' },
+    });
+
+    await expect(keys.clientFor('seed').hgetall(REGISTRY_KEY)).resolves.toEqual({
+      [FIELD]: MARKER,
+    });
+
+    expect(databases[databases.length - 1]).toEqual({
+      node: 'n3',
+      command: 'HGETALL',
+      database: 2,
+    });
+    expect(selected.n3).toBe(0);
+  });
+
+  it('runs nothing on a node that does not have that database', async () => {
+    const { keys, databases, selected } = makeCluster({
+      seed: 'n1',
+      database: 2,
+      oneDatabase: ['n2'],
+    });
+
+    await expect(keys.clientFor('seed').hgetall(REGISTRY_KEY)).rejects.toThrow(
+      'DB index is out of range',
+    );
+
+    expect(databases).toEqual([]);
+    expect(selected.n2 ?? 0).toBe(0);
+  });
+
+  it('asks again after a reconnect: the node can be back with fewer databases', async () => {
+    const oneDatabase: string[] = [];
+    const { keys, databases, reconnect } = makeCluster({ seed: 'n1', database: 2, oneDatabase });
+    const client = keys.clientFor('seed');
+    await client.hgetall(REGISTRY_KEY);
+    expect(databases).toHaveLength(1);
+
+    oneDatabase.push('n2');
+    reconnect('n2');
+
+    await expect(client.hgetall(REGISTRY_KEY)).rejects.toThrow('DB index is out of range');
+    expect(databases).toHaveLength(1);
+  });
+
+  it('sends no SELECT when the seed is in database 0', async () => {
+    const { keys, clusterDiscovery } = makeCluster({ seed: 'n1' });
+    const pipelines: string[] = [];
+    (clusterDiscovery.getNodeConnection as jest.Mock).mockImplementationOnce(async () => ({
+      call: async () => [FIELD, MARKER],
+      pipeline: () => pipelines.push('pipeline'),
+    }));
+
+    await keys.clientFor('seed').hgetall(REGISTRY_KEY);
+
+    expect(pipelines).toEqual([]);
+  });
+});
+
+describe('readAiIndex', () => {
+  const info = (docs: number, sizeMb: number, state = 'ready') => [
+    'num_docs',
+    docs,
+    'vector_index_sz_mb',
+    sizeMb,
+    'state',
+    state,
+  ];
+
+  it('sums the parts of an index over the primaries of a Valkey cluster', async () => {
+    const cluster = makeCluster({
+      seed: 'n2',
+      indexes: { n1: { idx: info(12, 1) }, n2: { idx: info(10, 2) }, n3: { idx: info(8, 0.5) } },
+    });
+
+    await expect(
+      readAiIndex(cluster.keys, 'seed', cluster.seedClient as never, 'idx'),
+    ).resolves.toEqual({ numDocs: 30, memorySizeMb: 3.5, indexingState: 'indexed' });
+  });
+
+  it('counts only the primaries the index was created on', async () => {
+    const cluster = makeCluster({ seed: 'n2', indexes: { n3: { idx: info(8, 0.5) } } });
+
+    const read = await readAiIndex(cluster.keys, 'seed', cluster.seedClient as never, 'idx');
+
+    expect(read.numDocs).toBe(8);
+  });
+
+  it('is indexing while any primary is', async () => {
+    const cluster = makeCluster({
+      seed: 'n1',
+      indexes: { n1: { idx: info(1, 1) }, n2: { idx: info(1, 1, 'backfilling') } },
+    });
+
+    const read = await readAiIndex(cluster.keys, 'seed', cluster.seedClient as never, 'idx');
+
+    expect(read.indexingState).toBe('indexing');
+  });
+
+  it('fails when no primary has the index, or one cannot be read', async () => {
+    const none = makeCluster({ seed: 'n1', indexes: {} });
+    await expect(readAiIndex(none.keys, 'seed', none.seedClient as never, 'idx')).rejects.toThrow(
+      "Index with name 'idx' not found",
+    );
+
+    const down = makeCluster({ seed: 'n1', indexes: { n1: { idx: info(5, 1) } } });
+    (down.clusterDiscovery.getNodeConnection as jest.Mock).mockRejectedValue(
+      new Error('connect ECONNREFUSED'),
+    );
+    await expect(readAiIndex(down.keys, 'seed', down.seedClient as never, 'idx')).rejects.toThrow(
+      'ECONNREFUSED',
+    );
+  });
+
+  it('fails when a primary left the topology, which is no missing index', async () => {
+    const gone = makeCluster({ seed: 'n1', indexes: { n1: { idx: info(5, 1) } } });
+    (gone.clusterDiscovery.getNodeConnection as jest.Mock).mockRejectedValue(
+      new Error('Node n2 not found in cluster'),
+    );
+    await expect(readAiIndex(gone.keys, 'seed', gone.seedClient as never, 'idx')).rejects.toThrow(
+      'not found in cluster',
+    );
+  });
+
+  it('reads Redis once: it answers for the cluster from any node', async () => {
+    const cluster = makeCluster({
+      seed: 'n2',
+      dbType: 'redis',
+      indexes: { n1: { idx: info(12, 1) }, n2: { idx: info(30, 2) } },
+    });
+
+    const read = await readAiIndex(cluster.keys, 'seed', cluster.seedClient as never, 'idx');
+
+    expect(read.numDocs).toBe(30);
+    expect(cluster.calls).toEqual([{ node: 'n2', command: 'FT.INFO', key: 'idx' }]);
+  });
+
+  it("reads the index in the seed's database on the other primaries", async () => {
+    const cluster = makeCluster({
+      seed: 'n1',
+      database: 2,
+      indexes: { n1: { idx: info(1, 1) }, n2: { idx: info(2, 1) }, n3: { idx: info(3, 1) } },
+    });
+
+    await readAiIndex(cluster.keys, 'seed', cluster.seedClient as never, 'idx');
+
+    expect(cluster.databases.map((read) => read.database)).toEqual([2, 2, 2]);
+    expect(cluster.selected).toEqual({ n1: 2, n2: 0, n3: 0 });
+  });
+});
+
+describe('TraceCorrelationService on a cluster', () => {
+  it("checks a span's key on the primary that owns it", async () => {
+    const key = `${FIELD}:llm:abc`;
+    const cluster = makeCluster({ seed: 'n1', data: { [key]: 1 } });
+    const owner = cluster.clusterDiscovery.discoverNodes as jest.Mock;
+    const span = {
+      spanId: 'a',
+      scopeName: '@betterdb/agent-cache',
+      attributes: JSON.stringify({ 'cache.hit': false, 'cache.key': key }),
+    } as StoredOtelSpan;
+    const storage = { getOtelTraceSpans: jest.fn(async () => [span]) } as unknown as StoragePort;
+    const svc = new TraceCorrelationService(storage, cluster.registry, cluster.keys);
+
+    const [correlation] = await svc.correlateTrace('t1', 'seed');
+
+    expect(correlation.keyExistsNow).toBe(true);
+    expect(owner).toHaveBeenCalled();
+    const nodes = new Set(cluster.calls.map((c) => c.node));
+    expect(nodes.size).toBe(1);
+    expect(nodes.has('n1')).toBe(calculateSlot(key) <= 5460);
+  });
+});
+
 describe('AiObservabilityService on a cluster', () => {
   function makePoller(cluster: ReturnType<typeof makeCluster>) {
     const saved: Array<{ connectionId: string; samples: Partial<StoredAiCacheSample>[] }> = [];
@@ -343,5 +733,13 @@ describe('AiObservabilityService on a cluster', () => {
 
     await expect(svc.getInstances('seed')).resolves.toHaveLength(1);
     await expect(svc.getInstances('member')).resolves.toEqual([]);
+  });
+
+  it("names the seed that shows a member's instances", () => {
+    const { svc } = makePoller(makeCluster({ seed: 'n1' }));
+
+    expect(svc.shownOn('member')).toEqual({ connectionId: 'seed', name: 'prod cluster' });
+    expect(svc.shownOn('seed')).toBeNull();
+    expect(makePoller(makeCluster({ member: false })).svc.shownOn('member')).toBeNull();
   });
 });

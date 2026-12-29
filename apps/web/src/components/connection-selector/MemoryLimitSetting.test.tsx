@@ -215,4 +215,39 @@ describe('MemoryLimitSetting', () => {
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
   });
+
+  it('sends nothing for an untouched field after the limit changed elsewhere', () => {
+    const onSave = vi.fn();
+    const { rerender } = render(
+      <MemoryLimitSetting
+        connection={connection({ memoryLimitBytes: 500_000_000 })}
+        onSave={onSave}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+    rerender(
+      <MemoryLimitSetting
+        connection={connection({ memoryLimitBytes: 512 * MIB })}
+        onSave={onSave}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByTestId('memory-limit-conn-1')).toHaveTextContent('512 MiB');
+  });
+
+  it('takes no typing while it saves', async () => {
+    let finish: () => void = () => undefined;
+    const onSave = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)));
+    render(<MemoryLimitSetting connection={connection()} onSave={onSave} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+    const field = screen.getByLabelText('Memory limit in MiB');
+    fireEvent.change(field, { target: { value: '768' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(field).toBeDisabled();
+
+    finish();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Set' })).toBeInTheDocument());
+  });
 });

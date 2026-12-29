@@ -1,5 +1,6 @@
 import { McpMemoryService } from '../mcp-memory.service';
 import type { ConnectionRegistry } from '../../../connections/connection-registry.service';
+import { ownClientKeys } from '../../../ai-observability/__tests__/own-client-keys';
 
 function makeRegistry(call: jest.Mock): ConnectionRegistry {
   return {
@@ -22,7 +23,7 @@ describe('McpMemoryService.discoverStores', () => {
     const call = jest.fn(async (cmd: string) =>
       cmd === 'HGETALL' ? ['demo_sc:mem', marker, 'other', cacheMarker] : 'OK',
     );
-    const svc = new McpMemoryService(makeRegistry(call));
+    const svc = new McpMemoryService(ownClientKeys(makeRegistry(call)));
 
     const stores = await svc.discoverStores('inst1');
 
@@ -57,7 +58,7 @@ describe('McpMemoryService read delegations', () => {
     const call = jest.fn(async (cmd: string, ..._args: unknown[]) =>
       cmd === 'FT.SEARCH' ? reply : 'OK',
     );
-    const svc = new McpMemoryService(makeRegistry(call));
+    const svc = new McpMemoryService(ownClientKeys(makeRegistry(call)));
 
     const res = await svc.list('inst1', 'demo', { threadId: 't1' });
 
@@ -92,7 +93,7 @@ describe('McpMemoryService read delegations', () => {
       }
       return 'OK';
     });
-    const svc = new McpMemoryService(makeRegistry(call));
+    const svc = new McpMemoryService(ownClientKeys(makeRegistry(call)));
 
     // Caller does NOT opt out of reinforcement; the read endpoint must force it off.
     const hits = await svc.recall('inst1', 'demo', [0, 1, 0, 0, 0, 0, 0, 0], {
@@ -123,7 +124,7 @@ describe('McpMemoryService read delegations', () => {
       }
       return 'OK';
     });
-    const svc = new McpMemoryService(makeRegistry(call));
+    const svc = new McpMemoryService(ownClientKeys(makeRegistry(call)));
 
     const stats = await svc.stats('inst1', 'demo');
 

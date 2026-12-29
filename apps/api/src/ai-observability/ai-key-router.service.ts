@@ -12,6 +12,64 @@ export interface KeyReader {
   call(command: string, args: string[]): Promise<unknown>;
 }
 
+type Arg = string | number | Buffer;
+
+/**
+ * Commands as the raw client takes them, for a library that is handed a
+ * client (the agent memory store). A command with a key goes to the primary
+ * that owns it; an FT.* command has none and stays on the connection's own
+ * node, where the search module answers for the cluster when its coordinator
+ * is on.
+ */
+export interface KeyCommands {
+  call(command: string, ...args: Arg[]): Promise<unknown>;
+}
+
+/** The single-key reads the cache services use, with the raw client's replies. */
+export interface AiKeyClient {
+  get(key: string): Promise<string | null>;
+  hget(key: string, field: string): Promise<string | null>;
+  hgetall(key: string): Promise<Record<string, string>>;
+  lrange(key: string, start: number | string, stop: number | string): Promise<string[]>;
+  zrange(key: string, ...args: Arg[]): Promise<string[]>;
+  zrangebyscore(key: string, ...args: Arg[]): Promise<string[]>;
+  exists(key: string): Promise<number>;
+  ttl(key: string): Promise<number>;
+}
+
+/** One primary of the connection's cluster, for a read every primary answers for itself. */
+export interface PrimaryCommands {
+  address: string;
+  call(command: string, ...args: Arg[]): Promise<unknown>;
+}
+
+// Commands a library may send that name no key, or more than one: sent to one
+// node they would read or change only a part of the cluster.
+const NOT_ROUTED: ReadonlySet<string> = new Set([
+  'MULTI',
+  'EXEC',
+  'DISCARD',
+  'WATCH',
+  'SCAN',
+  'KEYS',
+  'DEL',
+  'UNLINK',
+  'MGET',
+  'MSET',
+  'EVAL',
+  'EVALSHA',
+]);
+
+function pairsToObject(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (Array.isArray(raw)) {
+    for (let i = 0; i + 1 < raw.length; i += 2) out[String(raw[i])] = String(raw[i + 1]);
+  } else if (raw !== null && typeof raw === 'object') {
+    for (const [field, value] of Object.entries(raw)) out[field] = String(value);
+  }
+  return out;
+}
+
 const REDIRECT = /^(MOVED|ASK) \d+ (\S+)/;
 
 /** The redirect a reply error carries, or null when it is another error. */
@@ -111,6 +169,12 @@ export class AiKeyRouter {
     return this.readingSeed(connectionId) !== null;
   }
 
+  /** The seed that reads the AI instances for this member, or null when it reads its own. */
+  seedOf(connectionId: string | undefined): { connectionId: string; name: string } | null {
+    const seed = this.readingSeed(connectionId);
+    return seed ? { connectionId: seed.id, name: seed.name } : null;
+  }
+
   // The seed that reads the AI instances for this member, or null when the
   // connection reads its own: it is no member, or a retired one, or its seed
   // is not connected, so it is not polled. A seed that is a member too (two
@@ -150,13 +214,118 @@ export class AiKeyRouter {
     this.topologyRereadAt.delete(connectionId);
   }
 
+  // The connection's id when its keys are spread over primaries the monitor
+  // can dial, and null when its own client reads them all.
+  private routedId(connectionId: string | undefined, seed: DatabasePort): string | null {
+    const id = connectionId ?? this.registry.getDefaultId();
+    if (!id || !inClusterMode(seed)) return null;
+    return dialsDataNodes(this.registry.getConfig(id)) ? id : null;
+  }
+
+  /**
+   * The connection's raw client for single-key reads: the client itself
+   * outside cluster mode and through an agent, as readerFor().
+   */
+  clientFor(connectionId?: string): AiKeyClient {
+    const seed = this.registry.get(connectionId);
+    const id = this.routedId(connectionId, seed);
+    if (!id) return seed.getClient() as unknown as AiKeyClient;
+    const call = (command: string, ...args: Arg[]) => this.route(id, seed, command, args);
+    return {
+      get: (key) => call('GET', key) as Promise<string | null>,
+      hget: (key, field) => call('HGET', key, field) as Promise<string | null>,
+      hgetall: async (key) => pairsToObject(await call('HGETALL', key)),
+      lrange: (key, start, stop) => call('LRANGE', key, start, stop) as Promise<string[]>,
+      zrange: (key, ...args) => call('ZRANGE', key, ...args) as Promise<string[]>,
+      zrangebyscore: (key, ...args) => call('ZRANGEBYSCORE', key, ...args) as Promise<string[]>,
+      exists: (key) => call('EXISTS', key) as Promise<number>,
+      ttl: (key) => call('TTL', key) as Promise<number>,
+    };
+  }
+
+  /** The connection's raw client for a library that sends commands by name. */
+  commandsFor(connectionId?: string): KeyCommands {
+    const seed = this.registry.get(connectionId);
+    const id = this.routedId(connectionId, seed);
+    if (!id) return seed.getClient() as unknown as KeyCommands;
+    return {
+      call: async (command, ...args) => {
+        const name = command.toUpperCase();
+        if (name === 'FT.INFO' && args.length === 1 && valkeySearchInParts(seed)) {
+          return withDocsSummed(await this.indexInfos(id, String(args[0])));
+        }
+        if (name.startsWith('FT.')) return seed.getClient().call(command, ...args);
+        if (NOT_ROUTED.has(name) || args.length === 0) {
+          throw new Error(`${name} is not sent to one node of a cluster`);
+        }
+        return this.route(id, seed, command, args);
+      },
+    };
+  }
+
+  /**
+   * Every primary of the connection's cluster, for what each holds a part of
+   * (a search index). The connection's own node alone outside cluster mode
+   * and through an agent. Throws when the topology cannot be read: a sum
+   * over the primaries that answered would read as the whole.
+   */
+  async primariesOf(connectionId?: string): Promise<PrimaryCommands[]> {
+    const seed = this.registry.get(connectionId);
+    const own = (address: string): PrimaryCommands => ({
+      address,
+      call: (command, ...args) => seed.getClient().call(command, ...args),
+    });
+    const id = this.routedId(connectionId, seed);
+    if (!id) return [own('')];
+    const nodes = await this.clusterDiscovery.discoverNodes(id);
+    return nodes
+      .filter((node) => node.role === 'master' && node.slots.length > 0)
+      .map((node) =>
+        node.flags.includes('myself')
+          ? own(node.address.split('@')[0])
+          : {
+              address: node.address.split('@')[0],
+              call: async (command: string, ...args: Arg[]) =>
+                onNode(
+                  await this.clusterDiscovery.getNodeConnection(node.id, id),
+                  databaseOf(seed),
+                  false,
+                  command,
+                  args,
+                ),
+            },
+      );
+  }
+
+  /**
+   * FT.INFO of an index from every primary of a Valkey cluster that has it:
+   * each answers for the keys in its own slots, and with the search
+   * coordinator off only the nodes the index was created on have it. A
+   * primary that fails otherwise fails the read, since the parts without it
+   * would read as the whole; with the index on none, the error is theirs.
+   */
+  async indexInfos(connectionId: string | undefined, indexName: string): Promise<unknown[][]> {
+    const found: unknown[][] = [];
+    let missing: unknown;
+    for (const primary of await this.primariesOf(connectionId)) {
+      try {
+        found.push((await primary.call('FT.INFO', indexName)) as unknown[]);
+      } catch (err) {
+        if (!NO_SUCH_INDEX.test(err instanceof Error ? err.message : String(err))) throw err;
+        missing = err;
+      }
+    }
+    if (found.length === 0) throw missing ?? new Error(`Index ${indexName} not found`);
+    return found;
+  }
+
   private async route(
     connectionId: string,
     seed: DatabasePort,
     command: string,
-    args: string[],
+    args: Arg[],
   ): Promise<unknown> {
-    const owner = await this.ownerOf(connectionId, calculateSlot(args[0]));
+    const owner = await this.ownerOf(connectionId, calculateSlot(String(args[0])));
     try {
       return await this.callOn(connectionId, seed, owner, command, args);
     } catch (err) {
@@ -235,13 +404,13 @@ export class AiKeyRouter {
     seed: DatabasePort,
     node: DiscoveredNode | null,
     command: string,
-    args: string[],
+    args: Arg[],
   ): Promise<unknown> {
-    // The seed's own node is read on the seed's client, which keeps its
-    // configured database; the other nodes' clients use database 0.
-    if (!node || node.flags.includes('myself')) return seed.call(command, args);
+    // The seed's own node is read on the seed's client, which is in its
+    // configured database; the other nodes' clients are in database 0.
+    if (!node || node.flags.includes('myself')) return seed.getClient().call(command, ...args);
     const client = await this.clusterDiscovery.getNodeConnection(node.id, connectionId);
-    return client.call(command, ...args);
+    return onNode(client, databaseOf(seed), false, command, args);
   }
 
   private async callAsking(
@@ -249,24 +418,101 @@ export class AiKeyRouter {
     seed: DatabasePort,
     node: DiscoveredNode,
     command: string,
-    args: string[],
+    args: Arg[],
   ): Promise<unknown> {
-    const client: Valkey = node.flags.includes('myself')
+    const own = node.flags.includes('myself');
+    const client: Valkey = own
       ? seed.getClient()
       : await this.clusterDiscovery.getNodeConnection(node.id, connectionId);
-    // One pipeline, so nothing else on this shared client lands between
-    // ASKING and the command it covers.
-    const replies = await client
-      .pipeline()
-      .call('ASKING')
-      .call(command, ...args)
-      .exec();
-    // A refused ASKING is what failed: the command after it is then answered
-    // with a redirect back to the node that sent ASK.
-    const refused = replies?.[0]?.[0];
-    if (refused) throw refused;
-    const [error, reply] = replies?.[1] ?? [new Error('ASKING pipeline returned no reply'), null];
-    if (error) throw error;
-    return reply;
+    return onNode(client, own ? 0 : databaseOf(seed), true, command, args);
   }
+}
+
+// Not a bare `not found`: a node that left the topology is reported that way too.
+const NO_SUCH_INDEX = /index .*not found|unknown index|no such index/i;
+
+/**
+ * Whether each primary holds a part of a search index: Valkey in cluster
+ * mode. Redis answers for the cluster from any node.
+ */
+export function valkeySearchInParts(seed: DatabasePort): boolean {
+  const { clusterEnabled, dbType } = seed.getCapabilities();
+  return clusterEnabled === true && dbType === 'valkey';
+}
+
+// One FT.INFO reply for the parts: the first, with their documents summed.
+function withDocsSummed(parts: unknown[][]): unknown[] {
+  const docsOf = (info: unknown[]) => Number(info[info.indexOf('num_docs') + 1] ?? 0);
+  const [first] = parts;
+  const at = first.indexOf('num_docs');
+  if (at < 0) return first;
+  const summed = [...first];
+  summed[at + 1] = parts.reduce((sum, info) => sum + docsOf(info), 0);
+  return summed;
+}
+
+// The database each node client was seen to have, on the connection it has now.
+const databaseSeen = new WeakMap<Valkey, number>();
+
+// Fails unless the node has this database: `cluster-databases` can differ
+// between nodes, and when a node restarts. In one transaction with the switch
+// back: a user refused database 0 is refused the whole of it, and the client
+// stays where it was.
+async function assertHasDatabase(client: Valkey, database: number): Promise<void> {
+  if (databaseSeen.get(client) === database) return;
+  const replies =
+    (await client
+      .pipeline()
+      .call('MULTI')
+      .call('SELECT', database)
+      .call('SELECT', 0)
+      .call('EXEC')
+      .exec()) ?? [];
+  for (const [error] of replies) if (error) throw error;
+  const selected = replies[replies.length - 1]?.[1];
+  if (!Array.isArray(selected)) throw new Error(`SELECT ${database} got no reply`);
+  for (const reply of selected) if (reply instanceof Error) throw reply;
+  databaseSeen.set(client, database);
+  client.once('close', () => databaseSeen.delete(client));
+}
+
+// The database the connection reads: the one its own client selected.
+function databaseOf(seed: DatabasePort): number {
+  return seed.getActiveDbIndex?.() ?? seed.getClient().options?.db ?? 0;
+}
+
+/**
+ * One command on a node's client. `database` is the one to read when the
+ * client is in database 0 (a pooled node client), and `asking` puts ASKING
+ * ahead of it. Both go in one pipeline, so nothing else on this shared client
+ * lands in between, and the database switch is inside MULTI/EXEC with the
+ * switch back: the client is in database 0 again for its other users whatever
+ * the command answers. A SELECT that fails inside EXEC does not stop the
+ * command after it, which would then run in database 0, so assertHasDatabase()
+ * comes first.
+ */
+async function onNode(
+  client: Valkey,
+  database: number,
+  asking: boolean,
+  command: string,
+  args: Arg[],
+): Promise<unknown> {
+  if (!asking && database === 0) return client.call(command, ...args);
+  if (database !== 0) await assertHasDatabase(client, database);
+  let batch = client.pipeline();
+  if (asking) batch = batch.call('ASKING');
+  if (database !== 0) batch = batch.call('MULTI').call('SELECT', database);
+  batch = batch.call(command, ...args);
+  if (database !== 0) batch = batch.call('SELECT', 0).call('EXEC');
+  const replies = (await batch.exec()) ?? [];
+  // A redirect is answered when the command is queued, ahead of the EXECABORT it causes.
+  for (const [error] of replies) if (error) throw error;
+  const last = replies[replies.length - 1];
+  if (!last) throw new Error(`${command} got no reply`);
+  if (database === 0) return last[1];
+  const [selected, reply] = last[1] as unknown[];
+  if (selected instanceof Error) throw selected;
+  if (reply instanceof Error) throw reply;
+  return reply;
 }

@@ -1,9 +1,8 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import type Valkey from 'iovalkey';
 import type { CacheType, StoredCacheProposal } from '@betterdb/shared';
 import { AGENT_CACHE, REGISTRY_KEY, SEMANTIC_CACHE, heartbeatKeyFor } from '@betterdb/shared';
 import type { StoragePort } from '@app/common/interfaces/storage-port.interface';
-import { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { AiKeyRouter, type AiKeyClient } from '@app/ai-observability/ai-key-router.service';
 import { LicenseService, Tier } from '@proprietary/licenses';
 import { CacheResolverService, type ResolvedCache } from './cache-resolver.service';
 import { CacheNotFoundError, InvalidCacheTypeError } from './errors';
@@ -27,7 +26,6 @@ import type {
   TuningHistoryEntry,
   TuningMetricsSnapshot,
 } from './cache-readonly.types';
-import { DatabasePort } from '@app/common/interfaces/database-port.interface';
 import { computeConfidence, signalBoundaryFor } from './confidence-score';
 
 export type {
@@ -86,7 +84,7 @@ export class CacheReadonlyService {
   private readonly logger = new Logger(CacheReadonlyService.name);
 
   constructor(
-    private readonly registry: ConnectionRegistry,
+    private readonly keys: AiKeyRouter,
     private readonly resolver: CacheResolverService,
     @Inject('STORAGE_CLIENT') private readonly storage: StoragePort,
     private readonly license: LicenseService,
@@ -688,7 +686,7 @@ export class CacheReadonlyService {
   }
 
   private async readBaseStats(
-    client: Valkey,
+    client: AiKeyClient,
     prefix: string,
   ): Promise<{ hits: number; misses: number; total: number }> {
     const raw = (await client.hgetall(`${prefix}:__stats`)) ?? {};
@@ -703,7 +701,7 @@ export class CacheReadonlyService {
   }
 
   private async readSimilarityWindow(
-    client: Valkey,
+    client: AiKeyClient,
     prefix: string,
   ): Promise<
     Array<{
@@ -764,7 +762,7 @@ export class CacheReadonlyService {
     return out;
   }
 
-  private async readTuningHistory(client: Valkey, prefix: string): Promise<TuningHistoryEntry[]> {
+  private async readTuningHistory(client: AiKeyClient, prefix: string): Promise<TuningHistoryEntry[]> {
     const key = `${prefix}${TUNING_HISTORY_KEY_SUFFIX}`;
     let raw: string[];
     try {
@@ -966,7 +964,7 @@ export class CacheReadonlyService {
     }
   }
 
-  private async readSemanticConfig(client: Valkey, prefix: string): Promise<SemanticConfig> {
+  private async readSemanticConfig(client: AiKeyClient, prefix: string): Promise<SemanticConfig> {
     const raw = (await client.hgetall(`${prefix}:__config`)) ?? {};
     // The semantic-cache library writes `threshold` to __config (via configRefresh
     // and proposal approval), while the discovery marker uses `default_threshold`.
@@ -999,7 +997,7 @@ export class CacheReadonlyService {
   }
 
   private async readToolPolicyTtl(
-    client: Valkey,
+    client: AiKeyClient,
     prefix: string,
     toolName: string,
   ): Promise<number | null> {
@@ -1113,7 +1111,8 @@ export class CacheReadonlyService {
     return warnings;
   }
 
-  private getClient(connectionId: string): ReturnType<DatabasePort['getClient']> {
-    return this.registry.get(connectionId).getClient();
+  // Each key on the primary that owns it, on a cluster.
+  private getClient(connectionId: string): AiKeyClient {
+    return this.keys.clientFor(connectionId);
   }
 }

@@ -4,6 +4,8 @@ import type { ConnectionRegistry } from '../../connections/connection-registry.s
 import { OtelIngestService, OtlpTraceRequest } from '../otel-ingest.service';
 import { AiObservabilityService } from '../ai-observability.service';
 import { TraceCorrelationService } from '../trace-correlation.service';
+import { AiKeyRouter } from '../ai-key-router.service';
+import type { ClusterDiscoveryService } from '../../cluster/cluster-discovery.service';
 
 /**
  * End-to-end pipeline over the REAL MemoryAdapter: ingest a realistic OTLP/JSON
@@ -149,7 +151,12 @@ describe('OTLP pipeline (integration, MemoryAdapter)', () => {
     expect(spans.find((s) => s.spanId === 'stream')).toBeUndefined();
 
     // Correlate against the fake Valkey
-    const corr = new TraceCorrelationService(storage, fakeRegistry());
+    const registry = fakeRegistry();
+    const corr = new TraceCorrelationService(
+      storage,
+      registry,
+      new AiKeyRouter(registry, {} as ClusterDiscoveryService),
+    );
     const correlations = await corr.correlateTrace('trace-chatturn-1', 'c1');
     const byId = Object.fromEntries(correlations.map((c) => [c.spanId, c]));
 

@@ -246,6 +246,7 @@ export function AiCacheMemory() {
     refetchKey: currentConnection?.id,
   });
   const instances = data?.instances ?? [];
+  const shownOn = data?.shownOn;
   const unread = data?.unread;
   const isLoading = loading;
 
@@ -274,6 +275,19 @@ export function AiCacheMemory() {
         <div className="text-sm text-muted-foreground">Scanning for AI caches &amp; memory…</div>
       )}
 
+      {!error && !isLoading && instances.length === 0 && shownOn && (
+        <EmptyState
+          title={`AI caches and memory stores of this cluster are shown on ${shownOn.name}`}
+          description={
+            <>
+              This connection is a node of a cluster. The connection the cluster was added with
+              reads the caches and memory stores for all of its nodes, so switch to{' '}
+              <strong>{shownOn.name}</strong> to see them.
+            </>
+          }
+        />
+      )}
+
       {!error && !isLoading && instances.length === 0 && unread && (
         <EmptyState
           title="The AI caches and memory stores on this connection could not be read"
@@ -286,7 +300,7 @@ export function AiCacheMemory() {
         />
       )}
 
-      {!error && !isLoading && instances.length === 0 && !unread && (
+      {!error && !isLoading && instances.length === 0 && !shownOn && !unread && (
         <EmptyState
           title="No BetterDB AI caches or memory stores found on this connection"
           description={
