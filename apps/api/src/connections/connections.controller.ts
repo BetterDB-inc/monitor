@@ -21,6 +21,7 @@ import {
   SetAutoRegisterDto,
   SetNodeAvailabilityZonesDto,
   SetManagedByDto,
+  SetMemoryLimitDto,
 } from '../common/dto/connections.dto';
 import { withTimeout } from '../common/utils/with-timeout';
 
@@ -304,6 +305,28 @@ export class ConnectionsController {
     const actor = request?.actor ?? null;
     if (actor !== null && actor.role !== 'admin') throw new ForbiddenException(READ_ONLY_MESSAGE);
     await this.registry.setManagedBy(id, body.managedBy);
+    return { success: true };
+  }
+
+  @Patch(':id/memory-limit')
+  @ApiOperation({
+    summary: "Set a connection's memory limit",
+    description:
+      "The memory the connection's node may use before it is killed, in bytes: its container limit, which the server does not report (INFO total_system_memory is the host's RAM). The fork memory check is judged against it. null clears it. A cluster or Sentinel member without one takes its seed's.",
+  })
+  @ApiParam({ name: 'id', description: 'Connection ID' })
+  @ApiResponse({ status: 200, description: 'Memory limit updated', type: SuccessResponseDto })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Not a whole number of bytes from 1 MiB up, or an agent connection, which stores none',
+  })
+  @ApiResponse({ status: 404, description: 'Connection not found' })
+  async setMemoryLimit(
+    @Param('id') id: string,
+    @Body() body: SetMemoryLimitDto,
+  ): Promise<SuccessResponseDto> {
+    await this.registry.setMemoryLimit(id, body.memoryLimitBytes);
     return { success: true };
   }
 

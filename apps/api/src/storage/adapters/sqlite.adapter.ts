@@ -115,6 +115,7 @@ import {
   scaleWriteConflict,
 } from './scale-recommendation-rows';
 import { storedScaleRecommendationSettings } from '@betterdb/shared';
+import { normalizeMemoryLimitBytes } from '../../connections/memory-limit';
 import type {
   ClusterNodeLoadSampleQuery,
   StoredScalingReadinessScore,
@@ -7708,6 +7709,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         membership TEXT,
         node_availability_zones TEXT,
         managed_by TEXT,
+        memory_limit_bytes INTEGER,
         node_username TEXT,
         node_password TEXT,
         node_password_encrypted INTEGER,
@@ -7757,6 +7759,9 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if (!columns.some((c) => c.name === 'managed_by')) {
       this.db.exec('ALTER TABLE connections ADD COLUMN managed_by TEXT');
     }
+    if (!columns.some((c) => c.name === 'memory_limit_bytes')) {
+      this.db.exec('ALTER TABLE connections ADD COLUMN memory_limit_bytes INTEGER');
+    }
   }
 
   async saveConnection(config: DatabaseConnectionConfig): Promise<void> {
@@ -7765,8 +7770,8 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     this.ensureConnectionsSchema();
 
     const stmt = this.db.prepare(`
-      INSERT INTO connections (id, name, host, port, username, password, password_encrypted, node_username, node_password, node_password_encrypted, db_index, tls, tls_config, auth_mode, ssh_tunnel, connection_type, auto_register_nodes, membership, node_availability_zones, managed_by, is_default, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO connections (id, name, host, port, username, password, password_encrypted, node_username, node_password, node_password_encrypted, db_index, tls, tls_config, auth_mode, ssh_tunnel, connection_type, auto_register_nodes, membership, node_availability_zones, managed_by, memory_limit_bytes, is_default, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         host = excluded.host,
@@ -7787,6 +7792,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
         membership = excluded.membership,
         node_availability_zones = excluded.node_availability_zones,
         managed_by = excluded.managed_by,
+        memory_limit_bytes = excluded.memory_limit_bytes,
         is_default = excluded.is_default,
         updated_at = excluded.updated_at
     `);
@@ -7813,6 +7819,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       config.membership ? JSON.stringify(config.membership) : null,
       config.nodeAvailabilityZones ? JSON.stringify(config.nodeAvailabilityZones) : null,
       config.managedBy ? JSON.stringify(config.managedBy) : null,
+      config.memoryLimitBytes ?? null,
       config.isDefault ? 1 : 0,
       config.createdAt,
       config.updatedAt || null,
@@ -7856,6 +7863,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       membership: parseMembership(row.membership),
       nodeAvailabilityZones: parseNodeAvailabilityZones(row.node_availability_zones),
       managedBy: parseManagedBy(row.managed_by),
+      memoryLimitBytes: normalizeMemoryLimitBytes(row.memory_limit_bytes) ?? undefined,
       isDefault: row.is_default === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at || undefined,
@@ -7897,6 +7905,7 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
       membership: parseMembership(row.membership),
       nodeAvailabilityZones: parseNodeAvailabilityZones(row.node_availability_zones),
       managedBy: parseManagedBy(row.managed_by),
+      memoryLimitBytes: normalizeMemoryLimitBytes(row.memory_limit_bytes) ?? undefined,
       isDefault: row.is_default === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at || undefined,
@@ -7976,6 +7985,10 @@ export class SqliteAdapter implements StoragePort, RawDatabaseHandleProvider {
     if ('managedBy' in updates) {
       setClauses.push('managed_by = ?');
       params.push(updates.managedBy ? JSON.stringify(updates.managedBy) : null);
+    }
+    if ('memoryLimitBytes' in updates) {
+      setClauses.push('memory_limit_bytes = ?');
+      params.push(updates.memoryLimitBytes ?? null);
     }
 
     if (setClauses.length === 0) return;

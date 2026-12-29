@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Inject, Optional, NotFoundException, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
-import { AgentIdentity, TopologyMembership, ConnectionStatus, CreateConnectionRequest, CredentialStatus, TestConnectionResponse, DatabaseConnectionConfig, DatabaseConnectionType, ConnectionManagedBy, NodeAvailabilityZones, normalizeManagedBy, normalizeNodeAvailabilityZones, tlsConfigStatus } from '@betterdb/shared';
+import { AgentIdentity, TopologyMembership, ConnectionStatus, CreateConnectionRequest, CredentialStatus, TestConnectionResponse, DatabaseConnectionConfig, DatabaseConnectionType, ConnectionManagedBy, InheritedMemoryLimit, NodeAvailabilityZones, normalizeManagedBy, normalizeNodeAvailabilityZones, tlsConfigStatus } from '@betterdb/shared';
 import { StoragePort } from '../common/interfaces/storage-port.interface';
 import { DatabasePort } from '../common/interfaces/database-port.interface';
 import { UnifiedDatabaseAdapter } from '../database/adapters/unified.adapter';
@@ -21,6 +21,13 @@ import type { DesiredNode } from '../topology/membership-diff';
 
 export { ENV_DEFAULT_ID } from './connection.constants';
 import { ENV_DEFAULT_ID } from './connection.constants';
+import {
+  KnownMemoryLimit,
+  MEMORY_LIMIT_MAX_BYTES,
+  MEMORY_LIMIT_MIN_BYTES,
+  MemoryLimitSource,
+  normalizeMemoryLimitBytes,
+} from './memory-limit';
 
 /** Field-by-field comparison of TLS material (ignores the server-managed flags). */
 function sameTlsMaterial(a: DatabaseConnectionConfig['tlsConfig'], b: DatabaseConnectionConfig['tlsConfig']): boolean {
@@ -132,6 +139,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ConnectionRegistry.name);
   private connections = new Map<string, DatabasePort>();
   private configs = new Map<string, DatabaseConnectionConfig>();
+  private readonly memoryLimitSources: MemoryLimitSource[] = [];
   private serverlessAgentIds = new Set<string>();
   private defaultId: string | null = null;
   private readonly encryption: EnvelopeEncryptionService | null;
@@ -1243,6 +1251,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         }
       }
       const managedBy = this.zoneMapOwner(config).managedBy;
+      const inheritedMemoryLimit = this.inheritedMemoryLimit(config);
 
       result.push({
         id: config.id,
@@ -1281,6 +1290,8 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         membership: config.membership,
         nodeAvailabilityZones: this.zoneMapOwner(config).nodeAvailabilityZones,
         ...(managedBy ? { managedBy } : {}),
+        ...(config.memoryLimitBytes ? { memoryLimitBytes: config.memoryLimitBytes } : {}),
+        ...(inheritedMemoryLimit ? { inheritedMemoryLimit } : {}),
         ...(config.agentIdentity ? { agentIdentity: config.agentIdentity } : {}),
       });
     }
@@ -1299,6 +1310,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
       autoRegisterNodes: live.autoRegisterNodes,
       nodeAvailabilityZones: live.nodeAvailabilityZones,
       managedBy: live.managedBy,
+      memoryLimitBytes: live.memoryLimitBytes,
     };
   }
 
@@ -1849,6 +1861,138 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
         this.configs.set(ownerId, { ...owner, managedBy });
       }
     });
+  }
+
+  /**
+   * Sets the memory the connection's node may use before it is killed (its container limit);
+   * null clears it. Kept on the connection itself: a member with none takes its seed's. An
+   * agent connection has no stored row, so it takes none.
+   */
+  async setMemoryLimit(id: string, value: unknown | null): Promise<void> {
+    const requested = this.configs.get(id);
+    if (!requested) {
+      throw new NotFoundException(`Connection '${id}' not found.`);
+    }
+    if (requested.host === 'agent') {
+      throw new BadRequestException('A memory limit cannot be stored for an agent connection');
+    }
+    let memoryLimitBytes: number | undefined;
+    if (value !== null && value !== undefined) {
+      const bytes = typeof value === 'number' ? normalizeMemoryLimitBytes(value) : null;
+      if (bytes === null) {
+        throw new BadRequestException(
+          `The memory limit must be a whole number of bytes from ${MEMORY_LIMIT_MIN_BYTES} (1 MiB) to ${MEMORY_LIMIT_MAX_BYTES} (64 TiB)`,
+        );
+      }
+      memoryLimitBytes = bytes;
+    }
+    // The seed's lock, which removing a member and reconciling the topology hold.
+    await this.withSeedLock(this.zoneMapOwner(requested).id, async () => {
+      if (!this.configs.has(id)) {
+        throw new NotFoundException(`Connection '${id}' not found.`);
+      }
+      await this.storage.updateConnection(id, { memoryLimitBytes });
+      const config = this.configs.get(id);
+      if (config) {
+        this.configs.set(id, { ...config, memoryLimitBytes });
+      }
+    });
+  }
+
+  /** Adds a platform that knows the memory limit of the nodes it runs; asked in the order added. */
+  registerMemoryLimitSource(source: MemoryLimitSource): void {
+    this.memoryLimitSources.push(source);
+  }
+
+  /**
+   * The memory limit known for the node at `nodeAddr`, read through this connection, before
+   * the host's RAM is considered: the setting of the connection registered for that node, else
+   * its seed's, else DB_MEMORY_LIMIT_BYTES when one of the two is the connection from the
+   * environment; else the same of the seed of the reading connection; else what a platform
+   * reports. A member's own setting counts for its own node only. Null when none is known.
+   */
+  knownMemoryLimit(id: string, nodeAddr: string, nodeId?: string): KnownMemoryLimit | null {
+    const reader = this.configs.get(id);
+    if (!reader) return null;
+    const explicit = this.memoryLimitSetting(reader, nodeAddr, nodeId);
+    if (explicit) return { bytes: explicit, basis: 'explicit' };
+    for (const source of this.memoryLimitSources) {
+      const bytes = this.platformMemoryLimit(source, id, nodeAddr);
+      if (bytes !== null) return { bytes, basis: 'platform' };
+    }
+    return null;
+  }
+
+  // A platform that fails has no answer: it must not break the poll or the connection list.
+  private platformMemoryLimit(
+    source: MemoryLimitSource,
+    id: string,
+    nodeAddr: string,
+  ): number | null {
+    try {
+      return normalizeMemoryLimitBytes(source.limitBytes(id, nodeAddr));
+    } catch (err) {
+      this.logger.debug(
+        `No platform memory limit for ${nodeAddr}: ${err instanceof Error ? err.message : err}`,
+      );
+      return null;
+    }
+  }
+
+  // The limit the connection's own node is judged by while the connection has none set, and
+  // where that comes from, so that the UI shows it before it is overridden.
+  private inheritedMemoryLimit(config: DatabaseConnectionConfig): InheritedMemoryLimit | null {
+    if (config.memoryLimitBytes) return null;
+    const known = this.knownMemoryLimit(config.id, `${config.host}:${config.port}`);
+    if (!known) return null;
+    if (known.basis === 'platform') return { bytes: known.bytes, source: 'platform' };
+    const fromSeed = this.zoneMapOwner(config).memoryLimitBytes !== undefined;
+    return { bytes: known.bytes, source: fromSeed ? 'seed' : 'environment' };
+  }
+
+  private memoryLimitSetting(
+    reader: DatabaseConnectionConfig,
+    nodeAddr: string,
+    nodeId?: string,
+  ): number | undefined {
+    const ownNode = !nodeAddr || sameHost(nodeAddr, `${reader.host}:${reader.port}`);
+    const node = ownNode ? reader : this.registeredForNode(nodeAddr, nodeId);
+    const readerSeed = this.zoneMapOwner(reader);
+    const nodeSeed = node && this.zoneMapOwner(node);
+    return (
+      node?.memoryLimitBytes ??
+      nodeSeed?.memoryLimitBytes ??
+      this.envMemoryLimit(node, nodeSeed) ??
+      readerSeed.memoryLimitBytes ??
+      this.envMemoryLimit(readerSeed)
+    );
+  }
+
+  // DB_MEMORY_LIMIT_BYTES, when one of these is the connection from the environment.
+  private envMemoryLimit(
+    ...configs: (DatabaseConnectionConfig | undefined)[]
+  ): number | undefined {
+    return configs.some((config) => config?.id === ENV_DEFAULT_ID) && process.env.DB_HOST
+      ? this.configService.get('database')?.memoryLimitBytes
+      : undefined;
+  }
+
+  // The listed connection of the node at this address or, in a cluster, with this node id,
+  // connected or not. Of several, one that has a memory limit. An address behind an SSH tunnel
+  // is one of another network, where another node can have it.
+  private registeredForNode(
+    nodeAddr: string,
+    nodeId?: string,
+  ): DatabaseConnectionConfig | undefined {
+    const matches = [...this.configs.values()].filter(
+      (config) =>
+        !isRetiredAuto(config) &&
+        ((!config.sshTunnel?.enabled && sameHost(nodeAddr, `${config.host}:${config.port}`)) ||
+          (!!nodeId &&
+            ((config.membership?.source === 'cluster' && config.membership.nodeId === nodeId) ||
+              this.observedNodeIds.get(config.id) === nodeId))),
+    );
+    return matches.find((config) => config.memoryLimitBytes) ?? matches[0];
   }
 
   private zoneMapOwner(config: DatabaseConnectionConfig): DatabaseConnectionConfig {

@@ -31,7 +31,20 @@
  * poll), and re-arms — dropping the acknowledged level — as the risk recedes.
  * vm.overcommit_memory is not exposed by INFO, so the advisory always flags it
  * as a host-side thing to verify rather than asserting it is misconfigured.
+ *
+ * Both paths divide by the node's memory limit when one is known (the
+ * connection's setting, or the platform's): in a container total_system_memory
+ * is the host's RAM, far above the cgroup limit the kernel kills at. Without a
+ * known limit, or with one at or above total_system_memory, they divide by
+ * total_system_memory. The projected peak is the same either way; every
+ * finding names the basis it was judged against.
  */
+import {
+  KnownMemoryLimit,
+  MemoryLimitBasis,
+  effectiveMemoryLimit,
+  memoryLimitBasisText,
+} from '@app/connections/memory-limit';
 
 /** Projected-peak fraction of total system memory at which the LIVE path warns. */
 export const FORK_OOM_WARN_FRACTION = 0.8;
@@ -65,6 +78,8 @@ export interface ForkMemoryInput {
   usedMemory: number;
   usedMemoryRss: number | null;
   totalSystemMemory: number | null;
+  /** The node's memory limit when one is known ahead of total_system_memory. */
+  memoryLimit?: KnownMemoryLimit | null;
   /** Current write rate (writes/sec) from the per-poll delta of rdb_changes_since_last_save. */
   writeRatePerSec: number | null;
   timestamp: number;
@@ -80,6 +95,9 @@ export interface ForkMemoryFinding {
   level: 'warning' | 'critical';
   kind: ForkRiskKind;
   projectedFraction: number;
+  /** The memory the peak was judged against, and where that figure came from. */
+  limitBytes: number;
+  basis: MemoryLimitBasis;
   message: string;
   timestamp: number;
 }
@@ -119,6 +137,31 @@ const OVERCOMMIT_REMEDY =
   'Ensure vm.overcommit_memory=1 (not readable from INFO — verify on the host) and enough RAM ' +
   'headroom, reduce the write burst during saves, or consider a replica-offloaded / forkless save.';
 
+// Under a memory limit the kernel kills at the limit whatever vm.overcommit_memory says. The
+// limit to raise is the container's own, not the figure the connection was given.
+const LIMIT_REMEDY =
+  "Raise the container's or pod's memory limit, or lower maxmemory, so a fork has room, reduce " +
+  'the write burst during saves, or consider a replica-offloaded / forkless save.';
+
+function remedy(basis: MemoryLimitBasis): string {
+  return basis === 'host' ? OVERCOMMIT_REMEDY : LIMIT_REMEDY;
+}
+
+// What the peak would run past, as the sentence names it.
+function ceiling(basis: MemoryLimitBasis): string {
+  return basis === 'host' ? 'available RAM' : 'the limit';
+}
+
+/**
+ * The setting an event's value to raise is named after: the host's RAM, or the
+ * limit of the container the node runs in, which is not the field in BetterDB
+ * and not maxmemory. No sequence rule's recommendation names either, so an
+ * incident match does not list the value under text that does not mention it.
+ */
+export function forkLimitSetting(basis: MemoryLimitBasis): string {
+  return basis === 'host' ? 'total_system_memory' : 'container_memory_limit';
+}
+
 function saveLabel(input: ForkMemoryInput): string {
   if (input.bgsaveInProgress && input.aofRewriteInProgress) {
     return 'BGSAVE + AOF rewrite';
@@ -144,6 +187,8 @@ interface Assessment {
   level: ForkRiskLevel;
   kind: ForkRiskKind;
   projectedFraction: number;
+  limitBytes: number;
+  basis: MemoryLimitBasis;
   message: string;
 }
 
@@ -151,22 +196,30 @@ const NONE_LIVE: Assessment = {
   level: 'none',
   kind: 'live-cow-oom',
   projectedFraction: 0,
+  limitBytes: 0,
+  basis: 'host',
   message: '',
 };
 const NONE_PROJECTED: Assessment = {
   level: 'none',
   kind: 'projected-fork-oom',
   projectedFraction: 0,
+  limitBytes: 0,
+  basis: 'host',
   message: '',
 };
 
 function assess(input: ForkMemoryInput): Assessment {
   const saveInProgress = input.bgsaveInProgress || input.aofRewriteInProgress;
 
-  // total_system_memory is the denominator for both paths — without it the
-  // OOM risk simply cannot be assessed (INFO memory can report 0/absent).
-  const systemMemory = input.totalSystemMemory;
-  const systemMemoryKnown = systemMemory !== null && systemMemory > 0;
+  // The node's memory limit, or total_system_memory without one, is the
+  // denominator for both paths — with neither the OOM risk simply cannot be
+  // assessed (INFO memory can report 0/absent).
+  const limit = effectiveMemoryLimit(input.memoryLimit ?? null, input.totalSystemMemory);
+  const systemMemoryKnown = limit !== null;
+  const systemMemory = limit?.bytes;
+  const basis = limit?.basis ?? 'host';
+  const against = memoryLimitBasisText(basis);
 
   if (saveInProgress) {
     if (!systemMemoryKnown) {
@@ -175,9 +228,9 @@ function assess(input: ForkMemoryInput): Assessment {
     // used_memory_rss already reflects the COW growth so far; add current_cow_size
     // as the live head-room the child is still eating. Fall back to used_memory
     // when RSS is unavailable.
-    const basis = input.usedMemoryRss ?? input.usedMemory;
+    const rss = input.usedMemoryRss ?? input.usedMemory;
     const cow = input.currentCowSize ?? 0;
-    const projectedPeak = basis + cow;
+    const projectedPeak = rss + cow;
     const fraction = projectedPeak / (systemMemory as number);
     const level: ForkRiskLevel =
       fraction >= FORK_OOM_CRIT_FRACTION
@@ -191,11 +244,18 @@ function assess(input: ForkMemoryInput): Assessment {
     const pct = (fraction * 100).toFixed(1);
     const message =
       `${saveLabel(input)} in progress: projected peak RSS ~${formatBytes(projectedPeak)} ` +
-      `(current RSS ${formatBytes(basis)} + COW ${formatBytes(cow)}) is ${pct}% of total system ` +
-      `memory (${formatBytes(systemMemory as number)}). Copy-on-write amplification from writes ` +
-      `during the save can push RSS past available RAM and let the OOM killer terminate the ` +
-      `server mid-save (valkey#3609). ${OVERCOMMIT_REMEDY}${slowForkNote(input.latestForkUsec)}`;
-    return { level, kind: 'live-cow-oom', projectedFraction: fraction, message };
+      `(current RSS ${formatBytes(rss)} + COW ${formatBytes(cow)}) is ${pct}% of ${against} ` +
+      `(${formatBytes(systemMemory as number)}). Copy-on-write amplification from writes ` +
+      `during the save can push RSS past ${ceiling(basis)} and let the OOM killer terminate the ` +
+      `server mid-save (valkey#3609). ${remedy(basis)}${slowForkNote(input.latestForkUsec)}`;
+    return {
+      level,
+      kind: 'live-cow-oom',
+      projectedFraction: fraction,
+      limitBytes: systemMemory as number,
+      basis,
+      message,
+    };
   }
 
   // No save running — project the NEXT fork from the last save's COW footprint.
@@ -218,8 +278,8 @@ function assess(input: ForkMemoryInput): Assessment {
   if (!highWrite) {
     return NONE_PROJECTED;
   }
-  const basis = input.usedMemoryRss ?? input.usedMemory;
-  const projectedPeak = basis + lastCow;
+  const rss = input.usedMemoryRss ?? input.usedMemory;
+  const projectedPeak = rss + lastCow;
   const fraction = projectedPeak / (systemMemory as number);
   if (fraction < FORK_OOM_WARN_FRACTION) {
     return NONE_PROJECTED;
@@ -229,12 +289,19 @@ function assess(input: ForkMemoryInput): Assessment {
   const message =
     `No save in progress but write pressure is high (${pressureText}): the next BGSAVE / AOF ` +
     `rewrite fork is projected to reach ~${formatBytes(projectedPeak)} RSS (current RSS ` +
-    `${formatBytes(basis)} + last-save COW ${formatBytes(lastCow)}) = ${pct}% of total system ` +
-    `memory (${formatBytes(systemMemory as number)}), past safe headroom — risks a copy-on-write ` +
-    `OOM kill when a save is next triggered (valkey#3609). ${OVERCOMMIT_REMEDY}` +
+    `${formatBytes(rss)} + last-save COW ${formatBytes(lastCow)}) = ${pct}% of ${against} ` +
+    `(${formatBytes(systemMemory as number)}), past safe headroom — risks a copy-on-write ` +
+    `OOM kill when a save is next triggered (valkey#3609). ${remedy(basis)}` +
     `${slowForkNote(input.latestForkUsec)}`;
   // PROJECTED path is a heads-up: WARNING only, never critical.
-  return { level: 'warning', kind: 'projected-fork-oom', projectedFraction: fraction, message };
+  return {
+    level: 'warning',
+    kind: 'projected-fork-oom',
+    projectedFraction: fraction,
+    limitBytes: systemMemory as number,
+    basis,
+    message,
+  };
 }
 
 /**
@@ -268,6 +335,8 @@ export function evaluateForkMemoryRisk(
     level: assessment.level === 'critical' ? 'critical' : 'warning',
     kind: assessment.kind,
     projectedFraction: assessment.projectedFraction,
+    limitBytes: assessment.limitBytes,
+    basis: assessment.basis,
     message: assessment.message,
     timestamp: input.timestamp,
   };
