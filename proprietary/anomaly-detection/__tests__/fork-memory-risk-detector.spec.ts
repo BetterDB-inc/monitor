@@ -2,12 +2,15 @@ import {
   FORK_OOM_CRIT_FRACTION,
   FORK_OOM_WARN_FRACTION,
   FORK_PROJECT_WRITE_RATE_PER_SEC,
+  FORK_REARM_MS,
   SLOW_FORK_USEC,
   ForkMemoryInput,
   acknowledgeForkMemoryFinding,
   createForkMemoryState,
   evaluateForkMemoryRisk,
   forkLimitSetting,
+  forkMemoryRearm,
+  noteForkEventResolved,
 } from '../fork-memory-risk-detector';
 
 const GB = 1024 * 1024 * 1024;
@@ -127,7 +130,7 @@ describe('evaluateForkMemoryRisk', () => {
     expect(finding!.message).toContain('write rate');
   });
 
-  it('re-arms the projected warning when the write rate falls back to zero (AOF-only staleness)', () => {
+  it('re-arms the projected warning once the write rate stayed at zero (AOF-only staleness)', () => {
     const state = createForkMemoryState();
     const args = { usedMemoryRss: 13 * GB, rdbLastCowSize: 0.5 * GB } as const;
     // High write rate → fires WARNING and is acknowledged.
@@ -139,14 +142,19 @@ describe('evaluateForkMemoryRisk', () => {
     acknowledgeForkMemoryFinding(state, warn!);
     // Writes stop (rate → 0): the projected gate opens false and re-arms, unlike
     // the old cumulative counter that stayed above threshold forever.
-    expect(
-      evaluateForkMemoryRisk(state, input({ ...args, writeRatePerSec: 0, timestamp: base + 1000 })),
-    ).toBeNull();
+    for (const after of [1000, 1000 + FORK_REARM_MS]) {
+      expect(
+        evaluateForkMemoryRisk(
+          state,
+          input({ ...args, writeRatePerSec: 0, timestamp: base + after }),
+        ),
+      ).toBeNull();
+    }
     expect(state.ackedLevel).toBe('none');
     // A fresh write burst then re-fires the WARNING.
     const again = evaluateForkMemoryRisk(
       state,
-      input({ ...args, writeRatePerSec: FORK_PROJECT_WRITE_RATE_PER_SEC + 1, timestamp: base + 2000 }),
+      input({ ...args, writeRatePerSec: FORK_PROJECT_WRITE_RATE_PER_SEC + 1, timestamp: base + 2000 + FORK_REARM_MS }),
     );
     expect(again).not.toBeNull();
     expect(again!.level).toBe('warning');
@@ -329,12 +337,145 @@ describe('evaluateForkMemoryRisk', () => {
       acknowledgeForkMemoryFinding(state, crit!);
       expect(evaluateForkMemoryRisk(state, liveCrit(base + 3000))).toBeNull();
 
-      // Risk recedes (save ended / headroom recovered) → re-arm.
+      // Risk recedes (save ended / headroom recovered) and stays lower → re-arm.
       expect(evaluateForkMemoryRisk(state, idle(base + 4000))).toBeNull();
+      expect(evaluateForkMemoryRisk(state, idle(base + 4000 + FORK_REARM_MS))).toBeNull();
 
       // A fresh warning after the drop fires again.
-      const reArmed = evaluateForkMemoryRisk(state, liveWarn(base + 5000));
+      const reArmed = evaluateForkMemoryRisk(state, liveWarn(base + 5000 + FORK_REARM_MS));
       expect(reArmed!.level).toBe('warning');
+    });
+
+    // What evaluateForkMemoryRisk raises over the reads, each one acknowledged.
+    const raised = (reads: ForkMemoryInput[], state = createForkMemoryState()) =>
+      reads.flatMap((read) => {
+        const finding = evaluateForkMemoryRisk(state, read);
+        if (finding) acknowledgeForkMemoryFinding(state, finding);
+        return finding ? [`${finding.level} ${finding.kind}`] : [];
+      });
+    const MINUTE = 60_000;
+
+    it('raises a node that stays at risk once, though it reads none between its saves', () => {
+      const reads = Array.from({ length: 120 }, (_, minute) =>
+        (minute % 3 === 0 ? liveCrit : idle)(base + minute * MINUTE),
+      );
+      expect(raised(reads)).toEqual(['critical live-cow-oom']);
+    });
+
+    it('raises the projected risk once while the write rate moves around the gate', () => {
+      const reads = Array.from({ length: 120 }, (_, minute) =>
+        input({
+          usedMemoryRss: 13 * GB,
+          rdbLastCowSize: 0.5 * GB,
+          writeRatePerSec: FORK_PROJECT_WRITE_RATE_PER_SEC + (minute % 2 === 0 ? 1 : -1),
+          timestamp: base + minute * MINUTE,
+        }),
+      );
+      expect(raised(reads)).toEqual(['warning projected-fork-oom']);
+    });
+
+    it('starts the 30 minutes over when the risk comes back', () => {
+      const state = createForkMemoryState();
+      const back = base + 29 * MINUTE;
+      raised([liveWarn(base), idle(base + 1000), liveWarn(back), idle(back + 1000)], state);
+      expect(raised([liveWarn(back + FORK_REARM_MS)], state)).toEqual([]);
+    });
+
+    it('re-arms to the highest severity read during the 30 minutes', () => {
+      const state = createForkMemoryState();
+      raised([liveCrit(base), idle(base + 1000), liveWarn(base + 2000)], state);
+      raised([idle(base + 1000 + FORK_REARM_MS)], state);
+      expect(state).toMatchObject({ ackedLevel: 'warning', ackedKind: 'live-cow-oom' });
+      const later = base + 2000 + FORK_REARM_MS;
+      expect(raised([liveWarn(later), liveCrit(later + 1000)], state)).toEqual([
+        'critical live-cow-oom',
+      ]);
+    });
+
+    it('reads the level of now, not the one it holds', () => {
+      const state = createForkMemoryState();
+      raised([liveCrit(base)], state);
+      expect(state.level).toBe('critical');
+      raised([idle(base + 1000)], state);
+      expect(state).toMatchObject({ level: 'none', ackedLevel: 'critical' });
+    });
+
+    it('re-arms at the first lower read once the user resolved the event', () => {
+      const state = createForkMemoryState();
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base));
+      acknowledgeForkMemoryFinding(state, crit!, 'e-1');
+
+      noteForkEventResolved(state, 'another');
+      expect(raised([idle(base + 1000), liveCrit(base + 2000)], state)).toEqual([]);
+
+      noteForkEventResolved(state, 'e-1');
+      // The same save, still at CRITICAL: the user has just seen it.
+      expect(raised([liveCrit(base + 3000)], state)).toEqual([]);
+      expect(raised([idle(base + 4000), liveCrit(base + 5000)], state)).toEqual([
+        'critical live-cow-oom',
+      ]);
+      // That one is open again, so the next save raises nothing.
+      expect(raised([idle(base + 6000), liveCrit(base + 7000)], state)).toEqual([]);
+    });
+
+    it('raises a node that stays at WARNING after its CRITICAL event was resolved', () => {
+      const state = createForkMemoryState();
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base))!;
+      acknowledgeForkMemoryFinding(state, crit, 'crit');
+      noteForkEventResolved(state, 'crit');
+
+      // The same save drops to WARNING, which the user has just seen.
+      expect(raised([liveWarn(base + 1000)], state)).toEqual([]);
+      const reads = Array.from({ length: 60 }, (_, minute) =>
+        (minute % 3 === 1 ? liveWarn : idle)(base + (minute + 1) * MINUTE),
+      );
+      expect(raised(reads, state)).toEqual(['warning live-cow-oom']);
+    });
+
+    it('raises the next save when the events of both levels were given up', () => {
+      const state = createForkMemoryState();
+      acknowledgeForkMemoryFinding(state, evaluateForkMemoryRisk(state, liveWarn(base))!, 'warn');
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base + 1000))!;
+      const rearm = forkMemoryRearm(state);
+      acknowledgeForkMemoryFinding(state, crit, 'crit');
+      rearm();
+
+      expect(raised([idle(base + 2000), liveWarn(base + 3000)], state)).toEqual([
+        'warning live-cow-oom',
+      ]);
+    });
+
+    it('raises a WARNING save read right after a CRITICAL event was resolved between saves', () => {
+      const state = createForkMemoryState();
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base))!;
+      acknowledgeForkMemoryFinding(state, crit, 'crit');
+      raised([idle(base + 1000)], state);
+      noteForkEventResolved(state, 'crit');
+
+      expect(raised([liveWarn(base + 2000)], state)).toEqual(['warning live-cow-oom']);
+    });
+
+    it('is back to the earlier event when the save of a higher one is given up', () => {
+      const state = createForkMemoryState();
+      acknowledgeForkMemoryFinding(state, evaluateForkMemoryRisk(state, liveWarn(base))!, 'warn');
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base + 1000))!;
+      const rearm = forkMemoryRearm(state);
+      acknowledgeForkMemoryFinding(state, crit, 'crit');
+      rearm();
+
+      noteForkEventResolved(state, 'warn');
+      expect(raised([idle(base + 2000), liveWarn(base + 3000)], state)).toEqual([
+        'warning live-cow-oom',
+      ]);
+    });
+
+    it('raises the next save when the event was resolved between two saves', () => {
+      const state = createForkMemoryState();
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base));
+      acknowledgeForkMemoryFinding(state, crit!, 'e-1');
+      raised([idle(base + 1000)], state);
+      noteForkEventResolved(state, 'e-1');
+      expect(raised([liveCrit(base + 2000)], state)).toEqual(['critical live-cow-oom']);
     });
 
     it('re-returns an un-acknowledged finding on the next poll', () => {
@@ -354,9 +495,10 @@ describe('evaluateForkMemoryRisk', () => {
 
       // Drops to warning (still elevated but below critical) → re-arm at warning.
       expect(evaluateForkMemoryRisk(state, liveWarn(base + 1000))).toBeNull();
+      expect(evaluateForkMemoryRisk(state, liveWarn(base + 1000 + FORK_REARM_MS))).toBeNull();
 
       // Back up to critical → fires again.
-      const reCrit = evaluateForkMemoryRisk(state, liveCrit(base + 2000));
+      const reCrit = evaluateForkMemoryRisk(state, liveCrit(base + 2000 + FORK_REARM_MS));
       expect(reCrit!.level).toBe('critical');
     });
   });
