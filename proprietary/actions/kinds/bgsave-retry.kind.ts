@@ -39,7 +39,7 @@ export const BGSAVE_RETRY_NOTE_EVERY_MS = 30_000;
 export const BGSAVE_LAST_READ_FAILED = 'BetterDB could not read the node at the end of the watch.';
 // Added to a proposal for a node whose fork memory check may read lower than it is.
 export const BGSAVE_FORK_CHECK_ON_HOST_NOTE =
-  "The fork memory check of this node is judged against the host's memory, and its maxmemory is a small part of that, which suggests a container with a lower limit. If so, the check reads lower than it is: set the connection's memory limit for it to count the limit (an agent connection takes none).";
+  "The fork memory check of this node is judged against the host's memory, and its maxmemory is a small part of that, which suggests a container with a lower limit. If so, the check reads lower than it is, and nothing here says whether this snapshot fits: check that the container has room for it under its limit before you approve.";
 
 export interface BgsaveRetryClusterPort {
   failedSnapshots(connectionId: string): FailedSnapshotHeld[];
@@ -158,6 +158,11 @@ interface SnapshotRead {
   role: string;
   // The replicas a primary lists in INFO replication, as ip:port.
   replicas: string[];
+  // On a replica: the primary it follows, as host:port, and whether its link to it is up.
+  follows: string | null;
+  linkUp: boolean;
+  // It loads its dataset after a restart: a primary lists no replica until it is done.
+  loading: boolean;
   status: string;
   inProgress: boolean;
   // An RDB child runs: inProgress without an AOF rewrite.
@@ -320,6 +325,10 @@ export class BgsaveRetryKind implements ActionKindHandler {
         runId: info.run_id,
         role: info.role ?? '',
         replicas: replicasOf(info),
+        follows:
+          info.master_host && info.master_port ? `${info.master_host}:${info.master_port}` : null,
+        linkUp: info.master_link_status === 'up',
+        loading: info.loading === '1',
         status: info.rdb_last_bgsave_status,
         inProgress: info.rdb_bgsave_in_progress === '1' || info.aof_rewrite_in_progress === '1',
         rdbSaving: info.rdb_bgsave_in_progress === '1',
@@ -629,9 +638,12 @@ export class BgsaveRetryKind implements ActionKindHandler {
       lastSaveAt: read.lastSaveAt,
       attempt,
       primaryAddress: primary,
+      ...(read.follows !== null && { follows: read.follows }),
     };
     return {
-      findingKey: `bgsave:${address}:${read.runId}:${read.lastSaveAt}:${attempt}`,
+      // With the primary: once the replica follows another whose snapshot failed too, the open
+      // proposal names the old one and has to be replaced.
+      findingKey: `bgsave:${address}:${read.runId}:${read.lastSaveAt}:${attempt}:${primary}`,
       title: `Retry the snapshot on ${address}, a replica of ${primary}`,
       reason:
         `${primary} has refused writes with MISCONF since BetterDB first read it at ${new Date(finding.since).toISOString()}, because its last snapshot failed. ` +
@@ -652,6 +664,62 @@ export class BgsaveRetryKind implements ActionKindHandler {
     };
   }
 
+  // Why a proposal for the replica at `address` of the primary at `primaryAddress` does not
+  // hold now, or null while that primary lists the replica, as when it was proposed: the
+  // replica's own master_host may be another name for the same node.
+  private async movedFrom(
+    connectionId: string,
+    address: string,
+    primaryAddress: string,
+    followed: string | undefined,
+    replica: SnapshotRead,
+  ): Promise<RetryJudgement | null> {
+    const primary = await this.readSnapshot(connectionId, primaryAddress);
+    if ('problem' in primary) {
+      // A primary that cannot be read is the usual one after a failover, and would hold the
+      // proposal until it expires: a replica whose link is up to another address than when it
+      // was proposed follows another node.
+      if (
+        replica.linkUp &&
+        replica.follows !== null &&
+        followed !== undefined &&
+        replica.follows !== followed
+      ) {
+        return blocked(
+          'stale',
+          `${address} follows ${replica.follows} now, and ${primaryAddress} cannot be read.`,
+        );
+      }
+      return blocked('unknown', primary.problem);
+    }
+    if (primary.role !== 'master') {
+      return blocked('stale', `${address} is not a replica of ${primaryAddress} now.`);
+    }
+    if (primary.read.replicas.includes(address)) return null;
+    // Not listed is not moved: a primary lists no replica while it loads after a restart, and
+    // none whose link is down for a moment. A replica with its link up to this primary would
+    // be listed, so only then has it moved.
+    if (primary.read.loading) {
+      return blocked(
+        'unknown',
+        `${primaryAddress} is loading its dataset and lists no replica yet.`,
+      );
+    }
+    // The link can stay down for as long as the primary's own snapshot fails: it answers the
+    // replica's PING with MISCONF. The address the replica follows then says whether it moved.
+    if (!replica.linkUp) {
+      if (replica.follows === null || followed === undefined) {
+        return blocked(
+          'unknown',
+          `${primaryAddress} does not list ${address}, whose link to its primary is down.`,
+        );
+      }
+      if (replica.follows === followed) return null;
+      return blocked('stale', `${address} follows ${replica.follows} now.`);
+    }
+    return blocked('stale', `${address} is not a replica of ${primaryAddress} now.`);
+  }
+
   private async judgeNow(action: Action): Promise<RetryJudgement> {
     const payload = action.payload as BgsaveRetryPayload;
     const judged = await this.judge(action.connectionId, payload.address, {
@@ -660,6 +728,16 @@ export class BgsaveRetryKind implements ActionKindHandler {
     });
     if (judged.ok && action.nodeIds[0] !== undefined && judged.nodeId !== action.nodeIds[0]) {
       return blocked('stale', `${payload.address} is another cluster node now.`);
+    }
+    if (judged.ok && payload.primaryAddress !== undefined) {
+      const moved = await this.movedFrom(
+        action.connectionId,
+        payload.address,
+        payload.primaryAddress,
+        payload.follows,
+        judged.read,
+      );
+      if (moved) return moved;
     }
     if (judged.ok && judged.read.lastSaveAt !== payload.lastSaveAt) {
       return blocked(

@@ -11,13 +11,14 @@ import {
  * The connection's memory limit: what its node may use before it is killed, which a server in
  * a container does not report. The fork memory check is judged against it. Without one of its
  * own the connection shows the limit that applies from elsewhere, which setting one overrides.
+ * Without onSave it is only shown: an agent connection takes none.
  */
 export function MemoryLimitSetting({
   connection,
   onSave,
 }: {
   connection: Connection;
-  onSave: (connection: Connection, memoryLimitBytes: number | null) => Promise<void>;
+  onSave?: (connection: Connection, memoryLimitBytes: number | null) => Promise<void>;
 }) {
   const [editing, setEditing] = useState(false);
   const [input, setInput] = useState('');
@@ -27,6 +28,7 @@ export function MemoryLimitSetting({
   const bytes = memoryLimitBytesOf(input);
 
   const save = async (value: number | null) => {
+    if (!onSave) return;
     setSaving(true);
     try {
       await onSave(connection, value);
@@ -55,17 +57,19 @@ export function MemoryLimitSetting({
               ? inheritedLimitText(inherited)
               : 'not set'}
         </span>
-        <button
-          type="button"
-          className="underline hover:text-foreground"
-          title="The memory this node may use before it is killed, such as its container limit. The fork memory check is judged against it; without one it is judged against the host's memory."
-          onClick={() => {
-            setInput(own !== undefined ? memoryLimitInput(own) : '');
-            setEditing(true);
-          }}
-        >
-          {own !== undefined ? 'Change' : inherited !== undefined ? 'Override' : 'Set'}
-        </button>
+        {onSave && (
+          <button
+            type="button"
+            className="underline hover:text-foreground"
+            title="The memory this node may use before it is killed, such as its container limit. The fork memory check is judged against it; without one it is judged against the host's memory."
+            onClick={() => {
+              setInput(own !== undefined ? memoryLimitInput(own) : '');
+              setEditing(true);
+            }}
+          >
+            {own !== undefined ? 'Change' : inherited !== undefined ? 'Override' : 'Set'}
+          </button>
+        )}
       </div>
     );
   }

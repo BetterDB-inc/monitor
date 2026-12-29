@@ -426,7 +426,7 @@ Operational statistics and throughput.
 | `betterdb_net_output_bytes_total`     | gauge | -      | Total bytes written to the network                   | `12345678901` |
 | `betterdb_error_replies_total`        | gauge | -      | Total error replies sent to clients (Redis 6.2+ / Valkey; omitted on older servers) | `37` |
 
-The counters above are cumulative since the server started (they reset on restart), so use `rate()` or `increase()` on them. `sync_*` counts resyncs this node **served** as a primary; on a replica they only move for replicas chained below it. These counters are exported under `full` only.
+The counters above are cumulative since the server started (they reset on restart), so use `rate()` or `increase()` on them. `sync_*` counts resyncs this node **served** as a primary; on a replica they only move for replicas chained below it. These counters are exported under `full` only. They are typed as gauges here because Monitor sets them to the server's own totals; the OTLP export sends them as gauges in `mirror` mode and as cumulative sums in `semconv` mode, or delta sums when `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` is `delta` (see [OpenTelemetry export modes](opentelemetry.md#export-modes)).
 
 ### CPU Metrics
 

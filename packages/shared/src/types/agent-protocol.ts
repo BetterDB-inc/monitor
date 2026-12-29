@@ -49,6 +49,12 @@ export interface AgentIdentity {
   /** Readable node name (the pod name), used for the connection name. */
   nodeName?: string;
   role?: 'primary' | 'replica';
+  /**
+   * Memory limit in bytes of the node's pod (its container's, or the pod's
+   * own when lower), when the pod sets one and the agent could read it.
+   * Valkey reports the host's RAM instead, in total_system_memory.
+   */
+  memoryLimitBytes?: number;
 }
 
 // Agent → Cloud (on initial connection)

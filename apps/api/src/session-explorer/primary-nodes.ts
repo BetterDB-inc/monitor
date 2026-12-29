@@ -68,10 +68,16 @@ export function ownerOf(primaries: PrimaryClients, key: string): PrimaryRoute {
   return primaries.routes.find((route) => inSlots(route.slots, slot)) ?? UNCOVERED;
 }
 
-const isServingPrimary = (node: ClusterNode) =>
+export const isServingPrimary = (node: ClusterNode) =>
   node.flags.includes('master') && node.slots.length > 0;
 
-function nodeClient(parent: Valkey, node: ClusterNode, dbIndex: number): Valkey | null {
+function nodeClient(
+  parent: Valkey,
+  node: ClusterNode,
+  dbIndex: number,
+  connectionName: string = READER_OPTIONS.connectionName,
+  commandTimeout: number = readerTimeout(parent),
+): Valkey | null {
   const address = parseNodeAddress(node.address);
   if (!address) return null;
   const { username, password, tls } = parent.options;
@@ -88,35 +94,42 @@ function nodeClient(parent: Valkey, node: ClusterNode, dbIndex: number): Valkey 
     db: dbIndex,
     tls: tls ? { ...nodeTls, ...tlsIdentityOptions(address.host, node.hostname) } : undefined,
     ...READER_OPTIONS,
-    commandTimeout: readerTimeout(parent),
+    connectionName,
+    commandTimeout,
   });
   client.on('error', () => undefined);
   return client;
 }
 
-interface Reader {
+export interface Reader {
   client: Valkey;
   noTouch: boolean;
 }
 
-async function openReader(label: string, create: () => Valkey | null): Promise<Reader | null> {
+async function openReader(
+  label: string,
+  create: () => Valkey | null,
+  askNoTouch = true,
+): Promise<Reader | null> {
   let client: Valkey | null = null;
   try {
     client = create();
     if (!client) throw new Error('unparseable node address');
     client.on('error', () => undefined);
     await client.connect();
-    const noTouch = await client.call('CLIENT', 'NO-TOUCH', 'ON').then(
-      () => true,
-      (err: Error) => {
-        if (err.name !== 'ReplyError') throw err;
-        return false;
-      },
-    );
+    const noTouch =
+      askNoTouch &&
+      (await client.call('CLIENT', 'NO-TOUCH', 'ON').then(
+        () => true,
+        (err: Error) => {
+          if (err.name !== 'ReplyError') throw err;
+          return false;
+        },
+      ));
     if (!noTouch) await client.ping();
     return { client, noTouch };
   } catch (err) {
-    warnOnce(label, `Session reader for ${label} could not be opened: ${(err as Error).message}`);
+    warnOnce(label, `Read connection to ${label} could not be opened: ${(err as Error).message}`);
     client?.disconnect();
     return null;
   }
@@ -124,6 +137,26 @@ async function openReader(label: string, create: () => Valkey | null): Promise<R
 
 const connectNode = (parent: Valkey, node: ClusterNode, dbIndex: number) =>
   openReader(node.address, () => nodeClient(parent, node, dbIndex));
+
+/**
+ * A read connection to one cluster node at the address the cluster announces
+ * for it, with the parent's credentials and TLS settings. `noTouch` false
+ * skips CLIENT NO-TOUCH, for a user known to be refused it; the reader says
+ * whether it is on. Null when the node cannot be reached; the caller
+ * disconnects it when done.
+ */
+export async function openNodeReader(
+  parent: Valkey,
+  node: ClusterNode,
+  dbIndex: number,
+  options: { connectionName: string; commandTimeout?: number; noTouch: boolean },
+): Promise<Reader | null> {
+  return openReader(
+    node.address,
+    () => nodeClient(parent, node, dbIndex, options.connectionName, options.commandTimeout),
+    options.noTouch,
+  );
+}
 
 const ownReader = (parent: Valkey, dbIndex: number) =>
   openReader(`${parent.options.host}:${parent.options.port}`, () =>
@@ -144,7 +177,7 @@ async function clusterNodes(seed: Reader): Promise<ClusterNode[] | null> {
   try {
     return MetricsParser.parseClusterNodes((await seed.client.call('CLUSTER', 'NODES')) as string);
   } catch (err) {
-    logger.warn(`CLUSTER NODES failed on the session reader: ${(err as Error).message}`);
+    logger.warn(`CLUSTER NODES failed on the read connection: ${(err as Error).message}`);
     return null;
   }
 }
