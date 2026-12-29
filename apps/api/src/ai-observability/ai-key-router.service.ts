@@ -574,16 +574,29 @@ function withDocsSummed(parts: unknown[][]): unknown[] {
   return summed;
 }
 
-// The database each node client was seen to have.
+// The database each node client was seen to have, on the connection it has now.
 const databaseSeen = new WeakMap<Valkey, number>();
 
 // Fails unless the node has this database: `cluster-databases` can differ
-// between nodes. In one pipeline with the switch back, as in onNode().
+// between nodes, and when a node restarts. In one transaction with the switch
+// back: a user refused database 0 is refused the whole of it, and the client
+// stays where it was.
 async function assertHasDatabase(client: Valkey, database: number): Promise<void> {
   if (databaseSeen.get(client) === database) return;
-  const replies = await client.pipeline().call('SELECT', database).call('SELECT', 0).exec();
-  for (const [error] of replies ?? []) if (error) throw error;
+  const replies =
+    (await client
+      .pipeline()
+      .call('MULTI')
+      .call('SELECT', database)
+      .call('SELECT', 0)
+      .call('EXEC')
+      .exec()) ?? [];
+  for (const [error] of replies) if (error) throw error;
+  const selected = replies[replies.length - 1]?.[1];
+  if (!Array.isArray(selected)) throw new Error(`SELECT ${database} got no reply`);
+  for (const reply of selected) if (reply instanceof Error) throw reply;
   databaseSeen.set(client, database);
+  client.once('close', () => databaseSeen.delete(client));
 }
 
 // The database the connection reads: the one its own client selected.
@@ -621,7 +634,8 @@ async function onNode(
   const last = replies[replies.length - 1];
   if (!last) throw new Error(`${command} got no reply`);
   if (database === 0) return last[1];
-  const reply = (last[1] as unknown[])[1];
+  const [selected, reply] = last[1] as unknown[];
+  if (selected instanceof Error) throw selected;
   if (reply instanceof Error) throw reply;
   return reply;
 }

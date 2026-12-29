@@ -156,8 +156,13 @@ function makeCluster(opts: {
     return answer(node, command, key);
   };
 
+  const closed: Record<string, Array<() => void>> = {};
+  const clients: Record<string, unknown> = {};
   const raw = (node: string) => ({
     options: { db: node === seed ? (opts.database ?? 0) : 0 },
+    once: (_event: 'close', listener: () => void) => {
+      closed[node] = [...(closed[node] ?? []), listener];
+    },
     call: async (command: string, key: string, ...rest: unknown[]) => run(node, command, key, rest),
     pipeline: () => {
       const queued: Array<[string, string | number | undefined, unknown[]]> = [];
@@ -251,12 +256,17 @@ function makeCluster(opts: {
     }),
     getNodeConnection: jest.fn(async (nodeId: string) => {
       if (opts.down?.includes(nodeId)) throw new Error('connect ECONNREFUSED');
-      return raw(nodeId);
+      return (clients[nodeId] ??= raw(nodeId));
     }),
   } as unknown as ClusterDiscoveryService;
 
   const keys = new AiKeyRouter(registry, clusterDiscovery);
   const discovery = new DiscoveryReaderService(registry, keys);
+  // The node drops its connection; the pool keeps the client, which reconnects.
+  const reconnect = (node: string) => {
+    for (const listener of (closed[node] ?? []).splice(0)) listener();
+    selected[node] = 0;
+  };
   return {
     keys,
     discovery,
@@ -268,6 +278,7 @@ function makeCluster(opts: {
     selected,
     writes,
     data,
+    reconnect,
   };
 }
 
@@ -734,6 +745,20 @@ describe("the seed's database on the other primaries", () => {
 
     expect(databases).toEqual([]);
     expect(selected.n2 ?? 0).toBe(0);
+  });
+
+  it('asks again after a reconnect: the node can be back with fewer databases', async () => {
+    const oneDatabase: string[] = [];
+    const { keys, databases, reconnect } = makeCluster({ seed: 'n1', database: 2, oneDatabase });
+    const client = keys.clientFor('seed');
+    await client.hgetall(REGISTRY_KEY);
+    expect(databases).toHaveLength(1);
+
+    oneDatabase.push('n2');
+    reconnect('n2');
+
+    await expect(client.hgetall(REGISTRY_KEY)).rejects.toThrow('DB index is out of range');
+    expect(databases).toHaveLength(1);
   });
 
   it('sends no SELECT when the seed is in database 0', async () => {
