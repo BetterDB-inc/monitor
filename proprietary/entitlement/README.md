@@ -208,6 +208,17 @@ Provisioning creates: namespace → secret → schema (via K8s Job running psql)
 
 Deprovisioning reverses: drop schema (via K8s Job) → delete namespace (cascades all K8s resources) → hard delete tenant record.
 
+### Memory limit of the Valkey instance
+
+Creating a Valkey instance sets `CLOUD_VALKEY_HOST` and `CLOUD_VALKEY_MEMORY_LIMIT_BYTES` on the tenant's Monitor app, so its fork memory check is judged against the instance's pod limit and not the RAM of the EKS node. That restarts the app once per new instance.
+
+An instance created before this has neither. Set them by hand, once the app runs a version that reads them (512 MiB, or twice `maxmemory` when that is more):
+
+```bash
+kubectl set env -n tenant-<subdomain> deployment/betterdb \
+  CLOUD_VALKEY_HOST=<instance host> CLOUD_VALKEY_MEMORY_LIMIT_BYTES=<bytes>
+```
+
 ## Troubleshooting
 
 **`libssl.so.1.1: No such file or directory`** — The Dockerfile must use `node:20-slim` (Debian) with `apt-get install -y openssl`, not Alpine. Prisma's query engine requires OpenSSL and has compatibility issues with Alpine's musl libc.

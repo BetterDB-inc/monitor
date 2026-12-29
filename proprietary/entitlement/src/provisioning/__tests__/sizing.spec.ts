@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  cloudValkeyEnv,
   computeValkeySizing,
   parseMaxmemoryMi,
   valkeyMemoryLimitMi,
@@ -100,6 +101,23 @@ describe('valkeyMemoryLimitMi', () => {
       const quotaLimitMi = 512 + 128 + valkeyMemoryLimitMi(tier);
       const podDemandMi = 512 /* running app */ + valkeyMemoryLimitMi(tier);
       expect(podDemandMi).toBeLessThanOrEqual(quotaLimitMi);
+    }
+  });
+});
+
+describe('cloudValkeyEnv', () => {
+  it('gives the app the limit the pod is rendered with, in bytes', () => {
+    for (const [maxmemory, mi] of [
+      [null, 512],
+      ['256mb', 512],
+      ['768mb', 1536],
+      ['1gb', 2048],
+      ['2gb', 4096],
+    ] as const) {
+      expect(cloudValkeyEnv('vk1.valkey.example', maxmemory)).toEqual([
+        { name: 'CLOUD_VALKEY_HOST', value: 'vk1.valkey.example' },
+        { name: 'CLOUD_VALKEY_MEMORY_LIMIT_BYTES', value: String(mi * 1024 * 1024) },
+      ]);
     }
   });
 });

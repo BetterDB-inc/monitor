@@ -2,7 +2,13 @@ import { Injectable, Logger, NotFoundException, BadRequestException } from '@nes
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { EmailService } from '../email/email.service';
-import { appPodBudget, computeValkeySizing, valkeyMemoryLimitMi, formatMi } from './sizing';
+import {
+  appPodBudget,
+  cloudValkeyEnv,
+  computeValkeySizing,
+  valkeyMemoryLimitMi,
+  formatMi,
+} from './sizing';
 import { TenantStatus, ValkeyInstanceStatus } from '@prisma/client';
 import * as k8s from '@kubernetes/client-node';
 import * as fs from 'fs';
@@ -255,7 +261,19 @@ export class ProvisioningService {
 
       // Step 7: Create K8s Deployment
       this.logger.log(`[${tenant.subdomain}] Creating K8s deployment`);
-      await this.createDeployment(namespace, tenant.subdomain, imageTag, schemaName, tenant.isDemo);
+      await this.createDeployment(
+        namespace,
+        tenant.subdomain,
+        imageTag,
+        schemaName,
+        tenant.isDemo,
+        existingValkey
+          ? cloudValkeyEnv(
+              `${valkeyHostLabel(existingValkey.id)}.${this.valkeyDomain}`,
+              existingValkey.maxmemory,
+            )
+          : [],
+      );
 
       // Step 8: Create K8s Service
       this.logger.log(`[${tenant.subdomain}] Creating K8s service`);
@@ -449,6 +467,10 @@ export class ProvisioningService {
         maxmemory: instance.maxmemory,
       });
       await this.applyManifests(manifests, namespace);
+
+      // Before the wait, so the app is back from its restart about when the
+      // instance is ready and gets linked.
+      await this.setAppValkeyEnv(namespace, cloudValkeyEnv(host, instance.maxmemory));
 
       // Wait for the StatefulSet to become ready.
       await this.waitForStatefulSetReady(namespace, release, 6 * 60 * 1000);
@@ -1238,7 +1260,14 @@ export class ProvisioningService {
     }
   }
 
-  private async createDeployment(namespace: string, subdomain: string, imageTag: string, dbSchema: string, isDemo: boolean): Promise<void> {
+  private async createDeployment(
+    namespace: string,
+    subdomain: string,
+    imageTag: string,
+    dbSchema: string,
+    isDemo: boolean,
+    valkeyEnv: k8s.V1EnvVar[],
+  ): Promise<void> {
     const image = `${this.ecrImage}:${imageTag}`;
     const budget = appPodBudget(isDemo);
 
@@ -1317,6 +1346,7 @@ export class ProvisioningService {
                           ]
                         : []),
                       ...(!isDemo && process.env.COOKIE_DOMAIN ? [{ name: 'COOKIE_DOMAIN', value: process.env.COOKIE_DOMAIN }] : []),
+                      ...valkeyEnv,
                       // STORAGE_URL, cloud-auth secrets and Entitlement API
                       // config, all as non-optional secretKeyRefs generated from
                       // CORE_SECRET_ENV_KEYS so this list and the db-credentials
@@ -1432,6 +1462,43 @@ export class ProvisioningService {
     // this just keeps the Secret clean.
     if (!isDemo) {
       await this.pruneSecretKey(namespace, 'PROMETHEUS_METRICS_PUBLIC_TOKEN');
+    }
+  }
+
+  // Sets the env of a tenant's running app for its new Valkey instance, which
+  // restarts the app. Nothing depends on it but the memory limit the app judges
+  // the instance by, so a failure does not fail the instance. An app that is not
+  // deployed yet gets the env from createDeployment.
+  private async setAppValkeyEnv(namespace: string, valkeyEnv: k8s.V1EnvVar[]): Promise<void> {
+    const MAX_ATTEMPTS = 3;
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      try {
+        const deployment = await this.appsApi.readNamespacedDeployment({ name: 'betterdb', namespace });
+        const container = deployment.spec?.template?.spec?.containers?.find(
+          (c) => c.name === 'betterdb',
+        );
+        if (!container) {
+          throw new Error('betterdb container not found');
+        }
+        const env = container.env ?? [];
+        if (valkeyEnv.every((v) => env.some((e) => e.name === v.name && e.value === v.value))) {
+          return;
+        }
+        const names = new Set(valkeyEnv.map((v) => v.name));
+        container.env = [...env.filter((e) => !names.has(e.name)), ...valkeyEnv];
+        await this.appsApi.replaceNamespacedDeployment({ name: 'betterdb', namespace, body: deployment });
+        return;
+      } catch (error: any) {
+        if (this.isNotFoundError(error)) return;
+        if (this.isConflictError(error) && attempt < MAX_ATTEMPTS) {
+          await this.sleep(100 * attempt);
+          continue;
+        }
+        this.logger.warn(
+          `[${namespace}] Could not set the Valkey memory limit on the app: ${error.message}`,
+        );
+        return;
+      }
     }
   }
 

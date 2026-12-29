@@ -197,6 +197,15 @@ export const envSchema = z
       .min(MEMORY_LIMIT_MIN_BYTES)
       .max(MEMORY_LIMIT_MAX_BYTES)
       .optional(),
+    // Set by BetterDB Cloud on a tenant's app: the host of the Valkey instance it
+    // provisioned and the memory limit of that instance's pod, in bytes.
+    CLOUD_VALKEY_HOST: z.string().optional(),
+    CLOUD_VALKEY_MEMORY_LIMIT_BYTES: z.coerce
+      .number()
+      .int()
+      .min(MEMORY_LIMIT_MIN_BYTES)
+      .max(MEMORY_LIMIT_MAX_BYTES)
+      .optional(),
     // Directory that server-side TLS files referenced by UI-added connections
     // must live in (mirrors BETTERDB_SSH_KEY_DIR). Unset disables file paths.
     BETTERDB_TLS_CERT_DIR: z.string().optional(),
