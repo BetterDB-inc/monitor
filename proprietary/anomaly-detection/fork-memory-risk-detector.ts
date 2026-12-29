@@ -358,7 +358,8 @@ function rearmAfterLastingDrop(state: ForkMemoryState, now: Assessment, timestam
     state.ackedLevel = lower.level;
     state.ackedKind = lower.kind;
     state.below = null;
-    state.resolvedByUser = false;
+    // At a lower risk no event stands for that one either, so the next lower read counts too.
+    state.resolvedByUser = state.ackedLevel !== 'none';
     return;
   }
   if (score >= severityScore(state.ackedLevel, state.ackedKind)) {
@@ -437,7 +438,7 @@ export function noteForkEventResolved(state: ForkMemoryState, eventId: string): 
 }
 
 export function forkMemoryRearm(state: ForkMemoryState): () => void {
-  const { ackedLevel: previousLevel, ackedKind: previousKind, eventId, resolvedByUser } = state;
+  const { ackedLevel: previousLevel, ackedKind: previousKind, eventId } = state;
   return () => {
     if (
       severityScore(previousLevel, previousKind) < severityScore(state.ackedLevel, state.ackedKind)
@@ -445,7 +446,9 @@ export function forkMemoryRearm(state: ForkMemoryState): () => void {
       state.ackedLevel = previousLevel;
       state.ackedKind = previousKind;
       state.eventId = eventId;
-      state.resolvedByUser = resolvedByUser;
+      // The earlier event can be lost or resolved by now: the next lower read re-arms, at the
+      // cost of one more alert when it is still open.
+      state.resolvedByUser = true;
     }
   };
 }

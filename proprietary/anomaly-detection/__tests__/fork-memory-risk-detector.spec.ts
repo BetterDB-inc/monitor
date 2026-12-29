@@ -418,6 +418,33 @@ describe('evaluateForkMemoryRisk', () => {
       expect(raised([idle(base + 6000), liveCrit(base + 7000)], state)).toEqual([]);
     });
 
+    it('raises a node that stays at WARNING after its CRITICAL event was resolved', () => {
+      const state = createForkMemoryState();
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base))!;
+      acknowledgeForkMemoryFinding(state, crit, 'crit');
+      noteForkEventResolved(state, 'crit');
+
+      // The same save drops to WARNING, which the user has just seen.
+      expect(raised([liveWarn(base + 1000)], state)).toEqual([]);
+      const reads = Array.from({ length: 60 }, (_, minute) =>
+        (minute % 3 === 1 ? liveWarn : idle)(base + (minute + 1) * MINUTE),
+      );
+      expect(raised(reads, state)).toEqual(['warning live-cow-oom']);
+    });
+
+    it('raises the next save when the events of both levels were given up', () => {
+      const state = createForkMemoryState();
+      acknowledgeForkMemoryFinding(state, evaluateForkMemoryRisk(state, liveWarn(base))!, 'warn');
+      const crit = evaluateForkMemoryRisk(state, liveCrit(base + 1000))!;
+      const rearm = forkMemoryRearm(state);
+      acknowledgeForkMemoryFinding(state, crit, 'crit');
+      rearm();
+
+      expect(raised([idle(base + 2000), liveWarn(base + 3000)], state)).toEqual([
+        'warning live-cow-oom',
+      ]);
+    });
+
     it('is back to the earlier event when the save of a higher one is given up', () => {
       const state = createForkMemoryState();
       acknowledgeForkMemoryFinding(state, evaluateForkMemoryRisk(state, liveWarn(base))!, 'warn');
