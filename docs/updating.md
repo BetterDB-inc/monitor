@@ -251,6 +251,10 @@ ServiceAccount. For any other, upgrading to this chart:
 - **Moves the pod off the namespace's `default` ServiceAccount.** Image pull
   secrets or security context constraints bound to `default` no longer apply
   to it: bind them to the chart's ServiceAccount.
+- **Mounts no API token when nothing needs it.** With
+  `podMemoryLimits.enabled=false` and `hyperspikeOperator.enabled=false` the pod
+  has no ServiceAccount token. A sidecar that signs in with that token, such as
+  the Vault agent injector's, no longer finds it.
 - **Rolling back**: `helm rollback` to a chart from before this change removes
   the ServiceAccount, but Kubernetes keeps its name on the Deployment, so no
   new pod can be created. Set the Deployment back to `default`:

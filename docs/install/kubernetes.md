@@ -252,6 +252,9 @@ ServiceAccount, and only the first point applies:
   own, named after the release. Image pull secrets or security context
   constraints bound to `default` no longer apply to it: bind them to the new
   ServiceAccount.
+- With `podMemoryLimits.enabled=false` and `hyperspikeOperator.enabled=false`
+  the pod has no ServiceAccount token. A sidecar that signs in with that token,
+  such as the Vault agent injector's, no longer finds it.
 - `helm rollback` to the earlier chart removes that ServiceAccount, but the
   Deployment keeps its name, so no new pod can be created. Set it back:
 
