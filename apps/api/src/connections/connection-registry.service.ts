@@ -140,6 +140,8 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   private connections = new Map<string, DatabasePort>();
   private configs = new Map<string, DatabaseConnectionConfig>();
   private readonly memoryLimitSources: MemoryLimitSource[] = [];
+  // Limits a platform reported that are another container's, by connection and node address.
+  private readonly foreignMemoryLimits = new Map<string, Map<string, number>>();
   private serverlessAgentIds = new Set<string>();
   private defaultId: string | null = null;
   private readonly encryption: EnvelopeEncryptionService | null;
@@ -1453,6 +1455,7 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
   }
 
   private resetSessionState(id: string): void {
+    this.foreignMemoryLimits.delete(id);
     this.serverlessAgentIds.delete(id);
     this.observedNodeIds.delete(id);
     this.outsideCluster.delete(id);
@@ -1923,6 +1926,17 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     return null;
   }
 
+  /**
+   * Drops a limit a platform reported for this node: its server uses more than that, so it is
+   * the limit of another container, such as a TCP proxy in front of it. For as long as the
+   * platform reports the same one.
+   */
+  rejectPlatformMemoryLimit(id: string, nodeAddr: string, bytes: number): void {
+    const rejected = this.foreignMemoryLimits.get(id) ?? new Map<string, number>();
+    rejected.set(nodeAddr.toLowerCase(), bytes);
+    this.foreignMemoryLimits.set(id, rejected);
+  }
+
   // A platform that fails has no answer: it must not break the poll or the connection list.
   private platformMemoryLimit(
     source: MemoryLimitSource,
@@ -1930,7 +1944,9 @@ export class ConnectionRegistry implements OnModuleInit, OnModuleDestroy {
     nodeAddr: string,
   ): number | null {
     try {
-      return normalizeMemoryLimitBytes(source.limitBytes(id, nodeAddr));
+      const bytes = normalizeMemoryLimitBytes(source.limitBytes(id, nodeAddr));
+      const rejected = this.foreignMemoryLimits.get(id)?.get(nodeAddr.toLowerCase());
+      return bytes === rejected ? null : bytes;
     } catch (err) {
       this.logger.debug(
         `No platform memory limit for ${nodeAddr}: ${err instanceof Error ? err.message : err}`,

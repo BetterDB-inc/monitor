@@ -222,6 +222,7 @@ describe('AnomalyService', () => {
             get: jest.fn(),
             getConfig: jest.fn().mockReturnValue(null),
             knownMemoryLimit: jest.fn().mockReturnValue(null),
+            rejectPlatformMemoryLimit: jest.fn(),
             getDefaultId: jest.fn().mockReturnValue(null),
             isAutoRegistered: jest.fn().mockReturnValue(false),
             listMembers: jest.fn().mockReturnValue([]),
@@ -33758,6 +33759,11 @@ describe('AnomalyService', () => {
 
           expect(events()).toEqual([]);
           expect(service.forkRiskOnSharedHost('conn-1', 'localhost:6379')).toBe(true);
+          expect(registry().rejectPlatformMemoryLimit).toHaveBeenCalledWith(
+            'conn-1',
+            'localhost:6379',
+            128 * MiB,
+          );
         });
 
         it("keeps the connection's own limit when the server is above it", async () => {

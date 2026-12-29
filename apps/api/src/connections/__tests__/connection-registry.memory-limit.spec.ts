@@ -493,6 +493,22 @@ describe('ConnectionRegistry memory limit', () => {
       expect(source.limitBytes).not.toHaveBeenCalled();
     });
 
+    it('drops a limit that is another container\'s, also from the list, until it changes', () => {
+      const { registry } = build();
+      put(registry, { id: 'a', host: 'Proxy.svc', port: 6379 });
+      const source = platform(128 * MiB);
+      registry.registerMemoryLimitSource(source);
+      const listed = () => registry.list().find((c) => c.id === 'a')?.inheritedMemoryLimit;
+      expect(listed()?.bytes).toBe(128 * MiB);
+
+      registry.rejectPlatformMemoryLimit('a', 'proxy.svc:6379', 128 * MiB);
+      expect(registry.knownMemoryLimit('a', 'Proxy.svc:6379')).toBeNull();
+      expect(listed()).toBeUndefined();
+
+      source.limitBytes.mockReturnValue(1024 * MiB);
+      expect(listed()?.bytes).toBe(1024 * MiB);
+    });
+
     it('asks the platforms in the order added and skips one with no usable answer', () => {
       const { registry } = build();
       put(registry, { id: 'a' });
