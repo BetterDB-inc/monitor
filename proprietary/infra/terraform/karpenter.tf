@@ -9,6 +9,17 @@ module "karpenter" {
   enable_irsa            = true
   irsa_oidc_provider_arn = module.eks.oidc_provider_arn
 
+  # Controller policy for Karpenter v1 (the module default is the v0.3x policy).
+  # The extra statement covers permissions newer controllers require that this
+  # module version predates: 1.7 (ListInstanceProfiles) and 1.12
+  # (DescribeInstanceStatus).
+  enable_v1_permissions = true
+  iam_policy_statements = [{
+    sid       = "AllowKarpenterV1Additions"
+    actions   = ["iam:ListInstanceProfiles", "ec2:DescribeInstanceStatus"]
+    resources = ["*"]
+  }]
+
   # Create the IAM role and instance profile for nodes Karpenter launches
   create_node_iam_role = true
   node_iam_role_additional_policies = {
@@ -21,6 +32,21 @@ module "karpenter" {
   }
 }
 
+# Karpenter's CRDs, in their own release: Helm never upgrades CRDs shipped in
+# a chart's crds/ directory, so the main chart would leave them stale. Keep
+# both versions identical (karpenter.sh/docs/upgrading/upgrade-guide).
+resource "helm_release" "karpenter_crd" {
+  namespace        = "karpenter"
+  create_namespace = true
+  name             = "karpenter-crd"
+  repository       = "oci://public.ecr.aws/karpenter"
+  chart            = "karpenter-crd"
+  version          = "1.14.5"
+  wait             = true
+
+  depends_on = [module.eks]
+}
+
 # Deploy Karpenter via Helm
 resource "helm_release" "karpenter" {
   namespace        = "karpenter"
@@ -28,8 +54,18 @@ resource "helm_release" "karpenter" {
   name             = "karpenter"
   repository       = "oci://public.ecr.aws/karpenter"
   chart            = "karpenter"
-  version          = "1.1.1"
+  version          = "1.14.5"
+  skip_crds        = true
   wait             = true
+
+  # The chart's required pod anti-affinity allows one controller per node, and
+  # Karpenter must run on the system node group (one node). A second replica
+  # stays Pending forever, which leaves the PodDisruptionBudget with zero
+  # allowed disruptions and makes every system node drain fail.
+  set {
+    name  = "replicas"
+    value = "1"
+  }
 
   set {
     name  = "settings.clusterName"
@@ -53,7 +89,8 @@ resource "helm_release" "karpenter" {
 
   depends_on = [
     module.eks,
-    module.karpenter
+    module.karpenter,
+    helm_release.karpenter_crd
   ]
 }
 
