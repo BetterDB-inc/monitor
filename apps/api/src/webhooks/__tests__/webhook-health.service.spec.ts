@@ -241,6 +241,52 @@ describe('WebhookHealthService.checkAllWebhooksHealth', () => {
     expect(webhooksService.updateWebhook).toHaveBeenCalledWith('hook', { enabled: false });
   });
 
+  // Newest first: 2 successes among failures, never 5 failures in a row.
+  const lowSuccess = (finished: number) =>
+    [
+      ...repeat(DeliveryStatus.FAILED, 3), DeliveryStatus.SUCCESS,
+      ...repeat(DeliveryStatus.FAILED, 3), DeliveryStatus.SUCCESS,
+      ...repeat(DeliveryStatus.FAILED, 4),
+    ].slice(0, finished);
+
+  it('does not apply the success-rate rule to 9 finished deliveries', async () => {
+    const now = Date.now();
+    const { service, webhooksService } = setup({}, series(lowSuccess(9), now - 1000));
+
+    const metrics = await service.getWebhookHealthMetrics('hook');
+    await service.checkAllWebhooksHealth();
+
+    expect(metrics).toMatchObject({ totalDeliveries: 9, successfulDeliveries: 2, isHealthy: true });
+    expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
+  });
+
+  it('applies the success-rate rule from 10 finished deliveries', async () => {
+    const now = Date.now();
+    const { service, webhooksService } = setup({}, series(lowSuccess(10), now - 1000));
+
+    const metrics = await service.getWebhookHealthMetrics('hook');
+    await service.checkAllWebhooksHealth();
+
+    expect(metrics).toMatchObject({ totalDeliveries: 10, successfulDeliveries: 2, isHealthy: false });
+    expect(webhooksService.updateWebhook).toHaveBeenCalledWith('hook', { enabled: false });
+  });
+
+  it('counts failures in a row only since the webhook was re-enabled', async () => {
+    const now = Date.now();
+    // 5 failures before the re-enable an hour ago, then 1 failure after it.
+    const deliveries = [
+      delivery(0, DeliveryStatus.FAILED, now - 1000),
+      ...[1, 2, 3, 4, 5].map((i) => delivery(i, DeliveryStatus.FAILED, now - HOUR - i * 1000)),
+    ];
+    const { service, webhooksService } = setup({ updatedAt: now - HOUR }, deliveries);
+
+    const metrics = await service.getWebhookHealthMetrics('hook');
+    await service.checkAllWebhooksHealth();
+
+    expect(metrics).toMatchObject({ totalDeliveries: 1, consecutiveFailures: 1, isHealthy: true });
+    expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
+  });
+
   it('does not disable a webhook that changed after its health was assessed', async () => {
     const now = Date.now();
     const statuses = repeat(DeliveryStatus.FAILED, 5);
@@ -257,10 +303,19 @@ describe('WebhookHealthService.checkAllWebhooksHealth', () => {
   });
 
   it('does not disable a webhook when its deliveries cannot be read', async () => {
-    const { service, webhooksService, storageClient } = setup({}, new Error('storage down'));
+    // A failed read reports no webhookUpdatedAt. Give the webhook no updatedAt
+    // either, so the stale-snapshot check matches and only the
+    // assessmentFailed guard stops the disable.
+    const { service, webhooksService, storageClient } = setup(
+      { updatedAt: undefined },
+      new Error('storage down'),
+    );
 
+    const metrics = await service.getWebhookHealthMetrics('hook');
     await service.checkAllWebhooksHealth();
 
+    expect(metrics.assessmentFailed).toBe(true);
+    expect(metrics.webhookUpdatedAt).toBeUndefined();
     expect(storageClient.getDeliveriesByWebhook).toHaveBeenCalled();
     expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
   });
