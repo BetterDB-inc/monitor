@@ -14,6 +14,11 @@ interface WebhookHealthMetrics {
   consecutiveFailures: number;
   isHealthy: boolean;
   /**
+   * The webhook's updatedAt when it was assessed. The sweep rereads the
+   * webhook before disabling it and skips the disable if this changed.
+   */
+  webhookUpdatedAt?: number;
+  /**
    * True when the deliveries could not be read. Health is unknown then, so
    * the sweep must not auto-disable the webhook.
    */
@@ -24,6 +29,13 @@ interface WebhookHealthMetrics {
 // have no outcome yet, so they do not count towards the success rate.
 const FINISHED_STATUSES: ReadonlySet<DeliveryStatus> = new Set([
   DeliveryStatus.SUCCESS,
+  DeliveryStatus.FAILED,
+  DeliveryStatus.DEAD_LETTER,
+]);
+
+// Deliveries that ended without success. 5xx responses and timeouts end as
+// DEAD_LETTER once their retries run out, so it counts as a failure too.
+const FAILURE_STATUSES: ReadonlySet<DeliveryStatus> = new Set([
   DeliveryStatus.FAILED,
   DeliveryStatus.DEAD_LETTER,
 ]);
@@ -46,6 +58,12 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
   // - Prevents false positives from transient issues (one-off failures OK)
   // - Combined with consecutive failures for more aggressive detection
   private readonly UNHEALTHY_SUCCESS_RATE_THRESHOLD = 0.5;
+
+  // Minimum finished deliveries for the success-rate rule (10)
+  // The window starts at the last update or 24 hours ago, so it can hold very
+  // few deliveries. One failure out of one is a 0% success rate, which says
+  // little. Below this sample only the consecutive-failures rule can disable.
+  private readonly MIN_SUCCESS_RATE_SAMPLE = 10;
 
   // Consecutive failures threshold (5 failures)
   // Webhooks with 5+ consecutive failures are considered unhealthy (even if historical success rate >50%)
@@ -178,21 +196,26 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
           failedDeliveries: 0,
           consecutiveFailures: 0,
           isHealthy: true,
+          webhookUpdatedAt: webhook.updatedAt,
         };
       }
 
       // Calculate metrics
       const successfulDeliveries = finished.filter(d => d.status === DeliveryStatus.SUCCESS).length;
-      const failedDeliveries = finished.filter(d => d.status === DeliveryStatus.FAILED).length;
+      const failedDeliveries = finished.filter(d => FAILURE_STATUSES.has(d.status)).length;
       const totalDeliveries = finished.length;
       const successRate = successfulDeliveries / totalDeliveries;
 
       // Check for consecutive failures
       const consecutiveFailures = this.countConsecutiveFailures(recent);
 
-      // Determine health status
+      // Determine health status. The success rate only counts once the
+      // window holds enough finished deliveries.
+      const lowSuccessRate =
+        totalDeliveries >= this.MIN_SUCCESS_RATE_SAMPLE &&
+        successRate < this.UNHEALTHY_SUCCESS_RATE_THRESHOLD;
       const isHealthy =
-        successRate >= this.UNHEALTHY_SUCCESS_RATE_THRESHOLD &&
+        !lowSuccessRate &&
         consecutiveFailures < this.UNHEALTHY_CONSECUTIVE_FAILURES_THRESHOLD;
 
       const lastDeliveryAt = deliveries[0]?.createdAt;
@@ -206,6 +229,7 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
         lastDeliveryAt,
         consecutiveFailures,
         isHealthy,
+        webhookUpdatedAt: webhook.updatedAt,
       };
 
     } catch (error) {
@@ -234,7 +258,7 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
 
     let consecutiveFailures = 0;
     for (const delivery of sorted) {
-      if (delivery.status === DeliveryStatus.FAILED) {
+      if (FAILURE_STATUSES.has(delivery.status)) {
         consecutiveFailures++;
       } else if (delivery.status === DeliveryStatus.SUCCESS) {
         break;
@@ -253,6 +277,16 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
 
       // Skip if already disabled
       if (!webhook.enabled) {
+        return;
+      }
+
+      // The webhook changed after it was assessed (for example the user fixed
+      // the URL or re-enabled it). The metrics are stale, so leave it alone and
+      // let the next sweep judge it again.
+      if (webhook.updatedAt !== metrics.webhookUpdatedAt) {
+        this.logger.log(
+          `Webhook ${webhook.id} changed since its health was assessed; skipping auto-disable this sweep`,
+        );
         return;
       }
 

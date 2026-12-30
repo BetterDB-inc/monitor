@@ -104,18 +104,122 @@ describe('WebhookHealthService.checkAllWebhooksHealth', () => {
     expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
   });
 
+  // Builds deliveries newest first, one second apart, from a list of statuses.
+  const series = (statuses: DeliveryStatus[], newest: number) =>
+    statuses.map((status, i) => delivery(i, status, newest - i * 1000));
+  const repeat = (status: DeliveryStatus, n: number) => Array<DeliveryStatus>(n).fill(status);
+
   it('counts dead-lettered deliveries as finished but not successful', async () => {
     const now = Date.now();
+    // Newest first: alternating dead letters and successes, 12 finished, 4 successful.
+    const statuses = [
+      ...repeat(DeliveryStatus.DEAD_LETTER, 2), DeliveryStatus.SUCCESS,
+      ...repeat(DeliveryStatus.DEAD_LETTER, 2), DeliveryStatus.SUCCESS,
+      ...repeat(DeliveryStatus.DEAD_LETTER, 2), DeliveryStatus.SUCCESS,
+      ...repeat(DeliveryStatus.DEAD_LETTER, 2), DeliveryStatus.SUCCESS,
+    ];
+    const { service, webhooksService } = setup({}, series(statuses, now - 1000));
+
+    const metrics = await service.getWebhookHealthMetrics('hook');
+    await service.checkAllWebhooksHealth();
+
+    expect(metrics).toMatchObject({
+      totalDeliveries: 12,
+      successfulDeliveries: 4,
+      failedDeliveries: 8,
+      consecutiveFailures: 2,
+      isHealthy: false,
+    });
+    expect(webhooksService.updateWebhook).toHaveBeenCalledWith('hook', { enabled: false });
+  });
+
+  it('disables a webhook with enough finished deliveries and a low success rate', async () => {
+    const now = Date.now();
+    // Newest first: 10 finished, 3 successful (30%), never 5 failures in a row.
+    const statuses = [
+      ...repeat(DeliveryStatus.FAILED, 3), DeliveryStatus.SUCCESS,
+      ...repeat(DeliveryStatus.FAILED, 3), DeliveryStatus.SUCCESS,
+      DeliveryStatus.FAILED, DeliveryStatus.SUCCESS,
+    ];
+    const { service, webhooksService } = setup({}, series(statuses, now - 1000));
+
+    const metrics = await service.getWebhookHealthMetrics('hook');
+    await service.checkAllWebhooksHealth();
+
+    expect(metrics).toMatchObject({ totalDeliveries: 10, successRate: 0.3, consecutiveFailures: 3 });
+    expect(webhooksService.updateWebhook).toHaveBeenCalledWith('hook', { enabled: false });
+  });
+
+  it('does not disable a webhook over one dead letter after many old successes', async () => {
+    const now = Date.now();
+    // 99 successes from before the window, then a single dead letter inside it.
     const deliveries = [
       delivery(0, DeliveryStatus.DEAD_LETTER, now - 1000),
-      delivery(1, DeliveryStatus.DEAD_LETTER, now - 2000),
-      delivery(2, DeliveryStatus.SUCCESS, now - 3000),
+      ...repeat(DeliveryStatus.SUCCESS, 99).map((status, i) =>
+        delivery(i + 1, status, now - 25 * HOUR - i * 1000),
+      ),
     ];
     const { service, webhooksService } = setup({}, deliveries);
 
+    const metrics = await service.getWebhookHealthMetrics('hook');
     await service.checkAllWebhooksHealth();
 
+    expect(metrics).toMatchObject({ totalDeliveries: 1, successRate: 0, isHealthy: true });
+    expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
+  });
+
+  it('does not disable a webhook over one failure right after it was updated', async () => {
+    const now = Date.now();
+    // Renaming sets updatedAt, so the earlier successes fall out of the window.
+    const deliveries = [
+      delivery(0, DeliveryStatus.FAILED, now - 1000),
+      ...repeat(DeliveryStatus.SUCCESS, 50).map((status, i) =>
+        delivery(i + 1, status, now - HOUR - i * 1000),
+      ),
+    ];
+    const { service, webhooksService } = setup({ updatedAt: now - 2000 }, deliveries);
+
+    await service.checkAllWebhooksHealth();
+
+    expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
+  });
+
+  it('does not disable a webhook when only one of its deliveries has finished', async () => {
+    const now = Date.now();
+    // 99 deliveries still retrying and one failed: one finished delivery is too few to judge.
+    const statuses = [...repeat(DeliveryStatus.RETRYING, 99), DeliveryStatus.FAILED];
+    const { service, webhooksService } = setup({}, series(statuses, now - 1000));
+
+    await service.checkAllWebhooksHealth();
+
+    expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
+  });
+
+  it('disables a webhook after 5 dead letters in a row even with a high success rate', async () => {
+    const now = Date.now();
+    const statuses = [...repeat(DeliveryStatus.DEAD_LETTER, 5), ...repeat(DeliveryStatus.SUCCESS, 95)];
+    const { service, webhooksService } = setup({}, series(statuses, now - 1000));
+
+    const metrics = await service.getWebhookHealthMetrics('hook');
+    await service.checkAllWebhooksHealth();
+
+    expect(metrics).toMatchObject({ successRate: 0.95, failedDeliveries: 5, consecutiveFailures: 5 });
     expect(webhooksService.updateWebhook).toHaveBeenCalledWith('hook', { enabled: false });
+  });
+
+  it('does not disable a webhook that changed after its health was assessed', async () => {
+    const now = Date.now();
+    const statuses = repeat(DeliveryStatus.FAILED, 5);
+    const { service, webhooksService } = setup({ updatedAt: now - HOUR }, series(statuses, now - 1000));
+    // The reread before the disable sees a newer version, e.g. the user just fixed the URL.
+    webhooksService.getWebhook.mockResolvedValueOnce({
+      id: 'hook', name: 'hook', enabled: true, updatedAt: now,
+    } as any);
+
+    await service.checkAllWebhooksHealth();
+
+    expect(webhooksService.getWebhook).toHaveBeenCalledWith('hook');
+    expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
   });
 
   it('does not disable a webhook when its deliveries cannot be read', async () => {
