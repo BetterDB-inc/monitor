@@ -2,10 +2,18 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Stripe from 'stripe';
 import { PrismaService } from '../prisma/prisma.service';
+import type { Prisma, Subscription } from '@prisma/client';
 import { Tier, SubscriptionStatus } from '@betterdb/shared';
 import { randomBytes } from 'crypto';
 
 const MAX_KEY_GENERATION_ATTEMPTS = 5;
+
+/** Statuses in which a subscription entitles its customer to a working license. */
+const ENTITLED_STATUSES = [SubscriptionStatus.active, SubscriptionStatus.trialing];
+
+function isEntitled(status: string): boolean {
+  return ENTITLED_STATUSES.some((entitled) => entitled === status);
+}
 
 @Injectable()
 export class StripeService {
@@ -26,6 +34,10 @@ export class StripeService {
   }
 
   constructEvent(payload: string | Buffer, signature: string): Stripe.Event {
+    // Stripe's library accepts an empty secret, and anyone can sign with that.
+    if (!this.webhookSecret) {
+      throw new Error('STRIPE_WEBHOOK_SECRET is not set');
+    }
     return this.stripe.webhooks.constructEvent(payload, signature, this.webhookSecret);
   }
 
@@ -33,12 +45,13 @@ export class StripeService {
     const customerId = session.customer as string;
     const subscriptionId = session.subscription as string;
 
+    // Looked up by subscription, not by event: later events overwrite the stored event id.
     const existing = await this.prisma.subscription.findUnique({
-      where: { stripeEventId: eventId },
+      where: { stripeSubscriptionId: subscriptionId },
     });
 
     if (existing) {
-      this.logger.debug(`Event ${eventId} already processed, skipping`);
+      this.logger.debug(`Subscription ${subscriptionId} already processed, skipping`);
       return;
     }
 
@@ -77,116 +90,190 @@ export class StripeService {
     const subscription = await this.stripe.subscriptions.retrieve(subscriptionId);
     const priceId = subscription.items.data[0].price.id;
     const tier = this.getTierFromPriceId(priceId);
-
-    await this.prisma.subscription.create({
-      data: {
-        customerId: customer.id,
-        stripeSubscriptionId: subscriptionId,
-        stripePriceId: priceId,
-        stripeEventId: eventId,
-        tier,
-        status: subscription.status as SubscriptionStatus,
-        currentPeriodStart: new Date(subscription.items.data[0].current_period_start * 1000),
-        currentPeriodEnd: new Date(subscription.items.data[0].current_period_end * 1000),
-        cancelAtPeriodEnd: subscription.cancel_at_period_end,
-      },
-    });
-
     const licenseKey = await this.generateUniqueLicenseKey();
+    const ownerId = customer.id;
+    const entitled = isEntitled(subscription.status);
 
-    await this.prisma.license.create({
-      data: {
-        key: licenseKey,
-        customerId: customer.id,
-        tier,
-        instanceLimit: 999999, // No limits for self-hosted
-        active: true,
-      },
+    // Together or not at all: with the subscription stored and the license missing,
+    // Stripe's retry would be skipped above and the customer would pay for nothing.
+    await this.prisma.$transaction(async (tx) => {
+      const created = await tx.subscription.create({
+        data: {
+          customerId: ownerId,
+          stripeSubscriptionId: subscriptionId,
+          stripePriceId: priceId,
+          stripeEventId: eventId,
+          tier,
+          status: subscription.status as SubscriptionStatus,
+          currentPeriodStart: new Date(subscription.items.data[0].current_period_start * 1000),
+          currentPeriodEnd: new Date(subscription.items.data[0].current_period_end * 1000),
+          cancelAtPeriodEnd: subscription.cancel_at_period_end,
+        },
+      });
+      await tx.license.create({
+        data: {
+          key: licenseKey,
+          customerId: ownerId,
+          tier,
+          instanceLimit: 999999, // No limits for self-hosted
+          active: entitled,
+          suspendedBySubscriptionId: entitled ? null : created.id,
+        },
+      });
     });
 
     this.logger.log(`Created license for ${customer.email}: ${licenseKey.substring(0, 8)}...`);
   }
 
   async handleSubscriptionUpdated(subscription: Stripe.Subscription, eventId: string) {
-    const existing = await this.prisma.subscription.findFirst({
-      where: { stripeSubscriptionId: subscription.id, stripeEventId: eventId },
-    });
-
-    if (existing) {
-      this.logger.debug(`Event ${eventId} already processed, skipping`);
-      return;
-    }
-
-    const dbSub = await this.prisma.subscription.findUnique({
-      where: { stripeSubscriptionId: subscription.id },
-    });
-
+    const dbSub = await this.findUnprocessed(subscription.id, eventId);
     if (!dbSub) {
-      this.logger.error(`Subscription not found: ${subscription.id}`);
       return;
     }
 
-    await this.prisma.subscription.update({
-      where: { id: dbSub.id },
-      data: {
-        status: subscription.status as SubscriptionStatus,
-        currentPeriodStart: new Date(subscription.items.data[0].current_period_start * 1000),
-        currentPeriodEnd: new Date(subscription.items.data[0].current_period_end * 1000),
-        cancelAtPeriodEnd: subscription.cancel_at_period_end,
-        stripeEventId: eventId,
-      },
-    });
-
-    if (!['active', 'trialing'].includes(subscription.status)) {
-      await this.prisma.license.updateMany({
-        where: { customerId: dbSub.customerId },
-        data: { active: false },
-      });
-      this.logger.warn(`Deactivated licenses for subscription ${subscription.id}`);
-    }
+    // Stripe does not deliver events in order, so this one may describe an older state.
+    const current = await this.stripe.subscriptions.retrieve(subscription.id);
+    await this.syncSubscription(dbSub, current, eventId);
   }
 
   async handleSubscriptionDeleted(subscription: Stripe.Subscription, eventId: string) {
-    const existing = await this.prisma.subscription.findFirst({
-      where: { stripeSubscriptionId: subscription.id, stripeEventId: eventId },
-    });
-
-    if (existing && existing.status === SubscriptionStatus.canceled) {
-      this.logger.debug(`Event ${eventId} already processed, skipping`);
+    const dbSub = await this.findUnprocessed(subscription.id, eventId);
+    if (!dbSub) {
       return;
     }
 
-    const dbSub = await this.prisma.subscription.findUnique({
-      where: { stripeSubscriptionId: subscription.id },
-    });
+    await this.syncSubscription(dbSub, subscription, eventId);
+  }
+
+  /** The stored subscription, or null when it is unknown or this event was already applied. */
+  private async findUnprocessed(
+    stripeSubscriptionId: string,
+    eventId: string,
+  ): Promise<Subscription | null> {
+    const dbSub = await this.prisma.subscription.findUnique({ where: { stripeSubscriptionId } });
 
     if (!dbSub) {
-      this.logger.error(`Subscription not found: ${subscription.id}`);
+      this.logger.error(`Subscription not found: ${stripeSubscriptionId}`);
+      return null;
+    }
+    if (dbSub.stripeEventId === eventId) {
+      this.logger.debug(`Event ${eventId} already processed, skipping`);
+      return null;
+    }
+    return dbSub;
+  }
+
+  /** Stores the state Stripe reports and makes the customer's licenses follow it, in one step. */
+  private async syncSubscription(dbSub: Subscription, current: Stripe.Subscription, eventId: string) {
+    const item = current.items.data[0];
+    // A price that is not configured says nothing about the tier, so the customer keeps theirs.
+    const tier = this.findTier(item.price.id) ?? (dbSub.tier as Tier);
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.subscription.update({
+        where: { id: dbSub.id },
+        data: {
+          tier,
+          status: current.status as SubscriptionStatus,
+          stripePriceId: item.price.id,
+          currentPeriodStart: new Date(item.current_period_start * 1000),
+          currentPeriodEnd: new Date(item.current_period_end * 1000),
+          cancelAtPeriodEnd: current.cancel_at_period_end,
+          stripeEventId: eventId,
+        },
+      });
+
+      if (tier !== dbSub.tier) {
+        // Paid licenses have no expiry; self-serve ones do and are not part of the plan.
+        await tx.license.updateMany({
+          where: { customerId: dbSub.customerId, tier: dbSub.tier, expiresAt: null },
+          data: { tier },
+        });
+        this.logger.log(`Subscription ${current.id} changed from ${dbSub.tier} to ${tier}`);
+      }
+
+      if (isEntitled(current.status)) {
+        await this.resumeLicenses(tx, dbSub, tier);
+      } else {
+        await this.suspendLicenses(tx, dbSub, tier);
+      }
+    });
+  }
+
+  /**
+   * Turns back on what this subscription suspended, and nothing an admin deactivated.
+   * `sub` is the stored row from before this event, `tier` the one it has now.
+   */
+  private async resumeLicenses(tx: Prisma.TransactionClient, sub: Subscription, tier: Tier) {
+    const resumed = { active: true, suspendedBySubscriptionId: null };
+    let { count } = await tx.license.updateMany({
+      where: { suspendedBySubscriptionId: sub.id },
+      data: resumed,
+    });
+
+    // Of two plans of one tier, the last to lapse suspends the licenses of both. If the
+    // other one is paid first, it has suspended nothing itself and must take them over.
+    if (!isEntitled(sub.status)) {
+      const paid = { customerId: sub.customerId, tier, expiresAt: null };
+      const working = await tx.license.findFirst({ where: { ...paid, active: true } });
+      if (!working) {
+        const takenOver = await tx.license.updateMany({
+          where: { ...paid, suspendedBySubscriptionId: { not: null } },
+          data: resumed,
+        });
+        count += takenOver.count;
+      }
+    }
+
+    if (count > 0) {
+      this.logger.log(`Reactivated ${count} license(s) for customer ${sub.customerId}`);
+    }
+  }
+
+  /**
+   * Turns licenses off when a subscription is no longer paid for: all of the customer's, or
+   * only the paid ones of this tier while another subscription is still paid for.
+   */
+  private async suspendLicenses(tx: Prisma.TransactionClient, sub: Subscription, tier: Tier) {
+    const stillPaid = await tx.subscription.findMany({
+      where: {
+        customerId: sub.customerId,
+        id: { not: sub.id },
+        status: { in: ENTITLED_STATUSES },
+      },
+    });
+    if (stillPaid.some((other) => other.tier === tier)) {
       return;
     }
 
-    await this.prisma.subscription.update({
-      where: { id: dbSub.id },
-      data: { status: SubscriptionStatus.canceled, stripeEventId: eventId },
+    const { count } = await tx.license.updateMany({
+      where: {
+        customerId: sub.customerId,
+        active: true,
+        ...(stillPaid.length > 0 ? { tier, expiresAt: null } : {}),
+      },
+      data: { active: false, suspendedBySubscriptionId: sub.id },
     });
-
-    await this.prisma.license.updateMany({
-      where: { customerId: dbSub.customerId },
-      data: { active: false },
-    });
-
-    this.logger.warn(`Deactivated all licenses for customer ${dbSub.customerId}`);
+    if (count > 0) {
+      this.logger.warn(`Suspended ${count} license(s) for customer ${sub.customerId}`);
+    }
   }
 
   private getTierFromPriceId(priceId: string): Tier {
+    const tier = this.findTier(priceId);
+    if (tier) return tier;
+
+    this.logger.warn(`Unknown price ID: ${priceId}, defaulting to pro`);
+    return Tier.pro;
+  }
+
+  private findTier(priceId: string): Tier | null {
     const proPrices = (this.config.get<string>('STRIPE_PRO_PRICE_IDS') || '').split(',');
     const enterprisePrices = (this.config.get<string>('STRIPE_ENTERPRISE_PRICE_IDS') || '').split(',');
 
     if (proPrices.includes(priceId)) return Tier.pro;
     if (enterprisePrices.includes(priceId)) return Tier.enterprise;
-
-    this.logger.warn(`Unknown price ID: ${priceId}, defaulting to pro`);
-    return Tier.pro;
+    return null;
   }
 
   private async generateUniqueLicenseKey(): Promise<string> {

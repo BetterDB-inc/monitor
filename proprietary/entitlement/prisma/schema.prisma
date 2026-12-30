@@ -122,6 +122,9 @@ model License {
   instanceLimit  Int      @default(1) @map("instance_limit")
   expiresAt      DateTime? @map("expires_at")
   active         Boolean  @default(true)
+  // The subscription whose lapse turned this license off. Its next payment turns
+  // exactly these back on; a license an admin deactivated has none.
+  suspendedBySubscriptionId String? @map("suspended_by_subscription_id")
   createdAt      DateTime @default(now()) @map("created_at")
   updatedAt      DateTime @updatedAt @map("updated_at")
 
