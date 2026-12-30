@@ -1860,8 +1860,10 @@ The check reads the webhook's last 100 deliveries. It keeps the finished ones fr
 
 An enabled webhook is disabled when either rule holds:
 
-- 5 deliveries in the window ended `failed` since the last successful one. These are permanent failures, such as a 4xx response or a redirect. A `dead_letter` delivery neither counts towards the 5 nor resets the count, so a short outage of the receiver does not disable a busy webhook.
+- 5 deliveries in the window ended `failed` since the last successful one. These are permanent failures, such as a 4xx response or a redirect. A `dead_letter` delivery neither counts towards the 5 nor resets the count.
 - At least 10 deliveries have finished in the window and fewer than 50% of them succeeded. Here `failed` and `dead_letter` both count as unsuccessful.
+
+An outage of the receiver ends deliveries as `dead_letter`, so it never adds to the 5 in a row. It does count against the success rate. On a busy webhook, an outage long enough to fill more than half of the last 100 finished deliveries disables it.
 
 If the deliveries cannot be read, or the webhook was saved while the check ran, the webhook is left alone until the next check.
 
