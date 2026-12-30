@@ -164,6 +164,23 @@ export class WebhooksService {
   }
 
   /**
+   * Get every webhook across all registered connections, plus webhooks with
+   * no connection. Each webhook appears once.
+   */
+  async getWebhooksForAllConnections(): Promise<Webhook[]> {
+    const connectionIds = this.connectionRegistry.list({ includeRetired: true }).map((c) => c.id);
+    const lists = await Promise.all([
+      this.storageClient.getWebhooksByInstance(undefined),
+      ...connectionIds.map((id) => this.storageClient.getWebhooksByInstance(id)),
+    ]);
+    const byId = new Map<string, Webhook>();
+    for (const webhook of lists.flat()) {
+      if (!byId.has(webhook.id)) byId.set(webhook.id, webhook);
+    }
+    return [...byId.values()];
+  }
+
+  /**
    * Get all webhooks with redacted secrets (for API responses)
    */
   async getAllWebhooksRedacted(connectionId?: string): Promise<Webhook[]> {

@@ -927,4 +927,24 @@ describe('WebhooksService', () => {
       });
     });
   });
+
+  describe('getWebhooksForAllConnections', () => {
+    it('returns webhooks from every connection and unscoped ones, once each', async () => {
+      (connectionRegistry as any).list = jest.fn().mockReturnValue([{ id: 'conn-a' }, { id: 'conn-b' }]);
+      const global = { id: 'g' } as any;
+      const a = { id: 'a', connectionId: 'conn-a' } as any;
+      const b = { id: 'b', connectionId: 'conn-b' } as any;
+      storageClient.getWebhooksByInstance.mockImplementation(async (connectionId?: string) => {
+        if (connectionId === 'conn-a') return [a, global];
+        if (connectionId === 'conn-b') return [b, global];
+        return [global];
+      });
+
+      const result = await service.getWebhooksForAllConnections();
+
+      expect(result.map((w) => w.id).sort()).toEqual(['a', 'b', 'g']);
+      expect(connectionRegistry.list).toHaveBeenCalledWith({ includeRetired: true });
+      expect(storageClient.getWebhooksByInstance).toHaveBeenCalledWith(undefined);
+    });
+  });
 });

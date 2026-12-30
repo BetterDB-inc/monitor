@@ -101,7 +101,7 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
    */
   async checkAllWebhooksHealth(): Promise<void> {
     try {
-      const webhooks = await this.webhooksService.getAllWebhooks();
+      const webhooks = await this.webhooksService.getWebhooksForAllConnections();
 
       if (webhooks.length === 0) {
         this.logger.debug('No webhooks to monitor');
@@ -253,7 +253,7 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
    * Get health metrics for all webhooks
    */
   async getAllWebhookHealthMetrics(): Promise<WebhookHealthMetrics[]> {
-    const webhooks = await this.webhooksService.getAllWebhooks();
+    const webhooks = await this.webhooksService.getWebhooksForAllConnections();
     return Promise.all(webhooks.map(webhook => this.checkWebhookHealth(webhook)));
   }
 
@@ -267,7 +267,7 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
     disabledWebhooks: number;
     overallSuccessRate: number;
   }> {
-    const webhooks = await this.webhooksService.getAllWebhooks();
+    const webhooks = await this.webhooksService.getWebhooksForAllConnections();
     const metrics = await Promise.all(webhooks.map(webhook => this.checkWebhookHealth(webhook)));
 
     const healthyWebhooks = metrics.filter(m => m.isHealthy).length;
