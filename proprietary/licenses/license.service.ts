@@ -952,9 +952,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     // Commit shared state only after candidate validation succeeds.
     this.stateEpoch++;
     this.licenseKey = key;
-    this.cache = { response: info, cachedAt: Date.now() };
     this.source = 'online';
-    this.validationPromise = Promise.resolve(info);
     this.isValidated = true;
     this.validationThrew = false;
 
@@ -973,6 +971,14 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       this.clearPersistedToken();
     }
 
+    // Same rule as checkEntitlement: a key that resolves to community does not
+    // displace a loaded, unexpired offline license (an independent grant).
+    // resolveOfflineTokenFallback sets source/verifiedClaims to the offline token.
+    const offline = info.tier === Tier.community ? this.resolveOfflineTokenFallback() : null;
+    const active = offline ?? info;
+    this.cache = { response: active, cachedAt: Date.now() };
+    this.validationPromise = Promise.resolve(active);
+
     if (this.airGapped) {
       this.exitAirGappedMode();
     }
@@ -985,7 +991,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`Failed to persist license key: ${(error as Error).message}`);
     }
 
-    return info;
+    return active;
   }
 
   /**

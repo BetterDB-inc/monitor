@@ -1106,4 +1106,25 @@ describe('LicenseService signed tokens & offline licenses', () => {
       }
     });
   });
+
+  describe('activateLicenseKey with an offline license loaded', () => {
+    it('keeps the offline license when the activated key resolves to community', async () => {
+      process.env.BETTERDB_OFFLINE_LICENSE = signToken({ mode: 'offline', tier: Tier.enterprise });
+
+      const service = await createService();
+      await service.onModuleInit();
+      expect(service.isAirGapped()).toBe(true);
+
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'community', expiresAt: null }));
+      const info = await service.activateLicenseKey('community-key-1234567');
+
+      expect(info.valid).toBe(true);
+      expect(info.tier).toBe(Tier.enterprise);
+      expect(service.getLicenseTier()).toBe(Tier.enterprise);
+      expect(service.getLicenseSource()).toBe('offline-token');
+      expect(service.getVerifiedClaims()?.mode).toBe('offline');
+      expect(service.getLicenseKey()).toBe('community-key-1234567');
+      service.onModuleDestroy();
+    });
+  });
 });
