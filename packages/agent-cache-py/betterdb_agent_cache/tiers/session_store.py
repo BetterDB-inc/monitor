@@ -12,6 +12,10 @@ if TYPE_CHECKING:
     from ..telemetry import Telemetry
 
 
+def _encode_thread_id(thread_id: str) -> str:
+    return thread_id.replace("%", "%25").replace(":", "%3A")
+
+
 class SessionTracker:
     """Bounded LRU tracker for active sessions.
 
@@ -69,7 +73,7 @@ class SessionStore:
         self._tracker = SessionTracker()
 
     def _build_key(self, thread_id: str, field: str) -> str:
-        return f"{self._name}:session:{thread_id}:{field}"
+        return f"{self._name}:session:{_encode_thread_id(thread_id)}:{field}"
 
     async def get(self, thread_id: str, field: str) -> str | None:
         start = time.monotonic()
@@ -157,11 +161,12 @@ class SessionStore:
         with self._telemetry.tracer.start_as_current_span("agent_cache.session.get_all") as span:
             try:
                 span.set_attribute("cache.thread_id", thread_id)
+                encoded_thread_id = _encode_thread_id(thread_id)
                 pattern = (
                     f"{escape_glob_pattern(self._name)}"
-                    f":session:{escape_glob_pattern(thread_id)}:*"
+                    f":session:{escape_glob_pattern(encoded_thread_id)}:*"
                 )
-                prefix = f"{self._name}:session:{thread_id}:"
+                prefix = f"{self._name}:session:{encoded_thread_id}:"
                 ttl = self._tier_ttl or self._default_ttl
                 result: dict[str, str] = {}
 
@@ -204,12 +209,13 @@ class SessionStore:
         self, thread_id: str, field_prefix: str
     ) -> dict[str, str]:
         """Scan fields matching a prefix without refreshing TTL."""
+        encoded_thread_id = _encode_thread_id(thread_id)
         pattern = (
             f"{escape_glob_pattern(self._name)}"
-            f":session:{escape_glob_pattern(thread_id)}"
+            f":session:{escape_glob_pattern(encoded_thread_id)}"
             f":{escape_glob_pattern(field_prefix)}*"
         )
-        key_prefix = f"{self._name}:session:{thread_id}:"
+        key_prefix = f"{self._name}:session:{encoded_thread_id}:"
         result: dict[str, str] = {}
 
         async def on_keys(keys: list[str], client: Any) -> None:
@@ -246,7 +252,7 @@ class SessionStore:
                 span.set_attribute("cache.thread_id", thread_id)
                 pattern = (
                     f"{escape_glob_pattern(self._name)}"
-                    f":session:{escape_glob_pattern(thread_id)}:*"
+                    f":session:{escape_glob_pattern(_encode_thread_id(thread_id))}:*"
                 )
                 deleted_count = 0
 
@@ -284,7 +290,7 @@ class SessionStore:
 
                 pattern = (
                     f"{escape_glob_pattern(self._name)}"
-                    f":session:{escape_glob_pattern(thread_id)}:*"
+                    f":session:{escape_glob_pattern(_encode_thread_id(thread_id))}:*"
                 )
                 touched_count = 0
 

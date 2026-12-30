@@ -4,6 +4,10 @@ import { ValkeyCommandError } from '../errors';
 import { escapeGlobPattern } from '../utils';
 import { clusterScan } from '../cluster';
 
+function encodeThreadId(threadId: string): string {
+  return threadId.replace(/%/g, '%25').replace(/:/g, '%3A');
+}
+
 export interface SessionStoreConfig {
   client: Valkey;
   name: string;
@@ -98,7 +102,7 @@ export class SessionStore {
   }
 
   private buildKey(threadId: string, field: string): string {
-    return `${this.name}:session:${threadId}:${field}`;
+    return `${this.name}:session:${encodeThreadId(threadId)}:${field}`;
   }
 
   async get(threadId: string, field: string): Promise<string | null> {
@@ -228,11 +232,12 @@ export class SessionStore {
       try {
         span.setAttribute('cache.thread_id', threadId);
 
-        // Escape glob chars to prevent threadId or cache name from matching unintended keys
-        const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(threadId)}:*`;
+        // Encode delimiters and escape glob chars so the scan stays within this thread
+        const encodedThreadId = encodeThreadId(threadId);
+        const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(encodedThreadId)}:*`;
         const result: Record<string, string> = {};
         const ttl = this.tierTtl ?? this.defaultTtl;
-        const prefix = `${this.name}:session:${threadId}:`;
+        const prefix = `${this.name}:session:${encodedThreadId}:`;
 
         await clusterScan(this.client, pattern, async (keys, nodeClient) => {
           // Pipeline GET — individual commands avoid CROSSSLOT in cluster mode
@@ -284,9 +289,10 @@ export class SessionStore {
    * Useful when callers only need a subset of fields and don't want to extend TTL on unrelated data.
    */
   async scanFieldsByPrefix(threadId: string, fieldPrefix: string): Promise<Record<string, string>> {
-    const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(threadId)}:${escapeGlobPattern(fieldPrefix)}*`;
+    const encodedThreadId = encodeThreadId(threadId);
+    const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(encodedThreadId)}:${escapeGlobPattern(fieldPrefix)}*`;
     const result: Record<string, string> = {};
-    const keyPrefix = `${this.name}:session:${threadId}:`;
+    const keyPrefix = `${this.name}:session:${encodedThreadId}:`;
 
     await clusterScan(this.client, pattern, async (keys, nodeClient) => {
       // Pipeline GET — individual commands avoid CROSSSLOT in cluster mode
@@ -326,8 +332,8 @@ export class SessionStore {
       try {
         span.setAttribute('cache.thread_id', threadId);
 
-        // Escape glob chars to match only this thread's keys during SCAN.
-        const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(threadId)}:*`;
+        // Encode delimiters and escape glob chars to match only this thread's keys during SCAN.
+        const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(encodeThreadId(threadId))}:*`;
         let deletedCount = 0;
 
         await clusterScan(this.client, pattern, async (keys, nodeClient) => {
@@ -383,8 +389,8 @@ export class SessionStore {
       try {
         span.setAttribute('cache.thread_id', threadId);
 
-        // Escape glob chars to prevent threadId or cache name from matching unintended keys
-        const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(threadId)}:*`;
+        // Encode delimiters and escape glob chars so the scan stays within this thread
+        const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(encodeThreadId(threadId))}:*`;
         const ttl = this.tierTtl ?? this.defaultTtl;
 
         if (ttl === undefined) {

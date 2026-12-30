@@ -20,6 +20,17 @@ import {
   toolUseCalls,
 } from './text';
 
+const encodeThreadId = (threadId: string): string =>
+  threadId.replace(/%/g, '%25').replace(/:/g, '%3A');
+
+const decodeThreadId = (threadId: string): string => {
+  try {
+    return decodeURIComponent(threadId);
+  } catch {
+    return threadId;
+  }
+};
+
 const SESSION_MARKER = ':session:';
 const CHECKPOINT_MARKER = ':checkpoint:';
 const LATEST_SUFFIX = ':__checkpoint_latest';
@@ -312,9 +323,12 @@ export function createAgentCachePreset(pattern?: string): PresetDefinition {
   return {
     id: 'agent-cache',
     defaultPattern,
-    sessionIdOf: (key) => partsOfKey(key)?.threadId || null,
+    sessionIdOf: (key) => {
+      const threadId = partsOfKey(key)?.threadId;
+      return threadId ? decodeThreadId(threadId) : null;
+    },
     sessionLookup: (sessionId) => ({
-      match: `${base === null ? `*${SESSION_MARKER}` : escapeGlob(base)}${escapeGlob(sessionId)}:*`,
+      match: `${base === null ? `*${SESSION_MARKER}` : escapeGlob(base)}${escapeGlob(encodeThreadId(sessionId))}:*`,
     }),
     parseKey,
     selectKeys,

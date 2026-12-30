@@ -429,4 +429,82 @@ describe('SessionStore', () => {
       expect(mockPipeline.exec).toHaveBeenCalled();
     });
   });
+
+  describe('thread ID encoding', () => {
+    it('encodes colons and percent signs in keys', async () => {
+      (client.set as ReturnType<typeof vi.fn>).mockResolvedValue('OK');
+
+      await store.set('acme:bob', 'step', 'B');
+      await store.set('acme%3Abob', 'step', 'C');
+
+      expect(client.set).toHaveBeenCalledWith(
+        'test_ac:session:acme%3Abob:step',
+        'B',
+        'EX',
+        1800,
+      );
+      expect(client.set).toHaveBeenCalledWith(
+        'test_ac:session:acme%253Abob:step',
+        'C',
+        'EX',
+        1800,
+      );
+    });
+
+    it('scans only the encoded thread when reading all fields', async () => {
+      (client.scan as ReturnType<typeof vi.fn>).mockResolvedValue(['0', []]);
+
+      await store.getAll('acme:bob');
+
+      expect(client.scan).toHaveBeenCalledWith(
+        '0',
+        'MATCH',
+        'test_ac:session:acme%3Abob:*',
+        'COUNT',
+        100,
+      );
+    });
+
+    it('scans only the encoded thread for field prefixes', async () => {
+      (client.scan as ReturnType<typeof vi.fn>).mockResolvedValue(['0', []]);
+
+      await store.scanFieldsByPrefix('acme:bob', 'writes:');
+
+      expect(client.scan).toHaveBeenCalledWith(
+        '0',
+        'MATCH',
+        'test_ac:session:acme%3Abob:writes:*',
+        'COUNT',
+        100,
+      );
+    });
+
+    it('destroys only the encoded thread', async () => {
+      (client.scan as ReturnType<typeof vi.fn>).mockResolvedValue(['0', []]);
+
+      await store.destroyThread('acme:bob');
+
+      expect(client.scan).toHaveBeenCalledWith(
+        '0',
+        'MATCH',
+        'test_ac:session:acme%3Abob:*',
+        'COUNT',
+        100,
+      );
+    });
+
+    it('touches only the encoded thread', async () => {
+      (client.scan as ReturnType<typeof vi.fn>).mockResolvedValue(['0', []]);
+
+      await store.touch('acme:bob');
+
+      expect(client.scan).toHaveBeenCalledWith(
+        '0',
+        'MATCH',
+        'test_ac:session:acme%3Abob:*',
+        'COUNT',
+        100,
+      );
+    });
+  });
 });

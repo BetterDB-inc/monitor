@@ -405,3 +405,64 @@ async def test_reset_tracker_clears_and_sets_gauge_zero():
 
     assert len(store._tracker._seen) == 0
     gauge.set.assert_called_with(0)
+
+
+# ─── thread ID encoding ───────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_set_encodes_colons_and_percent_signs_in_thread_id():
+    store, client = _make_store()
+
+    await store.set("acme:bob", "step", "B")
+    await store.set("acme%3Abob", "step", "C")
+
+    client.set.assert_any_call("test:session:acme%3Abob:step", "B")
+    client.set.assert_any_call("test:session:acme%253Abob:step", "C")
+
+
+@pytest.mark.asyncio
+async def test_get_encodes_colons_in_thread_id():
+    store, client = _make_store()
+
+    await store.get("acme:bob", "step")
+
+    client.get.assert_awaited_once_with("test:session:acme%3Abob:step")
+
+
+@pytest.mark.asyncio
+async def test_get_all_scans_encoded_thread_id():
+    store, client = _make_store()
+
+    result = await store.get_all("acme:bob")
+
+    assert result == {}
+    client.scan.assert_awaited_with(0, match="test:session:acme%3Abob:*", count=100)
+
+
+@pytest.mark.asyncio
+async def test_scan_fields_by_prefix_scans_encoded_thread_id():
+    store, client = _make_store()
+
+    result = await store.scan_fields_by_prefix("acme:bob", "writes:")
+
+    assert result == {}
+    client.scan.assert_awaited_with(0, match="test:session:acme%3Abob:writes:*", count=100)
+
+
+@pytest.mark.asyncio
+async def test_destroy_thread_scans_encoded_thread_id():
+    store, client = _make_store()
+
+    deleted = await store.destroy_thread("acme:bob")
+
+    assert deleted == 0
+    client.scan.assert_awaited_with(0, match="test:session:acme%3Abob:*", count=100)
+
+
+@pytest.mark.asyncio
+async def test_touch_scans_encoded_thread_id():
+    store, client = _make_store(default_ttl=300)
+
+    await store.touch("acme:bob")
+
+    client.scan.assert_awaited_with(0, match="test:session:acme%3Abob:*", count=100)
