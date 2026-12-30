@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { generateKeyPairSync, createHash } from 'crypto';
 import * as fs from 'fs';
 import * as jwt from 'jsonwebtoken';
-import { LicenseService } from '../license.service';
+import { LicenseService, boundedMsFromEnv } from '../license.service';
 import { Tier } from '../types';
 
 // Swap the embedded production keys for a test keypair (lazy getter so the
@@ -880,6 +880,92 @@ describe('LicenseService signed tokens & offline licenses', () => {
 
       expect(service.isClockRollbackSuspected()).toBe(false);
       service.onModuleDestroy();
+    });
+  });
+
+  describe('cache lifetime', () => {
+    it.each([
+      [undefined, 3_600_000],
+      ['', 3_600_000],
+      ['abc', 3_600_000],
+      ['-5', 60_000],
+      ['1e12', 3_600_000],
+      ['3.6e6', 3_600_000],
+      ['120000', 120_000],
+    ])('reads LICENSE_CACHE_TTL_MS=%p as %p', (raw, expected) => {
+      expect(boundedMsFromEnv(raw, { fallback: 3_600_000, min: 60_000, max: 3_600_000 })).toBe(expected);
+    });
+
+    it('clamps a huge cache TTL so a revoked key drops to community at the next re-validation', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.LICENSE_CACHE_TTL_MS = '999999999999'; // ~31 years
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: signToken({}, { expiresIn: '30d' }) }),
+        );
+
+        const service = await createService();
+        await service.onModuleInit();
+        await service.validationPromise;
+        expect(service.getLicenseTier()).toBe(Tier.pro);
+
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: false, tier: 'community', expiresAt: null, error: 'License has been deactivated' }),
+        );
+        // Two heartbeat intervals (default 1h): the cache must have expired by then
+        await jest.advanceTimersByTimeAsync(2 * 3_600_000 + 1000);
+
+        expect(service.getLicenseTier()).toBe(Tier.community);
+        service.onModuleDestroy();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not serve the cache past the online token exp', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: signToken({}, { expiresIn: '60s' }) }),
+        );
+
+        const service = await createService();
+        expect((await service.validateLicense()).tier).toBe(Tier.pro);
+
+        // Well within the 1h cache TTL, but past the token's exp
+        jest.setSystemTime(Date.now() + 2 * 60 * 1000);
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: false, tier: 'community', expiresAt: null, error: 'License has expired' }),
+        );
+
+        const result = await service.validateLicense();
+        expect(result.tier).toBe(Tier.community);
+        expect(service.getLicenseTier()).toBe(Tier.community);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not serve the cache past a persisted token exp', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        files['license.jwt'] = persistedJwtFile(signToken({}, { expiresIn: '60s' }), 'valid-license-key-12345');
+        mockFetch.mockRejectedValue(new Error('network down'));
+
+        const service = await createService();
+        expect((await service.validateLicense()).tier).toBe(Tier.pro);
+        expect(service.getLicenseSource()).toBe('persisted-jwt');
+
+        jest.setSystemTime(Date.now() + 2 * 60 * 1000);
+        const result = await service.validateLicense();
+        expect(result.tier).toBe(Tier.community);
+        expect(service.getLicenseSource()).not.toBe('persisted-jwt');
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 });

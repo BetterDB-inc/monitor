@@ -26,6 +26,28 @@ const OFFLINE_EXPIRY_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const OFFLINE_EXPIRY_WARN_MS = 30 * 24 * 60 * 60 * 1000;
 const OFFLINE_EXPIRY_ERROR_MS = 7 * 24 * 60 * 60 * 1000;
 
+// Bounds for the licensing timing env vars. The cache TTL is capped so a paid
+// tier is re-confirmed with the server at least hourly; the stale-cache grace
+// matches the online token lifetime (7d).
+const CACHE_TTL_BOUNDS = { fallback: 3_600_000, min: 60_000, max: 3_600_000 };
+const MAX_STALE_BOUNDS = { fallback: 604_800_000, min: 60_000, max: 604_800_000 };
+const TIMEOUT_BOUNDS = { fallback: 10_000, min: 1_000, max: 30_000 };
+
+/**
+ * Parse a millisecond env value the way env.schema's z.coerce.number() does
+ * (Number(), so '3.6e6' is 3600000 rather than parseInt's 3), falling back to
+ * the default for an unset/empty/non-numeric value and clamping into range.
+ */
+export function boundedMsFromEnv(
+  raw: string | undefined,
+  bounds: { fallback: number; min: number; max: number },
+): number {
+  if (raw === undefined || raw.trim() === '') return bounds.fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return bounds.fallback;
+  return Math.min(bounds.max, Math.max(bounds.min, Math.round(value)));
+}
+
 interface CachedEntitlement {
   response: EntitlementResponse;
   cachedAt: number;
@@ -113,9 +135,9 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     // to www, and Node's fetch doesn't always preserve POST bodies across
     // cross-host redirects, which would silently break license validation.
     this.entitlementUrl = process.env.ENTITLEMENT_URL || 'https://www.betterdb.com/api/v1/entitlements';
-    this.cacheTtlMs = parseInt(process.env.LICENSE_CACHE_TTL_MS || '3600000', 10);
-    this.maxStaleCacheMs = parseInt(process.env.LICENSE_MAX_STALE_MS || '604800000', 10);
-    this.timeoutMs = parseInt(process.env.LICENSE_TIMEOUT_MS || '10000', 10);
+    this.cacheTtlMs = boundedMsFromEnv(process.env.LICENSE_CACHE_TTL_MS, CACHE_TTL_BOUNDS);
+    this.maxStaleCacheMs = boundedMsFromEnv(process.env.LICENSE_MAX_STALE_MS, MAX_STALE_BOUNDS);
+    this.timeoutMs = boundedMsFromEnv(process.env.LICENSE_TIMEOUT_MS, TIMEOUT_BOUNDS);
     this.instanceId = this.resolveInstanceId();
     this.telemetryEnabled = process.env.BETTERDB_TELEMETRY !== 'false';
     this.versionCheckIntervalMs = this.config.get<number>('VERSION_CHECK_INTERVAL_MS') || 3600000;
@@ -443,7 +465,15 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     // forceOnline bypasses the cache TTL (used by activateOfflineLicense) — but
     // the existing cache is left INTACT so read-path getters keep serving the
     // active tier during the network round-trip instead of falling to community.
-    if (!forceOnline && this.cache && Date.now() - this.cache.cachedAt < this.cacheTtlMs) {
+    // The cache is also stale once the signed token behind it has expired, so
+    // a paid tier is never served past the exp the server signed.
+    const tokenExpired = !!this.verifiedClaims && this.verifiedClaims.exp * 1000 <= Date.now();
+    if (
+      !forceOnline &&
+      this.cache &&
+      !tokenExpired &&
+      Date.now() - this.cache.cachedAt < this.cacheTtlMs
+    ) {
       this.logger.debug('Using cached entitlement');
       return this.cache.response;
     }

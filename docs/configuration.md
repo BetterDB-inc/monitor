@@ -436,9 +436,9 @@ and verification precedence.
 | `BETTERDB_DATA_DIR`             | No       | `/app/data` (Docker) / `./data` (local)        | Directory for persisted state: license files (`license.key`, `license.jwt`, `license-offline.jwt`, `license-clock.json`), `instance-id` and `auth-secret`, all written mode `0600`. |
 | `BETTERDB_TELEMETRY`            | No       | `true`                                         | Enable anonymous telemetry (set `false` to disable; force-disabled in air-gapped mode).                                              |
 | `ENTITLEMENT_URL`               | No       | `https://www.betterdb.com/api/v1/entitlements` | Entitlement validation endpoint (Option 1).                                                                                          |
-| `LICENSE_CACHE_TTL_MS`          | No       | `3600000`                                      | License cache TTL (milliseconds)                                                                                                     |
-| `LICENSE_MAX_STALE_MS`          | No       | `604800000`                                    | Maximum stale license age (milliseconds)                                                                                             |
-| `LICENSE_TIMEOUT_MS`            | No       | `10000`                                        | License validation timeout (milliseconds)                                                                                            |
+| `LICENSE_CACHE_TTL_MS`          | No       | `3600000`                                      | License cache TTL (milliseconds, 60000-3600000)                                                                                      |
+| `LICENSE_MAX_STALE_MS`          | No       | `604800000`                                    | Maximum stale license age (milliseconds, 60000-604800000)                                                                            |
+| `LICENSE_TIMEOUT_MS`            | No       | `10000`                                        | License validation timeout (milliseconds, 1000-30000)                                                                                |
 
 > **Persisting license state (Docker/Kubernetes):** the signed-token outage grace
 > (Option 1) and UI/runtime-activated offline licenses (Option 2) are written to the
