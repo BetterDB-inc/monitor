@@ -41,9 +41,17 @@ can reach either way. See [AWS ElastiCache](providers/aws-elasticache#known-limi
 
 ## Credentials and addressing
 
-Child connections reuse the seed's username, password and TLS settings —
-there is nothing to configure per node. They connect to the address the
-cluster itself announces in `CLUSTER NODES`, used as-is.
+Child connections reuse the seed's TLS settings and, by default, its username
+and password. There is nothing to configure per node. They connect to the
+address the cluster itself announces in `CLUSTER NODES`, used as-is.
+
+For the connection set by `DB_HOST`, `DB_NODE_USERNAME` and `DB_NODE_PASSWORD`
+give the children, and the nodes added with **Connect to this node**,
+credentials of their own; a value left unset falls back to
+`DB_USERNAME` or `DB_PASSWORD`. The per-node reads the seed connection makes
+itself still use `DB_USERNAME` and `DB_PASSWORD`. A cluster added in the UI has
+no such setting, and its children always use the seed's credentials. See
+[Configuration](configuration.md).
 
 If the cluster is behind NAT or Docker port mapping and the announced
 addresses aren't reachable from the monitor, the affected children will show
@@ -147,8 +155,11 @@ collected**, and so does every alert and incident entry that names one.
 The address on an alert opens that node's row on the Nodes tab. Open the row
 and click **Connect to this node** to add a connection for that one node.
 
-- The new connection reuses the credentials and TLS settings of the cluster
-  connection. Nothing has to be typed.
+- The new connection reuses the TLS settings of the cluster connection, and
+  logs in like an auto-registered node: with `DB_NODE_USERNAME` and
+  `DB_NODE_PASSWORD` when the cluster connection is the one set by `DB_HOST`
+  and they are set, and with the cluster connection's credentials otherwise.
+  Nothing has to be typed.
 - The address comes from the cluster view, and the node is dialed before
   anything is saved. When it cannot be reached nothing is saved, and the row
   shows the reason with the address that was tried.

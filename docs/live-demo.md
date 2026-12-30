@@ -10,7 +10,7 @@ data before wiring up your own instance.
 **`https://demo-grafana.app.betterdb.com`** — read-only, no login.
 
 It renders the shipped dashboard pack
-([`deploy/observability/dashboards/`](../deploy/observability/dashboards/))
+([`deploy/observability/dashboards/`](https://github.com/BetterDB-inc/monitor/tree/master/deploy/observability/dashboards))
 against the demo workspace — ten dashboards: Instance Vitals, Query Patterns,
 Cluster Slots, Anomalies, Persistence, Keyspace & Eviction, Clients & Pub/Sub,
 Security & ACL, Vector Search, and Monitor Internals. These are the exact JSON
@@ -73,4 +73,4 @@ deployment.
 
 `deploy/observability/demo/` is a docker-compose stack with the same pieces
 (Monitor, Prometheus, Grafana, plus an OTel Collector) against a seeded
-Valkey — see the [observability pack README](../deploy/observability/README.md).
+Valkey. See the [observability pack README](https://github.com/BetterDB-inc/monitor/blob/master/deploy/observability/README.md).
