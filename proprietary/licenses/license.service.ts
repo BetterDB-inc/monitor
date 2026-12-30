@@ -10,6 +10,7 @@ import type { LicenseSource, LicenseTokenClaims } from './types';
 import type { InstallMethod, VersionInfo } from '@betterdb/shared';
 import { TelemetryPort } from '@app/common/interfaces/telemetry-port.interface';
 import { verifyLicenseToken, claimsToEntitlement, LicenseTokenError } from './license-token.verifier';
+import { RELEASE_BUILD } from './build-flags';
 
 // Default persisted-state dir: <cwd>/data — a predictable, mountable path
 // (/app/data in the container image, WORKDIR /app) rather than the build-output
@@ -118,10 +119,11 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     this.instanceId = this.resolveInstanceId();
     this.telemetryEnabled = process.env.BETTERDB_TELEMETRY !== 'false';
     this.versionCheckIntervalMs = this.config.get<number>('VERSION_CHECK_INTERVAL_MS') || 3600000;
-    // Escape hatch for legacy entitlement servers that don't sign responses.
-    // Off by default: an unsigned response granting a paid tier is
-    // indistinguishable from a spoofed ENTITLEMENT_URL.
-    this.allowUnsigned = process.env.LICENSE_ALLOW_UNSIGNED === 'true';
+    // Escape hatch for legacy entitlement servers that don't sign responses,
+    // honoured only when running from source: release builds ignore it. Off by
+    // default: an unsigned response granting a paid tier is indistinguishable
+    // from a spoofed ENTITLEMENT_URL.
+    this.allowUnsigned = !RELEASE_BUILD && process.env.LICENSE_ALLOW_UNSIGNED === 'true';
 
     // Resolve air-gapped state HERE, in the constructor — it runs before any
     // dependent provider's onModuleInit (e.g. UsageTelemetryService), so
@@ -699,8 +701,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
           // token honored), NOT like a license rejection: it says nothing
           // about the license itself, only about this response.
           throw new UnsignedEntitlementError(
-            `Entitlement server granted "${data.tier}" without a signed token — refusing. ` +
-              'Set LICENSE_ALLOW_UNSIGNED=true only if you must talk to a legacy entitlement server.',
+            `Entitlement server granted "${data.tier}" without a signed token — refusing.`,
           );
         }
         if (!this.warnedTokenlessServer) {
@@ -873,7 +874,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       this.logger.error(`Entitlement validation failed: ${(error as Error).message}`);
       info = this.getCommunityEntitlement(
         error instanceof UnsignedEntitlementError
-          ? 'Entitlement server did not return a signed token — set LICENSE_ALLOW_UNSIGNED=true for legacy servers'
+          ? 'Entitlement server did not return a signed token'
           : LICENSE_VALIDATION_FAILED,
       );
     }
