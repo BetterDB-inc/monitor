@@ -1,28 +1,11 @@
 # Fleet overview
 
-`GET /fleet/summary` rolls every registered Valkey/Redis connection into one
-"are we green?" payload: `overallStatus` (`healthy`/`degraded`/`unhealthy`/
-`waiting`) plus per-instance `status`, `uptimeSec`, `memoryUsedBytes`,
-`memoryMaxBytes`, `memPct`, `opsPerSec`, `connectedClients`,
-`replicationRole`, and `lastSeen`.
+The **Fleet** page shows every Valkey and Redis connection on one screen, so you can see at a glance whether all of them are healthy.
 
-It reuses `ConnectionRegistry.list()` + `HealthService.getHealth()` + INFO
-`server`/`memory`/`stats`/`clients`/`replication` sections — no new Redis
-commands. Instances fan out with `Promise.allSettled` and a 5s per-instance
-timeout, so one slow node never blocks the fleet; failures map to
-`down`/`unknown` with `null` metrics and an `error` string.
+For each connection it shows the status, uptime, memory used against `maxmemory`, operations per second, connected clients, replication role and when it was last seen. Memory % is empty when `maxmemory` is 0 (no limit). A connection that does not answer within 5 seconds is shown as down or unknown, with the error, and does not hold up the others.
 
-The route is global (no `X-Connection-Id` header) and cached in-memory for
-15s. Workspace scoping is automatic: the registry only lists the caller's
-tenant connections. `memPct` is `null` when `maxmemory` is 0 (no limit).
+The page refreshes every 15 seconds, and pauses while the tab is hidden. You can filter by status, search by name or host, and sort by name, memory % or operations per second. Click a row, or press Enter on an instance name, to open it in the Dashboard. If a refresh fails, the page keeps the last data on screen with a note and tries again.
 
-The `/fleet` page polls every 15s (pauses when the tab is hidden), filters by
-status, searches by name/host, and sorts by name, memory %, or ops/sec.
-Clicking a row — or Tabbing to an instance name and pressing Enter — opens it
-in the Dashboard. A failed background poll keeps the last good data on screen
-with a retry note instead of replacing the table.
+The same data is available from `GET /api/fleet/summary`: an overall status (`healthy`, `degraded`, `unhealthy` or `waiting`) and the values above for each connection. It covers every connection at once, so it takes no `X-Connection-Id` header, and its answer is cached for 15 seconds.
 
-No new `betterdb_fleet_*` Prometheus metrics in v1; per-connection
-`betterdb_memory_used_bytes`, `betterdb_connected_clients`, and
-`betterdb_instantaneous_ops_per_sec` already cover alerting. Provider
-migration guides live in `docs/providers/`.
+For alerting, use the per-connection Prometheus metrics `betterdb_memory_used_bytes`, `betterdb_connected_clients` and `betterdb_instantaneous_ops_per_sec`.

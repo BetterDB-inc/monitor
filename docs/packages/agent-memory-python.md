@@ -7,7 +7,7 @@ nav_order: 10
 
 # Agent Memory (Python)
 
-`betterdb-agent-memory` is the Python counterpart to [`@betterdb/agent-memory`](/docs/packages/agent-memory): the long-term memory tier for AI agents, backed by [Valkey Search](https://valkey.io/topics/search/). It pairs with [`betterdb-agent-cache`](https://pypi.org/project/betterdb-agent-cache/) (the short-term llm/tool/session cache tiers).
+`betterdb-agent-memory` is the Python counterpart to [`@betterdb/agent-memory`](/packages/agent-memory): the long-term memory tier for AI agents, backed by [Valkey Search](https://valkey.io/topics/search/). It pairs with [`betterdb-agent-cache`](https://pypi.org/project/betterdb-agent-cache/) (the short-term llm/tool/session cache tiers).
 
 Where the cache tiers are exact-match and ephemeral, the memory tier is semantic and durable: it embeds content, stores it in an HNSW vector index, and recalls it by meaning with a composite score that blends **similarity**, **recency** (half-life decay), and **importance**.
 
@@ -113,6 +113,6 @@ The Python and TypeScript packages use the same vector index name, hash field la
 
 ## See also
 
-- [Agent Memory](/docs/packages/agent-memory) - the TypeScript original.
-- [Semantic Cache (Python)](/docs/packages/semantic-cache-python) and [Retrieval (Python)](/docs/packages/retrieval-python) - related Valkey Search SDKs.
-- [Valkey Search Kit (Python)](/docs/packages/valkey-search-kit-python) - the low-level helpers underneath.
+- [Agent Memory](/packages/agent-memory) - the TypeScript original.
+- [Semantic Cache (Python)](/packages/semantic-cache-python) and [Retrieval (Python)](/packages/retrieval-python) - related Valkey Search SDKs.
+- [Valkey Search Kit (Python)](/packages/valkey-search-kit-python) - the low-level helpers underneath.

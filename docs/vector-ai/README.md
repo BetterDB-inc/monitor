@@ -109,16 +109,10 @@ Stale labels are pruned when an index disappears between polls, so dropped index
 The current connection doesn't expose `FT._LIST`. Confirm with `MODULE LIST` or `FT._LIST` on the server. If you're on managed Redis/Valkey, check whether the provider restricts `FT.*`.
 
 **Charts stay on "Waiting for samples" for longer than a minute.**
-The commandstats poller runs every 15 s but the first poll is always a baseline. If there's still nothing after the second cycle, confirm the Valkey/Redis instance is actually serving FT.SEARCH traffic — zero-delta commands are dropped by design. Also confirm `CommandstatsPollerService` is wired up in your deployment (`pnpm dev` or production image).
+The commandstats poller runs every 15 s but the first poll is always a baseline. If there's still nothing after the second cycle, confirm the Valkey/Redis instance is actually serving FT.SEARCH traffic: zero-delta commands are dropped by design.
 
 **A `Failures` badge shows a non-zero count.**
 That's the raw `hash_indexing_failures` counter. Check recent application writes targeting that index's prefix — the usual cause is a schema mismatch (vector bytes of the wrong length, non-numeric value in a NUMERIC field, etc.). The counter never resets until the index is dropped and recreated, so fix the offending writer first, then `FT.DROPINDEX` + re-`FT.CREATE` to clear it.
 
 **Indexing progress seems stuck.**
 If `percent_indexed` isn't moving across multiple polls, the server may be rate-limited on indexing (large key count, large vector dimension, constrained CPU). Inspect `FT.INFO <index>` directly — look at `indexing_failures` and, on RediSearch, `gc_stats`.
-
-## Feature history
-
-- Original discussion: project-board draft item **"Vector / AI tab in the monitor UI"** (databaseId 175680694)
-- Backend groundwork shipped in [#111](https://github.com/BetterDB-inc/monitor/pull/111): extended `VectorIndexSnapshot`, Prometheus vector gauges, commandstats time-series endpoint
-- UI shipped in [#112](https://github.com/BetterDB-inc/monitor/pull/112) and documented here

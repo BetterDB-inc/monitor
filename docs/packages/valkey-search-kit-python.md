@@ -7,9 +7,9 @@ nav_order: 6
 
 # Valkey Search Kit (Python)
 
-`betterdb-valkey-search-kit` is the Python counterpart to [`@betterdb/valkey-search-kit`](/docs/packages/valkey-search-kit): shared low-level helpers for working with [Valkey Search](https://valkey.io/topics/search/) (`FT.*`) from Python.
+`betterdb-valkey-search-kit` is the Python counterpart to [`@betterdb/valkey-search-kit`](/packages/valkey-search-kit): shared low-level helpers for working with [Valkey Search](https://valkey.io/topics/search/) (`FT.*`) from Python.
 
-It has no runtime dependencies and exposes only pure functions, so it stays trivial to vendor and test. It is the shared foundation the [`betterdb-retrieval`](/docs/packages/retrieval-python) and [`betterdb-agent-memory`](/docs/packages/agent-memory-python) packages build on.
+It has no runtime dependencies and exposes only pure functions, so it stays trivial to vendor and test. It is the shared foundation the [`betterdb-retrieval`](/packages/retrieval-python) and [`betterdb-agent-memory`](/packages/agent-memory-python) packages build on.
 
 ## Prerequisites
 
@@ -37,11 +37,13 @@ Use `encode_float32` to store embeddings as binary `HSET` field values and as th
 
 ### TAG escaping
 
+<!-- {% raw %} -->
 ```python
 from betterdb_valkey_search_kit import escape_tag
 
 f"@model:{{{escape_tag('gpt-4o')}}}"   # -> "@model:{gpt\\-4o}"
 ```
+<!-- {% endraw %} -->
 
 Escapes every character with special meaning in the TAG filter syntax, including spaces (unescaped spaces are treated as OR term separators).
 
@@ -94,5 +96,5 @@ The Python and TypeScript kits implement the same byte encodings and the same re
 
 ## See also
 
-- [Valkey Search Kit](/docs/packages/valkey-search-kit) - the TypeScript original.
-- [Retrieval (Python)](/docs/packages/retrieval-python) and [Agent Memory (Python)](/docs/packages/agent-memory-python) - higher-level SDKs built on this kit.
+- [Valkey Search Kit](/packages/valkey-search-kit) - the TypeScript original.
+- [Retrieval (Python)](/packages/retrieval-python) and [Agent Memory (Python)](/packages/agent-memory-python) - higher-level SDKs built on this kit.

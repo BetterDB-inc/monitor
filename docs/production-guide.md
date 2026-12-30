@@ -78,7 +78,7 @@ monitor.example.com {
 Caddy reaches the published port through Docker, so BetterDB sees it at the gateway address of Docker's default bridge network. That is `172.17.0.1` on most hosts, the `TRUST_PROXY` value in the blocks. Check yours, and use it in place of `172.17.0.1` if it differs:
 
 ```bash
-docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'
+docker network inspect bridge | grep Gateway
 ```
 
 **A local trial without HTTPS.** Set both URLs to `http://localhost:3001` and leave out `TRUST_PROXY`. Reach BetterDB through an SSH tunnel from your own machine, `ssh -L 3001:127.0.0.1:3001 you@your-monitor-host`, and open `http://localhost:3001`. Sign-in works only on that address, and the cookies are not marked `Secure`, so use this for a trial only.

@@ -1071,7 +1071,7 @@ for: 10m
 >
 >    `hashmod` is a pseudonym, not encryption: short or guessable key names
 >    can be recovered by hashing candidates.
-> 2. Remove `{{ $labels.key }}` from the `summary` and `description`. Relabeling
+> 2. Remove `$labels.key` from the `summary` and `description`. Relabeling
 >    does not change annotations, because they are rendered at rule evaluation.
 >    Copy the rule into your own rule group without the key in its annotations
 >    and do not load the shipped copy. (The Helm chart cannot disable a single

@@ -7,7 +7,7 @@ nav_order: 2
 
 # Semantic Cache (Python)
 
-`betterdb-semantic-cache` is the Python counterpart to [`@betterdb/semantic-cache`](/docs/packages/semantic-cache). Same architecture, same Valkey data format, same Monitor integration — different language. A TypeScript app and a Python app can share the same cache index.
+`betterdb-semantic-cache` is the Python counterpart to [`@betterdb/semantic-cache`](/packages/semantic-cache). Same architecture, same Valkey data format, same Monitor integration — different language. A TypeScript app and a Python app can share the same cache index.
 
 **v0.4.0** ships with full feature parity: LLM-as-judge, reranking, embedding caching, cost tracking, config refresh, discovery, multi-modal prompts, batch lookups, and all framework adapters.
 
