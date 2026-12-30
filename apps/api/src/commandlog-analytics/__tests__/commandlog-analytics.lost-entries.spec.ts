@@ -7,6 +7,9 @@ import type {
 
 const TYPES: CommandLogType[] = ['slow', 'large-request', 'large-reply'];
 
+// *-max-len of the mocked server; tests that need a longer log raise it.
+let serverMaxLen = 128;
+
 function range(first: number, last: number): number[] {
   return Array.from({ length: last - first + 1 }, (_, i) => first + i);
 }
@@ -47,7 +50,7 @@ describe.each(TYPES)('CommandLogAnalyticsService lost entries (%s)', (type) => {
       }),
       // COMMANDLOG GET <count> <type> answers with the newest entries only.
       getCommandLog: jest.fn(async (count: number, asked: CommandLogType) =>
-        asked === type ? log.slice(-count) : [],
+        asked === type ? log.slice(-Math.min(count, serverMaxLen)) : [],
       ),
     },
   });
@@ -60,6 +63,7 @@ describe.each(TYPES)('CommandLogAnalyticsService lost entries (%s)', (type) => {
   const lost = () => service.getLostEntries('conn').get(`commandlog-${type}`);
 
   beforeEach(() => {
+    serverMaxLen = 128;
     runId = 'run-a';
     log = [];
     saveError = null;
@@ -121,6 +125,18 @@ describe.each(TYPES)('CommandLogAnalyticsService lost entries (%s)', (type) => {
 
     expect(await storedIds()).toEqual(range(0, 12));
     expect(service['logger'].warn).not.toHaveBeenCalled();
+  });
+
+  it('reads back past the regular batch when the server still holds the entries', async () => {
+    serverMaxLen = 1024;
+    log = entries(type, range(0, 9), 1000);
+    await poll();
+
+    log = entries(type, range(0, 209), 1000);
+    await poll();
+
+    expect(await storedIds()).toEqual(range(0, 209));
+    expect(lost()).toBe(0);
   });
 
   it('counts the entries that overflowed the log between two polls', async () => {

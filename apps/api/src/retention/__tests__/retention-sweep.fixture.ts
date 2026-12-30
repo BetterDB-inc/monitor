@@ -781,6 +781,29 @@ export const sweepFixtures: Record<string, SweepFixture> = {
       ),
   },
 
+  log_capture_gaps: {
+    seed: async (storage, times) => {
+      for (const detectedAt of ages(times)) {
+        await storage.getLogCaptureGapRepository().insert({
+          id: randomUUID(),
+          connectionId: CONNECTION_ID,
+          logType: 'slowlog',
+          firstMissingId: 101,
+          lastMissingId: 272,
+          missingCount: 172,
+          cause: 'server_evicted',
+          capturedCount: 128,
+          previousPollAt: detectedAt - 30_000,
+          detectedAt,
+        });
+      }
+    },
+    remainingAtMs: async (storage) =>
+      (await storage.getLogCaptureGapRepository().list({ connectionId: CONNECTION_ID })).map(
+        (gap) => gap.detectedAt,
+      ),
+  },
+
   replication_divergence_windows: {
     seed: async (storage, times) => {
       await storage.saveReplicationDivergenceWindows(

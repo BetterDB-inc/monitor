@@ -310,14 +310,16 @@ Valkey-specific metrics for tracking large request/reply commands.
 
 ### Lost Log Entries
 
-The server keeps only the newest `slowlog-max-len` / `commandlog-*-max-len` entries, and BetterDB reads the newest 128 of each log every 30 seconds. Entry ids are a per-process counter that `SLOWLOG RESET` and `COMMANDLOG RESET` do not restart, so when the oldest id of a poll is more than one above the newest id of the poll before it, the ids in between were logged and never read by BetterDB. That happens in two ways:
+The server keeps only the newest `slowlog-max-len` / `commandlog-*-max-len` entries, and BetterDB reads the newest 128 of each log every 30 seconds. When that does not reach back to the last entry it read, the same poll reads up to 1,024 entries. Entry ids are a per-process counter that `SLOWLOG RESET` and `COMMANDLOG RESET` do not restart, so when the oldest id of a poll is more than one above the newest id of the poll before it, the ids in between were logged and never read by BetterDB. That happens in two ways:
 
 - the server dropped them: more entries were logged between two polls than the log's max-len holds, or the log was reset
-- more than 128 entries were logged between two polls: the older ones may still be on the server, but a poll reads only the newest 128
+- BetterDB did not read them: more than 1,024 entries were logged between two polls, or the read that goes back past the newest 128 failed
+
+Unlike the warning on the Slow Log page, this metric also counts entries that a log reset cleared before they were read. On Valkey 8.1+ `slowlog` and `commandlog-slow` are the same log, so do not add them up.
 
 | Metric                                    | Type  | Labels | Description                                                                                                                  | Example |
 | ----------------------------------------- | ----- | ------ | ---------------------------------------------------------------------------------------------------------------------------- | ------- |
-| `betterdb_log_capture_lost_entries_total` | gauge | `log`  | Entries BetterDB never read, dropped by the server or outside the newest 128 a poll reads, since BetterDB started            | `72`    |
+| `betterdb_log_capture_lost_entries_total` | gauge | `log`  | Entries BetterDB never read, evicted or reset on the server or not read back by a poll, since BetterDB started               | `72`    |
 
 **Labels**: `log` is `slowlog`, `commandlog-slow`, `commandlog-large-request` or `commandlog-large-reply`.
 
