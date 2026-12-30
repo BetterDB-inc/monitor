@@ -11,6 +11,7 @@ const MIN_SNAPSHOTS = 5;
 export async function compareBaseline(
   storage: StoragePort,
   sourceConnectionId: string,
+  targetConnectionId: string,
   targetAdapter: DatabasePort,
   migrationStartedAt: number,
 ): Promise<BaselineComparison> {
@@ -59,12 +60,17 @@ export async function compareBaseline(
   const avgCpu = sumCpu / count;
 
   // 4. Get current target metrics
-  const info = await targetAdapter.getInfoParsed(['stats', 'memory', 'cpu']);
+  const info = await targetAdapter.getInfoParsed(['stats', 'memory']);
+  // Snapshots hold CPU use in percent, INFO only the total seconds since the server started.
+  const [targetSnapshot] = await storage.getMemorySnapshots({
+    connectionId: targetConnectionId,
+    limit: 1,
+  });
 
   const targetOps = parseFloat(info.stats?.instantaneous_ops_per_sec ?? '0');
   const targetMem = parseFloat(info.memory?.used_memory ?? '0');
   const targetFrag = parseFloat(info.memory?.mem_fragmentation_ratio ?? '0');
-  const targetCpu = parseFloat(info.cpu?.used_cpu_sys ?? '0');
+  const targetCpu = targetSnapshot?.cpuSys ?? null;
 
   // 5–6. Build metrics with delta and status
   const metrics: BaselineMetric[] = [
@@ -103,10 +109,10 @@ export async function compareBaseline(
 function buildMetric(
   name: string,
   sourceBaseline: number | null,
-  targetCurrent: number,
+  targetCurrent: number | null,
   evaluateStatus: (percentDelta: number, targetValue: number) => BaselineMetricStatus,
 ): BaselineMetric {
-  if (sourceBaseline === null || sourceBaseline === 0) {
+  if (sourceBaseline === null || sourceBaseline === 0 || targetCurrent === null) {
     return {
       name,
       sourceBaseline,

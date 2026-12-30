@@ -9,10 +9,13 @@ const MAX_ISSUES = 50;
 const LARGE_KEY_THRESHOLD = 100;
 
 /**
- * Spot-check a random sample of keys: type match + value comparison on target.
- * Per-key value-read errors are captured as 'missing' with
- * detail. Failing to enumerate or TYPE the source sample (SCAN, DBSIZE, cluster TYPE)
+ * Spot-check a random sample of keys: type match + value comparison on target, and whether
+ * the key expires on both sides. Per-key value-read errors are captured as 'missing' with
+ * detail. Failing to enumerate or TYPE the source sample (SCAN, DBSIZE, TYPE)
  * rejects, so an unreadable source is never reported as a clean sample.
+ *
+ * Key names stay Buffers: a name that is not valid UTF-8 (Java serialization, for example)
+ * names no key at all once it has been decoded.
  *
  * A cluster source (a Cluster client, as createTargetClient() builds it) is
  * sampled on every master: SCAN runs on every master (it is node-local), and the
@@ -56,6 +59,9 @@ export async function validateSample(
     try {
       const result = await validateKey(sourceClient, targetClient, key, sourceType);
 
+      // Expired or deleted on the source in the meantime: there is nothing left to compare.
+      if (result.status !== 'match' && (await sourceClient.type(key)) === 'none') continue;
+
       switch (result.status) {
         case 'match':
           matched++;
@@ -77,7 +83,7 @@ export async function validateSample(
       // Risk mitigation: never throw — count as missing on error
       missing++;
       if (issues.length < MAX_ISSUES) {
-        issues.push({ key, type: sourceType, status: 'missing', detail: 'error checking key' });
+        issues.push({ key: key.toString(), type: sourceType, status: 'missing', detail: 'error checking key' });
       }
     }
   }
@@ -100,7 +106,7 @@ function isCluster(client: Valkey): boolean {
   return maybeCluster instanceof Cluster;
 }
 
-async function collectSampleKeysAcrossMasters(client: Valkey, sampleSize: number): Promise<string[]> {
+async function collectSampleKeysAcrossMasters(client: Valkey, sampleSize: number): Promise<Buffer[]> {
   const maybeCluster: unknown = client;
   if (!(maybeCluster instanceof Cluster)) return collectSampleKeys(client, sampleSize);
   const masters = maybeCluster.nodes('master');
@@ -157,17 +163,17 @@ export function splitSampleBudget(total: number, sizes: number[]): number[] {
   return quotas;
 }
 
-async function collectSampleKeys(client: Valkey, sampleSize: number): Promise<string[]> {
-  const keys: string[] = [];
-  const seen = new Set<string>();
+async function collectSampleKeys(client: Valkey, sampleSize: number): Promise<Buffer[]> {
+  // By latin1, which has one character per byte, so different names never collide.
+  const keys = new Map<string, Buffer>();
   // Skip a random number of initial SCAN iterations to avoid always sampling the same keys
   const skipIterations = Math.floor(Math.random() * 10);
   let cursor = '0';
   let skipped = 0;
 
   do {
-    const [nextCursor, batch] = await client.scan(cursor, 'COUNT', 100);
-    cursor = nextCursor;
+    const [nextCursor, batch] = await client.scanBuffer(cursor, 'COUNT', 100);
+    cursor = String(nextCursor);
 
     if (skipped < skipIterations) {
       skipped++;
@@ -176,34 +182,28 @@ async function collectSampleKeys(client: Valkey, sampleSize: number): Promise<st
     }
 
     for (const key of batch) {
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
-        if (keys.length >= sampleSize) return keys;
-      }
+      keys.set(key.toString('latin1'), key);
+      if (keys.size >= sampleSize) return [...keys.values()];
     }
   } while (cursor !== '0');
 
   // If skipping caused us to collect fewer keys than needed, do a full pass
-  if (keys.length < sampleSize && skipped > 0) {
+  if (keys.size < sampleSize && skipped > 0) {
     cursor = '0';
     do {
-      const [nextCursor, batch] = await client.scan(cursor, 'COUNT', 100);
-      cursor = nextCursor;
+      const [nextCursor, batch] = await client.scanBuffer(cursor, 'COUNT', 100);
+      cursor = String(nextCursor);
       for (const key of batch) {
-        if (!seen.has(key)) {
-          seen.add(key);
-          keys.push(key);
-          if (keys.length >= sampleSize) return keys;
-        }
+        keys.set(key.toString('latin1'), key);
+        if (keys.size >= sampleSize) return [...keys.values()];
       }
     } while (cursor !== '0');
   }
 
-  return keys;
+  return [...keys.values()];
 }
 
-async function batchType(client: Valkey, keys: string[]): Promise<string[]> {
+async function batchType(client: Valkey, keys: Buffer[]): Promise<string[]> {
   const results: string[] = [];
 
   for (let i = 0; i < keys.length; i += TYPE_BATCH_SIZE) {
@@ -213,12 +213,10 @@ async function batchType(client: Valkey, keys: string[]): Promise<string[]> {
       pipeline.type(key);
     }
     const pipelineResults = await pipeline.exec();
-    if (!pipelineResults) {
-      for (let j = 0; j < batch.length; j++) results.push('none');
-      continue;
-    }
+    if (!pipelineResults) throw new Error('TYPE returned no result');
     for (const [err, val] of pipelineResults) {
-      results.push(err ? 'none' : String(val));
+      if (err) throw err;
+      results.push(String(val));
     }
   }
 
@@ -226,7 +224,7 @@ async function batchType(client: Valkey, keys: string[]): Promise<string[]> {
 }
 
 /** One TYPE per key through the Cluster client (follows MOVED/ASK), in bounded chunks, order preserved. */
-async function batchTypeViaCluster(client: Valkey, keys: string[]): Promise<string[]> {
+async function batchTypeViaCluster(client: Valkey, keys: Buffer[]): Promise<string[]> {
   const results: string[] = [];
   for (let i = 0; i < keys.length; i += CLUSTER_TYPE_CONCURRENCY) {
     const chunk = keys.slice(i, i + CLUSTER_TYPE_CONCURRENCY);
@@ -238,38 +236,60 @@ async function batchTypeViaCluster(client: Valkey, keys: string[]): Promise<stri
 async function validateKey(
   source: Valkey,
   target: Valkey,
-  key: string,
+  key: Buffer,
   sourceType: string,
 ): Promise<SampleKeyResult> {
+  const result = { key: key.toString(), type: sourceType };
+
   // Check target type
   const targetType = await target.type(key);
 
   if (targetType === 'none') {
-    return { key, type: sourceType, status: 'missing' };
+    return { ...result, status: 'missing' };
   }
 
   if (targetType !== sourceType) {
     return {
-      key,
-      type: sourceType,
+      ...result,
       status: 'type_mismatch',
       detail: `source: ${sourceType}, target: ${targetType}`,
     };
   }
 
-  // Types match — compare values based on type
-  const mismatch = await compareValues(source, target, key, sourceType);
+  // Types match — compare values based on type, then expiry
+  const mismatch =
+    (await compareValues(source, target, key, sourceType)) ??
+    (await compareExpiry(source, target, key));
   if (mismatch) {
-    return { key, type: sourceType, status: 'value_mismatch', detail: mismatch };
+    return { ...result, status: 'value_mismatch', detail: mismatch };
   }
 
-  return { key, type: sourceType, status: 'match' };
+  return { ...result, status: 'match' };
+}
+
+/** TTL presence (the remaining time drifts between reads, so compare has/hasn't, not ms). */
+async function compareExpiry(source: Valkey, target: Valkey, key: Buffer): Promise<string | null> {
+  const [sourceTtl, targetTtl] = await Promise.all([keyTtl(source, key), keyTtl(target, key)]);
+  if (sourceTtl === null || targetTtl === null) return null;
+  if (sourceTtl > 0 && targetTtl === -1) return 'TTL missing on target';
+  if (sourceTtl === -1 && targetTtl > 0) return 'has a TTL on target but not on source';
+  return null;
+}
+
+/** PTTL, or null when the user may not run it, so validation never fails for that. */
+async function keyTtl(client: Valkey, key: Buffer): Promise<number | null> {
+  try {
+    return await client.pttl(key);
+  } catch (err) {
+    if (err instanceof Error && /NOPERM/i.test(err.message)) return null;
+    throw err;
+  }
 }
 
 async function compareValues(
   source: Valkey,
   target: Valkey,
-  key: string,
+  key: Buffer,
   type: string,
 ): Promise<string | null> {
   switch (type) {
@@ -291,7 +311,7 @@ async function compareValues(
   }
 }
 
-async function compareString(source: Valkey, target: Valkey, key: string): Promise<string | null> {
+async function compareString(source: Valkey, target: Valkey, key: Buffer): Promise<string | null> {
   const [sourceVal, targetVal] = await Promise.all([
     source.getBuffer(key),
     target.getBuffer(key),
@@ -302,7 +322,7 @@ async function compareString(source: Valkey, target: Valkey, key: string): Promi
   return null;
 }
 
-async function compareHash(source: Valkey, target: Valkey, key: string): Promise<string | null> {
+async function compareHash(source: Valkey, target: Valkey, key: Buffer): Promise<string | null> {
   const [sourceLen, targetLen] = await Promise.all([
     source.hlen(key),
     target.hlen(key),
@@ -363,7 +383,7 @@ async function compareHash(source: Valkey, target: Valkey, key: string): Promise
  * HPTTL for the given fields, or null when it cannot be read (no HFE on the
  * server, ACL denial, no fields) so validation never fails on such servers.
  */
-async function fieldTtls(client: Valkey, key: string, names: Buffer[]): Promise<number[] | null> {
+async function fieldTtls(client: Valkey, key: Buffer, names: Buffer[]): Promise<number[] | null> {
   if (names.length === 0) return null;
   try {
     // Routed through HLEN: iovalkey has no slot info for HPTTL on a cluster client.
@@ -376,7 +396,7 @@ async function fieldTtls(client: Valkey, key: string, names: Buffer[]): Promise<
   }
 }
 
-async function compareList(source: Valkey, target: Valkey, key: string): Promise<string | null> {
+async function compareList(source: Valkey, target: Valkey, key: Buffer): Promise<string | null> {
   const [sourceLen, targetLen] = await Promise.all([
     source.llen(key),
     target.llen(key),
@@ -407,7 +427,7 @@ async function compareList(source: Valkey, target: Valkey, key: string): Promise
   return null;
 }
 
-async function compareSet(source: Valkey, target: Valkey, key: string): Promise<string | null> {
+async function compareSet(source: Valkey, target: Valkey, key: Buffer): Promise<string | null> {
   const [sourceCard, targetCard] = await Promise.all([
     source.scard(key),
     target.scard(key),
@@ -442,7 +462,7 @@ async function compareSet(source: Valkey, target: Valkey, key: string): Promise<
   return null;
 }
 
-async function compareZset(source: Valkey, target: Valkey, key: string): Promise<string | null> {
+async function compareZset(source: Valkey, target: Valkey, key: Buffer): Promise<string | null> {
   const [sourceCard, targetCard] = await Promise.all([
     source.zcard(key),
     target.zcard(key),
@@ -466,8 +486,13 @@ async function compareZset(source: Valkey, target: Valkey, key: string): Promise
     return `zset element count differs (source: ${sourceData.length / 2}, target: ${targetData.length / 2})`;
   }
 
-  for (let i = 0; i < sourceData.length; i++) {
-    if (!sourceData[i].equals(targetData[i])) {
+  // Members and scores alternate. Servers print the same score differently (Redis 7.0 prints 0.1
+  // as 0.10000000000000001, Valkey as 0.1), so scores are compared as numbers.
+  for (let i = 0; i < sourceData.length; i += 2) {
+    const sourceScore = String(sourceData[i + 1]);
+    const targetScore = String(targetData[i + 1]);
+    const sameScore = sourceScore === targetScore || Number(sourceScore) === Number(targetScore);
+    if (!sourceData[i].equals(targetData[i]) || !sameScore) {
       return 'zset member or score differs';
     }
   }
@@ -475,7 +500,7 @@ async function compareZset(source: Valkey, target: Valkey, key: string): Promise
   return null;
 }
 
-async function scanAllHashFields(client: Valkey, key: string): Promise<Array<{ field: Buffer; value: Buffer }>> {
+async function scanAllHashFields(client: Valkey, key: Buffer): Promise<Array<{ field: Buffer; value: Buffer }>> {
   const entries: Array<{ field: Buffer; value: Buffer }> = [];
   let cursor = '0';
   do {
@@ -488,7 +513,7 @@ async function scanAllHashFields(client: Valkey, key: string): Promise<Array<{ f
   return entries;
 }
 
-async function compareStream(source: Valkey, target: Valkey, key: string): Promise<string | null> {
+async function compareStream(source: Valkey, target: Valkey, key: Buffer): Promise<string | null> {
   const [sourceLen, targetLen] = await Promise.all([
     source.xlen(key),
     target.xlen(key),
@@ -500,9 +525,11 @@ async function compareStream(source: Valkey, target: Valkey, key: string): Promi
 
   // Equal length is not enough: a stream migrated without its consumer groups
   // looks identical to XLEN but breaks every XREADGROUP after cutover.
+  // describeStreamGroups() is typed for text names but hands the name to XINFO as it is.
+  const name = key as unknown as string;
   const [sourceGroups, targetGroups] = await Promise.all([
-    describeStreamGroups(source, key),
-    describeStreamGroups(target, key),
+    describeStreamGroups(source, name),
+    describeStreamGroups(target, name),
   ]);
   if (sourceGroups !== targetGroups) {
     return `consumer groups differ (source: ${sourceGroups || 'none'}, target: ${targetGroups || 'none'})`;

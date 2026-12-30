@@ -21,6 +21,7 @@ function formatMetricValue(name: string, value: number | null): string {
   }
   if (name === 'memFragmentationRatio') return value.toFixed(2);
   if (name === 'opsPerSec') return value.toLocaleString();
+  if (name === 'cpuSys') return `${value.toFixed(2)}%`;
   return value.toFixed(2);
 }
 
@@ -28,7 +29,7 @@ const metricTooltips: Record<string, string> = {
   opsPerSec: "Compares the target's current throughput to the source's pre-migration average. A drop to zero is expected if no application traffic has been directed to the target yet. An increase is expected if writes are still landing on the target.",
   usedMemory: "Compares the target's current memory to the source's pre-migration average. Higher usage is expected if the target already held data before migration or received additional writes.",
   memFragmentationRatio: 'Ratio of OS-allocated memory to actual data. Values near 1.0 are ideal. High values indicate fragmentation from deletes or expires.',
-  cpuSys: 'Cumulative CPU seconds since server start — not a rate. A large delta is expected when the target has been running longer or processed heavy migration writes.',
+  cpuSys: "System CPU time in percent of one core: the source's pre-migration average and the target's latest sample. A higher value is expected right after heavy migration writes.",
 };
 
 function MetricLabel({ name }: { name: string }) {

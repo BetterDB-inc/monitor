@@ -194,6 +194,7 @@ export class MigrationValidationService {
         const baseline = await compareBaseline(
           this.storage,
           sourceConfig.id,
+          targetConfig.id,
           targetAdapter,
           migrationStartedAt,
         );
@@ -212,14 +213,12 @@ export class MigrationValidationService {
       if (job.cancelled) return;
 
       // Step 5: Compute summary (100%)
-      const baselineIssues = (job.result.baseline?.metrics ?? [])
-        .filter(m => m.status !== 'normal' && m.status !== 'unavailable').length;
-
+      // The baseline is shown but not counted: until the application is switched over, the target
+      // has no traffic to compare, and every correct migration would be reported with issues.
       const issueCount =
         (sampleValidation.missing ?? 0) +
         (sampleValidation.typeMismatches ?? 0) +
-        (sampleValidation.valueMismatches ?? 0) +
-        baselineIssues;
+        (sampleValidation.valueMismatches ?? 0);
 
       const passed = issueCount === 0 && Math.abs(keyCount.discrepancyPercent) < 1;
 

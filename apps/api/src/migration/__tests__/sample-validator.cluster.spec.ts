@@ -9,7 +9,8 @@ function node(values: Record<string, string>) {
     read: (key: string) => (key in values ? Buffer.from(values[key]) : null),
     dbsize: jest.fn().mockResolvedValue(keys.length),
     // One SCAN page with every key, so sampling is deterministic.
-    scan: jest.fn().mockResolvedValue(['0', keys]),
+    scanBuffer: jest.fn().mockResolvedValue(['0', keys.map((key) => Buffer.from(key))]),
+    pttl: jest.fn().mockResolvedValue(-1),
     pipeline: jest.fn(() => {
       const queued: string[] = [];
       interface Pipe {
@@ -38,6 +39,7 @@ function cluster(masters: Array<ReturnType<typeof node>>) {
   const reads = {
     type: jest.fn(async (key: string) => (owner(key) ? 'string' : 'none')),
     getBuffer: jest.fn(async (key: string) => owner(key)?.read(key) ?? null),
+    pttl: jest.fn().mockResolvedValue(-1),
   };
   Object.assign(client, reads);
   return Object.assign(client as unknown as Valkey, reads);
@@ -90,7 +92,7 @@ describe('validateSample / cluster source', () => {
 
     expect(result).toMatchObject({ sampledKeys: 12, matched: 12, missing: 0 });
     for (const master of masters) {
-      expect(master.scan).toHaveBeenCalled();
+      expect(master.scanBuffer).toHaveBeenCalled();
       expect(master.getBuffer).not.toHaveBeenCalled();
     }
     expect((source.getBuffer as jest.Mock).mock.calls).toHaveLength(12);
@@ -151,7 +153,7 @@ describe('validateSample / cluster source', () => {
       10,
     );
 
-    expect(empty.scan).not.toHaveBeenCalled();
+    expect(empty.scanBuffer).not.toHaveBeenCalled();
     expect(result.matched).toBe(3);
   });
 

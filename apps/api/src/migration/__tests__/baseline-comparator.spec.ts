@@ -45,7 +45,7 @@ describe('compareBaseline with fragmentation ratios that were never pushed', () 
       'source',
     );
 
-    const result = await compareBaseline(storage, 'source', target, MIGRATION_STARTED_AT);
+    const result = await compareBaseline(storage, 'source', 'target', target, MIGRATION_STARTED_AT);
 
     expect(result.metrics.find((m) => m.name === 'memFragmentationRatio')).toEqual({
       name: 'memFragmentationRatio',
@@ -62,8 +62,30 @@ describe('compareBaseline with fragmentation ratios that were never pushed', () 
       'source',
     );
 
-    const result = await compareBaseline(storage, 'source', target, MIGRATION_STARTED_AT);
+    const result = await compareBaseline(storage, 'source', 'target', target, MIGRATION_STARTED_AT);
 
     expect(result.metrics.find((m) => m.name === 'memFragmentationRatio')?.sourceBaseline).toBe(1.5);
+  });
+
+  it('compares CPU use in percent on both sides, never the total seconds from INFO', async () => {
+    await storage.saveMemorySnapshots(
+      Array.from({ length: 6 }, (_, i) => snapshot(i, 1.1)),
+      'source',
+    );
+    const cpu = async () => {
+      const result = await compareBaseline(storage, 'source', 'target', target, MIGRATION_STARTED_AT);
+      return result.metrics.find((m) => m.name === 'cpuSys');
+    };
+
+    expect(await cpu()).toMatchObject({ targetCurrent: null, status: 'unavailable' });
+
+    await storage.saveMemorySnapshots(
+      [
+        { ...snapshot(0, 1.1), id: 'old', timestamp: MIGRATION_STARTED_AT + 1, cpuSys: 90 },
+        { ...snapshot(0, 1.1), id: 'new', timestamp: MIGRATION_STARTED_AT + 2, cpuSys: 1.2 },
+      ],
+      'target',
+    );
+    expect(await cpu()).toMatchObject({ sourceBaseline: 1, targetCurrent: 1.2, status: 'normal' });
   });
 });

@@ -1,4 +1,5 @@
 import { MigrationValidationService } from '../migration-validation.service';
+import { compareBaseline } from '../validation/baseline-comparator';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { FakeTunnels, SSH_TUNNEL, fakeEndpointResolver } from './helpers/fake-tunnels';
 
@@ -138,6 +139,28 @@ describe('MigrationValidationService', () => {
           targetConnectionId: 'conn-2',
         }),
       ).rejects.toThrow(NotFoundException);
+    });
+
+    it('shows the baseline without letting it change the verdict', async () => {
+      jest.mocked(compareBaseline).mockResolvedValueOnce({
+        available: true,
+        snapshotCount: 10,
+        baselineWindowMs: 600_000,
+        metrics: [
+          { name: 'opsPerSec', sourceBaseline: 900, targetCurrent: 0, percentDelta: -100, status: 'degraded' },
+        ],
+      });
+
+      const { id } = await service.startValidation({
+        sourceConnectionId: 'conn-1',
+        targetConnectionId: 'conn-2',
+        migrationStartedAt: 1,
+      });
+      await new Promise((r) => setTimeout(r, 100));
+
+      const validation = service.getValidation(id);
+      expect(validation).toMatchObject({ status: 'completed', passed: true, issueCount: 0 });
+      expect(validation?.baseline?.metrics[0].status).toBe('degraded');
     });
 
     it('should detect cluster target and complete validation', async () => {
