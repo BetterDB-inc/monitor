@@ -161,7 +161,7 @@ jobs:
               -v "$PWD/charts/betterdb-monitor:/chart:ro" \
               -w /chart/tests/promtool \
               --entrypoint promtool \
-              "prom/prometheus:${version}" test rules fleet-wide-rules.yaml
+              "prom/prometheus:${version}" test rules fleet-wide-rules.yaml proxy-memory-rules.yaml
             echo "::endgroup::"
           done
 

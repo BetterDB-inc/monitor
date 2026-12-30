@@ -8,7 +8,8 @@ import { InfoParser } from './info.parser';
  * latencystats) once per shard, each field prefixed `shard<idx>_`, after a
  * `shard<idx>:addr=...,status=ok` line. Its plain `INFO` leaves those sections
  * out. This folds the shard fields back into the plain field names, so the
- * rest of the monitor reads a proxy like any server.
+ * rest of the monitor reads a proxy like any server, and the fullest shard's
+ * memory, for alerts.
  */
 
 /** Valkey's default INFO sections, minus cpu and modules, which the proxy doesn't answer. */
@@ -54,6 +55,8 @@ const LARGEST = new Set([
   'number_of_cached_scripts',
   'loading_eta_seconds',
   'aof_pending_rewrite',
+  // A flag: on if any shard has I/O threads active.
+  'io_threads_active',
 ]);
 // Ratios, percentages, flags and the last/current operation: the worst shard.
 // A value taken from one shard keeps that shard's text.
@@ -133,16 +136,23 @@ function foldSection(
 ): Record<string, string> {
   const plain: Record<string, string> = {};
   const byField = new Map<string, string[]>();
+  const byShard = new Map<string, Record<string, string>>(); // idx -> field -> value
+  const addrOf = new Map<string, string>(); // idx -> addr from the header line
   for (const [key, value] of Object.entries(section)) {
     const m = SHARD_FIELD.exec(key);
     if (m) {
       const values = byField.get(m[2]) ?? [];
       values.push(value);
       byField.set(m[2], values);
+      const fields = byShard.get(m[1]) ?? {};
+      fields[m[2]] = value;
+      byShard.set(m[1], fields);
     } else if (SHARD_HEADER.test(key)) {
       if (!/(^|,)status=ok(,|$)/.test(value)) {
         throw new ProxyShardsUnavailableError(`valkey-proxy couldn't read INFO from ${key}`);
       }
+      const addr = /(?:^|,)addr=([^,]+)/.exec(value)?.[1];
+      if (addr) addrOf.set(key.slice('shard'.length), addr);
       const nodeId = /(?:^|,)node_id=([^,]+)/.exec(value)?.[1];
       if (nodeId) nodeIds.add(nodeId);
     } else {
@@ -166,6 +176,7 @@ function foldSection(
     }
   }
   withBusiestEventLoop(plain, byField);
+  withFullestShardMemory(plain, byShard, addrOf);
   const rss = Number(plain.used_memory_rss);
   const used = Number(plain.used_memory);
   if (byField.has('mem_fragmentation_ratio') && rss > 0 && used > 0) {
@@ -191,6 +202,30 @@ function withBusiestEventLoop(plain: Record<string, string>, byField: Map<string
   const busiest = busy.indexOf(Math.max(...busy));
   plain[LOOP_DURATION] = durations[busiest];
   plain[LOOP_CYCLES] = cycles[busiest];
+}
+
+/**
+ * Each shard evicts, or refuses writes under noeviction, at its own maxmemory, so the summed
+ * used_memory over the summed maxmemory (an average) can sit far below the shard that is full.
+ * Records the shard with the highest used_memory / maxmemory among those with a limit; none
+ * when no shard has one. The totals are left as they are.
+ */
+function withFullestShardMemory(
+  plain: Record<string, string>,
+  byShard: Map<string, Record<string, string>>,
+  addrOf: Map<string, string>,
+) {
+  let best: { idx: string; used: number; max: number } | null = null;
+  for (const [idx, fields] of byShard) {
+    const used = Number(fields.used_memory);
+    const max = Number(fields.maxmemory);
+    if (!Number.isFinite(used) || !Number.isFinite(max) || max <= 0) continue;
+    if (!best || used / max > best.used / best.max) best = { idx, used, max };
+  }
+  if (!best) return;
+  plain.proxy_fullest_shard_addr = addrOf.get(best.idx) ?? `shard${best.idx}`;
+  plain.proxy_fullest_shard_used_memory = String(best.used);
+  plain.proxy_fullest_shard_maxmemory = String(best.max);
 }
 
 function foldValue(field: string, values: string[]): string {

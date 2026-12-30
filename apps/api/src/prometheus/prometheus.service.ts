@@ -28,7 +28,7 @@ import { SlowLogAnalyticsService } from '../slowlog-analytics/slowlog-analytics.
 import { CommandLogAnalyticsService } from '../commandlog-analytics/commandlog-analytics.service';
 import { HealthService } from '../health/health.service';
 import { DatabasePort } from '../common/interfaces/database-port.interface';
-import { InfoResponse, SlotStats } from '../common/types/metrics.types';
+import { InfoResponse, MemoryInfo, SlotStats } from '../common/types/metrics.types';
 import {
   MultiConnectionPoller,
   ConnectionContext,
@@ -372,6 +372,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   private memoryUsedRssBytes: Gauge;
   private memoryUsedPeakBytes: Gauge;
   private memoryMaxBytes: Gauge;
+  private memoryFullestShardUsedRatio: Gauge;
   private memoryFragmentationRatio: Gauge;
   private memoryFragmentationBytes: Gauge;
 
@@ -992,6 +993,10 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     this.memoryMaxBytes = this.createGauge(
       'memory_max_bytes',
       'Maximum memory limit in bytes (0 if unlimited)',
+    );
+    this.memoryFullestShardUsedRatio = this.createGauge(
+      'memory_fullest_shard_used_ratio',
+      'valkey-proxy only: used_memory over maxmemory of the fullest shard that has a limit (0-1)',
     );
     this.memoryFragmentationRatio = this.createGauge(
       'memory_fragmentation_ratio',
@@ -2226,6 +2231,18 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     }
   }
 
+  // valkey-proxy: the fullest shard with a limit, from the fields the INFO fold adds; null otherwise.
+  private fullestProxyShard(
+    memory: Partial<MemoryInfo>,
+  ): { addr: string; used: number; max: number } | null {
+    const fields = memory as Record<string, string | undefined>;
+    const used = Number(fields.proxy_fullest_shard_used_memory);
+    const max = Number(fields.proxy_fullest_shard_maxmemory);
+    const addr = fields.proxy_fullest_shard_addr;
+    if (!addr || !Number.isFinite(used) || !Number.isFinite(max) || max <= 0) return null;
+    return { addr, used, max };
+  }
+
   private updateMemoryMetrics(
     info: InfoResponse,
     connLabel: string,
@@ -2258,8 +2275,19 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
       absentAsZero,
     );
 
-    if (this.webhookDispatcher && memoryUsed !== null && maxMemory !== null && maxMemory > 0) {
-      const usedPercent = (memoryUsed / maxMemory) * 100;
+    const fullest = this.fullestProxyShard(memory);
+    this.setOrRemove(
+      this.memoryFullestShardUsedRatio,
+      connLabel,
+      fullest ? fullest.used / fullest.max : null,
+    );
+
+    // Through valkey-proxy the totals average the shards, so the fullest shard is judged.
+    const alertUsed = fullest?.used ?? memoryUsed;
+    const alertMax = fullest?.max ?? maxMemory;
+    if (this.webhookDispatcher && alertUsed !== null && alertMax !== null && alertMax > 0) {
+      const usedPercent = (alertUsed / alertMax) * 100;
+      const where = fullest ? ` on shard ${fullest.addr}` : '';
 
       this.webhookDispatcher
         .dispatchThresholdAlertPerWebhook(
@@ -2269,12 +2297,13 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
           'memoryCriticalPercent',
           true,
           {
-            usedBytes: memoryUsed,
-            maxBytes: maxMemory,
+            usedBytes: alertUsed,
+            maxBytes: alertMax,
             usedPercent: parseFloat(usedPercent.toFixed(2)),
-            usedMemoryHuman: this.formatBytes(memoryUsed),
-            maxMemoryHuman: this.formatBytes(maxMemory),
-            message: `Memory usage critical: ${usedPercent.toFixed(1)}% (${this.formatBytes(memoryUsed)} / ${this.formatBytes(maxMemory)})`,
+            usedMemoryHuman: this.formatBytes(alertUsed),
+            maxMemoryHuman: this.formatBytes(alertMax),
+            ...(fullest ? { shard: fullest.addr } : {}),
+            message: `Memory usage critical${where}: ${usedPercent.toFixed(1)}% (${this.formatBytes(alertUsed)} / ${this.formatBytes(alertMax)})`,
           },
           connectionId,
         )

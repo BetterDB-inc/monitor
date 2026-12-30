@@ -81,7 +81,7 @@ BetterDB's own Node.js process metrics (`betterdb_process_*`, `betterdb_nodejs_*
 
 - Server: `betterdb_uptime_in_seconds`, `betterdb_instance_info`
 - Clients: `betterdb_connected_clients`, `betterdb_blocked_clients`, `betterdb_tracking_clients`
-- Memory: `betterdb_memory_used_bytes`, `betterdb_memory_used_rss_bytes`, `betterdb_memory_used_peak_bytes`, `betterdb_memory_max_bytes`, `betterdb_memory_fragmentation_ratio`, `betterdb_memory_fragmentation_bytes`
+- Memory: `betterdb_memory_used_bytes`, `betterdb_memory_used_rss_bytes`, `betterdb_memory_used_peak_bytes`, `betterdb_memory_max_bytes`, `betterdb_memory_fullest_shard_used_ratio`, `betterdb_memory_fragmentation_ratio`, `betterdb_memory_fragmentation_bytes`
 - Stats: `betterdb_connections_received_total`, `betterdb_commands_processed_total`, `betterdb_instantaneous_ops_per_sec`, `betterdb_instantaneous_input_kbps`, `betterdb_instantaneous_output_kbps`, `betterdb_keyspace_hits_total`, `betterdb_keyspace_misses_total`, `betterdb_evicted_keys_total`, `betterdb_expired_keys_total`
 - CPU: `betterdb_cpu_sys_seconds_total`, `betterdb_cpu_user_seconds_total`
 - Keyspace totals: `betterdb_keyspace_keys`, `betterdb_keyspace_keys_expiring`
@@ -398,6 +398,7 @@ Detailed memory usage and fragmentation tracking.
 | `betterdb_memory_used_rss_bytes`      | gauge | -      | RSS memory usage in bytes                      | `1200000000` |
 | `betterdb_memory_used_peak_bytes`     | gauge | -      | Peak memory usage in bytes                     | `1500000000` |
 | `betterdb_memory_max_bytes`           | gauge | -      | Maximum memory limit in bytes (0 if unlimited) | `2147483648` |
+| `betterdb_memory_fullest_shard_used_ratio` | gauge | - | valkey-proxy only: used_memory / maxmemory of the fullest shard that has a limit | `0.97` |
 | `betterdb_memory_fragmentation_ratio` | gauge | -      | Memory fragmentation ratio                     | `1.15`       |
 | `betterdb_memory_fragmentation_bytes` | gauge | -      | Memory fragmentation in bytes                  | `126000000`  |
 
@@ -1096,10 +1097,10 @@ betterdb_poll_stale == 1
 for: 2m
 ```
 
-**BetterDBMemoryNearLimit** - Used memory above 90% of `maxmemory` (instances without a limit are excluded)
+**BetterDBMemoryNearLimit** - Used memory above 90% of `maxmemory` (instances without a limit are excluded). Through valkey-proxy, also the fullest shard that has a limit
 
 ```promql
-betterdb_memory_used_bytes / (betterdb_memory_max_bytes > 0) > 0.9
+(betterdb_memory_used_bytes / (betterdb_memory_max_bytes > 0) > 0.9) or (betterdb_memory_fullest_shard_used_ratio > 0.9)
 for: 10m
 ```
 

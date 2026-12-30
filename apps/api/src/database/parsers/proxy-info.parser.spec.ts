@@ -287,4 +287,54 @@ describe('foldProxyShards', () => {
     );
     expect(section('errorstats').errorstat_ERR).toBe('count=7');
   });
+
+  describe('the fullest shard', () => {
+    const memoryOf = (text: string) =>
+      foldProxyShards(InfoParser.parse(text)).memory as Record<string, string>;
+
+    it('names the fullest shard with a limit and its memory', () => {
+      const memory = section('memory');
+      expect(memory.proxy_fullest_shard_addr).toBe('127.0.0.1:7002');
+      expect(memory.proxy_fullest_shard_used_memory).toBe('3000');
+      expect(memory.proxy_fullest_shard_maxmemory).toBe('4096');
+      expect(memory.used_memory).toBe('4000');
+      expect(memory.maxmemory).toBe('8192');
+    });
+
+    it('judges the shards by ratio, not by bytes', () => {
+      const memory = memoryOf(
+        PROXY_INFO.replace('shard0_maxmemory:4096', 'shard0_maxmemory:100000')
+          .replace('shard0_used_memory:1000', 'shard0_used_memory:3000')
+          .replace('shard1_used_memory:3000', 'shard1_used_memory:2000')
+          .replace('shard1_maxmemory:4096', 'shard1_maxmemory:2048'),
+      );
+      expect(memory.proxy_fullest_shard_addr).toBe('127.0.0.1:7002');
+      expect(memory.proxy_fullest_shard_used_memory).toBe('2000');
+      expect(memory.proxy_fullest_shard_maxmemory).toBe('2048');
+    });
+
+    it('skips a shard without a limit, while the total maxmemory is still 0', () => {
+      const memory = memoryOf(PROXY_INFO.replace('shard0_maxmemory:4096', 'shard0_maxmemory:0'));
+      expect(memory.maxmemory).toBe('0');
+      expect(memory.proxy_fullest_shard_addr).toBe('127.0.0.1:7002');
+      expect(memory.proxy_fullest_shard_used_memory).toBe('3000');
+    });
+
+    it('adds nothing when no shard has a limit', () => {
+      const memory = memoryOf(
+        PROXY_INFO.replace('shard0_maxmemory:4096', 'shard0_maxmemory:0').replace(
+          'shard1_maxmemory:4096',
+          'shard1_maxmemory:0',
+        ),
+      );
+      expect(Object.keys(memory).some((k) => k.startsWith('proxy_fullest_'))).toBe(false);
+    });
+  });
+
+  it('takes io_threads_active from one shard, not the sum', () => {
+    const folded = foldProxyShards(
+      InfoParser.parse('# Stats\r\nshard0_io_threads_active:1\r\nshard1_io_threads_active:1\r\n'),
+    );
+    expect((folded.stats as Record<string, string>).io_threads_active).toBe('1');
+  });
 });
