@@ -96,13 +96,15 @@ export class WebhooksService {
    * Create a new webhook
    */
   async createWebhook(dto: CreateWebhookDto & { connectionId?: string }): Promise<Webhook> {
-    // A webhook always belongs to one connection. With no header and no
-    // default connection there is nothing to attach it to.
+    // A webhook always belongs to one connection. An explicit connection must
+    // be one the registry knows (retired cluster members included). With no
+    // header and no default connection there is nothing to attach it to.
+    if (dto.connectionId && !this.connectionRegistry.getConfig(dto.connectionId)) {
+      throw new BadRequestException(`Unknown connection: ${dto.connectionId}`);
+    }
     const connectionId = this.resolveConnectionId(dto.connectionId);
     if (!connectionId) {
-      throw new BadRequestException(
-        'Add a connection before creating a webhook, or send the X-Connection-Id header',
-      );
+      throw new BadRequestException('Add a connection before creating a webhook');
     }
 
     await this.assertSafeUrl(dto.url);
