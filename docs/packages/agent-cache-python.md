@@ -7,9 +7,9 @@ nav_order: 3
 
 # Agent Cache (Python)
 
-`betterdb-agent-cache` is the Python counterpart to [`@betterdb/agent-cache`](/docs/packages/agent-cache). Same architecture, same three cache tiers, same Valkey key format, same Monitor integration — different language. A TypeScript app and a Python app can share the same cache. It pairs with [`betterdb-agent-memory`](/docs/packages/agent-memory-python) as the short-term (llm/tool/session) cache layer.
+`betterdb-agent-cache` is the Python counterpart to [`@betterdb/agent-cache`](/packages/agent-cache). Same architecture, same three cache tiers, same Valkey key format, same Monitor integration — different language. A TypeScript app and a Python app can share the same cache. It pairs with [`betterdb-agent-memory`](/packages/agent-memory-python) as the short-term (llm/tool/session) cache layer.
 
-For the full design rationale (tradeoffs, storage layout, cluster behavior), see the [TypeScript page](/docs/packages/agent-cache) — this page focuses on Python usage and the Python-only differences.
+For the full design rationale (tradeoffs, storage layout, cluster behavior), see the [TypeScript page](/packages/agent-cache) — this page focuses on Python usage and the Python-only differences.
 
 ## Prerequisites
 
@@ -118,7 +118,7 @@ A default cost table sourced from LiteLLM's `model_prices_and_context_window.jso
 
 ## Cache tiers
 
-Three tiers behind one connection, all `async`. Method names are the Python (`snake_case`) equivalents of the [TypeScript API](/docs/packages/agent-cache#cache-tiers).
+Three tiers behind one connection, all `async`. Method names are the Python (`snake_case`) equivalents of the [TypeScript API](/packages/agent-cache#cache-tiers).
 
 ### LLM cache — `cache.llm`
 
@@ -313,7 +313,7 @@ cache = AgentCache(AgentCacheOptions(client=client))
 
 ## Observability
 
-Every public method emits an OpenTelemetry span (snake_case names, e.g. `agent_cache.llm.check`, `agent_cache.session.destroy_thread`) and updates Prometheus metrics prefixed with `agent_cache_` (configurable via `telemetry.metrics_prefix`). Spans require an OpenTelemetry SDK configured in the host application. See the [TypeScript page](/docs/packages/agent-cache#observability) for the full span and metric tables — the names match.
+Every public method emits an OpenTelemetry span (snake_case names, e.g. `agent_cache.llm.check`, `agent_cache.session.destroy_thread`) and updates Prometheus metrics prefixed with `agent_cache_` (configurable via `telemetry.metrics_prefix`). Spans require an OpenTelemetry SDK configured in the host application. See the [TypeScript page](/packages/agent-cache#observability) for the full span and metric tables — the names match.
 
 ## BetterDB Monitor integration
 

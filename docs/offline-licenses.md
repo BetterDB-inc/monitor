@@ -51,7 +51,7 @@ token expires, an error at 7 days, and reverts to Community tier after expiry.
 Paid tiers require a signed entitlement token.
 
 1. Fresh online check (token verified locally, then persisted)
-2. In-memory cache (`LICENSE_CACHE_TTL_MS`, default 1 h)
+2. In-memory cache (1 hour)
 3. Persisted signed entitlement `data/license.jwt` (valid ≤ 7 days after last check)
 4. Offline license token (env string → env file path → `data/license-offline.jwt`)
 5. Community tier

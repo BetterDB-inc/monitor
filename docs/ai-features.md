@@ -473,15 +473,7 @@ The AI assistant has access to the official Valkey documentation through RAG (Re
    docker stats betterdb-ollama
    ```
 
-2. **Reduce model size:**
-   ```bash
-   # Use smaller model variant
-   ollama pull qwen2.5:3b  # Smaller, faster
-   ```
-
-   Update BetterDB code to use `qwen2.5:3b` instead of `qwen2.5:7b`.
-
-3. **Enable GPU acceleration:**
+2. **Enable GPU acceleration:**
 
    For Ollama in Docker:
    ```yaml
@@ -562,27 +554,6 @@ OLLAMA_KEEP_ALIVE=-1
 OLLAMA_KEEP_ALIVE=0
 ```
 
-### Custom Models
-
-To use different models, you'll need to modify the BetterDB source code:
-
-**Chat Model** (`proprietary/ai/chatbot.service.ts`):
-```typescript
-this.llm = new ChatOllama({
-  model: 'qwen2.5:7b',  // Change to your preferred model
-  baseUrl: ollamaUrl,
-  keepAlive: keepAlive,
-});
-```
-
-**Embedding Model** (`proprietary/ai/vector-store.service.ts`):
-```typescript
-this.embeddings = new OllamaEmbeddings({
-  model: 'nomic-embed-text:v1.5',  // Change to your preferred model
-  baseUrl: ollamaUrl,
-});
-```
-
 ### Indexing Valkey Documentation
 
 To enable RAG with Valkey documentation:
@@ -590,9 +561,6 @@ To enable RAG with Valkey documentation:
 ```bash
 # From the repository root
 npm run docs:index:valkey
-
-# Or manually
-node proprietary/ai/scripts/index-valkey-docs.js
 ```
 
 This downloads and indexes the official Valkey documentation for RAG queries.

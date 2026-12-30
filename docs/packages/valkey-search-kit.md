@@ -9,7 +9,7 @@ nav_order: 5
 
 `@betterdb/valkey-search-kit` is a set of shared, low-level helpers for working with [Valkey Search](https://valkey.io/topics/search/) (`FT.*` commands): vector byte encoding, `FT.SEARCH` reply parsing, version-skew-tolerant `FT.INFO` parsing, TAG filter escaping, and error classification.
 
-It has no runtime dependencies and exposes only pure functions, so it stays trivial to vendor and test. It is consumed by [`@betterdb/semantic-cache`](/docs/packages/semantic-cache), [`@betterdb/retrieval`](/docs/packages/retrieval), and [`@betterdb/agent-memory`](/docs/packages/agent-memory), and is the foundation you reach for when building directly against `FT.*`.
+It has no runtime dependencies and exposes only pure functions, so it stays trivial to vendor and test. It is consumed by [`@betterdb/semantic-cache`](/packages/semantic-cache), [`@betterdb/retrieval`](/packages/retrieval), and [`@betterdb/agent-memory`](/packages/agent-memory), and is the foundation you reach for when building directly against `FT.*`.
 
 ## Prerequisites
 
@@ -101,5 +101,5 @@ Matches the "index does not exist" message variants emitted across Valkey Search
 
 ## See also
 
-- [Valkey Search Kit (Python)](/docs/packages/valkey-search-kit-python) - the Python port with the same surface.
-- [Retrieval](/docs/packages/retrieval) and [Agent Memory](/docs/packages/agent-memory) - higher-level SDKs built on this kit.
+- [Valkey Search Kit (Python)](/packages/valkey-search-kit-python) - the Python port with the same surface.
+- [Retrieval](/packages/retrieval) and [Agent Memory](/packages/agent-memory) - higher-level SDKs built on this kit.

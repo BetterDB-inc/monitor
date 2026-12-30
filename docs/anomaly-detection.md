@@ -1088,7 +1088,7 @@ When one slot carries the load (`key_level`), the explanation also advises movin
 | `acl` | The server refused `CLUSTER MIGRATESLOTS` to the monitoring user (`NOPERM`). It is kept until the primaries of the cluster change, or the monitor restarts. | Approve and up |
 | `flag_off` | `BETTERDB_SLOT_MIGRATION` is not `true`. | Approve and up |
 | `memory_storage` | The monitor uses in-memory storage. Approve and Auto need sqlite, turso or postgres. | Approve and up |
-| `no_sign_in` | The install runs without sign-in, or is a cloud workspace, whose roles are not checked yet. Without sign-in it blocks Auto only; in a cloud workspace it blocks Approve too. | Auto (Approve in cloud) |
+| `no_sign_in` | The install runs without sign-in, or is a cloud workspace. Without sign-in it blocks Auto only; in a cloud workspace it blocks Approve too. | Auto (Approve in cloud) |
 | `tier` | The licence is not Enterprise. | Auto |
 | `auto_flag_off` | `BETTERDB_PLACEMENT_AUTO` is not `true`. | Auto |
 | `host_changed` | Auto was turned on for another host or port than the one this monitor connects to, for example an IP address where this monitor uses a DNS name. This monitor runs the cluster as Approve; a monitor on the address of the opt-in keeps running Auto. The same holds on a single monitor whose connection is pointed at another cluster, for example by a new `DB_HOST` or `DB_PORT` for the default connection: Auto is not dropped, and pointing the connection back runs Auto again. | Auto |
@@ -2127,18 +2127,17 @@ DELETE /api/anomaly/resolved
 **Problem**: Too many warning alerts for normal variance
 
 **Solutions**:
-1. **Increase Z-score thresholds** (requires code change, or wait for configurable detectors)
-2. **Increase consecutive required samples** (edit detector config in `anomaly.service.ts`)
-3. **Lengthen cooldown periods** (prevents repeat alerts)
-4. **Increase poll interval** - Less frequent sampling reduces noise
+1. **Increase Z-score thresholds** (`warningZScore`, `criticalZScore`)
+2. **Increase consecutive required samples** (`consecutiveRequired`)
+3. **Lengthen cooldown periods** (`cooldownMs`, prevents repeat alerts)
+4. **Increase poll interval** (**Settings → Anomaly Detection → Poll Interval (ms)**) - Less frequent sampling reduces noise
 
-**Example**: Edit `anomaly.service.ts` configs:
-```typescript
-[MetricType.CONNECTIONS]: {
-  warningZScore: 2.5,  // Increase from 2.0
-  consecutiveRequired: 5,  // Increase from 3
-  cooldownMs: 120000,  // Increase from 60000
-}
+Set the first three per metric under **Settings → Anomaly Detection → Detector thresholds**, or through the API (see [Per-metric detector thresholds](#per-metric-detector-thresholds)):
+
+```bash
+curl -b cookies.txt -c cookies.txt -X PATCH http://localhost:3001/api/settings/anomaly/detectors \
+  -H "Content-Type: application/json" \
+  -d '{"connections": {"warningZScore": 2.5, "consecutiveRequired": 5, "cooldownMs": 120000}}'
 ```
 
 ### Increasing Sensitivity
@@ -2151,12 +2150,12 @@ DELETE /api/anomaly/resolved
 3. **Shorten cooldown periods** (allow more frequent alerts)
 4. **Add absolute thresholds** for critical metrics
 
-**Example**: Add absolute threshold for connections:
-```typescript
-[MetricType.CONNECTIONS]: {
-  warningZScore: 1.8,
-  criticalThreshold: 1000,  // Alert if > 1000 regardless of Z-score
-}
+**Example**: a lower Z-score and an absolute threshold for connections, set the same way:
+
+```bash
+curl -b cookies.txt -c cookies.txt -X PATCH http://localhost:3001/api/settings/anomaly/detectors \
+  -H "Content-Type: application/json" \
+  -d '{"connections": {"warningZScore": 1.8, "criticalAbsolute": 1000}}'
 ```
 
 ### Baseline Warmup Issues
@@ -2187,24 +2186,6 @@ betterdb_anomaly_buffer_ready == 0
 3. Review custom pattern `check` functions - They may have additional logic
 
 **Example**: `BATCH_JOB` requires connections AND ops_per_sec AND memory_used to ALL spike within 5 seconds.
-
-### High Memory Usage
-
-**Problem**: Anomaly detection using too much memory
-
-**Solutions**:
-1. **Reduce buffer size** (default: 300 samples per metric × 11 metrics = 3300 samples)
-2. **Reduce cache TTL** (`ANOMALY_CACHE_TTL_MS`) - Older events purged sooner
-3. **Reduce max recent events** (default: 1000 events, 100 groups)
-
-**Example**: Edit `metric-buffer.ts`:
-```typescript
-constructor(
-  private readonly metricType: MetricType,
-  maxSamples: number = 150,  // Reduce from 300 (2.5 min instead of 5 min)
-  minSamples: number = 20,   // Reduce from 30
-)
-```
 
 ## Integration with Alerting
 
@@ -2253,6 +2234,7 @@ route:
 
 ### PagerDuty Integration
 
+<!-- {% raw %} -->
 ```yaml
 receivers:
   - name: 'pagerduty-critical'
@@ -2264,9 +2246,11 @@ receivers:
           metric_type: '{{ .GroupLabels.metric_type }}'
           instance: '{{ .GroupLabels.instance }}'
 ```
+<!-- {% endraw %} -->
 
 ### Slack Integration
 
+<!-- {% raw %} -->
 ```yaml
 receivers:
   - name: 'slack-warnings'
@@ -2281,6 +2265,7 @@ receivers:
             *Severity*: {{ .Labels.severity }}
           {{ end }}
 ```
+<!-- {% endraw %} -->
 
 ### Custom Webhooks
 

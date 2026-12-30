@@ -7,7 +7,7 @@ nav_order: 7
 
 # Retrieval
 
-`@betterdb/retrieval` is a developer-facing retrieval SDK over [Valkey Search](https://valkey.io/topics/search/) (`FT.*`): a typed index schema, idempotent index lifecycle, upsert/delete, and vector + filtered + hybrid query. It is built on [`@betterdb/valkey-search-kit`](/docs/packages/valkey-search-kit).
+`@betterdb/retrieval` is a developer-facing retrieval SDK over [Valkey Search](https://valkey.io/topics/search/) (`FT.*`): a typed index schema, idempotent index lifecycle, upsert/delete, and vector + filtered + hybrid query. It is built on [`@betterdb/valkey-search-kit`](/packages/valkey-search-kit).
 
 Use it when you want vector search with structured metadata filtering and a clean, typed API, without hand-writing `FT.CREATE` / `FT.SEARCH` strings.
 
@@ -123,6 +123,6 @@ Pass a `metrics` (`RetrievalMetrics`) and/or `tracer` (`RetrievalTracer`) to ins
 
 ## See also
 
-- [Retrieval (Python)](/docs/packages/retrieval-python) - the Python port with the same surface and on-disk format.
-- [Valkey Search Kit](/docs/packages/valkey-search-kit) - the low-level helpers this package is built on.
-- [Agent Memory](/docs/packages/agent-memory) - a semantic memory tier that layers recency and importance scoring on top of vector search.
+- [Retrieval (Python)](/packages/retrieval-python) - the Python port with the same surface and on-disk format.
+- [Valkey Search Kit](/packages/valkey-search-kit) - the low-level helpers this package is built on.
+- [Agent Memory](/packages/agent-memory) - a semantic memory tier that layers recency and importance scoring on top of vector search.
