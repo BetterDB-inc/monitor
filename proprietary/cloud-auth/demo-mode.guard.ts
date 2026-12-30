@@ -9,7 +9,8 @@ const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 // trailing `**` for any number of further segments. None of these change what
 // other demo visitors see.
 const ALLOWED_DEMO_WRITES: ReadonlyArray<{ method: string; path: string }> = [
-  // Frontend usage events (page views, connection switches); forwarded to product analytics, nothing stored.
+  // Frontend usage events (page views, connection switches); forwarded to product
+  // analytics, nothing stored.
   { method: 'POST', path: '/telemetry/event' },
   // PostHog relay; forwards analytics batches upstream, nothing stored.
   { method: 'POST', path: '/ingest/**' },
@@ -26,13 +27,10 @@ const ALLOWED_DEMO_WRITES: ReadonlyArray<{ method: string; path: string }> = [
 ];
 
 // Path prefixes that 404 on demo for any method (read leaks)
-const DENIED_READ_PREFIXES = [
-  '/team',
-  '/agent/tokens',
-  '/webhooks',
-  '/admin',
-  '/settings',
-];
+const DENIED_READ_PREFIXES = ['/webhooks', '/settings'];
+
+// Message for a refused write; hidden paths keep the default 404 body.
+export const DEMO_WRITE_REFUSED_MESSAGE = 'Not available on the demo';
 
 function toSegments(path: string): string[] {
   return path.split('/').filter((segment, index) => index > 0 || segment !== '');
@@ -68,7 +66,10 @@ function matchesPattern(segments: string[], pattern: string[]): boolean {
 }
 
 const READ_DENY = DENIED_READ_PREFIXES.map(toSegments);
-const WRITE_ALLOW = ALLOWED_DEMO_WRITES.map(({ method, path }) => ({ method, segments: toSegments(path) }));
+const WRITE_ALLOW = ALLOWED_DEMO_WRITES.map(({ method, path }) => ({
+  method,
+  segments: toSegments(path),
+}));
 
 @Injectable()
 export class DemoModeGuard implements CanActivate {
@@ -93,9 +94,11 @@ export class DemoModeGuard implements CanActivate {
 
     if (
       !READ_METHODS.has(method) &&
-      !WRITE_ALLOW.some((allowed) => allowed.method === method && matchesPattern(apiSegments, allowed.segments))
+      !WRITE_ALLOW.some(
+        (allowed) => allowed.method === method && matchesPattern(apiSegments, allowed.segments),
+      )
     ) {
-      throw new NotFoundException();
+      throw new NotFoundException(DEMO_WRITE_REFUSED_MESSAGE);
     }
 
     return true;

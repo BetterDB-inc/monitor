@@ -1,5 +1,5 @@
 import { ExecutionContext, NotFoundException } from '@nestjs/common';
-import { DemoModeGuard } from './demo-mode.guard';
+import { DEMO_WRITE_REFUSED_MESSAGE, DemoModeGuard } from './demo-mode.guard';
 
 function makeContext(
   host: string,
@@ -29,60 +29,9 @@ describe('DemoModeGuard', () => {
     delete process.env.DEMO_HOSTNAME;
   });
 
-  it('throws NotFoundException on demo host POST /connections', () => {
-    const ctx = makeContext(DEMO_HOST, 'POST', '/api/connections');
-    expect(() => guard.canActivate(ctx)).toThrow(NotFoundException);
-  });
-
-  it('passes on demo host GET /connections', () => {
-    const ctx = makeContext(DEMO_HOST, 'GET', '/api/connections');
-    expect(guard.canActivate(ctx)).toBe(true);
-  });
-
-  it('passes on non-demo host POST /connections', () => {
-    const ctx = makeContext(OTHER_HOST, 'POST', '/api/connections');
-    expect(guard.canActivate(ctx)).toBe(true);
-  });
-
-  it('throws NotFoundException on demo host GET /team', () => {
-    const ctx = makeContext(DEMO_HOST, 'GET', '/api/team');
-    expect(() => guard.canActivate(ctx)).toThrow(NotFoundException);
-  });
-
   it('passes when DEMO_HOSTNAME is not set', () => {
     delete process.env.DEMO_HOSTNAME;
     const ctx = makeContext(DEMO_HOST, 'POST', '/api/connections');
-    expect(guard.canActivate(ctx)).toBe(true);
-  });
-
-  it('throws NotFoundException on demo host POST /monitor/sessions', () => {
-    const ctx = makeContext(DEMO_HOST, 'POST', '/api/monitor/sessions');
-    expect(() => guard.canActivate(ctx)).toThrow(NotFoundException);
-  });
-
-  it('throws NotFoundException on demo host DELETE /monitor/sessions/:id', () => {
-    const ctx = makeContext(DEMO_HOST, 'DELETE', '/api/monitor/sessions/abc-123');
-    expect(() => guard.canActivate(ctx)).toThrow(NotFoundException);
-  });
-
-  it('passes on demo host GET /monitor/sessions (read is allowed for demo browsing)', () => {
-    const ctx = makeContext(DEMO_HOST, 'GET', '/api/monitor/sessions');
-    expect(guard.canActivate(ctx)).toBe(true);
-  });
-
-  it.each([
-    ['POST', '/api/kv-cache/engines'],
-    ['PATCH', '/api/kv-cache/engines/e1'],
-    ['DELETE', '/api/kv-cache/engines/e1'],
-    ['PUT', '/api/kv-cache/settings'],
-    ['POST', '/api/kv-cache/footprint/refresh'],
-  ])('throws NotFoundException on demo host %s %s', (method, url) => {
-    const ctx = makeContext(DEMO_HOST, method, url);
-    expect(() => guard.canActivate(ctx)).toThrow(NotFoundException);
-  });
-
-  it('passes on demo host GET /kv-cache/status (read is allowed for demo browsing)', () => {
-    const ctx = makeContext(DEMO_HOST, 'GET', '/api/kv-cache/status');
     expect(guard.canActivate(ctx)).toBe(true);
   });
 
@@ -118,7 +67,6 @@ describe('DemoModeGuard', () => {
     ['POST', '/api/anomaly/placement/actions/p1/rollback'],
     ['POST', '/api/anomaly/placement/pause'],
     ['POST', '/api/anomaly/placement/resume'],
-    ['POST', '/api/anomaly/instance/i1/placement/actions/p1/approve'],
     ['POST', '/api/key-analytics/collect'],
     ['DELETE', '/api/key-analytics/snapshots'],
     ['DELETE', '/api/client-analytics/cleanup'],
@@ -128,6 +76,10 @@ describe('DemoModeGuard', () => {
     ['POST', '/api/scale-recommendation/snooze'],
     ['PUT', '/api/metric-forecasting/memory/settings'],
     ['POST', '/api/kv-cache/engines'],
+    ['PATCH', '/api/kv-cache/engines/e1'],
+    ['DELETE', '/api/kv-cache/engines/e1'],
+    ['PUT', '/api/kv-cache/settings'],
+    ['POST', '/api/kv-cache/footprint/refresh'],
     ['POST', '/api/migration/analysis'],
     ['DELETE', '/api/migration/analysis/m1'],
     ['POST', '/api/migration/execution'],
@@ -170,6 +122,7 @@ describe('DemoModeGuard', () => {
     ['POST', '/api/telemetry/event/extra'],
     ['POST', '/api/monitor/sessions/preflight/extra'],
     ['POST', '/api/vector-search/indexes/idx/extra/search'],
+    ['POST', '/mcp/instance/i1/placement/actions/p1/approve'],
     ['POST', '/mcp/telemetry'],
     ['POST', '/mcp/instance/i1/cache-proposals/invalidate'],
     ['POST', '/mcp/instance/i1/memory-proposals/forget'],
@@ -186,15 +139,31 @@ describe('DemoModeGuard', () => {
     return `${prefix}%${hex}${rest.slice(1)}`;
   }
 
+  // Hidden paths answer with the default 404 body for every method.
+  const isHidden = (url: string) => /^\/(api\/)?(webhooks|settings)(\/|$)/.test(url);
+
+  function refusal(method: string, url: string): NotFoundException {
+    try {
+      guard.canActivate(makeContext(DEMO_HOST, method, url));
+    } catch (err) {
+      expect(err).toBeInstanceOf(NotFoundException);
+      return err as NotFoundException;
+    }
+    throw new Error(`${method} ${url} was not refused`);
+  }
+
   describe('writes on the demo host', () => {
     it.each(REFUSED_WRITES)('refuses %s %s', (method, url) => {
-      expect(() => guard.canActivate(makeContext(DEMO_HOST, method, url))).toThrow(NotFoundException);
+      const err = refusal(method, url);
+      expect(err.message).toBe(isHidden(url) ? 'Not Found' : DEMO_WRITE_REFUSED_MESSAGE);
     });
 
     it.each(REFUSED_WRITES)('refuses %s %s when percent-encoded', (method, url) => {
       const encoded = encodeFirstLetter(url);
       expect(encoded).not.toBe(url);
-      expect(() => guard.canActivate(makeContext(DEMO_HOST, method, encoded))).toThrow(NotFoundException);
+      expect(() => guard.canActivate(makeContext(DEMO_HOST, method, encoded))).toThrow(
+        NotFoundException,
+      );
     });
 
     it.each(REFUSED_WRITES)('refuses %s %s with a query string', (method, url) => {
@@ -210,13 +179,22 @@ describe('DemoModeGuard', () => {
       ['POST', '/%61pi/connections'],
       ['DELETE', '/api/metrics/%73lowlog'],
     ])('refuses %s %s (encoded spelling of a write)', (method, url) => {
-      expect(() => guard.canActivate(makeContext(DEMO_HOST, method, url))).toThrow(NotFoundException);
+      expect(() => guard.canActivate(makeContext(DEMO_HOST, method, url))).toThrow(
+        NotFoundException,
+      );
     });
 
-    it.each(['/api/%zz', '/api/connections/%E0%A4%A', '/api/%'])('refuses malformed encoding %s', (url) => {
-      expect(() => guard.canActivate(makeContext(DEMO_HOST, 'POST', url))).toThrow(NotFoundException);
-      expect(() => guard.canActivate(makeContext(DEMO_HOST, 'GET', url))).toThrow(NotFoundException);
-    });
+    it.each(['/api/%zz', '/api/connections/%E0%A4%A', '/api/%'])(
+      'refuses malformed encoding %s',
+      (url) => {
+        expect(() => guard.canActivate(makeContext(DEMO_HOST, 'POST', url))).toThrow(
+          NotFoundException,
+        );
+        expect(() => guard.canActivate(makeContext(DEMO_HOST, 'GET', url))).toThrow(
+          NotFoundException,
+        );
+      },
+    );
 
     it('refuses writes from an admin visitor session', () => {
       const ctx = makeContext(DEMO_HOST, 'DELETE', '/api/metrics/slowlog', {
@@ -258,9 +236,9 @@ describe('DemoModeGuard', () => {
     });
 
     it('only allows the listed method', () => {
-      expect(() => guard.canActivate(makeContext(DEMO_HOST, 'PUT', '/api/telemetry/event'))).toThrow(
-        NotFoundException,
-      );
+      expect(() =>
+        guard.canActivate(makeContext(DEMO_HOST, 'PUT', '/api/telemetry/event')),
+      ).toThrow(NotFoundException);
     });
   });
 
@@ -276,6 +254,7 @@ describe('DemoModeGuard', () => {
       '/api/actions',
       '/api/agent-tokens',
       '/api/kv-cache/status',
+      '/api/monitor/sessions',
       '/api/monitor/sessions?connectionId=c1',
       '/api/system/demo',
       '/api/health',
@@ -294,24 +273,31 @@ describe('DemoModeGuard', () => {
     });
 
     it.each([
-      '/api/team',
-      '/api/team/members',
-      '/api/agent/tokens',
       '/api/webhooks',
       '/api/webhooks/w1/deliveries',
-      '/api/admin',
       '/api/settings',
       '/api/settings/anomaly/detectors',
       '/settings',
     ])('still hides GET %s, however it is spelled', (url) => {
-      expect(() => guard.canActivate(makeContext(DEMO_HOST, 'GET', url))).toThrow(NotFoundException);
-      expect(() => guard.canActivate(makeContext(DEMO_HOST, 'GET', encodeFirstLetter(url)))).toThrow(
+      expect(() => guard.canActivate(makeContext(DEMO_HOST, 'GET', url))).toThrow(
         NotFoundException,
       );
-      expect(() => guard.canActivate(makeContext(DEMO_HOST, 'GET', `${url}?x=1`))).toThrow(NotFoundException);
+      expect(() =>
+        guard.canActivate(makeContext(DEMO_HOST, 'GET', encodeFirstLetter(url))),
+      ).toThrow(NotFoundException);
+      expect(() => guard.canActivate(makeContext(DEMO_HOST, 'GET', `${url}?x=1`))).toThrow(
+        NotFoundException,
+      );
     });
 
-    it.each(['/api/teams', '/api/settings-export', '/api/webhooksx'])(
+    it.each(['/%61pi/settings', '/%61pi/webhooks', '/api/settings#x', '/api/webhooks#x'])(
+      'hides GET %s with the default 404 body',
+      (url) => {
+        expect(refusal('GET', url).message).toBe('Not Found');
+      },
+    );
+
+    it.each(['/api/settings-export', '/api/webhooksx'])(
       'matches hidden prefixes on whole segments only (%s is not hidden)',
       (url) => {
         expect(guard.canActivate(makeContext(DEMO_HOST, 'GET', url))).toBe(true);
@@ -327,7 +313,7 @@ describe('DemoModeGuard', () => {
       },
     );
 
-    it.each(['/api/team', '/api/settings', '/api/webhooks'])('passes GET %s', (url) => {
+    it.each(['/api/settings', '/api/webhooks'])('passes GET %s', (url) => {
       expect(guard.canActivate(makeContext(OTHER_HOST, 'GET', url))).toBe(true);
     });
 
