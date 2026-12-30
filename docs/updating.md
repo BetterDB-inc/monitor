@@ -14,11 +14,19 @@ a global install) and offers a one-click **copy** of the exact upgrade command.
 This page is the complete reference, including the cases the banner can't
 auto-detect (Kubernetes, custom deployments).
 
-> **Your data is safe across upgrades.** Metrics, connections, audit logs, and
-> settings live in the BetterDB data volume/directory, not in the application
-> image or package. Upgrading replaces only the application. Keep pointing the
-> new version at the same volume (Docker) or the same `BETTERDB_DATA_DIR`
-> (CLI) and your history carries over.
+> **Check where your data lives before you upgrade.** Upgrading replaces only
+> the application. Metrics, connections, audit logs, users and settings live in
+> the storage backend set by `STORAGE_TYPE`, and carry over when the new version
+> uses the same storage. The Docker image defaults to `STORAGE_TYPE=memory`,
+> which keeps nothing: recreating the container loses all of it, and the next
+> visitor can claim the owner account unless `AUTH_BOOTSTRAP_*` is set. Move to
+> `postgres` or `turso` first (see
+> [Storage Backend](configuration.md#storage-backend)). The CLI's setup offers
+> a SQLite file by default when `better-sqlite3` is installed, and PostgreSQL
+> when it is not. An upgrade leaves the SQLite file in place. Also keep pointing
+> the new version at the same data volume (`/app/data` in Docker): it holds the
+> license state and the session secret, and in the AI image with
+> `STORAGE_TYPE=sqlite`, the SQLite file too.
 
 ## Check your current version
 
@@ -45,6 +53,8 @@ docker run -d \
   --name betterdb \
   -p 3001:3001 \
   -v betterdb-data:/app/data \
+  -e STORAGE_TYPE=postgres \
+  -e STORAGE_URL=postgresql://user:pass@postgres-host:5432/dbname \
   -e BETTERDB_LICENSE_KEY=your-license-key \
   betterdb/monitor:latest
 ```
@@ -61,7 +71,9 @@ docker compose up -d
 ```
 
 Compose recreates only the containers whose image changed and preserves named
-volumes, so your data is retained automatically.
+volumes. History survives only when the service uses `postgres` or `turso`
+storage, or `sqlite` in the AI image with a volume at `/app/data`. With the
+default `memory` it is lost, as described above.
 
 ### Podman
 
@@ -97,8 +109,10 @@ pnpm add -g @betterdb/monitor@latest       # pnpm
 yarn global add @betterdb/monitor@latest   # Yarn Classic (v1) — Berry dropped `yarn global`, use `yarn dlx` above
 ```
 
-Your configuration and stored data live in `~/.betterdb` (or `BETTERDB_DATA_DIR`)
-and are untouched by re-installing.
+Your configuration and the SQLite file live in `~/.betterdb`. The license state
+and the session secret live in `data` under the directory you start the CLI
+from, or in `BETTERDB_DATA_DIR`. Re-installing leaves both in place, so start
+the new version from the same directory.
 
 ## Kubernetes
 

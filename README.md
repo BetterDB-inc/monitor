@@ -295,17 +295,17 @@ to trust a token. So an air-gapped host can run paid tiers with zero connectivit
 
 1. On an internet-connected machine, sign in at
    [betterdb.com/account/licenses](https://www.betterdb.com/account/licenses) and
-   **download your offline license token** (`.jwt`, Pro/Enterprise). It contains no
-   secrets and can't be tampered with - any edit breaks the signature.
-2. Transfer it to the air-gapped host however you like (USB, config management, a
-   Docker/Kubernetes secret mount).
+   **download your offline license token** (`.jwt`, Pro/Enterprise).
+2. Treat your offline license like a password. Transfer it securely and use it only on installations your license covers.
 3. Provide it via `BETTERDB_OFFLINE_LICENSE_FILE` (path), `BETTERDB_OFFLINE_LICENSE`
    (inline string), or paste it in the UI under **Settings → License → "Air-gapped
    environment? Activate an offline license."**
 
-When an offline token is configured and **no** `BETTERDB_LICENSE_KEY` is set, the
-monitor makes **zero outbound requests** - license checks, telemetry, and update
-pings are all disabled. It runs the granted tier until the token expires (perpetual
+When an offline token is configured and **no** license key is set (neither
+`BETTERDB_LICENSE_KEY` nor one activated in the UI, saved as `data/license.key`), the
+monitor sends no license checks, telemetry or update pings. The CVE scan still
+fetches advisories unless `CVE_ENABLED=false`, and Google and GitHub sign-in
+still sends the browser to betterdb.com unless `AUTH_BROKER_DISABLED=true`. It runs the granted tier until the token expires (perpetual
 licenses re-download yearly), then reverts to Community.
 
 ```bash
@@ -317,6 +317,8 @@ docker run -d --name betterdb-monitor -p 3001:3001 \
   -e DB_HOST=your-valkey-host -e DB_PORT=6379 -e DB_PASSWORD=your-password \
   -v /path/to/betterdb-license.jwt:/run/secrets/betterdb-license.jwt:ro \
   -e BETTERDB_OFFLINE_LICENSE_FILE=/run/secrets/betterdb-license.jwt \
+  -e CVE_ENABLED=false \
+  -e AUTH_BROKER_DISABLED=true \
   -v betterdb-data:/app/data \
   betterdb/monitor
 ```
@@ -329,7 +331,7 @@ Verify with `GET /api/license/status` → `source: offline-token`, `mode: offlin
 > so a freshly-created volume must be `chown`ed to it (shown above) - otherwise
 > persistence fails with `EACCES … license.jwt`.
 
-For the full flow, verification precedence, and key-rotation runbook see
+For the full flow and verification precedence see
 **[Offline & Air-Gapped Licenses](docs/offline-licenses.md)** and the
 **[Configuration reference](docs/configuration.md#license-configuration)**.
 

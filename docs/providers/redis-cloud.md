@@ -17,7 +17,7 @@ Redis Cloud is Redis's managed cloud offering. It exposes a public endpoint on a
 
 1. Open the [Redis Cloud console](https://app.redislabs.com) and select your database
 2. You land on the **Configuration** tab by default
-3. In the **General** section, find the **Public endpoint** field - it contains the host and port together, e.g. `farsighted-zealous-bold-64576.db.redis.io:11577`
+3. In the **General** section, find the **Public endpoint** field - it contains the host and port together, e.g. `your-redis-cloud-host:12345`
 4. To find your password, click **Connect** at the top of the page, expand **Redis SDK clients**, and look for the `password` field in the code snippet
 
 ![Redis Cloud Configuration tab showing the Public endpoint field and the Connect panel with the password](images/redis-cloud-connect.png)
@@ -29,7 +29,7 @@ Redis Cloud is Redis's managed cloud offering. It exposes a public endpoint on a
 The fastest way: combine your public endpoint and password into a connection URL and paste it into the **Quick connect** box on the connect screen:
 
 ```
-redis://default:YOUR_PASSWORD@farsighted-zealous-bold-64576.db.redis.io:11577
+redis://default:YOUR_PASSWORD@your-redis-cloud-host:12345
 ```
 
 Use `rediss://` (double `s`) instead if your database has TLS enforced (check the Security section).
@@ -41,8 +41,8 @@ Use `rediss://` (double `s`) instead if your database has TLS enforced (check th
 
    | Field | Value |
    |-------|-------|
-   | **Host** | The hostname from the public endpoint, e.g. `farsighted-zealous-bold-64576.db.redis.io` |
-   | **Port** | The port from the public endpoint, e.g. `11577` |
+   | **Host** | The hostname from the public endpoint, e.g. `your-redis-cloud-host` |
+   | **Port** | The port from the public endpoint, e.g. `12345` |
    | **Username** | `default` |
    | **Password** | Your database password (from the Connect panel) |
    | **Use TLS** | Only if your database has TLS enforced (check the Security section) |
@@ -59,8 +59,8 @@ Use `rediss://` (double `s`) instead if your database has TLS enforced (check th
 docker run -d \
   --name betterdb \
   -p 3001:3001 \
-  -e DB_HOST=farsighted-zealous-bold-64576.db.redis.io \
-  -e DB_PORT=11577 \
+  -e DB_HOST=your-redis-cloud-host \
+  -e DB_PORT=12345 \
   -e DB_USERNAME=default \
   -e DB_PASSWORD=your-database-password \
   -e BETTERDB_LICENSE_KEY=your-license-key \
@@ -76,8 +76,8 @@ curl -X POST http://localhost:3001/connections \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Redis Cloud Production",
-    "host": "farsighted-zealous-bold-64576.db.redis.io",
-    "port": 11577,
+    "host": "your-redis-cloud-host",
+    "port": 12345,
     "username": "default",
     "password": "your-database-password"
   }'
@@ -106,7 +106,7 @@ BetterDB detects unavailable commands automatically - restricted panels show an 
 
 ## Known Limitations
 
-**Non-standard port.** Redis Cloud assigns a unique high port to each database (e.g. `11577`). Make sure to copy the full `host:port` from the **Public endpoint** field and split them into the separate Host and Port fields in BetterDB.
+**Non-standard port.** Redis Cloud assigns a unique high port to each database (e.g. `12345`). Make sure to copy the full `host:port` from the **Public endpoint** field and split them into the separate Host and Port fields in BetterDB.
 
 **Single database only.** Redis Cloud does not support multiple Redis databases (`SELECT 1`, `SELECT 2`, etc.). All data lives in database `0`. BetterDB connects to database `0` by default.
 

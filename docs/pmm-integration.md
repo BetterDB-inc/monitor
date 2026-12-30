@@ -70,7 +70,7 @@ already queries.
 Import **BetterDB · Query Patterns** and **BetterDB · Anomalies** from
 `deploy/observability/dashboards/` into the same Grafana that renders your
 PMM dashboards — see
-**[the observability pack README](../deploy/observability/README.md)** for
+**[the observability pack README](https://github.com/BetterDB-inc/monitor/blob/master/deploy/observability/README.md)** for
 the import steps. They sit fine next to PMM's stock Valkey dashboards; both
 read from the same Prometheus, just different metric families.
 

@@ -24,14 +24,21 @@ BetterDB can send HTTP POST requests to your endpoints when monitoring events oc
 
 ### Via Web UI
 
-1. Navigate to **Settings → Webhooks** in the BetterDB Monitor interface
-2. Click **Create Webhook**
-3. Enter your endpoint URL (e.g., `https://api.example.com/webhooks/betterdb`)
-4. Select events to subscribe to
-5. (Optional) Add a secret for HMAC signature verification
-6. (Optional) Configure custom headers and retry policy
-7. Click **Test** to verify connectivity
-8. Save the webhook
+Only admins can open the Webhooks page.
+
+A webhook belongs to the connection selected in the connection selector when you create it, and receives only that connection's events. A Sentinel's or cluster's node connections and replicas you added are connections of their own: create a webhook for each one you want alerts from.
+
+1. Open **Webhooks** in the sidebar (`/webhooks`).
+2. Click **Create Webhook**.
+3. Fill in **Name \*** and **URL \*** (for example `https://api.example.com/webhooks/betterdb`).
+4. Pick a **Payload format**. When the URL belongs to Slack, Discord, PagerDuty, Microsoft Teams or Google Chat, the form offers the matching format (see [Payload Format](#payload-format)).
+5. For **PagerDuty (Events API v2)**, also fill in **Integration key \***.
+6. (Optional) Fill in **Secret (optional)** for HMAC signature verification.
+7. Leave **Enable webhook** checked to start sending at once.
+8. Select at least one event under **Events to Subscribe \***. Events above your license tier are locked.
+9. (Optional) Add **Custom Headers**, change the **Retry Policy**, or open **Advanced Configuration** for **Delivery Settings**, **Alert Settings** and, when you subscribe to a threshold event, **Alert Thresholds**.
+10. Click **Create Webhook** to save it.
+11. In the webhook list, click **Test** on the new webhook to send a test event and check the result.
 
 ### Via API
 
@@ -64,6 +71,10 @@ All self-hosted BetterDB installations have access to these events:
 | `client.blocked` | Authentication failure | ACL log entry with reason `auth` |
 | `writes.rejected` | Server is refusing writes | BGSAVE or AOF write failed, or `errorstat_MISCONF` / `OOM` / `READONLY` / `NOREPLICAS` rose since the last poll |
 | `writes.recovered` | Server accepts writes again | No new write-rejection errors for 60s, memory below maxmemory for OOM, and persistence reported ok for BGSAVE/AOF causes |
+| `monitor.session.started` | MONITOR capture started | A [MONITOR capture](monitor.md) session started, whether started by hand, by an anomaly trigger or by a schedule |
+| `monitor.session.completed` | MONITOR capture finished | A capture session ended at its duration cap, was stopped, or ended because the MONITOR connection closed without an error (`terminationReason: source_ended`). A capture that failed sends no event |
+| `monitor.session.truncated` | MONITOR capture cut short | A capture session ended because it reached its byte cap or line cap. In a capture over several nodes, one truncated node makes the session truncated, unless another node failed |
+| `monitor.session.skipped` | Triggered capture skipped | An anomaly trigger matched but the health gate refused the capture. The payload has the gate's `reason` |
 
 ### Pro Tier
 
@@ -72,18 +83,27 @@ Advanced monitoring events for anomaly detection and performance tracking:
 | Event | Description | Trigger Condition |
 |-------|-------------|-------------------|
 | `slowlog.threshold` | Slow query detected | New slow log entries in the last 5 minutes reach the configured threshold |
-| `replication.lag` | Replication lag detected | Replica lag exceeds acceptable threshold |
+| `replication.lag` | Replication lag detected | Replica lag exceeds the webhook's `replicationLagSeconds` threshold (default 10s) |
 | `replication.divergence` | Replica falling behind | A replica's byte gap to the primary keeps growing, stays far behind, or stops draining |
 | `replication.recovered` | Replica divergence closed | A diverged replica is back under the alert thresholds, or a divergence left open by a restart was resolved |
-| `cluster.failover` | Cluster failover occurred | Cluster state changes or slot failures |
+| `cluster.failover` | Cluster failover occurred | Cluster state changes, new slot failures, or a replica is promoted. See [cluster.failover](#clusterfailover-pro) |
+| `cluster.bus.corruption` | Cluster bus message corrupted | `cluster_stats_messages_crc_mismatch` in `CLUSTER INFO` rose since the last poll, so the cluster bus rejected a message that failed its CRC check. Any increase fires. The first reading only sets the starting value. Valkey reports the counter only on builds with the check and `cluster-crc-enabled` on |
+| `cluster.demoted.writes` | Demoted node still serving | Within 60s of a failover, a node the cluster demoted still reports `role:master` on two reads at least one poll interval apart, and it served write commands (`critical`), or served traffic while its write counts could not be read (`warning`). Sent once per demotion |
 | `anomaly.detected` | Anomaly detected | Z-score analysis detects unusual patterns. Sent when the event is first saved, so it waits for storage if a save has to be retried. `command_p99`, `retry_amplification`, `replication_divergence` and `placement_action` are excluded; they send `latency.regression.detected`, `retry_amplification.detected`, `replication.divergence` and `placement.action.started` instead. `placement_rollback` sends none |
 | `anomaly.sequence.detected` | Anomaly sequence matched | A sequence rule matched inside an incident. Sent once when the match is recorded; nothing is sent on recovery. A compound rule that replaces an earlier match sends a second alert with the more severe diagnosis |
-| `latency.spike` | Latency spike detected | Command latency spikes above baseline |
-| `connection.spike` | Connection spike detected | Connection count spikes above baseline |
+| `latency.spike` | Latency spike detected | Anomaly detection finds an `ops_per_sec` drop. Fewer operations per second is read as higher latency per operation |
+| `connection.spike` | Connection spike detected | Anomaly detection finds a `connections` spike |
+| `metric_forecast.limit` | Metric forecast near its ceiling | A forecast metric (`opsPerSec`, `usedMemory`, `cpuTotal` or `memFragmentation`) is projected to reach its ceiling sooner than its alert threshold. Only `opsPerSec` needs a ceiling you set: without one, `usedMemory` uses `maxmemory`, `cpuTotal` 100 and `memFragmentation` 1.5. When `maxmemory` is 0 (no limit) and you set no ceiling, `usedMemory` has no ceiling and never alerts. Uses [hysteresis](#rate-limiting--hysteresis) |
 | `cve.critical_detected` | New critical CVEs | CVE scan finds new critical findings vs previous scan |
 | `scaling_readiness.low` | Scaling readiness low | Scaling readiness score dropped to or below the connection's alert threshold |
 | `kv_cache.hit_rate_low` | KV cache hit rate low | An LMCache engine's token hit rate over the last 15 minutes dropped to or below the connection's threshold |
 | `kv_cache.eviction_risk` | KV cache eviction risk | LMCache keys cannot be evicted under a `volatile-*` policy, or Valkey is evicting while LMCache holds most of its memory |
+| `failover.started` | Node demoted | The role in a connection's `INFO` changed from `master` to replica since the last poll |
+| `failover.completed` | Node promoted | The role in a connection's `INFO` changed from replica to `master` since the last poll |
+| `data.loss.detected` | Data loss detected | A primary came back from a restart with an empty dataset (`primary_restarted_empty`), or a replica's replication ID changed and its key count fell to 10% or less of the previous read (`replica_wiped`). Not checked while the server is still loading its dataset |
+| `latency.regression.detected` | Command latency regression | A command's P99 latency rose after a server version change (`upgrade_regression`) or stays above its baseline (`sustained_degradation`). See [latency.regression.detected](#latencyregressiondetected-pro) |
+| `inference.sla.breach` | Vector search SLA breached | The `FT.SEARCH` P99 of an index with an SLA set went above its threshold. Sent again every 10 minutes while the breach lasts, and at once for a new breach after the P99 was back at or under the threshold |
+| `monitor.trigger.created` | Capture trigger created | An [anomaly-triggered MONITOR capture](monitor.md) was created |
 | `retry_amplification.detected` | Retry amplification detected | Load per client keeps rising, or steps up and holds, together with error replies or connection churn while the client count stays flat |
 | `placement.action.proposed` | Slot move proposed | A cluster in Approve mode proposes a slot move for an admin to approve |
 | `placement.action.started` | Slot move started | The first step of a slot move started from this monitor is sent |
@@ -102,10 +122,10 @@ Compliance and audit events for regulated environments:
 | Event | Description | Trigger Condition |
 |-------|-------------|-------------------|
 | `compliance.alert` | Compliance policy violation | Memory high with noeviction policy (data loss risk) |
-| `audit.policy.violation` | ACL policy violation | Command/key access denied by ACL |
-| `acl.violation` | ACL access violation | Runtime ACL access denied |
+| `audit.policy.violation` | ACL policy violation | New ACL log entry with reason `command` or `key` |
+| `acl.violation` | ACL access violation | New ACL log entry with reason `auth`, `command` or `key` |
 | `acl.modified` | ACL configuration changed | User added/removed or permissions changed |
-| `config.changed` | Database configuration changed | CONFIG SET command executed |
+| `config.changed` | Database configuration changed | A value in `CONFIG GET *` differs from the previous poll |
 | `cve.kev_detected` | New KEV-exploited CVEs | CVE scan finds new CISA KEV findings vs previous scan |
 
 ## Payload Format
@@ -125,10 +145,51 @@ full below it.
 HMAC headers are still sent for all formats; Slack, Discord, Teams, Google
 Chat and PagerDuty ignore them.
 
-Getting the webhook URL: Slack — create an app and enable an **Incoming
-Webhook** in its configuration; Discord — **Channel Settings → Integrations
-→ Webhooks → New Webhook**. In the BetterDB form, pick the matching payload
-format (it is auto-suggested from the URL).
+The six formats, their label in the **Payload format** list, and where to get
+the receiver URL (each one has a full example under
+[Integration Examples](#integration-examples)):
+
+| `payloadFormat` | Form label | Receiver URL | Suggested when the URL |
+|-----------------|------------|--------------|------------------------|
+| `generic` | Generic JSON | Your own endpoint | Never; this is the default |
+| `slack` | Slack (Block Kit) | Create a Slack app, enable **Incoming Webhooks** and add one to a channel | Has the host `hooks.slack.com` |
+| `discord` | Discord (embed) | **Channel Settings → Integrations → Webhooks → New Webhook** | Is on `discord.com` or `discordapp.com` (or a subdomain) with a path that starts with `/api/webhooks/` |
+| `pagerduty` | PagerDuty (Events API v2) | `https://events.pagerduty.com/v2/enqueue`, or `https://events.eu.pagerduty.com/v2/enqueue` for an EU account, plus the integration key | Is `https://` on `events.pagerduty.com` or `events.eu.pagerduty.com` |
+| `teams` | Microsoft Teams (Workflows) | In the channel, **⋯ → Workflows → Post to a channel when a webhook request is received** | Is on a host ending in `.logic.azure.com` or `.api.powerplatform.com` with `/workflows/` in the path, or on a host ending in `.webhook.office.com` |
+| `google_chat` | Google Chat (card) | In the space, **Apps & integrations → Webhooks → Add webhook** | Has the host `chat.googleapis.com` and a path that starts with `/v1/spaces/` |
+
+When the URL you enter matches a format other than the selected one, the form
+shows "This looks like a ... URL." with a **Use ... format** link. The format
+changes only when you click the link. The API does not guess: a webhook created
+without `payloadFormat` is `generic`.
+
+**PagerDuty integration key.** Choosing **PagerDuty (Events API v2)** fills in
+`https://events.pagerduty.com/v2/enqueue` when the URL is empty or belongs to
+Slack, Discord, Teams or Google Chat, and adds the **Integration key \*** field.
+Copy the key from **PagerDuty service → Integrations → Events API v2 →
+Integration Key**. In the API the field is `routingKey`. It is required for the
+`pagerduty` format and must be 32 letters and digits; otherwise the request
+fails with `400`. A webhook on PagerDuty's own hosts must use `https://`. A URL
+on another host, such as your own relay, is kept, and the form warns that the
+key is sent to it. Switching away from PagerDuty in the form clears the
+PagerDuty URL and the key.
+
+**PagerDuty auto-resolve.** PagerDuty resolves an incident when the event that
+closes it arrives:
+
+| Opens the incident | Resolves it |
+|--------------------|-------------|
+| `instance.down` | `instance.up` |
+| `writes.rejected` | `writes.recovered` |
+| `failover.started` | `failover.completed` |
+| `replication.divergence` | `replication.recovered` |
+| `scale.recommended` | `scale.recommendation_cleared` |
+
+Subscribe to both events of a pair. When a PagerDuty webhook subscribes to an
+opening event without its closing event, the form warns "Also subscribe to ...
+so PagerDuty resolves these incidents automatically." See
+[PagerDuty](#pagerduty) for keys, severities and the incidents you have to
+resolve by hand.
 
 The "View in BetterDB" button (Slack) / embed link (Discord) points at your
 `FRONTEND_URL` (e.g. `https://monitor.example.com`). When `FRONTEND_URL` is
@@ -1351,7 +1412,7 @@ Control how webhook requests are sent:
 
 ### Alert Configuration
 
-Control hysteresis behavior for threshold-based alerts:
+Control hysteresis for the events with [per-webhook thresholds](#threshold-based-events). The other threshold events use the fixed factor 0.9:
 
 ```json
 {
@@ -1394,7 +1455,9 @@ Override default alert thresholds per webhook. This enables different notificati
 ```json
 {
   "name": "Critical - PagerDuty",
-  "url": "https://events.pagerduty.com/...",
+  "url": "https://events.pagerduty.com/v2/enqueue",
+  "payloadFormat": "pagerduty",
+  "routingKey": "YOUR_32_CHARACTER_INTEGRATION_KEY",
   "events": ["memory.critical", "connection.critical"],
   "thresholds": {
     "memoryCriticalPercent": 95,
@@ -1410,25 +1473,24 @@ Override default alert thresholds per webhook. This enables different notificati
 | `complianceMemoryPercent` | integer | 80 | `compliance.alert` |
 | `slowlogCount` | integer | 100 | `slowlog.threshold` (new entries in 5 minutes) |
 | `replicationLagSeconds` | integer | 10 | `replication.lag` |
-| `latencySpikeMs` | integer | 0 (auto) | `latency.spike` |
-| `connectionSpikeCount` | integer | 0 (auto) | `connection.spike` |
+| `latencySpikeMs` | integer | 0 | Currently has no effect |
+| `connectionSpikeCount` | integer | 0 | Currently has no effect |
 
 **Notes:**
 - Thresholds only apply to events the webhook subscribes to
-- Value of `0` for spike thresholds means "use automatic baseline detection"
-- Each webhook tracks alert state independently (one webhook recovering doesn't affect others)
+- `memory.critical`, `connection.critical`, `slowlog.threshold`, `replication.lag` and `compliance.alert` keep alert state per webhook, so one webhook recovering does not affect others. The other threshold events keep one state that every subscribed webhook shares (see [Alert State Tracking](#alert-state-tracking))
 
 ### Full Configuration Example
 
 ```json
 {
   "name": "Production Critical Alerts",
-  "url": "https://api.pagerduty.com/webhooks",
-  "secret": "whsec_abc123",
+  "url": "https://alerts.example.com/betterdb",
+  "secret": "CHANGE_ME",
   "enabled": true,
   "events": ["instance.down", "instance.up", "memory.critical", "connection.critical"],
   "headers": {
-    "X-Routing-Key": "prod-database-alerts"
+    "X-Team": "database"
   },
   "retryPolicy": {
     "maxRetries": 5,
@@ -1476,7 +1538,7 @@ BetterDB maintains alert state in memory using an LRU cache:
 
 ### Threshold-Based Events
 
-The following events use configurable thresholds with hysteresis:
+These events take their threshold from each webhook, and use the webhook's `alertConfig.hysteresisFactor`:
 
 | Event | Default Threshold | Config Key |
 |-------|-------------------|------------|
@@ -1484,11 +1546,19 @@ The following events use configurable thresholds with hysteresis:
 | `connection.critical` | 90% | `connectionCriticalPercent` |
 | `slowlog.threshold` (Pro) | 100 new entries in 5 minutes | `slowlogCount` |
 | `replication.lag` (Pro) | 10 seconds | `replicationLagSeconds` |
-| `latency.spike` (Pro) | 0 (auto) | `latencySpikeMs` |
-| `connection.spike` (Pro) | 0 (auto) | `connectionSpikeCount` |
 | `compliance.alert` (Enterprise) | 80% | `complianceMemoryPercent` |
 
 See [Custom Thresholds](#custom-thresholds) for per-webhook configuration.
+
+These events take their threshold from elsewhere, and always use the factor 0.9. A webhook's `thresholds` and `alertConfig` do not change them:
+
+| Event | Threshold | Fires when the value |
+|-------|-----------|----------------------|
+| `metric_forecast.limit` (Pro) | The forecast's alert threshold (time to the ceiling) | Drops to or below it |
+| `scaling_readiness.low` (Pro) | The connection's alert threshold on the Scaling Readiness page | Drops to or below it |
+| `kv_cache.hit_rate_low` (Pro) | The connection's threshold on the KV Cache page | Drops to or below it |
+
+These fire when the value drops, and the alert re-arms above `threshold x 1.1`. `latency.spike` and `connection.spike` have no hysteresis: each anomaly of that kind that sends a webhook sends one event. On a cluster, spikes on most nodes are grouped into one cluster-wide finding that sends one event, which also reaches webhooks scoped to the affected nodes (see [Spikes on most of a cluster](anomaly-detection.md#spikes-on-most-of-a-cluster)). Grouped member findings send none.
 
 ### Non-Threshold Events
 
@@ -1496,12 +1566,16 @@ These events fire immediately without hysteresis:
 
 - `instance.down` / `instance.up` (state change events)
 - `client.blocked` (each occurrence)
-- `anomaly.detected` (each detection, except `command_p99`, `retry_amplification` and `replication_divergence`, which have their own events)
+- `anomaly.detected` (each detection, except `command_p99`, `retry_amplification`, `replication_divergence` and `placement_action`, which have their own events, and `placement_rollback`, which sends none)
+- `latency.spike` and `connection.spike` (each anomaly of that kind that sends a webhook, with spikes on most nodes of a cluster grouped into one; see [Event Types](#event-types))
 - `anomaly.sequence.detected` (each recorded sequence match)
 - `acl.violation` (each violation)
 - `audit.policy.violation` (each violation)
 - `acl.modified` (each change)
 - `config.changed` (each change)
+- `kv_cache.eviction_risk` (once per connection and reason, again after the condition clears)
+
+Every other event fires on each occurrence, or follows the rule described in its own section above.
 
 `writes.rejected` fires immediately; `writes.recovered` waits for a 60s quiet window (see [writes.rejected / writes.recovered](#writesrejected--writesrecovered) above).
 
@@ -1532,6 +1606,7 @@ Returns all webhooks for the current instance with secrets redacted.
       "initialDelayMs": 1000,
       "maxDelayMs": 60000
     },
+    "payloadFormat": "generic",
     "createdAt": 1706457600000,
     "updatedAt": 1706457600000
   }
@@ -1550,6 +1625,7 @@ Content-Type: application/json
   "secret": "your-secret-key",
   "events": ["instance.down", "instance.up", "memory.critical"],
   "enabled": true,
+  "payloadFormat": "generic",
   "headers": {
     "X-Custom-Header": "value"
   },
@@ -1562,18 +1638,23 @@ Content-Type: application/json
 }
 ```
 
-**Response:** `201 Created` with webhook object (secret redacted)
+`payloadFormat` is one of `generic` (default), `slack`, `discord`, `pagerduty`, `teams` or `google_chat`. For `pagerduty`, also send `routingKey`, the 32-character Events API v2 integration key (see [PagerDuty](#pagerduty)).
+
+**Response:** `201 Created` with webhook object (secret and routing key redacted)
 
 **Validation:**
-- URL must be valid HTTPS (HTTP allowed in development)
+- URL must be a valid `http://` or `https://` URL
+- `payloadFormat` must be one of the six formats above
+- `routingKey` is required when `payloadFormat` is `pagerduty`, and any `routingKey` sent must be 32 letters and digits (`400` otherwise)
+- A `pagerduty` webhook on `events.pagerduty.com` or `events.eu.pagerduty.com` must use `https://`
 - Events must be valid webhook event types
 - Events must match your license tier (403 if attempting to subscribe to locked events)
-- Custom headers cannot include restricted headers (Host, Content-Length, etc.)
+- Restricted headers (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade`) are accepted when you save the webhook, but left out of every delivery
 
 ### Update Webhook
 
 ```bash
-PUT /api/webhooks/{id}
+PATCH /api/webhooks/{id}
 Content-Type: application/json
 
 {
@@ -1609,9 +1690,13 @@ Sends a test payload to verify connectivity. Uses the first subscribed event typ
   "success": true,
   "statusCode": 200,
   "responseBody": "OK",
-  "durationMs": 145
+  "durationMs": 145,
+  "payloadFormat": "generic",
+  "renderedPayload": { "...": "the request body that was sent" }
 }
 ```
+
+`payloadFormat` is the format used and `renderedPayload` is the body that was sent, also when the test fails. For PagerDuty the integration key in `renderedPayload` is masked. A test whose request fails (network error, timeout, a blocked address) adds `error`; one that gets an HTTP error status returns `statusCode` and `responseBody` instead. PagerDuty webhooks also return `testIncidentResolved` when the resolve was attempted (see [PagerDuty](#pagerduty)).
 
 ### Get Webhook Deliveries
 
@@ -1682,14 +1767,17 @@ Returns webhook events allowed for your current license tier.
     "connection.spike"
   ],
   "lockedEvents": [
-    "compliance.alert",
-    "audit.policy.violation",
     "acl.violation",
     "acl.modified",
-    "config.changed"
+    "config.changed",
+    "audit.policy.violation",
+    "compliance.alert",
+    "cve.kev_detected"
   ]
 }
 ```
+
+`allowedEvents` is shortened here. A Pro license gets every Community and Pro event listed under [Event Types](#event-types).
 
 ### Get Retry Queue Stats
 
