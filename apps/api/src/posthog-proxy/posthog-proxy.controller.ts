@@ -7,6 +7,26 @@ import { isNegativeEnvValue } from '../common/utils/env-bool';
 
 const POSTHOG_HOST = process.env.POSTHOG_HOST ?? 'https://eu.i.posthog.com';
 
+/**
+ * The PostHog URL for a relayed request: the routed path after `/ingest/`
+ * placed under POSTHOG_HOST, with the original query string. Returns null
+ * when the result would not be on the POSTHOG_HOST origin.
+ */
+function upstreamUrl(req: FastifyRequest): string | null {
+  const routed = (req.params as Record<string, string | undefined> | undefined)?.['*'] ?? '';
+  const queryIdx = req.url.indexOf('?');
+  const query = queryIdx >= 0 ? req.url.slice(queryIdx) : '';
+  try {
+    const base = new URL(POSTHOG_HOST);
+    const target = new URL(base.origin);
+    target.pathname = `${base.pathname.replace(/\/+$/, '')}/${routed}`;
+    target.search = query;
+    return target.origin === base.origin ? target.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
 @SkipThrottle()
 @Controller('ingest')
 export class PosthogProxyController {
@@ -24,14 +44,18 @@ export class PosthogProxyController {
     // operator has turned telemetry off (BETTERDB_TELEMETRY) or the license
     // has forced it off (air-gapped).
     if (!this.telemetryEnabled()) {
-      reply.status(403).header('content-type', 'application/json').send('{"error":"telemetry disabled"}');
+      reply
+        .status(403)
+        .header('content-type', 'application/json')
+        .send('{"error":"telemetry disabled"}');
       return;
     }
 
-    // Strip everything up to and including /ingest to get the downstream path + query string
-    const ingestIdx = req.url.indexOf('/ingest');
-    const downstream = ingestIdx >= 0 ? req.url.slice(ingestIdx + '/ingest'.length) : '/';
-    const targetUrl = `${POSTHOG_HOST}${downstream}`;
+    const targetUrl = upstreamUrl(req);
+    if (targetUrl === null) {
+      reply.status(400).header('content-type', 'application/json').send('{"error":"bad path"}');
+      return;
+    }
 
     const hasBody = !['GET', 'HEAD'].includes(req.method);
     const response = await fetch(targetUrl, {
