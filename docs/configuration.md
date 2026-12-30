@@ -111,7 +111,7 @@ If no header is provided, the default connection is used.
 
 ### Webhooks and Connections
 
-A webhook belongs to one connection: the one in `X-Connection-Id` when the webhook is created, or the default connection without the header. This is so in the UI and through the API. If no connection exists yet, a webhook created without the header has no connection. It fires for every connection. A webhook with a connection receives the events of that connection only, so to cover several connections, create a webhook on each.
+A webhook belongs to one connection: the one in `X-Connection-Id` when the webhook is created, or the default connection without the header. This is so in the UI and through the API. If no connection exists yet, creating a webhook returns 400, so add a connection first. A webhook receives the events of that connection only, so to cover several connections, create a webhook on each.
 
 Some events also reach the webhooks of other connections:
 

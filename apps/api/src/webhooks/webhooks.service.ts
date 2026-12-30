@@ -96,6 +96,15 @@ export class WebhooksService {
    * Create a new webhook
    */
   async createWebhook(dto: CreateWebhookDto & { connectionId?: string }): Promise<Webhook> {
+    // A webhook always belongs to one connection. With no header and no
+    // default connection there is nothing to attach it to.
+    const connectionId = this.resolveConnectionId(dto.connectionId);
+    if (!connectionId) {
+      throw new BadRequestException(
+        'Add a connection before creating a webhook, or send the X-Connection-Id header',
+      );
+    }
+
     await this.assertSafeUrl(dto.url);
 
     // Validate event tier access
@@ -129,7 +138,7 @@ export class WebhooksService {
       thresholds: dto.thresholds,
       payloadFormat,
       routingKey: payloadFormat === WebhookPayloadFormat.PAGERDUTY ? dto.routingKey || undefined : undefined,
-      connectionId: this.resolveConnectionId(dto.connectionId),
+      connectionId,
     });
 
     this.logger.log(`Webhook created: ${webhook.id} - ${webhook.name}`);

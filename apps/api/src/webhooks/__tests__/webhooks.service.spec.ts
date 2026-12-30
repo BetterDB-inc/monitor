@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, ForbiddenException, Logger } from '@nestjs/common';
 import { promises as dns } from 'dns';
 import { WebhooksService } from '../webhooks.service';
+import { SqliteAdapter } from '../../storage/adapters/sqlite.adapter';
 import { StoragePort } from '../../common/interfaces/storage-port.interface';
 import { ConnectionRegistry } from '../../connections/connection-registry.service';
 import { LicenseService } from '@proprietary/licenses';
@@ -964,20 +965,50 @@ describe('WebhooksService', () => {
   });
 
   describe('createWebhook with no connection', () => {
-    it('stores no connection when there is no header and no default connection', async () => {
+    const noConnectionMessage =
+      'Add a connection before creating a webhook, or send the X-Connection-Id header';
+
+    it('rejects with 400 when there is no header and no default connection', async () => {
       process.env.NODE_ENV = 'test';
       connectionRegistry.getDefaultId.mockReturnValue(null);
-      storageClient.createWebhook.mockImplementation(async (w: any) => ({ ...w, id: 'new' }));
 
-      await service.createWebhook({
-        name: 'No connection',
-        url: 'https://example.com/webhook',
-        events: [WebhookEventType.INSTANCE_DOWN],
-      });
+      await expect(
+        service.createWebhook({
+          name: 'No connection',
+          url: 'https://example.com/webhook',
+          events: [WebhookEventType.INSTANCE_DOWN],
+        }),
+      ).rejects.toThrow(new BadRequestException(noConnectionMessage));
+      expect(storageClient.createWebhook).not.toHaveBeenCalled();
+    });
 
-      expect(storageClient.createWebhook).toHaveBeenCalledWith(
-        expect.objectContaining({ connectionId: undefined }),
-      );
+    it('rejects with 400 on real SQLite storage instead of failing the NOT NULL constraint', async () => {
+      process.env.NODE_ENV = 'test';
+      const storage = new SqliteAdapter({ filepath: ':memory:' });
+      await storage.initialize();
+      try {
+        const registry = { getDefaultId: jest.fn().mockReturnValue(null) } as any;
+        const sqliteService = new WebhooksService(storage, registry, licenseService);
+
+        await expect(
+          sqliteService.createWebhook({
+            name: 'No connection',
+            url: 'https://example.com/webhook',
+            events: [WebhookEventType.INSTANCE_DOWN],
+          }),
+        ).rejects.toThrow(new BadRequestException(noConnectionMessage));
+
+        // With a connection the same request is stored.
+        const created = await sqliteService.createWebhook({
+          name: 'With connection',
+          url: 'https://example.com/webhook',
+          events: [WebhookEventType.INSTANCE_DOWN],
+          connectionId: 'conn-1',
+        });
+        expect((await storage.getWebhook(created.id))?.connectionId).toBe('conn-1');
+      } finally {
+        await storage.close();
+      }
     });
   });
 });
