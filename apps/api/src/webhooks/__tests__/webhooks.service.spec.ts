@@ -31,6 +31,7 @@ describe('WebhooksService', () => {
       getDefaultId: jest.fn().mockReturnValue('default-connection-id'),
       // Every id is a known connection unless a test says otherwise.
       getConfig: jest.fn((id: string) => ({ id })),
+      list: jest.fn().mockReturnValue([]),
     } as any;
 
     licenseService = {
@@ -968,6 +969,7 @@ describe('WebhooksService', () => {
 
   describe('createWebhook connection', () => {
     const noConnectionMessage = 'Add a connection before creating a webhook';
+    const noDefaultMessage = 'There is no default connection. Send the X-Connection-Id header';
     const request = {
       name: 'Hook',
       url: 'https://example.com/webhook',
@@ -1006,19 +1008,28 @@ describe('WebhooksService', () => {
       connectionRegistry.getDefaultId.mockReturnValue(null);
       connectionRegistry.getConfig.mockImplementation((id?: string) =>
         id === 'auto-member'
-          ? ({ id: 'auto-member', membership: { origin: 'auto', retiredAt: 1 } } as any)
-          : null,
+          ? ({ id: 'auto-member', membership: { origin: 'auto' } } as any)
+          : id === 'retired-member'
+            ? ({ id: 'retired-member', membership: { origin: 'auto', retiredAt: 1 } } as any)
+            : null,
       );
+      connectionRegistry.list.mockReturnValue([{ id: 'auto-member' } as any]);
       storageClient.createWebhook.mockImplementation(async (input: any) => ({ ...input, id: 'wh' }));
 
       await expect(service.createWebhook(request)).rejects.toThrow(
-        new BadRequestException(noConnectionMessage),
+        new BadRequestException(noDefaultMessage),
       );
       expect(storageClient.createWebhook).not.toHaveBeenCalled();
 
       await service.createWebhook({ ...request, connectionId: 'auto-member' });
       expect(storageClient.createWebhook).toHaveBeenCalledWith(
         expect.objectContaining({ connectionId: 'auto-member' }),
+      );
+
+      // A retired member is not listed, but the header still accepts it.
+      await service.createWebhook({ ...request, connectionId: 'retired-member' });
+      expect(storageClient.createWebhook).toHaveBeenCalledWith(
+        expect.objectContaining({ connectionId: 'retired-member' }),
       );
     });
 
@@ -1044,6 +1055,7 @@ describe('WebhooksService', () => {
         const registry = {
           getDefaultId: jest.fn().mockReturnValue(null),
           getConfig: jest.fn((id?: string) => (id === 'conn-1' ? { id: 'conn-1' } : null)),
+          list: jest.fn().mockReturnValue([{ id: 'conn-1' }]),
         } as any;
         const sqliteService = new WebhooksService(storage, registry, licenseService);
 
@@ -1053,7 +1065,7 @@ describe('WebhooksService', () => {
             url: 'https://example.com/webhook',
             events: [WebhookEventType.INSTANCE_DOWN],
           }),
-        ).rejects.toThrow(new BadRequestException(noConnectionMessage));
+        ).rejects.toThrow(new BadRequestException(noDefaultMessage));
 
         // With a connection the same request is stored.
         const created = await sqliteService.createWebhook({

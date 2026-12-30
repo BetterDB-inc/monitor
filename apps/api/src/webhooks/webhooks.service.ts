@@ -99,12 +99,18 @@ export class WebhooksService {
     // A webhook always belongs to one connection. An explicit connection must
     // be one the registry knows (retired cluster members included). With no
     // header and no default connection there is nothing to attach it to.
+    // Connections can exist without a default, for example only cluster
+    // members that were registered automatically, so the header is needed.
     if (dto.connectionId && !this.connectionRegistry.getConfig(dto.connectionId)) {
       throw new BadRequestException(`Unknown connection: ${dto.connectionId}`);
     }
     const connectionId = this.resolveConnectionId(dto.connectionId);
     if (!connectionId) {
-      throw new BadRequestException('Add a connection before creating a webhook');
+      throw new BadRequestException(
+        this.connectionRegistry.list().length === 0
+          ? 'Add a connection before creating a webhook'
+          : 'There is no default connection. Send the X-Connection-Id header',
+      );
     }
 
     await this.assertSafeUrl(dto.url);
