@@ -20,14 +20,27 @@ import {
   toolUseCalls,
 } from './text';
 
+const ESCAPED_THREAD_MARKER = '@';
+
 const encodeThreadId = (threadId: string): string =>
   threadId.replace(/%/g, '%25').replace(/:/g, '%3A');
 
-const decodeThreadId = (threadId: string): string => {
+const threadUsesEscapedSegment = (threadId: string): boolean =>
+  threadId.includes(':') || threadId.includes('%');
+
+const threadIdSegment = (threadId: string): string =>
+  threadUsesEscapedSegment(threadId)
+    ? `${ESCAPED_THREAD_MARKER}${encodeThreadId(threadId)}`
+    : threadId;
+
+const decodeEscapedThreadSegment = (segment: string): string | null => {
+  if (!segment.startsWith(ESCAPED_THREAD_MARKER)) {
+    return segment;
+  }
   try {
-    return decodeURIComponent(threadId);
+    return decodeURIComponent(segment.slice(ESCAPED_THREAD_MARKER.length));
   } catch {
-    return threadId;
+    return null;
   }
 };
 
@@ -155,24 +168,68 @@ function writeOf(tail: string): WriteKey | null {
   }
 }
 
-function partsOf(rest: string): KeyParts | null {
+function partsOfBody(threadId: string, body: string): KeyParts | null {
+  const latestTail = LATEST_SUFFIX.slice(1);
+  if (body.endsWith(latestTail)) {
+    return { threadId, kind: 'latest' };
+  }
+  const writesTail = WRITES_MARKER.slice(1);
+  const checkpointTail = CHECKPOINT_MARKER.slice(1);
+  const writeAt = body.lastIndexOf(writesTail);
+  const checkpointAt = body.lastIndexOf(checkpointTail);
+  if (writeAt > checkpointAt) {
+    const write = writeOf(body.slice(writeAt + writesTail.length));
+    if (write) return { threadId, kind: 'write', write };
+  }
+  if (checkpointAt >= 0) {
+    const checkpointId = body.slice(checkpointAt + checkpointTail.length);
+    if (!checkpointId.includes(':')) {
+      return { threadId, kind: 'checkpoint', checkpointId };
+    }
+  }
+  return body.length > 0 ? emptyThreadId({ threadId, kind: 'field' }) : null;
+}
+
+function emptyThreadId(parts: KeyParts): KeyParts | null {
+  return parts.threadId.length > 0 ? parts : null;
+}
+
+function partsOfLegacy(rest: string): KeyParts | null {
   if (rest.endsWith(LATEST_SUFFIX)) {
-    return { threadId: rest.slice(0, -LATEST_SUFFIX.length), kind: 'latest' };
+    return emptyThreadId({ threadId: rest.slice(0, -LATEST_SUFFIX.length), kind: 'latest' });
   }
   const writeAt = rest.lastIndexOf(WRITES_MARKER);
   const checkpointAt = rest.lastIndexOf(CHECKPOINT_MARKER);
   if (writeAt > checkpointAt) {
     const write = writeOf(rest.slice(writeAt + WRITES_MARKER.length));
-    if (write) return { threadId: rest.slice(0, writeAt), kind: 'write', write };
+    if (write) {
+      return emptyThreadId({ threadId: rest.slice(0, writeAt), kind: 'write', write });
+    }
   }
   if (checkpointAt >= 0) {
     const checkpointId = rest.slice(checkpointAt + CHECKPOINT_MARKER.length);
     if (!checkpointId.includes(':')) {
-      return { threadId: rest.slice(0, checkpointAt), kind: 'checkpoint', checkpointId };
+      return emptyThreadId({
+        threadId: rest.slice(0, checkpointAt),
+        kind: 'checkpoint',
+        checkpointId,
+      });
     }
   }
   const at = rest.indexOf(':');
-  return at >= 0 ? { threadId: rest.slice(0, at), kind: 'field' } : null;
+  if (at <= 0) return null;
+  return emptyThreadId({ threadId: rest.slice(0, at), kind: 'field' });
+}
+
+function partsOf(rest: string): KeyParts | null {
+  if (rest.startsWith(ESCAPED_THREAD_MARKER)) {
+    const colon = rest.indexOf(':', ESCAPED_THREAD_MARKER.length);
+    if (colon < 0) return null;
+    const threadId = decodeEscapedThreadSegment(rest.slice(0, colon));
+    if (threadId === null) return null;
+    return partsOfBody(threadId, rest.slice(colon + 1));
+  }
+  return partsOfLegacy(rest);
 }
 
 function sessionBase(pattern: string | undefined): string | null {
@@ -323,12 +380,9 @@ export function createAgentCachePreset(pattern?: string): PresetDefinition {
   return {
     id: 'agent-cache',
     defaultPattern,
-    sessionIdOf: (key) => {
-      const threadId = partsOfKey(key)?.threadId;
-      return threadId ? decodeThreadId(threadId) : null;
-    },
+    sessionIdOf: (key) => partsOfKey(key)?.threadId ?? null,
     sessionLookup: (sessionId) => ({
-      match: `${base === null ? `*${SESSION_MARKER}` : escapeGlob(base)}${escapeGlob(encodeThreadId(sessionId))}:*`,
+      match: `${base === null ? `*${SESSION_MARKER}` : escapeGlob(base)}${escapeGlob(threadIdSegment(sessionId))}:*`,
     }),
     parseKey,
     selectKeys,

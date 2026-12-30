@@ -192,12 +192,13 @@ describe('session presets against captured fixtures', () => {
     expect(preset.sessionIdOf('app:session::last_intent')).toBeNull();
   });
 
-  it('agent-cache decodes encoded thread ids and re-encodes them for lookup', () => {
+  it('agent-cache decodes escaped-namespace thread ids and re-encodes them for lookup', () => {
     const preset = getPreset('agent-cache');
-    expect(preset.sessionIdOf('sxfix:ac:session:acme%3Abob:last_intent')).toBe('acme:bob');
-    expect(preset.sessionIdOf('sxfix:ac:session:a%2520b:checkpoint:abc')).toBe('a%20b');
+    expect(preset.sessionIdOf('sxfix:ac:session:@acme%3Abob:last_intent')).toBe('acme:bob');
+    expect(preset.sessionIdOf('sxfix:ac:session:@a%2520b:checkpoint:abc')).toBe('a%20b');
+    expect(preset.sessionIdOf('sxfix:ac:session:acme%3Abob:last_intent')).toBe('acme%3Abob');
     expect(preset.sessionLookup?.('acme:bob')).toEqual({
-      match: '*:session:acme%3Abob:*',
+      match: '*:session:@acme%3Abob:*',
     });
   });
 

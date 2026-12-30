@@ -1,7 +1,7 @@
 """Unit tests for SessionStore."""
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -410,23 +410,38 @@ async def test_reset_tracker_clears_and_sets_gauge_zero():
 # ─── thread ID encoding ───────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_set_encodes_colons_and_percent_signs_in_thread_id():
+async def test_set_uses_escaped_namespace_for_colons_and_percent_signs():
     store, client = _make_store()
 
     await store.set("acme:bob", "step", "B")
     await store.set("acme%3Abob", "step", "C")
 
-    client.set.assert_any_call("test:session:acme%3Abob:step", "B")
-    client.set.assert_any_call("test:session:acme%253Abob:step", "C")
+    client.set.assert_any_call("test:session:@acme%3Abob:step", "B")
+    client.set.assert_any_call("test:session:@acme%253Abob:step", "C")
 
 
 @pytest.mark.asyncio
-async def test_get_encodes_colons_in_thread_id():
+async def test_get_does_not_read_another_threads_legacy_key():
     store, client = _make_store()
+    client.get = AsyncMock(return_value=None)
 
     await store.get("acme:bob", "step")
 
-    client.get.assert_awaited_once_with("test:session:acme%3Abob:step")
+    client.get.assert_any_await("test:session:@acme%3Abob:step")
+    client.get.assert_any_await("test:session:acme:bob:step")
+    assert "test:session:acme%3Abob:step" not in [c.args[0] for c in client.get.await_args_list]
+
+
+@pytest.mark.asyncio
+async def test_get_falls_back_to_legacy_key_for_same_thread():
+    store, client = _make_store()
+    client.get = AsyncMock(side_effect=[None, b"legacy"])
+
+    value = await store.get("acme:bob", "step")
+
+    assert value == "legacy"
+    client.get.assert_any_await("test:session:@acme%3Abob:step")
+    client.get.assert_any_await("test:session:acme:bob:step")
 
 
 @pytest.mark.asyncio
@@ -436,7 +451,32 @@ async def test_get_all_scans_encoded_thread_id():
     result = await store.get_all("acme:bob")
 
     assert result == {}
-    client.scan.assert_awaited_with(0, match="test:session:acme%3Abob:*", count=100)
+    client.scan.assert_any_await(0, match="test:session:@acme%3Abob:*", count=100)
+    client.scan.assert_any_await(0, match="test:session:acme:bob:*", count=100)
+
+
+@pytest.mark.asyncio
+async def test_get_all_filters_nested_legacy_threads_for_plain_thread_id():
+    store, client = _make_store()
+
+    client.scan = AsyncMock(
+        return_value=(
+            0,
+            [
+                b"test:session:acme:step",
+                b"test:session:acme:bob:step",
+                b"test:session:@acme%3Abob:step",
+            ],
+        )
+    )
+    pipe = MagicMock()
+    pipe.get = MagicMock(return_value=pipe)
+    pipe.execute = AsyncMock(return_value=[b"A", b"B", b"C"])
+    client.pipeline = MagicMock(return_value=pipe)
+
+    result = await store.get_all("acme")
+
+    assert result == {"step": "A"}
 
 
 @pytest.mark.asyncio
@@ -446,7 +486,7 @@ async def test_scan_fields_by_prefix_scans_encoded_thread_id():
     result = await store.scan_fields_by_prefix("acme:bob", "writes:")
 
     assert result == {}
-    client.scan.assert_awaited_with(0, match="test:session:acme%3Abob:writes:*", count=100)
+    client.scan.assert_any_await(0, match="test:session:@acme%3Abob:writes:*", count=100)
 
 
 @pytest.mark.asyncio
@@ -456,7 +496,7 @@ async def test_destroy_thread_scans_encoded_thread_id():
     deleted = await store.destroy_thread("acme:bob")
 
     assert deleted == 0
-    client.scan.assert_awaited_with(0, match="test:session:acme%3Abob:*", count=100)
+    client.scan.assert_any_await(0, match="test:session:@acme%3Abob:*", count=100)
 
 
 @pytest.mark.asyncio
@@ -465,4 +505,16 @@ async def test_touch_scans_encoded_thread_id():
 
     await store.touch("acme:bob")
 
-    client.scan.assert_awaited_with(0, match="test:session:acme%3Abob:*", count=100)
+    client.scan.assert_any_await(0, match="test:session:@acme%3Abob:*", count=100)
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_both_escaped_and_legacy_keys():
+    store, client = _make_store()
+    client.delete = AsyncMock(return_value=1)
+
+    deleted = await store.delete("acme:bob", "step")
+
+    assert deleted is True
+    client.delete.assert_any_await("test:session:@acme%3Abob:step")
+    client.delete.assert_any_await("test:session:acme:bob:step")

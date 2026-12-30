@@ -12,8 +12,94 @@ if TYPE_CHECKING:
     from ..telemetry import Telemetry
 
 
+_ESCAPED_THREAD_MARKER = "@"
+
+
 def _encode_thread_id(thread_id: str) -> str:
     return thread_id.replace("%", "%25").replace(":", "%3A")
+
+
+def _thread_uses_escaped_segment(thread_id: str) -> bool:
+    return ":" in thread_id or "%" in thread_id
+
+
+def _thread_id_segment(thread_id: str) -> str:
+    if not _thread_uses_escaped_segment(thread_id):
+        return thread_id
+    return f"{_ESCAPED_THREAD_MARKER}{_encode_thread_id(thread_id)}"
+
+
+def _legacy_thread_prefix(name: str, thread_id: str) -> str:
+    return f"{name}:session:{thread_id}:"
+
+
+def _session_prefix_for_thread(name: str, thread_id: str) -> str:
+    return f"{name}:session:{_thread_id_segment(thread_id)}:"
+
+
+def _is_direct_legacy_field_key(key: str, name: str, thread_id: str) -> bool:
+    prefix = f"{name}:session:{thread_id}:"
+    if not key.startswith(prefix):
+        return False
+    tail = key[len(prefix) :]
+    if ":" not in tail:
+        return True
+    if tail.startswith("checkpoint:"):
+        return True
+    if tail.startswith("writes:"):
+        return True
+    if tail.endswith("__checkpoint_latest"):
+        return True
+    return False
+
+
+def _key_belongs_to_thread(key: str, name: str, thread_id: str) -> bool:
+    escaped_prefix = _session_prefix_for_thread(name, thread_id)
+    if key.startswith(escaped_prefix):
+        if _thread_uses_escaped_segment(thread_id):
+            return True
+        return _is_direct_legacy_field_key(key, name, thread_id)
+    if _thread_uses_escaped_segment(thread_id) and key.startswith(
+        _legacy_thread_prefix(name, thread_id)
+    ):
+        return True
+    if not _thread_uses_escaped_segment(thread_id) and _is_direct_legacy_field_key(
+        key, name, thread_id
+    ):
+        return True
+    return False
+
+
+def _field_scan_prefixes(name: str, thread_id: str, field_prefix: str) -> list[str]:
+    prefixes = [f"{name}:session:{_thread_id_segment(thread_id)}:{field_prefix}"]
+    if _thread_uses_escaped_segment(thread_id):
+        prefixes.append(f"{name}:session:{thread_id}:{field_prefix}")
+    return prefixes
+
+
+def _field_from_session_key(key: str, name: str, thread_id: str) -> str | None:
+    escaped_prefix = _session_prefix_for_thread(name, thread_id)
+    if key.startswith(escaped_prefix):
+        return key[len(escaped_prefix) :]
+    legacy_prefix = _legacy_thread_prefix(name, thread_id)
+    if key.startswith(legacy_prefix):
+        return key[len(legacy_prefix) :]
+    plain_prefix = f"{name}:session:{thread_id}:"
+    if key.startswith(plain_prefix) and _is_direct_legacy_field_key(key, name, thread_id):
+        return key[len(plain_prefix) :]
+    return None
+
+
+def _scan_patterns_for_thread(name: str, thread_id: str) -> list[str]:
+    escaped_pattern = (
+        f"{escape_glob_pattern(name)}:session:{escape_glob_pattern(_thread_id_segment(thread_id))}:*"
+    )
+    if _thread_uses_escaped_segment(thread_id):
+        return [
+            escaped_pattern,
+            f"{escape_glob_pattern(name)}:session:{escape_glob_pattern(thread_id)}:*",
+        ]
+    return [escaped_pattern]
 
 
 class SessionTracker:
@@ -73,7 +159,10 @@ class SessionStore:
         self._tracker = SessionTracker()
 
     def _build_key(self, thread_id: str, field: str) -> str:
-        return f"{self._name}:session:{_encode_thread_id(thread_id)}:{field}"
+        return f"{self._name}:session:{_thread_id_segment(thread_id)}:{field}"
+
+    def _legacy_build_key(self, thread_id: str, field: str) -> str:
+        return f"{_legacy_thread_prefix(self._name, thread_id)}{field}"
 
     async def get(self, thread_id: str, field: str) -> str | None:
         start = time.monotonic()
@@ -84,8 +173,14 @@ class SessionStore:
                 span.set_attribute("cache.thread_id", thread_id)
                 span.set_attribute("cache.field", field)
 
+                hit_key = key
                 try:
                     raw = await self._client.get(key)
+                    if raw is None and _thread_uses_escaped_segment(thread_id):
+                        legacy_key = self._legacy_build_key(thread_id, field)
+                        raw = await self._client.get(legacy_key)
+                        if raw is not None:
+                            hit_key = legacy_key
                 except Exception as exc:
                     raise ValkeyCommandError("GET", exc) from exc
 
@@ -104,7 +199,7 @@ class SessionStore:
                     ttl = self._tier_ttl or self._default_ttl
                     if ttl is not None:
                         try:
-                            await self._client.expire(key, ttl)
+                            await self._client.expire(hit_key, ttl)
                         except Exception:
                             pass
 
@@ -161,18 +256,17 @@ class SessionStore:
         with self._telemetry.tracer.start_as_current_span("agent_cache.session.get_all") as span:
             try:
                 span.set_attribute("cache.thread_id", thread_id)
-                encoded_thread_id = _encode_thread_id(thread_id)
-                pattern = (
-                    f"{escape_glob_pattern(self._name)}"
-                    f":session:{escape_glob_pattern(encoded_thread_id)}:*"
-                )
-                prefix = f"{self._name}:session:{encoded_thread_id}:"
                 ttl = self._tier_ttl or self._default_ttl
                 result: dict[str, str] = {}
 
                 async def on_keys(keys: list[str], client: Any) -> None:
+                    owned_keys = [
+                        k for k in keys if _key_belongs_to_thread(k, self._name, thread_id)
+                    ]
+                    if not owned_keys:
+                        return
                     pipe = client.pipeline(transaction=False)
-                    for k in keys:
+                    for k in owned_keys:
                         pipe.get(k)
                     try:
                         values = await pipe.execute()
@@ -180,12 +274,13 @@ class SessionStore:
                         raise ValkeyCommandError("GET (pipeline)", exc) from exc
 
                     keys_to_refresh = []
-                    for k, raw in zip(keys, values):
+                    for k, raw in zip(owned_keys, values):
                         if raw is None:
                             continue
-                        result[k[len(prefix):]] = (
-                            raw.decode() if isinstance(raw, bytes) else raw
-                        )
+                        field = _field_from_session_key(k, self._name, thread_id)
+                        if field is None:
+                            continue
+                        result[field] = raw.decode() if isinstance(raw, bytes) else raw
                         keys_to_refresh.append(k)
 
                     if ttl is not None and keys_to_refresh:
@@ -197,7 +292,8 @@ class SessionStore:
                         except Exception:
                             pass
 
-                await cluster_scan(self._client, pattern, on_keys)
+                for pattern in _scan_patterns_for_thread(self._name, thread_id):
+                    await cluster_scan(self._client, pattern, on_keys)
                 span.set_attribute("cache.field_count", len(result))
                 return result
 
@@ -209,37 +305,56 @@ class SessionStore:
         self, thread_id: str, field_prefix: str
     ) -> dict[str, str]:
         """Scan fields matching a prefix without refreshing TTL."""
-        encoded_thread_id = _encode_thread_id(thread_id)
-        pattern = (
-            f"{escape_glob_pattern(self._name)}"
-            f":session:{escape_glob_pattern(encoded_thread_id)}"
-            f":{escape_glob_pattern(field_prefix)}*"
-        )
-        key_prefix = f"{self._name}:session:{encoded_thread_id}:"
         result: dict[str, str] = {}
 
+        def scan_pattern(segment: str) -> str:
+            return (
+                f"{escape_glob_pattern(self._name)}:session:{escape_glob_pattern(segment)}"
+                f":{escape_glob_pattern(field_prefix)}*"
+            )
+
+        patterns = (
+            [scan_pattern(_thread_id_segment(thread_id)), scan_pattern(thread_id)]
+            if _thread_uses_escaped_segment(thread_id)
+            else [scan_pattern(_thread_id_segment(thread_id))]
+        )
+
         async def on_keys(keys: list[str], client: Any) -> None:
+            owned_keys = [
+                k
+                for k in keys
+                if any(
+                    k.startswith(prefix)
+                    for prefix in _field_scan_prefixes(self._name, thread_id, field_prefix)
+                )
+            ]
+            if not owned_keys:
+                return
             pipe = client.pipeline(transaction=False)
-            for k in keys:
+            for k in owned_keys:
                 pipe.get(k)
             try:
                 values = await pipe.execute()
             except Exception as exc:
                 raise ValkeyCommandError("GET (pipeline)", exc) from exc
-            for k, raw in zip(keys, values):
+            for k, raw in zip(owned_keys, values):
                 if raw is None:
                     continue
-                result[k[len(key_prefix):]] = (
-                    raw.decode() if isinstance(raw, bytes) else raw
-                )
+                field = _field_from_session_key(k, self._name, thread_id)
+                if field is None or not field.startswith(field_prefix):
+                    continue
+                result[field] = raw.decode() if isinstance(raw, bytes) else raw
 
-        await cluster_scan(self._client, pattern, on_keys)
+        for pattern in patterns:
+            await cluster_scan(self._client, pattern, on_keys)
         return result
 
     async def delete(self, thread_id: str, field: str) -> bool:
         key = self._build_key(thread_id, field)
         try:
             deleted = await self._client.delete(key)
+            if _thread_uses_escaped_segment(thread_id):
+                deleted += await self._client.delete(self._legacy_build_key(thread_id, field))
             return deleted > 0
         except Exception as exc:
             raise ValkeyCommandError("DEL", exc) from exc
@@ -250,16 +365,17 @@ class SessionStore:
         ) as span:
             try:
                 span.set_attribute("cache.thread_id", thread_id)
-                pattern = (
-                    f"{escape_glob_pattern(self._name)}"
-                    f":session:{escape_glob_pattern(_encode_thread_id(thread_id))}:*"
-                )
                 deleted_count = 0
 
                 async def on_keys(keys: list[str], client: Any) -> None:
                     nonlocal deleted_count
+                    owned_keys = [
+                        k for k in keys if _key_belongs_to_thread(k, self._name, thread_id)
+                    ]
+                    if not owned_keys:
+                        return
                     pipe = client.pipeline(transaction=False)
-                    for k in keys:
+                    for k in owned_keys:
                         pipe.delete(k)
                     try:
                         results = await pipe.execute()
@@ -268,7 +384,8 @@ class SessionStore:
                     for count in results:
                         deleted_count += count or 0
 
-                await cluster_scan(self._client, pattern, on_keys)
+                for pattern in _scan_patterns_for_thread(self._name, thread_id):
+                    await cluster_scan(self._client, pattern, on_keys)
 
                 if self._tracker.remove(thread_id):
                     self._telemetry.metrics.active_sessions.labels(self._name).dec()
@@ -288,24 +405,26 @@ class SessionStore:
                 if ttl is None:
                     return
 
-                pattern = (
-                    f"{escape_glob_pattern(self._name)}"
-                    f":session:{escape_glob_pattern(_encode_thread_id(thread_id))}:*"
-                )
                 touched_count = 0
 
                 async def on_keys(keys: list[str], client: Any) -> None:
                     nonlocal touched_count
+                    owned_keys = [
+                        k for k in keys if _key_belongs_to_thread(k, self._name, thread_id)
+                    ]
+                    if not owned_keys:
+                        return
                     pipe = client.pipeline(transaction=False)
-                    for k in keys:
+                    for k in owned_keys:
                         pipe.expire(k, ttl)
                     try:
                         await pipe.execute()
-                        touched_count += len(keys)
+                        touched_count += len(owned_keys)
                     except Exception as exc:
                         raise ValkeyCommandError("EXPIRE", exc) from exc
 
-                await cluster_scan(self._client, pattern, on_keys)
+                for pattern in _scan_patterns_for_thread(self._name, thread_id):
+                    await cluster_scan(self._client, pattern, on_keys)
                 span.set_attribute("cache.touched_count_approx", touched_count)
 
             except Exception as exc:

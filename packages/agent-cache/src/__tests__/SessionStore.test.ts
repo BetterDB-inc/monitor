@@ -431,27 +431,78 @@ describe('SessionStore', () => {
   });
 
   describe('thread ID encoding', () => {
-    it('encodes colons and percent signs in keys', async () => {
+    it('uses an escaped namespace for colons and percent signs in keys', async () => {
       (client.set as ReturnType<typeof vi.fn>).mockResolvedValue('OK');
 
       await store.set('acme:bob', 'step', 'B');
       await store.set('acme%3Abob', 'step', 'C');
 
       expect(client.set).toHaveBeenCalledWith(
-        'test_ac:session:acme%3Abob:step',
+        'test_ac:session:@acme%3Abob:step',
         'B',
         'EX',
         1800,
       );
       expect(client.set).toHaveBeenCalledWith(
-        'test_ac:session:acme%253Abob:step',
+        'test_ac:session:@acme%253Abob:step',
         'C',
         'EX',
         1800,
       );
     });
 
-    it('scans only the encoded thread when reading all fields', async () => {
+    it('does not address a different thread legacy key when reading', async () => {
+      (client.get as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+
+      await store.get('acme:bob', 'step');
+
+      expect(client.get).toHaveBeenCalledWith('test_ac:session:@acme%3Abob:step');
+      expect(client.get).toHaveBeenCalledWith('test_ac:session:acme:bob:step');
+      expect(client.get).not.toHaveBeenCalledWith('test_ac:session:acme%3Abob:step');
+    });
+
+    it('reads legacy keys for the same thread before writing to the escaped namespace', async () => {
+      (client.get as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce('legacy');
+
+      const value = await store.get('acme:bob', 'step');
+
+      expect(value).toBe('legacy');
+      expect(client.get).toHaveBeenNthCalledWith(1, 'test_ac:session:@acme%3Abob:step');
+      expect(client.get).toHaveBeenNthCalledWith(2, 'test_ac:session:acme:bob:step');
+    });
+
+    it('keeps acme and acme:bob isolated on getAll, destroy, and touch', async () => {
+      (client.scan as ReturnType<typeof vi.fn>).mockImplementation(async () => [
+        '0',
+        [
+          'test_ac:session:acme:step',
+          'test_ac:session:acme:bob:step',
+          'test_ac:session:@acme%3Abob:step',
+        ],
+      ]);
+      (client.pipeline as ReturnType<typeof vi.fn>).mockReturnValue({
+        get: vi.fn().mockReturnThis(),
+        del: vi.fn().mockReturnThis(),
+        expire: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([
+          [null, 'A'],
+          [null, 'B'],
+          [null, 'C'],
+        ]),
+      });
+
+      const all = await store.getAll('acme');
+      expect(all).toEqual({ step: 'A' });
+
+      await store.destroyThread('acme');
+      expect(client.pipeline().del).toHaveBeenCalledWith('test_ac:session:acme:step');
+      expect(client.pipeline().del).not.toHaveBeenCalledWith('test_ac:session:acme:bob:step');
+      expect(client.pipeline().del).not.toHaveBeenCalledWith('test_ac:session:@acme%3Abob:step');
+    });
+
+    it('scans only the escaped thread when reading all fields', async () => {
       (client.scan as ReturnType<typeof vi.fn>).mockResolvedValue(['0', []]);
 
       await store.getAll('acme:bob');
@@ -459,13 +510,20 @@ describe('SessionStore', () => {
       expect(client.scan).toHaveBeenCalledWith(
         '0',
         'MATCH',
-        'test_ac:session:acme%3Abob:*',
+        'test_ac:session:@acme%3Abob:*',
+        'COUNT',
+        100,
+      );
+      expect(client.scan).toHaveBeenCalledWith(
+        '0',
+        'MATCH',
+        'test_ac:session:acme:bob:*',
         'COUNT',
         100,
       );
     });
 
-    it('scans only the encoded thread for field prefixes', async () => {
+    it('scans only the escaped thread for field prefixes', async () => {
       (client.scan as ReturnType<typeof vi.fn>).mockResolvedValue(['0', []]);
 
       await store.scanFieldsByPrefix('acme:bob', 'writes:');
@@ -473,13 +531,13 @@ describe('SessionStore', () => {
       expect(client.scan).toHaveBeenCalledWith(
         '0',
         'MATCH',
-        'test_ac:session:acme%3Abob:writes:*',
+        'test_ac:session:@acme%3Abob:writes:*',
         'COUNT',
         100,
       );
     });
 
-    it('destroys only the encoded thread', async () => {
+    it('destroys only the escaped thread', async () => {
       (client.scan as ReturnType<typeof vi.fn>).mockResolvedValue(['0', []]);
 
       await store.destroyThread('acme:bob');
@@ -487,13 +545,13 @@ describe('SessionStore', () => {
       expect(client.scan).toHaveBeenCalledWith(
         '0',
         'MATCH',
-        'test_ac:session:acme%3Abob:*',
+        'test_ac:session:@acme%3Abob:*',
         'COUNT',
         100,
       );
     });
 
-    it('touches only the encoded thread', async () => {
+    it('touches only the escaped thread', async () => {
       (client.scan as ReturnType<typeof vi.fn>).mockResolvedValue(['0', []]);
 
       await store.touch('acme:bob');
@@ -501,10 +559,19 @@ describe('SessionStore', () => {
       expect(client.scan).toHaveBeenCalledWith(
         '0',
         'MATCH',
-        'test_ac:session:acme%3Abob:*',
+        'test_ac:session:@acme%3Abob:*',
         'COUNT',
         100,
       );
+    });
+
+    it('deletes both escaped and legacy keys for the same thread', async () => {
+      (client.del as ReturnType<typeof vi.fn>).mockResolvedValue(1);
+
+      await store.delete('acme:bob', 'step');
+
+      expect(client.del).toHaveBeenCalledWith('test_ac:session:@acme%3Abob:step');
+      expect(client.del).toHaveBeenCalledWith('test_ac:session:acme:bob:step');
     });
   });
 });
