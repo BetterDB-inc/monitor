@@ -7,6 +7,8 @@ import { FleetModule } from '../../fleet/fleet.module';
 import { MonitorModule } from '../../monitor/monitor.module';
 import { MonitorCaptureService } from '../../monitor/monitor-capture.service';
 import { CrossReferenceEngine } from '../../monitor/cross-reference.engine';
+import { ActionsModule } from '@proprietary/actions/actions.module';
+import { McpActionsController } from '@proprietary/actions/mcp-actions.controller';
 import { CacheSimulatorModule } from '@proprietary/cache-simulator/cache-simulator.module';
 import { McpCacheSimulatorController } from '@proprietary/cache-simulator/mcp-cache-simulator.controller';
 import { KeyAnalyticsModule } from '@proprietary/key-analytics/key-analytics.module';
@@ -38,11 +40,31 @@ describe('MCP module wiring', () => {
   });
 
   it.each([
+    ['ActionsModule', ActionsModule, McpActionsController],
     ['CacheSimulatorModule', CacheSimulatorModule, McpCacheSimulatorController],
     ['KeyAnalyticsModule', KeyAnalyticsModule, McpKeyAnalyticsController],
     ['KvCacheModule', KvCacheModule, McpKvCacheController],
     ['ScalingReadinessProModule', ScalingReadinessProModule, McpScalingReadinessController],
   ])('%s lists its MCP controller', (_name, module, controller) => {
     expect(Reflect.getMetadata('controllers', module)).toContain(controller);
+  });
+
+  // The guard's token service is optional: a module that leaves it out still boots, and every
+  // cloud request to its MCP routes then answers 401.
+  it('ActionsModule provides the MCP token service in cloud mode', async () => {
+    const cloudMode = process.env.CLOUD_MODE;
+    process.env.CLOUD_MODE = 'true';
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { ActionsModule: cloudModule } =
+          await import('@proprietary/actions/actions.module');
+        expect(Reflect.getMetadata('providers', cloudModule)).toContainEqual(
+          expect.objectContaining({ provide: 'MCP_TOKEN_SERVICE' }),
+        );
+      });
+    } finally {
+      if (cloudMode === undefined) delete process.env.CLOUD_MODE;
+      else process.env.CLOUD_MODE = cloudMode;
+    }
   });
 });

@@ -966,6 +966,69 @@ server.tool(
 );
 
 server.tool(
+  'get_actions_inbox',
+  'List the Actions inbox of the cluster an instance belongs to: every change BetterDB proposes, is running or made, from every pipeline. Open items come oldest first, ended ones newest first (at most 500 of each source). `source` is `action` (a native action), `placement` (a slot move; see `list_placement_actions`), `cache_proposal` or `scale_recommendation`. Each item has `sourceId`, `kind`, `kindLabel`, `title`, `reason`, `state`, `open`, `createdAt` and `expiresAt` (ms, null when it does not expire). For `source: action`, `sourceId` is the id to pass to `get_action`, `decidable` is true while the action is `proposed` (an admin can reject it, or approve it if its safety gate allows; it is always false for the other sources, which are decided elsewhere), and `action` is the whole action, with its `commands`, `result` per node, `startedBy` (`approval` or `auto`), `message` and `approvedBy` (`email` is null unless you are an admin); its `gate` is always null here, so use `get_action` to see what holds it. `action` is null for the other sources. `openCount` counts the open items of every kind, whatever the filters. Read-only: approving, rejecting and reverting native actions is done in the web app. Use to see what BetterDB wants to fix, what it is running, and what it already changed.',
+  {
+    open: z
+      .boolean()
+      .optional()
+      .describe('true (default): open items (waiting or running); false: ended ones'),
+    kind: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Only these kinds: migration_cancel, config_set, node_forget, config_tune, slot_state_reset, primary_demote, bgsave_retry, operator_config, slot_move, cache_threshold_adjust, cache_tool_ttl_adjust, cache_invalidate, scale_in, scale_out',
+      ),
+    cursor: z
+      .string()
+      .optional()
+      .describe('`nextCursor` of the last page, with the same `open` and `kind`'),
+    limit: z.number().int().min(1).max(200).optional().describe('Items per page (default 50)'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ open, kind, cursor, limit, instanceId }) =>
+    withTelemetry('get_actions_inbox', async () => {
+      const id = resolveInstanceId(instanceId);
+      const qs = buildQuery({ open, kind: kind?.join(',') || undefined, cursor, limit });
+      return runReadTool(`/mcp/instance/${id}/actions/inbox${qs}`, 'Actions', true);
+    }),
+);
+
+server.tool(
+  'get_action',
+  "Get one native action (`source: action` in `get_actions_inbox`): its `kind`, `title`, `reason`, `nodeIds`, `commands`, `state` (`proposed`, `approved`, `running`, `succeeded`, `failed`, `rejected`, `expired` or `blocked`), `result` (each node's `status`: `done`, `skipped`, `failed`, `not_sent` or `maybe_sent`, with the value `before` and `after` where the kind has one, and whether the change was `verified`), `startedBy` (`approval` or `auto`), `approvedBy` (`email` is null unless you are an admin), `message`, `revertOf` and `revertedBy` (the ids that link a change and its revert), and `revertible` (whether an admin can ask to revert it now). While it is `proposed` or `approved`, `gate` is the safety check run now: `allowed`, the `blockers` that hold it, each with a `kind` (`mode`, `unsupported`, `stale`, `node_locked`, `placement_open`, `unhealthy_node`, `cluster_state`, `other_jobs` or `unknown`) and a `detail` in words, the `warnings`, and `checkedAt`; it reads the cluster, is reused for up to 10 seconds, and runs again on approval. In any other state `gate` is null. Read-only. Use to see why a proposed fix has not run, or what a change did on each node.",
+  {
+    action_id: z
+      .string()
+      .startsWith('act:', 'Pass the `sourceId` of an inbox item with `source: action` ("act:...")')
+      .describe('The `sourceId` of the inbox item, "act:..." (not its `id`, "action:act:...")'),
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ action_id, instanceId }) =>
+    withTelemetry('get_action', async () => {
+      const id = resolveInstanceId(instanceId);
+      return runReadTool(
+        `/mcp/instance/${id}/actions/${encodeURIComponent(action_id)}`,
+        'Actions',
+        true,
+      );
+    }),
+);
+
+server.tool(
+  'get_action_kinds',
+  'Get every kind of action on the cluster an instance belongs to, and how far BetterDB may go with each: `mode` is the stored mode (`observe`, `recommend`, `approve` or `auto`), `effectiveMode` the one in force once support is applied, `selectableModes` the modes an admin can pick now, and `modeCeiling` the highest mode the kind can ever run in. `support` has `maxMode` and `issues`, each a `reason` and a `detail` in words for what limits the kind here. `autoOptIn` is who turned on Auto, when, and for which `host` and `port` (`email` is null unless you are an admin), `autoDrop` why the monitor last set Auto back to Approve (`circuit_breaker` or `unsupported`, until an admin picks a mode), and `autoPaceHold` why Auto starts no action on the cluster now; each is null when it does not apply. `backedBy` is `actions` for the native kinds and `placement` for `slot_move`, whose `autoOptIn`, `autoDrop` and `autoPaceHold` are always null here: use `get_placement_status` for those. Read-only. Use to tell whether BetterDB will fix a problem by itself, needs an approval, or only reports it.',
+  {
+    instanceId: z.string().optional().describe('Optional instance ID override'),
+  },
+  async ({ instanceId }) =>
+    withTelemetry('get_action_kinds', async () => {
+      const id = resolveInstanceId(instanceId);
+      return runReadTool(`/mcp/instance/${id}/actions/kinds`, 'Actions', true);
+    }),
+);
+
+server.tool(
   'get_client_activity',
   'Get time-bucketed client activity from persisted snapshots. Shows connection counts, command distribution, and buffer usage over time. Use startTime/endTime to focus on a specific incident window.',
   {

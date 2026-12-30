@@ -183,6 +183,9 @@ Clients that load skills from a plugin (Connect Apps and other skill-aware clien
 | `get_topology_disagreements` | Where the nodes of a cluster disagree about slot owners, config epochs, failure flags or membership, with the number of views on each side and one line per shard, plus the last check that set out to ask every node when one was run from the Cluster page *(Pro)* |
 | `get_topology_divergence` | The last round of cluster view sampling in detail: the sides of each disagreement and the nodes only part of the cluster knows about *(Pro)* |
 | `get_rebalance_runs` | Slot rebalances of the cluster that are running, ended in the last hour, or whose rollback is open or ended in the last hour, also after a restart: each run's `actionId` (for `cancel_placement_action` / `rollback_placement_action`), state including `rolling_back`, each move's state, the projected and measured load, the verdict and the rollback. Read-only *(Pro)* |
+| `get_actions_inbox` | The Actions inbox: changes BetterDB proposes, is running or made, from native actions, slot moves, cache proposals and scaling recommendations, filtered by open or ended and by kind. Read-only *(Pro)* |
+| `get_action` | One native action with its commands, result per node, who started it and, while it is proposed or approved, a fresh safety gate. Read-only *(Pro)* |
+| `get_action_kinds` | The mode of each kind of action, what limits it here, who turned on Auto and why it was dropped. Read-only *(Pro)* |
 | `get_client_activity` | Time-bucketed client activity from persisted snapshots |
 | `get_acl_audit` | ACL audit log entries |
 | `get_cluster_nodes` | Cluster node discovery — roles, state (`healthy`, `suspect` or `failed`), slot ranges, whether the monitor collects each node, plus availability zone and shard id on Valkey 9.1+ (older versions: the zone from the connection's zone map) |

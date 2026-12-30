@@ -50,7 +50,7 @@ type HttpRequest = Pick<RequestWithActor, 'actor' | 'ip'>;
 const INBOX_LIMIT_MAX = 200;
 const INBOX_LIMIT_DEFAULT = 50;
 
-function parseInboxQuery(query: Record<string, unknown> | undefined) {
+export function parseInboxQuery(query: Record<string, unknown> | undefined) {
   const { open, kind, cursor, limit } = query ?? {};
   for (const [name, value] of Object.entries({ open, kind, cursor, limit })) {
     if (value !== undefined && typeof value !== 'string') {
@@ -174,7 +174,7 @@ function parseReject(body: unknown): { reason?: string; ignore?: boolean } {
   };
 }
 
-function withoutEmail<T extends Action>(action: T): T {
+export function withoutEmail<T extends Action>(action: T): T {
   return action.approvedBy
     ? { ...action, approvedBy: { ...action.approvedBy, email: null } }
     : action;
