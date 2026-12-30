@@ -111,12 +111,12 @@ If no header is provided, the default connection is used.
 
 ### Webhooks and Connections
 
-A webhook belongs to one connection: the one in `X-Connection-Id` when the webhook is created, or the default connection without the header. This is so in the UI and through the API. If no connection exists yet, creating a webhook returns 400, so add a connection first. A webhook receives the events of that connection only, so to cover several connections, create a webhook on each.
+A webhook belongs to one connection: the one in `X-Connection-Id` when the webhook is created. Without the header the webhook goes to the default connection. This is so in the UI and through the API. Creating one fails with 400 when there is no default connection or the header names an unknown connection. A webhook receives the events of that connection only, so to cover several connections, create a webhook on each.
 
 Some events also reach the webhooks of other connections:
 
 - `cluster.failover`, `scale.recommended`, `scale.recommendation_cleared` and the `anomaly.detected` alerts raised for a whole cluster go to the webhooks of every connection of the cluster.
-- Spikes on most nodes of a cluster or Sentinel group are grouped into one finding, which goes to the webhooks of the affected nodes.
+- Spikes on most nodes of a cluster or Sentinel group are grouped into one finding. Its `anomaly.detected` event, and its `connection.spike` or `latency.spike` event, go to the webhooks of the affected nodes.
 
 Other events, `placement.*` among them, stay on the connection they are filed under: for a cluster, the connection you added. Subscribe to `cluster.failover` on that connection's webhook only, or it arrives once per connection. A node that comes back at a new address gets a new connection with no webhook.
 
