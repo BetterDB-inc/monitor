@@ -387,7 +387,7 @@ The LangGraph adapter stores checkpoints as plain JSON strings via `SET`/`GET`, 
 
 ### Counter-based stats vs event streams
 
-Cache statistics are stored as atomic counters in a single Valkey hash (`HINCRBY`), not as event streams. BetterDB Monitor computes rates by diffing counter values over time windows. The trade-off is no per-request event detail — you get aggregate hit rates and cost savings, not a log of every cache operation. Event streams are planned for a future release.
+Cache statistics are stored as atomic counters in a single Valkey hash (`HINCRBY`), not as event streams. BetterDB Monitor computes rates by diffing counter values over time windows. The trade-off is no per-request event detail: you get aggregate hit rates and cost savings, not a log of every cache operation.
 
 ### Approximate active session tracking
 

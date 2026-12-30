@@ -7,7 +7,7 @@ nav_order: 8
 
 # Retrieval (Python)
 
-`betterdb-retrieval` is the Python counterpart to [`@betterdb/retrieval`](/docs/packages/retrieval): a developer-facing retrieval SDK over [Valkey Search](https://valkey.io/topics/search/) (`FT.*`) with a typed index schema, idempotent index lifecycle, upsert/delete, and vector + filtered + hybrid query. Built on [`betterdb-valkey-search-kit`](/docs/packages/valkey-search-kit-python).
+`betterdb-retrieval` is the Python counterpart to [`@betterdb/retrieval`](/packages/retrieval): a developer-facing retrieval SDK over [Valkey Search](https://valkey.io/topics/search/) (`FT.*`) with a typed index schema, idempotent index lifecycle, upsert/delete, and vector + filtered + hybrid query. Built on [`betterdb-valkey-search-kit`](/packages/valkey-search-kit-python).
 
 Same architecture and same Valkey data format as the TypeScript package - a TypeScript app and a Python app can share the same index.
 
@@ -95,6 +95,6 @@ The Python and TypeScript packages use the same index schema and the same hash f
 
 ## See also
 
-- [Retrieval](/docs/packages/retrieval) - the TypeScript original.
-- [Valkey Search Kit (Python)](/docs/packages/valkey-search-kit-python) - the low-level helpers this package is built on.
-- [Agent Memory (Python)](/docs/packages/agent-memory-python) - a semantic memory tier built on the same foundation.
+- [Retrieval](/packages/retrieval) - the TypeScript original.
+- [Valkey Search Kit (Python)](/packages/valkey-search-kit-python) - the low-level helpers this package is built on.
+- [Agent Memory (Python)](/packages/agent-memory-python) - a semantic memory tier built on the same foundation.

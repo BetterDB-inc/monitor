@@ -18,7 +18,6 @@ Complete guide to BetterDB's Valkey-first approach and exclusive features for Va
 - [Graceful Degradation](#graceful-degradation)
 - [Migration from Redis](#migration-from-redis)
 - [Performance Considerations](#performance-considerations)
-- [Future Valkey Features](#future-valkey-features)
 
 ## Overview
 
@@ -827,45 +826,6 @@ valkey-cli CONFIG SET commandlog-max-len 64
 # BetterDB uses dedicated connection, not application pool
 connectionName: 'BetterDB-Monitor'
 ```
-
-## Future Valkey Features
-
-BetterDB is designed to incorporate upcoming Valkey features as they become available.
-
-> **Note:** BetterDB already fully supports COMMANDLOG in Valkey 8.1+. This section describes potential *future Valkey enhancements* that BetterDB will adopt when released.
-
-### Planned Integrations
-
-**COMMANDLOG enhancements** (potential future Valkey versions):
-- Additional log types beyond slow/large-request/large-reply
-- Per-user COMMANDLOG tracking
-- COMMANDLOG export/import for analysis
-
-**Cluster improvements**:
-- Enhanced SLOT-STATS with more granular metrics
-- Slot migration progress tracking
-- Cross-cluster analytics
-
-**Observability**:
-- Native OpenTelemetry support
-- Structured logging integration
-- Advanced tracing capabilities
-
-### Contributing
-
-Feature requests for Valkey integration:
-1. Open issue at [BetterDB GitHub](https://github.com/betterdb-inc/monitor/issues)
-2. Check [Valkey roadmap](https://github.com/valkey-io/valkey/issues)
-3. Propose implementation in BetterDB
-
-### Staying Updated
-
-Monitor these sources for new features:
-- **Valkey releases**: https://github.com/valkey-io/valkey/releases
-- **BetterDB changelog**: Check repository for updates
-- **iovalkey updates**: https://github.com/valkey-io/iovalkey
-
----
 
 ## Quick Reference
 
