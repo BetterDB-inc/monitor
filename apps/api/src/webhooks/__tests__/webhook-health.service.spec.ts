@@ -212,6 +212,30 @@ describe('WebhookHealthService.checkAllWebhooksHealth', () => {
     expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
   });
 
+  it('skips dead letters between failures when counting 5 in a row', async () => {
+    const now = Date.now();
+    // Newest first: 5 failures with 2 dead letters among them, then successes.
+    // The success rate stays high, so only the 5 in a row can disable it.
+    const statuses = [
+      DeliveryStatus.FAILED, DeliveryStatus.DEAD_LETTER,
+      DeliveryStatus.FAILED, DeliveryStatus.DEAD_LETTER,
+      DeliveryStatus.FAILED, DeliveryStatus.FAILED, DeliveryStatus.FAILED,
+      ...repeat(DeliveryStatus.SUCCESS, 93),
+    ];
+    const { service, webhooksService } = setup({}, series(statuses, now - 1000));
+
+    const metrics = await service.getWebhookHealthMetrics('hook');
+    await service.checkAllWebhooksHealth();
+
+    expect(metrics).toMatchObject({
+      totalDeliveries: 100,
+      successRate: 0.93,
+      consecutiveFailures: 5,
+      isHealthy: false,
+    });
+    expect(webhooksService.updateWebhook).toHaveBeenCalledWith('hook', { enabled: false });
+  });
+
   it('does not disable a busy webhook over an outage burst of dead letters', async () => {
     const now = Date.now();
     // A receiver outage of a few minutes dead-letters every event sent during it.
