@@ -127,7 +127,7 @@ describe('WebhookHealthService.checkAllWebhooksHealth', () => {
       totalDeliveries: 12,
       successfulDeliveries: 4,
       failedDeliveries: 8,
-      consecutiveFailures: 2,
+      consecutiveFailures: 0,
       isHealthy: false,
     });
     expect(webhooksService.updateWebhook).toHaveBeenCalledWith('hook', { enabled: false });
@@ -195,7 +195,7 @@ describe('WebhookHealthService.checkAllWebhooksHealth', () => {
     expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
   });
 
-  it('disables a webhook after 5 dead letters in a row even with a high success rate', async () => {
+  it('does not disable a webhook after 5 dead letters in a row when its success rate is high', async () => {
     const now = Date.now();
     const statuses = [...repeat(DeliveryStatus.DEAD_LETTER, 5), ...repeat(DeliveryStatus.SUCCESS, 95)];
     const { service, webhooksService } = setup({}, series(statuses, now - 1000));
@@ -203,7 +203,41 @@ describe('WebhookHealthService.checkAllWebhooksHealth', () => {
     const metrics = await service.getWebhookHealthMetrics('hook');
     await service.checkAllWebhooksHealth();
 
-    expect(metrics).toMatchObject({ successRate: 0.95, failedDeliveries: 5, consecutiveFailures: 5 });
+    expect(metrics).toMatchObject({
+      successRate: 0.95,
+      failedDeliveries: 5,
+      consecutiveFailures: 0,
+      isHealthy: true,
+    });
+    expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
+  });
+
+  it('does not disable a busy webhook over an outage burst of dead letters', async () => {
+    const now = Date.now();
+    // A receiver outage of a few minutes dead-letters every event sent during it.
+    const statuses = [...repeat(DeliveryStatus.DEAD_LETTER, 30), ...repeat(DeliveryStatus.SUCCESS, 70)];
+    const { service, webhooksService } = setup({}, series(statuses, now - 1000));
+
+    const metrics = await service.getWebhookHealthMetrics('hook');
+    await service.checkAllWebhooksHealth();
+
+    expect(metrics).toMatchObject({ successRate: 0.7, consecutiveFailures: 0, isHealthy: true });
+    expect(webhooksService.updateWebhook).not.toHaveBeenCalled();
+  });
+
+  it('disables a persistently failing endpoint whose deliveries end as dead letters', async () => {
+    const now = Date.now();
+    // Newest first: 12 finished, 10 dead letters and 2 successes.
+    const statuses = [
+      ...repeat(DeliveryStatus.DEAD_LETTER, 6), DeliveryStatus.SUCCESS,
+      ...repeat(DeliveryStatus.DEAD_LETTER, 4), DeliveryStatus.SUCCESS,
+    ];
+    const { service, webhooksService } = setup({}, series(statuses, now - 1000));
+
+    const metrics = await service.getWebhookHealthMetrics('hook');
+    await service.checkAllWebhooksHealth();
+
+    expect(metrics).toMatchObject({ totalDeliveries: 12, failedDeliveries: 10, isHealthy: false });
     expect(webhooksService.updateWebhook).toHaveBeenCalledWith('hook', { enabled: false });
   });
 

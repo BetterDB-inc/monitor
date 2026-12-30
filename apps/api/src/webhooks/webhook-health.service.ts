@@ -33,8 +33,11 @@ const FINISHED_STATUSES: ReadonlySet<DeliveryStatus> = new Set([
   DeliveryStatus.DEAD_LETTER,
 ]);
 
-// Deliveries that ended without success. 5xx responses and timeouts end as
-// DEAD_LETTER once their retries run out, so it counts as a failure too.
+// Deliveries that ended without success, for the success-rate rule. 5xx
+// responses and timeouts end as DEAD_LETTER once their retries run out, so it
+// counts as a failure there. The consecutive-failures rule counts only FAILED:
+// a receiver outage of a few minutes dead-letters every event sent during it,
+// and that alone must not disable a busy webhook.
 const FAILURE_STATUSES: ReadonlySet<DeliveryStatus> = new Set([
   DeliveryStatus.FAILED,
   DeliveryStatus.DEAD_LETTER,
@@ -258,7 +261,7 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
 
     let consecutiveFailures = 0;
     for (const delivery of sorted) {
-      if (FAILURE_STATUSES.has(delivery.status)) {
+      if (delivery.status === DeliveryStatus.FAILED) {
         consecutiveFailures++;
       } else if (delivery.status === DeliveryStatus.SUCCESS) {
         break;
