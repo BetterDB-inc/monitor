@@ -182,6 +182,7 @@ export const RESOLVER_BACKED_METRICS: ReadonlySet<MetricType> = new Set([
   MetricType.RESHARD_SHARD_SKEW,
   MetricType.HOT_SHARD,
   MetricType.PRIMARY_WITHOUT_REPLICAS,
+  MetricType.FAILURE_DOMAIN_RISK,
   MetricType.TOPOLOGY_DIVERGENCE,
   MetricType.PARTIAL_MEMBERSHIP,
   MetricType.REPLICA_SLOT_STATE,
@@ -408,10 +409,21 @@ function byEventOrder(a: AnomalyEvent, b: AnomalyEvent): number {
   );
 }
 
+/**
+ * Metrics that raise one event per finding on the same connection, told apart by their dedupe
+ * key: two hosts can each hold too many primaries at once, and each warning recovers on its own.
+ */
+export const SIGNAL_PER_DEDUPE_KEY_METRICS: ReadonlySet<MetricType> = new Set([
+  MetricType.FAILURE_DOMAIN_RISK,
+]);
+
 export function signalKey(event: AnomalyEvent): string {
   const signal = `${sourceKey(event)}\u0000${event.metricType}`;
-  return POINT_IN_TIME_METRICS.has(event.metricType)
-    ? `${signal}\u0000${(event.commands ?? []).join(',')}`
+  if (POINT_IN_TIME_METRICS.has(event.metricType)) {
+    return `${signal}\u0000${(event.commands ?? []).join(',')}`;
+  }
+  return SIGNAL_PER_DEDUPE_KEY_METRICS.has(event.metricType)
+    ? `${signal}\u0000${event.dedupeKey ?? ''}`
     : signal;
 }
 

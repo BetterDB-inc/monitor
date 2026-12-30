@@ -20,6 +20,7 @@ const REPLICA_SUBJECT_METRICS: ReadonlySet<MetricType> = new Set([
 const METRICS_WITHOUT_OWN_NODE: ReadonlySet<MetricType> = new Set([
   MetricType.TOPOLOGY_DIVERGENCE,
   MetricType.PARTIAL_MEMBERSHIP,
+  MetricType.FAILURE_DOMAIN_RISK,
 ]);
 
 interface ShardRead {

@@ -86,6 +86,8 @@ export enum MetricType {
   SLOT_MIGRATION_STUCK = 'slot_migration_stuck',
   PLACEMENT_ACTION = 'placement_action',
   PLACEMENT_ROLLBACK = 'placement_rollback',
+  /** One host or zone whose loss would take the cluster, or every copy of a shard, with it — state-based. */
+  FAILURE_DOMAIN_RISK = 'failure_domain_risk',
 }
 
 /**
@@ -120,6 +122,7 @@ export const METRICS_HANDLED_OUTSIDE_EXTRACTOR: ReadonlySet<MetricType> = new Se
   MetricType.RAFT_HEALTH,
   MetricType.FAILOVER_CHURN,
   MetricType.PRIMARY_WITHOUT_REPLICAS,
+  MetricType.FAILURE_DOMAIN_RISK,
   MetricType.REPL_BUFFER_PRESSURE,
   MetricType.MEMORY_OVERHEAD,
   MetricType.LOAD_SATURATION,
