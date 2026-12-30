@@ -1532,7 +1532,7 @@ To prevent alert fatigue from metrics oscillating around thresholds, BetterDB im
 BetterDB maintains alert state in memory using an LRU cache:
 - **Max alerts:** 10,000 by default. Raise it for large fleets with the `WEBHOOK_ALERT_STATE_MAX` environment variable.
 - **Per-webhook entries:** `memory.critical`, `connection.critical`, `slowlog.threshold`, `replication.lag` and `compliance.alert` keep one entry per event × connection × webhook, so each webhook fires and recovers on its own threshold.
-- **Shared entries:** the other events with hysteresis keep one entry that all subscribed webhooks share: `metric_forecast.limit` per connection × metric, `scaling_readiness.low` per connection, `kv_cache.hit_rate_low` per LMCache engine × model, and `kv_cache.eviction_risk` per connection × reason. When that entry fires, every webhook subscribed to the event receives it. `compliance.alert` also keeps one OTLP entry per connection.
+- **Shared entries:** the other events that keep alert state share one entry among all subscribed webhooks: `metric_forecast.limit` per connection × metric, `scaling_readiness.low` per connection, `kv_cache.hit_rate_low` per LMCache engine × model, and `kv_cache.eviction_risk` per connection × reason. When that entry fires, the alert goes to the enabled webhooks subscribed to the event that have no connection or are scoped to the alert's connection. `compliance.alert` also keeps one OTLP entry per connection.
 - **TTL:** 24 hours. A condition that is still breached after a day re-fires once as a reminder.
 - **Eviction:** Oldest alerts evicted if limit exceeded; an evicted alert that is still breached re-fires on the next poll
 
