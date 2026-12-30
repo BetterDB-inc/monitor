@@ -44,7 +44,7 @@ describe('PosthogProxyController', () => {
     it.each([false, 'false', '0', 'off', 'no'])(
       'refuses without an upstream request when BETTERDB_TELEMETRY=%p',
       async (value) => {
-        const fetchSpy = jest.spyOn(global, 'fetch');
+        const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({} as Response);
         controller = new PosthogProxyController(makeConfig(value));
         const reply = makeReply();
         await controller.proxy(makeReq(), reply as any);
@@ -54,7 +54,7 @@ describe('PosthogProxyController', () => {
     );
 
     it('refuses when the license has forced telemetry off', async () => {
-      const fetchSpy = jest.spyOn(global, 'fetch');
+      const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({} as Response);
       controller = new PosthogProxyController(makeConfig(true), { isTelemetryEnabled: false } as any);
       const reply = makeReply();
       await controller.proxy(makeReq(), reply as any);
