@@ -291,8 +291,3 @@ helm lint charts/betterdb-monitor
 helm plugin install https://github.com/helm-unittest/helm-unittest  # once; Helm 4 also needs --verify=false
 helm unittest charts/betterdb-monitor
 ```
-
-The index commit to master requires the `HELM_PUBLISH_TOKEN` repo secret: a
-fine-grained PAT (contents: read/write on this repo) from a user who bypasses
-the PR-review rule. The workflow commits via GraphQL `createCommitOnBranch`,
-so the commit is GitHub-signed and passes the signed-commits requirement.
