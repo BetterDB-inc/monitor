@@ -17,10 +17,11 @@ function matches(row: Row, where: Record<string, unknown> = {}): boolean {
   });
 }
 
-/** Just enough of Prisma to assert on rows instead of on calls, including rollback. */
+/** Just enough of Prisma to assert on rows instead of on calls, with rollback and advisory locks. */
 class FakePrisma {
   tables: Record<string, Row[]> = { customer: [], subscription: [], license: [] };
   private nextId = 1;
+  private readonly locks = new Map<string, Promise<void>>();
 
   readonly customer = this.table('customer');
   readonly subscription = this.table('subscription');
@@ -28,11 +29,21 @@ class FakePrisma {
 
   async $transaction<T>(run: (tx: this) => Promise<T>): Promise<T> {
     const before = structuredClone(this.tables);
+    const releases: (() => void)[] = [];
+    const tx = Object.assign(Object.create(this), {
+      $executeRaw: async (_sql: TemplateStringsArray, key: string) => {
+        const held = this.locks.get(key);
+        this.locks.set(key, new Promise((release) => releases.push(release)));
+        await held;
+      },
+    });
     try {
-      return await run(this);
+      return await run(tx);
     } catch (error) {
       this.tables = before;
       throw error;
+    } finally {
+      releases.forEach((release) => release());
     }
   }
 
@@ -212,6 +223,49 @@ describe('StripeService', () => {
     remote.set('sub_1', stripeSub('sub_1', 'canceled'));
 
     await service.handleSubscriptionUpdated(stripeSub('sub_1', 'active'), 'evt_late');
+    expect(licenses()).toEqual(['pro off']);
+    expect(prisma.tables.subscription[0].status).toBe('canceled');
+  });
+
+  /** Makes Stripe answer the next request with the state it has now, but only on release. */
+  const delayStripe = () => {
+    const { subscriptions } = (service as unknown as { stripe: Stripe }).stripe;
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const asked = new Promise<void>((resolve) => {
+      vi.spyOn(subscriptions, 'retrieve').mockImplementationOnce((async (id: string) => {
+        const answer = remote.get(id);
+        resolve();
+        await released;
+        return answer;
+      }) as never);
+    });
+    return { asked, release };
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+  it('applies a payment that is reported while the checkout is still being stored', async () => {
+    const stripe = delayStripe();
+    const checkingOut = checkout('hana', stripeSub('sub_1', 'incomplete'));
+    await stripe.asked;
+    const paying = update(stripeSub('sub_1', 'active'));
+    await settle();
+    stripe.release();
+
+    await Promise.all([checkingOut, paying]);
+    expect(licenses()).toEqual(['pro on']);
+  });
+
+  it('keeps a canceled plan off when a slower update read it as active', async () => {
+    await checkout('ivan', stripeSub('sub_1', 'active'));
+    const stripe = delayStripe();
+    const updating = update(stripeSub('sub_1', 'active'));
+    await stripe.asked;
+    const canceling = cancel('sub_1');
+    await settle();
+    stripe.release();
+
+    await Promise.all([updating, canceling]);
     expect(licenses()).toEqual(['pro off']);
     expect(prisma.tables.subscription[0].status).toBe('canceled');
   });

@@ -8,6 +8,9 @@ import { randomBytes } from 'crypto';
 
 const MAX_KEY_GENERATION_ATTEMPTS = 5;
 
+/** Stripe is asked while the locks are held, which can outlast Prisma's default of 5 s. */
+const LOCKED_TRANSACTION = { maxWait: 10_000, timeout: 20_000 };
+
 /** Statuses in which a subscription entitles its customer to a working license. */
 const ENTITLED_STATUSES = [SubscriptionStatus.active, SubscriptionStatus.trialing];
 
@@ -87,26 +90,30 @@ export class StripeService {
       }
     }
 
-    const subscription = await this.stripe.subscriptions.retrieve(subscriptionId);
-    const priceId = subscription.items.data[0].price.id;
-    const tier = this.getTierFromPriceId(priceId);
     const licenseKey = await this.generateUniqueLicenseKey();
     const ownerId = customer.id;
-    const entitled = isEntitled(subscription.status);
 
     // Together or not at all: with the subscription stored and the license missing,
     // Stripe's retry would be skipped above and the customer would pay for nothing.
-    await this.prisma.$transaction(async (tx) => {
+    await this.withSubscriptionLock(subscriptionId, async (tx) => {
+      await this.lock(tx, `customer:${ownerId}`);
+      // Read under the lock: an update that came too early to find the subscription was
+      // dropped, so this has to see the state it reported.
+      const subscription = await this.stripe.subscriptions.retrieve(subscriptionId);
+      const item = subscription.items.data[0];
+      const tier = this.getTierFromPriceId(item.price.id);
+      const entitled = isEntitled(subscription.status);
+
       const created = await tx.subscription.create({
         data: {
           customerId: ownerId,
           stripeSubscriptionId: subscriptionId,
-          stripePriceId: priceId,
+          stripePriceId: item.price.id,
           stripeEventId: eventId,
           tier,
           status: subscription.status as SubscriptionStatus,
-          currentPeriodStart: new Date(subscription.items.data[0].current_period_start * 1000),
-          currentPeriodEnd: new Date(subscription.items.data[0].current_period_end * 1000),
+          currentPeriodStart: new Date(item.current_period_start * 1000),
+          currentPeriodEnd: new Date(item.current_period_end * 1000),
           cancelAtPeriodEnd: subscription.cancel_at_period_end,
         },
       });
@@ -126,31 +133,42 @@ export class StripeService {
   }
 
   async handleSubscriptionUpdated(subscription: Stripe.Subscription, eventId: string) {
-    const dbSub = await this.findUnprocessed(subscription.id, eventId);
-    if (!dbSub) {
-      return;
-    }
-
     // Stripe does not deliver events in order, so this one may describe an older state.
-    const current = await this.stripe.subscriptions.retrieve(subscription.id);
-    await this.syncSubscription(dbSub, current, eventId);
+    await this.syncSubscription(subscription.id, eventId, () =>
+      this.stripe.subscriptions.retrieve(subscription.id),
+    );
   }
 
   async handleSubscriptionDeleted(subscription: Stripe.Subscription, eventId: string) {
-    const dbSub = await this.findUnprocessed(subscription.id, eventId);
-    if (!dbSub) {
-      return;
-    }
+    await this.syncSubscription(subscription.id, eventId, async () => subscription);
+  }
 
-    await this.syncSubscription(dbSub, subscription, eventId);
+  /**
+   * Runs `run` in a transaction that no other event of this subscription can overlap.
+   * The subscription is locked by its Stripe id because it may not be stored yet.
+   */
+  private withSubscriptionLock(
+    stripeSubscriptionId: string,
+    run: (tx: Prisma.TransactionClient) => Promise<void>,
+  ): Promise<void> {
+    return this.prisma.$transaction(async (tx) => {
+      await this.lock(tx, `subscription:${stripeSubscriptionId}`);
+      await run(tx);
+    }, LOCKED_TRANSACTION);
+  }
+
+  /** Held until the transaction ends. Always the subscription first, then its customer. */
+  private async lock(tx: Prisma.TransactionClient, key: string) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`betterdb.stripe:${key}`}))`;
   }
 
   /** The stored subscription, or null when it is unknown or this event was already applied. */
   private async findUnprocessed(
+    tx: Prisma.TransactionClient,
     stripeSubscriptionId: string,
     eventId: string,
   ): Promise<Subscription | null> {
-    const dbSub = await this.prisma.subscription.findUnique({ where: { stripeSubscriptionId } });
+    const dbSub = await tx.subscription.findUnique({ where: { stripeSubscriptionId } });
 
     if (!dbSub) {
       this.logger.error(`Subscription not found: ${stripeSubscriptionId}`);
@@ -163,13 +181,28 @@ export class StripeService {
     return dbSub;
   }
 
-  /** Stores the state Stripe reports and makes the customer's licenses follow it, in one step. */
-  private async syncSubscription(dbSub: Subscription, current: Stripe.Subscription, eventId: string) {
-    const item = current.items.data[0];
-    // A price that is not configured says nothing about the tier, so the customer keeps theirs.
-    const tier = this.findTier(item.price.id) ?? (dbSub.tier as Tier);
+  /**
+   * Stores the state Stripe reports and makes the customer's licenses follow it, in one step.
+   * Both states are read under the locks, so a slow event cannot overwrite a newer one. The
+   * customer is locked too, because their other subscriptions decide about the same licenses.
+   */
+  private async syncSubscription(
+    stripeSubscriptionId: string,
+    eventId: string,
+    readCurrent: () => Promise<Stripe.Subscription>,
+  ) {
+    await this.withSubscriptionLock(stripeSubscriptionId, async (tx) => {
+      const dbSub = await this.findUnprocessed(tx, stripeSubscriptionId, eventId);
+      if (!dbSub) {
+        return;
+      }
+      await this.lock(tx, `customer:${dbSub.customerId}`);
 
-    await this.prisma.$transaction(async (tx) => {
+      const current = await readCurrent();
+      const item = current.items.data[0];
+      // A price that is not configured says nothing about the tier, so the customer keeps theirs.
+      const tier = this.findTier(item.price.id) ?? (dbSub.tier as Tier);
+
       await tx.subscription.update({
         where: { id: dbSub.id },
         data: {
