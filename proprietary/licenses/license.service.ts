@@ -48,6 +48,11 @@ export function boundedMsFromEnv(
   return Math.min(bounds.max, Math.max(bounds.min, Math.round(value)));
 }
 
+/** 16-hex sha256 fingerprint of a credential (license key or cloud tenant). */
+function fingerprintOf(credential: string): string {
+  return createHash('sha256').update(credential).digest('hex').slice(0, 16);
+}
+
 interface CachedEntitlement {
   response: EntitlementResponse;
   cachedAt: number;
@@ -609,6 +614,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
           this.logger.warn('Persisted entitlement token belongs to a different instance — ignoring');
         } else if (persisted.token) {
           const claims = verifyLicenseToken(persisted.token);
+          this.assertTokenBoundToCredential(claims, this.instanceCredential());
           this.source = 'persisted-jwt';
           this.verifiedClaims = claims;
           this.logger.warn(
@@ -693,6 +699,10 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
         if (claims.mode !== 'online') {
           throw new LicenseTokenError('Entitlement server returned a non-online token');
         }
+        this.assertTokenBoundToCredential(
+          claims,
+          licenseKeyOverride ? licenseKeyOverride : this.instanceCredential(),
+        );
         // Version info is only trusted from a verified response — apply it
         // after the signature check so a spoofed/unsigned response can't plant
         // an Update-banner link.
@@ -782,7 +792,29 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
 
   private credentialFingerprint(): string | null {
     const cred = this.instanceCredential();
-    return cred ? createHash('sha256').update(cred).digest('hex').slice(0, 16) : null;
+    return cred ? fingerprintOf(cred) : null;
+  }
+
+  /**
+   * Reject an online token that was not issued to this instance's credential.
+   * A pure keyless instance never receives a paid online token from the real
+   * server, so one arriving there is refused outright. Otherwise the `kfp`
+   * claim (credential fingerprint, signed by the entitlement service) must
+   * match when present.
+   */
+  private assertTokenBoundToCredential(claims: LicenseTokenClaims, credential: string | null): void {
+    if (!credential) {
+      if (claims.tier !== Tier.community) {
+        throw new LicenseTokenError('Paid entitlement token received without a configured license key');
+      }
+      return;
+    }
+    // Tokens issued before the entitlement service added `kfp` carry no
+    // binding and are accepted. Online tokens live at most 7 days, so this can
+    // be made mandatory once every issued token carries the claim.
+    if (claims.kfp !== undefined && claims.kfp !== fingerprintOf(credential)) {
+      throw new LicenseTokenError('Entitlement token was issued for a different license key');
+    }
   }
 
   private persistEntitlementToken(token: string): void {

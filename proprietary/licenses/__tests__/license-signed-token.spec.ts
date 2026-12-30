@@ -68,10 +68,13 @@ describe('LicenseService signed tokens & offline licenses', () => {
     json: jest.fn().mockResolvedValue(data),
   });
 
+  const fingerprint = (credential: string) =>
+    createHash('sha256').update(credential).digest('hex').slice(0, 16);
+
   // Persisted entitlement tokens are stored bound to the key that earned them
   const persistedJwtFile = (token: string, key: string) =>
     JSON.stringify({
-      keyFingerprint: createHash('sha256').update(key).digest('hex').slice(0, 16),
+      keyFingerprint: fingerprint(key),
       token,
     });
 
@@ -965,6 +968,141 @@ describe('LicenseService signed tokens & offline licenses', () => {
         expect(service.getLicenseSource()).not.toBe('persisted-jwt');
       } finally {
         jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('online token binding', () => {
+    it('refuses a paid online token on a keyless instance', async () => {
+      mockFetch.mockResolvedValue(
+        createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null, token: signToken({ tier: Tier.enterprise }) }),
+      );
+
+      const service = await createService();
+      const result = await service.validateLicense();
+
+      expect(result.tier).toBe(Tier.community);
+      expect(service.getLicenseTier()).toBe(Tier.community);
+      expect(service.getVerifiedClaims()).toBeNull();
+      expect(files['license.jwt']).toBeUndefined();
+    });
+
+    it('refuses a paid online token on a keyless instance on refresh too', async () => {
+      mockFetch.mockResolvedValue(
+        createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null, token: signToken({ tier: Tier.enterprise }) }),
+      );
+
+      const service = await createService();
+      const result = await service.refreshLicense();
+
+      expect(result.tier).toBe(Tier.community);
+      expect(service.getLicenseTier()).toBe(Tier.community);
+    });
+
+    it('accepts a token whose kfp matches the configured key', async () => {
+      process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+      const token = signToken({ kfp: fingerprint('valid-license-key-12345') });
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token }));
+
+      const service = await createService();
+      const result = await service.validateLicense();
+
+      expect(result.tier).toBe(Tier.pro);
+      expect(service.getLicenseSource()).toBe('online');
+      expect(JSON.parse(files['license.jwt']).token).toBe(token);
+    });
+
+    it('accepts a token without kfp (issued before the claim existed)', async () => {
+      process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+      mockFetch.mockResolvedValue(
+        createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: signToken() }),
+      );
+
+      const service = await createService();
+      expect((await service.validateLicense()).tier).toBe(Tier.pro);
+    });
+
+    it('rejects a token whose kfp belongs to a different key', async () => {
+      process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+      const token = signToken({ tier: Tier.enterprise, kfp: fingerprint('someone-elses-key-123456') });
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null, token }));
+
+      const service = await createService();
+      const result = await service.validateLicense();
+
+      expect(result.tier).toBe(Tier.community);
+      expect(service.getLicenseTier()).toBe(Tier.community);
+      expect(files['license.jwt']).toBeUndefined();
+    });
+
+    it('rejects a mismatched kfp on key activation', async () => {
+      const token = signToken({ tier: Tier.enterprise, kfp: fingerprint('someone-elses-key-123456') });
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null, token }));
+
+      const service = await createService();
+      const info = await service.activateLicenseKey('new-online-key-123456');
+
+      expect(info.valid).toBe(false);
+      expect(service.getLicenseKey()).toBeNull();
+      expect(service.getLicenseTier()).toBe(Tier.community);
+    });
+
+    it('accepts a matching kfp on key activation', async () => {
+      const token = signToken({ tier: Tier.enterprise, kfp: fingerprint('new-online-key-123456') });
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null, token }));
+
+      const service = await createService();
+      const info = await service.activateLicenseKey('new-online-key-123456');
+
+      expect(info.valid).toBe(true);
+      expect(service.getLicenseTier()).toBe(Tier.enterprise);
+    });
+
+    it('ignores a persisted token whose kfp belongs to a different key', async () => {
+      process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+      files['license.jwt'] = persistedJwtFile(
+        signToken({ kfp: fingerprint('someone-elses-key-123456') }),
+        'valid-license-key-12345',
+      );
+      mockFetch.mockRejectedValue(new Error('network down'));
+
+      const service = await createService();
+      const result = await service.validateLicense();
+
+      expect(result.tier).toBe(Tier.community);
+      expect(service.getLicenseSource()).not.toBe('persisted-jwt');
+    });
+
+    it('binds cloud tokens to the tenant credential', async () => {
+      process.env.CLOUD_MODE = 'true';
+      process.env.DB_SCHEMA = 'tenant_acme';
+      try {
+        mockFetch.mockResolvedValue(
+          createMockResponse({
+            valid: true,
+            tier: 'enterprise',
+            expiresAt: null,
+            token: signToken({ tier: Tier.enterprise, kfp: fingerprint('cloud:tenant_acme') }),
+          }),
+        );
+        const service = await createService();
+        expect((await service.validateLicense()).tier).toBe(Tier.enterprise);
+
+        mockFetch.mockResolvedValue(
+          createMockResponse({
+            valid: true,
+            tier: 'enterprise',
+            expiresAt: null,
+            token: signToken({ tier: Tier.enterprise, kfp: fingerprint('cloud:tenant_other') }),
+          }),
+        );
+        // A fresh install (no persisted grace token) given another tenant's token
+        files = {};
+        const other = await createService();
+        expect((await other.validateLicense()).tier).toBe(Tier.community);
+      } finally {
+        delete process.env.CLOUD_MODE;
+        delete process.env.DB_SCHEMA;
       }
     });
   });
