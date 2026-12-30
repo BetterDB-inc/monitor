@@ -1,5 +1,6 @@
 import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import request from 'supertest';
+import { LicenseService } from '@proprietary/licenses';
 import { createTestApp } from './test-utils';
 
 const POSTHOG_HOST = process.env.POSTHOG_HOST ?? 'https://eu.i.posthog.com';
@@ -14,13 +15,26 @@ function mockPosthog(status: number, body: string) {
 
 describe('PostHog Proxy (E2E)', () => {
   let app: NestFastifyApplication;
+  const savedEnv = {
+    BETTERDB_TELEMETRY: process.env.BETTERDB_TELEMETRY,
+    TELEMETRY_PROVIDER: process.env.TELEMETRY_PROVIDER,
+  };
 
   beforeAll(async () => {
+    // setup-env.ts turns telemetry off for every test, and the relay refuses
+    // requests then. Turn it on for this spec. The noop provider keeps the
+    // app's own telemetry from using the fetch mocks below.
+    process.env.BETTERDB_TELEMETRY = 'true';
+    process.env.TELEMETRY_PROVIDER = 'noop';
     app = await createTestApp();
   });
 
   afterAll(async () => {
     await app.close();
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   });
 
   afterEach(() => {
@@ -100,6 +114,28 @@ describe('PostHog Proxy (E2E)', () => {
         .post('/ingest/e/')
         .send({ event: 'x' })
         .expect(503);
+    });
+  });
+
+  describe('telemetry disabled', () => {
+    it('refuses without an upstream request when BETTERDB_TELEMETRY is turned off', async () => {
+      const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({} as any);
+      process.env.BETTERDB_TELEMETRY = 'off';
+      try {
+        await request(app.getHttpServer()).post('/ingest/e/').send({ event: 'x' }).expect(403);
+      } finally {
+        process.env.BETTERDB_TELEMETRY = 'true';
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('refuses without an upstream request when the license forces telemetry off', async () => {
+      const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({} as any);
+      jest.spyOn(app.get(LicenseService), 'isTelemetryEnabled', 'get').mockReturnValue(false);
+
+      await request(app.getHttpServer()).post('/ingest/e/').send({ event: 'x' }).expect(403);
+
+      expect(fetchSpy).not.toHaveBeenCalled();
     });
   });
 });

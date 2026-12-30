@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, ForbiddenException, Logger } from '@nestjs/common';
 import { promises as dns } from 'dns';
 import { WebhooksService } from '../webhooks.service';
+import { SqliteAdapter } from '../../storage/adapters/sqlite.adapter';
 import { StoragePort } from '../../common/interfaces/storage-port.interface';
 import { ConnectionRegistry } from '../../connections/connection-registry.service';
 import { LicenseService } from '@proprietary/licenses';
@@ -28,6 +29,9 @@ describe('WebhooksService', () => {
 
     connectionRegistry = {
       getDefaultId: jest.fn().mockReturnValue('default-connection-id'),
+      // Every id is a known connection unless a test says otherwise.
+      getConfig: jest.fn((id: string) => ({ id })),
+      list: jest.fn().mockReturnValue([]),
     } as any;
 
     licenseService = {
@@ -925,6 +929,155 @@ describe('WebhooksService', () => {
           })
         );
       });
+    });
+  });
+
+  describe('getWebhooksForAllConnections', () => {
+    it('returns webhooks from every connection and unscoped ones, once each', async () => {
+      (connectionRegistry as any).list = jest.fn().mockReturnValue([{ id: 'conn-a' }, { id: 'conn-b' }]);
+      const global = { id: 'g' } as any;
+      const a = { id: 'a', connectionId: 'conn-a' } as any;
+      const b = { id: 'b', connectionId: 'conn-b' } as any;
+      storageClient.getWebhooksByInstance.mockImplementation(async (connectionId?: string) => {
+        if (connectionId === 'conn-a') return [a, global];
+        if (connectionId === 'conn-b') return [b, global];
+        return [global];
+      });
+
+      const result = await service.getWebhooksForAllConnections();
+
+      expect(result.map((w) => w.id).sort()).toEqual(['a', 'b', 'g']);
+      expect(connectionRegistry.list).toHaveBeenCalledWith({ includeRetired: true });
+      expect(storageClient.getWebhooksByInstance).toHaveBeenCalledWith(undefined);
+    });
+
+    it('returns only webhooks with no connection when no connection exists', async () => {
+      (connectionRegistry as any).list = jest.fn().mockReturnValue([]);
+      connectionRegistry.getDefaultId.mockReturnValue(null);
+      const global = { id: 'g' } as any;
+      storageClient.getWebhooksByInstance.mockImplementation(async (connectionId?: string) =>
+        connectionId === undefined ? [global] : [{ id: `scoped-${connectionId}` } as any],
+      );
+
+      const result = await service.getWebhooksForAllConnections();
+
+      expect(result.map((w) => w.id)).toEqual(['g']);
+      expect(storageClient.getWebhooksByInstance).toHaveBeenCalledTimes(1);
+      expect(storageClient.getWebhooksByInstance).toHaveBeenCalledWith(undefined);
+    });
+  });
+
+  describe('createWebhook connection', () => {
+    const noConnectionMessage = 'Add a connection before creating a webhook';
+    const noDefaultMessage = 'There is no default connection. Send the X-Connection-Id header';
+    const request = {
+      name: 'Hook',
+      url: 'https://example.com/webhook',
+      events: [WebhookEventType.INSTANCE_DOWN],
+    };
+
+    it('rejects an X-Connection-Id the registry does not know with 400 and stores nothing', async () => {
+      process.env.NODE_ENV = 'test';
+      connectionRegistry.getConfig.mockReturnValue(null);
+
+      await expect(service.createWebhook({ ...request, connectionId: 'bogus' })).rejects.toThrow(
+        new BadRequestException('Unknown connection: bogus'),
+      );
+      expect(connectionRegistry.getConfig).toHaveBeenCalledWith('bogus');
+      expect(storageClient.createWebhook).not.toHaveBeenCalled();
+    });
+
+    it('stores a webhook for a known X-Connection-Id', async () => {
+      process.env.NODE_ENV = 'test';
+      connectionRegistry.getConfig.mockImplementation((id?: string) =>
+        id === 'conn-2' ? ({ id: 'conn-2' } as any) : null,
+      );
+      storageClient.createWebhook.mockImplementation(async (input: any) => ({ ...input, id: 'wh' }));
+
+      await service.createWebhook({ ...request, connectionId: 'conn-2' });
+
+      expect(storageClient.createWebhook).toHaveBeenCalledWith(
+        expect.objectContaining({ connectionId: 'conn-2' }),
+      );
+    });
+
+    // The registry never makes an auto-registered or retired cluster member the
+    // default, so with only those there is no default connection.
+    it('needs the header when only auto-registered connections exist, and accepts one of them', async () => {
+      process.env.NODE_ENV = 'test';
+      connectionRegistry.getDefaultId.mockReturnValue(null);
+      connectionRegistry.getConfig.mockImplementation((id?: string) =>
+        id === 'auto-member'
+          ? ({ id: 'auto-member', membership: { origin: 'auto' } } as any)
+          : id === 'retired-member'
+            ? ({ id: 'retired-member', membership: { origin: 'auto', retiredAt: 1 } } as any)
+            : null,
+      );
+      connectionRegistry.list.mockReturnValue([{ id: 'auto-member' } as any]);
+      storageClient.createWebhook.mockImplementation(async (input: any) => ({ ...input, id: 'wh' }));
+
+      await expect(service.createWebhook(request)).rejects.toThrow(
+        new BadRequestException(noDefaultMessage),
+      );
+      expect(storageClient.createWebhook).not.toHaveBeenCalled();
+
+      await service.createWebhook({ ...request, connectionId: 'auto-member' });
+      expect(storageClient.createWebhook).toHaveBeenCalledWith(
+        expect.objectContaining({ connectionId: 'auto-member' }),
+      );
+
+      // A retired member is not listed, but the header still accepts it.
+      await service.createWebhook({ ...request, connectionId: 'retired-member' });
+      expect(storageClient.createWebhook).toHaveBeenCalledWith(
+        expect.objectContaining({ connectionId: 'retired-member' }),
+      );
+    });
+
+    it('rejects with 400 when there is no header and no default connection', async () => {
+      process.env.NODE_ENV = 'test';
+      connectionRegistry.getDefaultId.mockReturnValue(null);
+
+      await expect(
+        service.createWebhook({
+          name: 'No connection',
+          url: 'https://example.com/webhook',
+          events: [WebhookEventType.INSTANCE_DOWN],
+        }),
+      ).rejects.toThrow(new BadRequestException(noConnectionMessage));
+      expect(storageClient.createWebhook).not.toHaveBeenCalled();
+    });
+
+    it('rejects with 400 on real SQLite storage instead of failing the NOT NULL constraint', async () => {
+      process.env.NODE_ENV = 'test';
+      const storage = new SqliteAdapter({ filepath: ':memory:' });
+      await storage.initialize();
+      try {
+        const registry = {
+          getDefaultId: jest.fn().mockReturnValue(null),
+          getConfig: jest.fn((id?: string) => (id === 'conn-1' ? { id: 'conn-1' } : null)),
+          list: jest.fn().mockReturnValue([{ id: 'conn-1' }]),
+        } as any;
+        const sqliteService = new WebhooksService(storage, registry, licenseService);
+
+        await expect(
+          sqliteService.createWebhook({
+            name: 'No connection',
+            url: 'https://example.com/webhook',
+            events: [WebhookEventType.INSTANCE_DOWN],
+          }),
+        ).rejects.toThrow(new BadRequestException(noDefaultMessage));
+
+        // With a connection the same request is stored.
+        const created = await sqliteService.createWebhook({
+          name: 'With connection',
+          url: 'https://example.com/webhook',
+          events: [WebhookEventType.INSTANCE_DOWN],
+          connectionId: 'conn-1',
+        });
+        expect((await storage.getWebhook(created.id))?.connectionId).toBe('conn-1');
+      } finally {
+        await storage.close();
+      }
     });
   });
 });

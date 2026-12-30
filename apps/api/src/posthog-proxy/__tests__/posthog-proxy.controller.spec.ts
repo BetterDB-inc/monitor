@@ -33,10 +33,41 @@ function mockFetchResponse(status: number, body: string, contentType = 'applicat
 
 describe('PosthogProxyController', () => {
   let controller: PosthogProxyController;
+  const makeConfig = (telemetry?: unknown) => ({ get: jest.fn().mockReturnValue(telemetry) }) as any;
 
   beforeEach(() => {
-    controller = new PosthogProxyController();
+    controller = new PosthogProxyController(makeConfig(undefined));
     jest.restoreAllMocks();
+  });
+
+  describe('telemetry disabled', () => {
+    it.each([false, 'false', '0', 'off', 'no'])(
+      'refuses without an upstream request when BETTERDB_TELEMETRY=%p',
+      async (value) => {
+        const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({} as Response);
+        controller = new PosthogProxyController(makeConfig(value));
+        const reply = makeReply();
+        await controller.proxy(makeReq(), reply as any);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(reply.status).toHaveBeenCalledWith(403);
+      },
+    );
+
+    it('refuses when the license has forced telemetry off', async () => {
+      const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({} as Response);
+      controller = new PosthogProxyController(makeConfig(true), { isTelemetryEnabled: false } as any);
+      const reply = makeReply();
+      await controller.proxy(makeReq(), reply as any);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(reply.status).toHaveBeenCalledWith(403);
+    });
+
+    it('relays when telemetry is enabled', async () => {
+      const fetchSpy = mockFetchResponse(200, '{}');
+      controller = new PosthogProxyController(makeConfig(true), { isTelemetryEnabled: true } as any);
+      await controller.proxy(makeReq(), makeReply() as any);
+      expect(fetchSpy).toHaveBeenCalled();
+    });
   });
 
   describe('URL routing', () => {

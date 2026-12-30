@@ -96,6 +96,23 @@ export class WebhooksService {
    * Create a new webhook
    */
   async createWebhook(dto: CreateWebhookDto & { connectionId?: string }): Promise<Webhook> {
+    // A webhook always belongs to one connection. An explicit connection must
+    // be one the registry knows (retired cluster members included). With no
+    // header and no default connection there is nothing to attach it to.
+    // Connections can exist without a default, for example only cluster
+    // members that were registered automatically, so the header is needed.
+    if (dto.connectionId && !this.connectionRegistry.getConfig(dto.connectionId)) {
+      throw new BadRequestException(`Unknown connection: ${dto.connectionId}`);
+    }
+    const connectionId = this.resolveConnectionId(dto.connectionId);
+    if (!connectionId) {
+      throw new BadRequestException(
+        this.connectionRegistry.list().length === 0
+          ? 'Add a connection before creating a webhook'
+          : 'There is no default connection. Send the X-Connection-Id header',
+      );
+    }
+
     await this.assertSafeUrl(dto.url);
 
     // Validate event tier access
@@ -129,7 +146,7 @@ export class WebhooksService {
       thresholds: dto.thresholds,
       payloadFormat,
       routingKey: payloadFormat === WebhookPayloadFormat.PAGERDUTY ? dto.routingKey || undefined : undefined,
-      connectionId: this.resolveConnectionId(dto.connectionId),
+      connectionId,
     });
 
     this.logger.log(`Webhook created: ${webhook.id} - ${webhook.name}`);
@@ -161,6 +178,23 @@ export class WebhooksService {
    */
   async getAllWebhooks(connectionId?: string): Promise<Webhook[]> {
     return this.storageClient.getWebhooksByInstance(this.resolveConnectionId(connectionId));
+  }
+
+  /**
+   * Get every webhook across all registered connections, plus webhooks with
+   * no connection. Each webhook appears once.
+   */
+  async getWebhooksForAllConnections(): Promise<Webhook[]> {
+    const connectionIds = this.connectionRegistry.list({ includeRetired: true }).map((c) => c.id);
+    const lists = await Promise.all([
+      this.storageClient.getWebhooksByInstance(undefined),
+      ...connectionIds.map((id) => this.storageClient.getWebhooksByInstance(id)),
+    ]);
+    const byId = new Map<string, Webhook>();
+    for (const webhook of lists.flat()) {
+      if (!byId.has(webhook.id)) byId.set(webhook.id, webhook);
+    }
+    return [...byId.values()];
   }
 
   /**

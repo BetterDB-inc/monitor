@@ -18,6 +18,7 @@ BetterDB can send HTTP POST requests to your endpoints when monitoring events oc
 - [Rate Limiting & Hysteresis](#rate-limiting--hysteresis)
 - [API Reference](#api-reference)
 - [Receivers on a Private Network](#receivers-on-a-private-network)
+- [Automatic Disabling](#automatic-disabling)
 - [Troubleshooting](#troubleshooting)
 
 ## Quick Start
@@ -26,7 +27,12 @@ BetterDB can send HTTP POST requests to your endpoints when monitoring events oc
 
 Only admins can open the Webhooks page.
 
-A webhook belongs to the connection selected in the connection selector when you create it, and receives only that connection's events. A Sentinel's or cluster's node connections and replicas you added are connections of their own: create a webhook for each one you want alerts from.
+A webhook belongs to the connection selected in the connection selector when you create it. It receives that connection's events. Some events also reach the webhooks of other connections:
+
+- [`cluster.failover`](#clusterfailover-pro), [`scale.recommended`](#scalerecommended-pro), [`scale.recommendation_cleared`](#scalerecommendation_cleared-pro) and the [`anomaly.detected`](#anomalydetected-pro) alerts raised for a whole cluster go to the webhooks of every connection of the cluster.
+- Spikes on most nodes of a cluster or Sentinel group are grouped into one finding. Its `anomaly.detected` event, and its `connection.spike` or `latency.spike` event, go to the webhooks of the affected nodes (see [Spikes on most of a cluster](anomaly-detection.md#spikes-on-most-of-a-cluster)).
+
+You need a connection to create a webhook. Through the API, a webhook created without the `X-Connection-Id` header goes to the default connection. Creating one fails with 400 when there is no default connection or the header names an unknown connection. When an older release added connections, it moved existing webhooks to the default connection. A webhook with no connection could only be created afterwards by an older release, on a database whose webhooks table predates connections, while no default connection existed. It receives the events of every connection. A Sentinel's or cluster's node connections and replicas you added are connections of their own: create a webhook for each one you want alerts from.
 
 1. Open **Webhooks** in the sidebar (`/webhooks`).
 2. Click **Create Webhook**.
@@ -306,6 +312,8 @@ X-Webhook-Id: <webhook-id>
 X-Webhook-Delivery-Id: <delivery-id>
 X-Webhook-Event: <event-type>
 ```
+
+The webhook's custom headers are added after these. A custom header with the same name replaces BetterDB's value, including `Content-Type` and the `X-Webhook-*` signature headers. Five names are never sent from custom headers: `Host`, `Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade`.
 
 ### Failing node on cluster alerts
 
@@ -598,13 +606,13 @@ The event is sent once per cluster, not once per registered connection. When sev
 | Recovery: cluster state goes back to `ok` | 1 minute, or sooner when a node that was seen failing again recovers |
 | A replica is promoted | 10 minutes for the same new primary, or as soon as that node is promoted again at a later config epoch |
 
-A state failure and slot failures count as one outage, whichever is seen first and by whichever connection. Nodes do not change state at the same moment: a node that only shows the failure after the recovery was reported is a late view of the same outage, and neither its failure nor its recovery is reported again. An outage and a promotion are separate changes. When one poll sees both, they share one event that lists the reasons of both. When they are seen in different polls, each sends its own event. The old primary coming back as a replica and replicas moving to the new primary belong to that promotion and are not reported again. Connections belong to the same cluster when their `CLUSTER NODES` views share a node that is not flagged `fail`, `fail?`, `noaddr` or `handshake`. A node whose view lists only itself, such as one just removed from the cluster or a fresh node that has not joined yet, is on its own: what it reports goes to global webhooks and to webhooks scoped to its own connection.
+A state failure and slot failures count as one outage, whichever is seen first and by whichever connection. Nodes do not change state at the same moment: a node that only shows the failure after the recovery was reported is a late view of the same outage, and neither its failure nor its recovery is reported again. An outage and a promotion are separate changes. When one poll sees both, they share one event that lists the reasons of both. When they are seen in different polls, each sends its own event. The old primary coming back as a replica and replicas moving to the new primary belong to that promotion and are not reported again. Connections belong to the same cluster when their `CLUSTER NODES` views share a node that is not flagged `fail`, `fail?`, `noaddr` or `handshake`. A node whose view lists only itself, such as one just removed from the cluster or a fresh node that has not joined yet, is on its own: what it reports goes to webhooks scoped to its own connection and to webhooks with no connection.
 
 The event is filed under the seed connection when the connection that saw the change was registered automatically from that seed, also while the seed itself is not connected. Otherwise it is filed under the connection that saw it first. An automatically registered node that reads another cluster than its seed, for example a fresh node that came up at the same address, counts as a connection of that other cluster and not of the seed. The same rule decides which connection the OTLP log record is sent for.
 
 Every webhook of the cluster receives the event once:
 
-- A global webhook and a webhook scoped to the filing connection receive it under the filing connection.
+- A webhook scoped to the filing connection, or one with no connection, receives it under the filing connection.
 - A webhook scoped to any other connection of the same cluster, a second connection you added or an automatically registered node, also receives it. In that delivery `connectionId` and `instance` are the connection the webhook is scoped to; the rest of the payload is the same.
 - A webhook scoped to a connection of another cluster does not receive it.
 
@@ -629,7 +637,7 @@ Every webhook of the cluster receives the event once:
 
 `incidentUrl` opens the incident that holds the event. It is only present when `FRONTEND_URL` is set.
 
-Some checks judge a cluster as a whole, so [one connection raises one alert for all of them](anomaly-detection.md#checks-that-run-once-per-cluster), for example a primary with no slots left in the shard of the primary that owns its slots. As with `cluster.failover`, every webhook of the cluster receives such an alert once: global webhooks and webhooks scoped to the connection the alert is stored under receive it under that connection, and a webhook scoped to any other connection of the cluster also receives it. In that delivery `connectionId` and `instance` are the connection the webhook is scoped to. The rest is the same, including `incidentUrl` and `nodeUrl`, which open the connection the event is stored under. This applies to the `anomaly.detected` delivery only. Other anomaly alerts reach global webhooks and those of their own connection.
+Some checks judge a cluster as a whole, so [one connection raises one alert for all of them](anomaly-detection.md#checks-that-run-once-per-cluster), for example a primary with no slots left in the shard of the primary that owns its slots. As with `cluster.failover`, every webhook of the cluster receives such an alert once: webhooks scoped to the connection the alert is stored under, and webhooks with no connection, receive it under that connection, and a webhook scoped to any other connection of the cluster also receives it. In that delivery `connectionId` and `instance` are the connection the webhook is scoped to. The rest is the same, including `incidentUrl` and `nodeUrl`, which open the connection the event is stored under. For these alerts only the `anomaly.detected` delivery reaches other connections. A grouped spike finding is the other case: its `connection.spike` or `latency.spike` event also reaches the webhooks of the affected nodes (see [Spikes on most of a cluster](anomaly-detection.md#spikes-on-most-of-a-cluster)). Other anomaly alerts reach the webhooks of their own connection and webhooks with no connection.
 
 On a cluster the payload also carries `node` and `nodeUrl` for an event that is about one node (see [Failing node on cluster alerts](#failing-node-on-cluster-alerts)).
 
@@ -1528,7 +1536,9 @@ To prevent alert fatigue from metrics oscillating around thresholds, BetterDB im
 ### Alert State Tracking
 
 BetterDB maintains alert state in memory using an LRU cache:
-- **Max alerts:** 10,000 by default, one entry per alert type × connection × webhook (plus one OTLP compliance entry per connection). Raise it for large fleets with the `WEBHOOK_ALERT_STATE_MAX` environment variable.
+- **Max alerts:** 10,000 by default. Raise it for large fleets with the `WEBHOOK_ALERT_STATE_MAX` environment variable.
+- **Per-webhook entries:** `memory.critical`, `connection.critical`, `slowlog.threshold`, `replication.lag` and `compliance.alert` keep one entry per event × connection × webhook, so each webhook fires and recovers on its own threshold.
+- **Shared entries:** the other events that keep alert state share one entry among all subscribed webhooks: `metric_forecast.limit` per connection × metric, `scaling_readiness.low` per connection, `kv_cache.hit_rate_low` per LMCache engine × model, and `kv_cache.eviction_risk` per connection × reason. When that entry fires, the alert goes to the enabled webhooks subscribed to the event that are scoped to the alert's connection, and to those with no connection (see [Via Web UI](#via-web-ui)). `compliance.alert` also keeps one OTLP entry per connection.
 - **TTL:** 24 hours. A condition that is still breached after a day re-fires once as a reminder.
 - **Eviction:** Oldest alerts evicted if limit exceeded; an evicted alert that is still breached re-fires on the next poll
 
@@ -1842,13 +1852,30 @@ docker run -e WEBHOOK_ALLOWED_PRIVATE_CIDRS=172.17.0.0/16 ... betterdb/monitor
 - Anyone who can create a webhook can make BetterDB send a POST request to anything in the allowlist. List the narrowest CIDR or hostname that works.
 - Allow a hostname only when you control its DNS, such as cluster DNS or a private zone. Whoever controls the DNS for an allowed name decides which private address it reaches. BetterDB checks the address it actually connects to and does not follow redirects, so a name that changes its answer between the check and the request (DNS rebinding) is still held to the allowlist.
 
+## Automatic Disabling
+
+BetterDB checks the health of every webhook on every connection, and of webhooks with no connection. It checks once at startup and then every 5 minutes.
+
+The check reads the webhook's last 100 deliveries. It keeps the finished ones from the last 24 hours, or from the last time the webhook was saved if that is later. Finished means `success`, `failed` or `dead_letter`. Deliveries still `pending` or `retrying` do not count.
+
+An enabled webhook is disabled when either rule holds:
+
+- 5 deliveries in the window ended `failed` since the last successful one. These are permanent failures, such as a 4xx response or a redirect. A `dead_letter` delivery neither counts towards the 5 nor resets the count.
+- At least 10 deliveries have finished in the window and fewer than 50% of them succeeded. Here `failed` and `dead_letter` both count as unsuccessful.
+
+An outage of the receiver ends deliveries as `dead_letter`, so it never adds to the 5 in a row. It does count against the success rate. On a busy webhook, an outage long enough to fill more than half of the last 100 finished deliveries disables it.
+
+If the deliveries cannot be read, or the webhook was saved while the check ran, the webhook is left alone until the next check.
+
+A disabled webhook stays off until an admin turns it back on. Turning it on, or saving any other change, starts a fresh window, so failures from before the save do not disable it again.
+
 ## Troubleshooting
 
 ### Webhook Not Firing
 
 **Check webhook configuration:**
 
-1. Verify webhook is **enabled** (`enabled: true`)
+1. Verify webhook is **enabled** (`enabled: true`). BetterDB turns off a webhook whose deliveries keep failing. See [Automatic Disabling](#automatic-disabling).
 2. Confirm you're subscribed to the event type
 3. Check your license tier includes the event:
    ```bash

@@ -45,9 +45,9 @@ export class WebhooksController {
   @Post()
   @Throttle({ default: { limit: CREATE_WEBHOOK_LIMIT, ttl: THROTTLE_TTL } })
   @ApiOperation({ summary: 'Create a new webhook' })
-  @ApiHeader({ name: CONNECTION_ID_HEADER, required: false, description: 'Connection ID to associate with webhook. If not provided, webhook will be global (fires for all connections).' })
+  @ApiHeader({ name: CONNECTION_ID_HEADER, required: false, description: 'Connection the webhook belongs to. A webhook always belongs to one connection. Without the header the webhook goes to the default connection. The request fails with 400 when there is no default connection or the header names an unknown connection.' })
   @ApiResponse({ status: 201, description: 'Webhook created successfully', type: WebhookDto })
-  @ApiResponse({ status: 400, description: 'Invalid webhook data' })
+  @ApiResponse({ status: 400, description: 'Invalid webhook data, no default connection, or the header names an unknown connection' })
   @ApiResponse({ status: 429, description: 'Too many requests' })
   async createWebhook(
     @Body() dto: CreateWebhookDto,
