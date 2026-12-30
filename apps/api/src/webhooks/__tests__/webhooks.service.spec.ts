@@ -946,5 +946,38 @@ describe('WebhooksService', () => {
       expect(connectionRegistry.list).toHaveBeenCalledWith({ includeRetired: true });
       expect(storageClient.getWebhooksByInstance).toHaveBeenCalledWith(undefined);
     });
+
+    it('returns only webhooks with no connection when no connection exists', async () => {
+      (connectionRegistry as any).list = jest.fn().mockReturnValue([]);
+      connectionRegistry.getDefaultId.mockReturnValue(null);
+      const global = { id: 'g' } as any;
+      storageClient.getWebhooksByInstance.mockImplementation(async (connectionId?: string) =>
+        connectionId === undefined ? [global] : [{ id: `scoped-${connectionId}` } as any],
+      );
+
+      const result = await service.getWebhooksForAllConnections();
+
+      expect(result.map((w) => w.id)).toEqual(['g']);
+      expect(storageClient.getWebhooksByInstance).toHaveBeenCalledTimes(1);
+      expect(storageClient.getWebhooksByInstance).toHaveBeenCalledWith(undefined);
+    });
+  });
+
+  describe('createWebhook with no connection', () => {
+    it('stores no connection when there is no header and no default connection', async () => {
+      process.env.NODE_ENV = 'test';
+      connectionRegistry.getDefaultId.mockReturnValue(null);
+      storageClient.createWebhook.mockImplementation(async (w: any) => ({ ...w, id: 'new' }));
+
+      await service.createWebhook({
+        name: 'No connection',
+        url: 'https://example.com/webhook',
+        events: [WebhookEventType.INSTANCE_DOWN],
+      });
+
+      expect(storageClient.createWebhook).toHaveBeenCalledWith(
+        expect.objectContaining({ connectionId: undefined }),
+      );
+    });
   });
 });
