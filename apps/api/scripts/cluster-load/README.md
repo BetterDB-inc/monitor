@@ -1,8 +1,3 @@
----
-title: Cluster Load Test
-nav_order: 3.9
----
-
 # Cluster Load Test
 
 How much does it cost to monitor a large cluster? This page describes the load
@@ -23,23 +18,9 @@ the pollers send and how long they take.
 - **The API.** The real application, pointed at the first node. Every poller
   runs its real code on its normal interval. Three things around it are stand-ins:
   storage is the in-memory adapter, the cluster is the fake one, and the license
-  server is a local stand-in that answers "Pro" (see below). The `.env` file of
+  server is a local stand-in that answers "Pro". The `.env` file of
   the repository is not read, so the settings a developer keeps there cannot
   change what is measured. Variables exported in the shell still apply.
-
-### License
-
-Large clusters are run by paying customers, so by default the test runs with
-the Pro features switched on. It does that without a real license: a local
-stand-in for the license server answers every check with the Pro tier, and the
-API is started with a placeholder key and `LICENSE_ALLOW_UNSIGNED=true`.
-`--license community` runs without a license instead, and `--license enterprise`
-answers with the Enterprise tier.
-
-Work that only runs with a license: Key Analytics, the KV cache footprint and
-scrape collectors with their alerts, the inference SLA checks, the scaling
-readiness history, and the Pro and Enterprise webhook events. The anomaly
-detectors, latency regression and the config monitor run on every tier.
 
 ### Reply profile
 
@@ -79,7 +60,7 @@ Two setups are run for each size:
 
 - **Seed only.** One registered connection. BetterDB reaches the other nodes
   through cluster discovery.
-- **Every node.** [Cluster auto-registration](cluster-auto-registration.md) is
+- **Every node.** [Cluster auto-registration](../../../../docs/cluster-auto-registration.md) is
   on, so every node becomes its own connection.
 
 ## Running it
