@@ -18,6 +18,7 @@ BetterDB can send HTTP POST requests to your endpoints when monitoring events oc
 - [Rate Limiting & Hysteresis](#rate-limiting--hysteresis)
 - [API Reference](#api-reference)
 - [Receivers on a Private Network](#receivers-on-a-private-network)
+- [Automatic Disabling](#automatic-disabling)
 - [Troubleshooting](#troubleshooting)
 
 ## Quick Start
@@ -1851,13 +1852,28 @@ docker run -e WEBHOOK_ALLOWED_PRIVATE_CIDRS=172.17.0.0/16 ... betterdb/monitor
 - Anyone who can create a webhook can make BetterDB send a POST request to anything in the allowlist. List the narrowest CIDR or hostname that works.
 - Allow a hostname only when you control its DNS, such as cluster DNS or a private zone. Whoever controls the DNS for an allowed name decides which private address it reaches. BetterDB checks the address it actually connects to and does not follow redirects, so a name that changes its answer between the check and the request (DNS rebinding) is still held to the allowlist.
 
+## Automatic Disabling
+
+BetterDB checks the health of every webhook on every connection, and of webhooks with no connection. It checks once at startup and then every 5 minutes.
+
+The check reads the webhook's last 100 deliveries. It keeps the finished ones from the last 24 hours, or from the last time the webhook was saved if that is later. Finished means `success`, `failed` or `dead_letter`. Deliveries still `pending` or `retrying` do not count.
+
+An enabled webhook is disabled when either rule holds:
+
+- 5 deliveries in the window ended `failed` since the last successful one. These are permanent failures, such as a 4xx response or a redirect. A `dead_letter` delivery neither counts towards the 5 nor resets the count, so a short outage of the receiver does not disable a busy webhook.
+- At least 10 deliveries have finished in the window and fewer than 50% of them succeeded. Here `failed` and `dead_letter` both count as unsuccessful.
+
+If the deliveries cannot be read, or the webhook was saved while the check ran, the webhook is left alone until the next check.
+
+A disabled webhook stays off until an admin turns it back on. Turning it on, or saving any other change, starts a fresh window, so failures from before the save do not disable it again.
+
 ## Troubleshooting
 
 ### Webhook Not Firing
 
 **Check webhook configuration:**
 
-1. Verify webhook is **enabled** (`enabled: true`)
+1. Verify webhook is **enabled** (`enabled: true`). BetterDB turns off a webhook whose deliveries keep failing. See [Automatic Disabling](#automatic-disabling).
 2. Confirm you're subscribed to the event type
 3. Check your license tier includes the event:
    ```bash
