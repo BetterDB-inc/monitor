@@ -6,7 +6,7 @@
  */
 import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import request from 'supertest';
-import { createTestApp } from './test-utils';
+import { createTestApp, createTestConnection, deleteTestConnection } from './test-utils';
 
 describe('Connection Isolation (E2E)', () => {
   let app: NestFastifyApplication;
@@ -56,6 +56,14 @@ describe('Connection Isolation (E2E)', () => {
   describe('Webhook Isolation', () => {
     let webhookIdA: string;
     let webhookIdB: string;
+    // A webhook can only be created for a connection the registry knows.
+    let connectionA: string;
+    let connectionB: string;
+
+    beforeAll(async () => {
+      connectionA = await createTestConnection(app, 'Webhook isolation A');
+      connectionB = await createTestConnection(app, 'Webhook isolation B');
+    });
 
     afterAll(async () => {
       // Clean up webhooks created during tests
@@ -65,13 +73,15 @@ describe('Connection Isolation (E2E)', () => {
       if (webhookIdB) {
         await request(app.getHttpServer()).delete(`/webhooks/${webhookIdB}`);
       }
+      await deleteTestConnection(app, connectionA);
+      await deleteTestConnection(app, connectionB);
     });
 
     it('should create webhooks scoped to different connections', async () => {
       // Create webhook for connection A
       const createA = await request(app.getHttpServer())
         .post('/webhooks')
-        .set(CONNECTION_HEADER, CONNECTION_A)
+        .set(CONNECTION_HEADER, connectionA)
         .send({
           name: 'Webhook for Connection A',
           url: 'https://example.com/webhook-a',
@@ -85,7 +95,7 @@ describe('Connection Isolation (E2E)', () => {
       // Create webhook for connection B
       const createB = await request(app.getHttpServer())
         .post('/webhooks')
-        .set(CONNECTION_HEADER, CONNECTION_B)
+        .set(CONNECTION_HEADER, connectionB)
         .send({
           name: 'Webhook for Connection B',
           url: 'https://example.com/webhook-b',
@@ -111,7 +121,7 @@ describe('Connection Isolation (E2E)', () => {
       // Connection A should see its webhook
       const responseA = await request(app.getHttpServer())
         .get('/webhooks')
-        .set(CONNECTION_HEADER, CONNECTION_A)
+        .set(CONNECTION_HEADER, connectionA)
         .expect(200);
 
       const namesA = responseA.body.map((w: { name: string }) => w.name);
@@ -121,7 +131,7 @@ describe('Connection Isolation (E2E)', () => {
       // Connection B should see its webhook
       const responseB = await request(app.getHttpServer())
         .get('/webhooks')
-        .set(CONNECTION_HEADER, CONNECTION_B)
+        .set(CONNECTION_HEADER, connectionB)
         .expect(200);
 
       const namesB = responseB.body.map((w: { name: string }) => w.name);

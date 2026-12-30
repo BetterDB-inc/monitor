@@ -1,13 +1,15 @@
 import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import request from 'supertest';
-import { createTestApp } from './test-utils';
+import { createTestApp, createTestConnection, deleteTestConnection } from './test-utils';
 
 /**
  * This test proves end-to-end that data written with one connection ID
  * does NOT appear when queried with a different connection ID.
  *
- * It uses the webhook CRUD endpoints since they don't require
- * a live Valkey connection — they're purely storage-backed.
+ * It uses the webhook CRUD endpoints, which are storage-backed.
+ * A webhook can only be created for a connection the registry knows,
+ * so each test registers its connections against the test database
+ * and removes them afterwards.
  *
  * Note: The backend uses X-Connection-Id header, NOT ?dbId= query param.
  */
@@ -18,13 +20,24 @@ describe('End-to-End Connection Data Isolation', () => {
     app = await createTestApp();
   });
 
+  const createdConnections: string[] = [];
+
+  async function registerConnection(name: string): Promise<string> {
+    const id = await createTestConnection(app, name);
+    createdConnections.push(id);
+    return id;
+  }
+
   afterAll(async () => {
+    for (const id of createdConnections) {
+      await deleteTestConnection(app, id);
+    }
     await app.close();
   });
 
   it('webhook created on connection A must NOT appear on connection B', async () => {
-    const CONN_A = 'e2e-isolation-test-A';
-    const CONN_B = 'e2e-isolation-test-B';
+    const CONN_A = await registerConnection('e2e-isolation-test-A');
+    const CONN_B = await registerConnection('e2e-isolation-test-B');
 
     // Create webhook on connection A
     const createRes = await request(app.getHttpServer())
@@ -78,9 +91,9 @@ describe('End-to-End Connection Data Isolation', () => {
   });
 
   it('multiple webhooks on different connections stay isolated', async () => {
-    const CONN_A = 'multi-isolation-A';
-    const CONN_B = 'multi-isolation-B';
-    const CONN_C = 'multi-isolation-C';
+    const CONN_A = await registerConnection('multi-isolation-A');
+    const CONN_B = await registerConnection('multi-isolation-B');
+    const CONN_C = await registerConnection('multi-isolation-C');
 
     let webhookA: string | undefined;
     let webhookB: string | undefined;
@@ -95,7 +108,8 @@ describe('End-to-End Connection Data Isolation', () => {
           name: 'Webhook A',
           url: 'https://example.com/a',
           events: ['instance.down'],
-        });
+        })
+        .expect(201);
       webhookA = resA.body?.id;
 
       const resB = await request(app.getHttpServer())
@@ -105,7 +119,8 @@ describe('End-to-End Connection Data Isolation', () => {
           name: 'Webhook B',
           url: 'https://example.com/b',
           events: ['memory.critical'],
-        });
+        })
+        .expect(201);
       webhookB = resB.body?.id;
 
       const resC = await request(app.getHttpServer())
@@ -115,7 +130,8 @@ describe('End-to-End Connection Data Isolation', () => {
           name: 'Webhook C',
           url: 'https://example.com/c',
           events: ['connection.critical'],
-        });
+        })
+        .expect(201);
       webhookC = resC.body?.id;
 
       // Verify each connection only sees its own webhook
