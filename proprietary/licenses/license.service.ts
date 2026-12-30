@@ -725,7 +725,10 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       // validateLicense branches, activateLicenseKey) flows through here —
       // pin the tier to a known value so a cached EntitlementResponse can never
       // key TIER_FEATURES with an undefined tier and crash the read path.
-      return { ...data, tier: parseTier(data.tier, Tier.community) };
+      // A token-less answer that is not valid grants nothing, whatever tier it
+      // names: features are derived from the tier, so it must be community.
+      const tier = data.valid ? parseTier(data.tier, Tier.community) : Tier.community;
+      return { ...data, tier };
     } finally {
       clearTimeout(timeout);
     }

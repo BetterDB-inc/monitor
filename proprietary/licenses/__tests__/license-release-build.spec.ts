@@ -4,7 +4,7 @@ import { generateKeyPairSync } from 'crypto';
 import * as fs from 'fs';
 import * as jwt from 'jsonwebtoken';
 import { LicenseService } from '../license.service';
-import { Tier } from '../types';
+import { Feature, Tier } from '../types';
 
 const mockBuild = { release: true };
 jest.mock('../build-flags', () => ({
@@ -126,7 +126,29 @@ describe('LicenseService in a release build', () => {
     const result = await service.activateLicenseKey('valid-license-key-12345');
 
     expect(result.tier).toBe(Tier.community);
+    expect(result.error).toBe('Entitlement server did not return a signed token');
     expect(JSON.stringify(result)).not.toContain('LICENSE_ALLOW_UNSIGNED');
+  });
+
+  it('grants nothing for an unsigned answer that is not valid but names a paid tier', async () => {
+    mockFetch.mockResolvedValue(response({ valid: false, tier: 'enterprise', expiresAt: null }));
+
+    const service = await createService();
+    const result = await service.validateLicense();
+
+    expect(result.tier).toBe(Tier.community);
+    expect(service.getLicenseTier()).toBe(Tier.community);
+    expect(service.hasFeature(Feature.KEY_ANALYTICS)).toBe(false);
+  });
+
+  it('grants nothing for such an answer on refresh', async () => {
+    mockFetch.mockResolvedValue(response({ valid: false, tier: 'pro', expiresAt: null }));
+
+    const service = await createService();
+    await service.refreshLicense();
+
+    expect(service.getLicenseTier()).toBe(Tier.community);
+    expect(service.hasFeature(Feature.KEY_ANALYTICS)).toBe(false);
   });
 
   it('does not fall back to an unsigned paid answer when the server is unreachable', async () => {
@@ -173,6 +195,16 @@ describe('LicenseService in a release build', () => {
       const result = await service.validateLicense();
 
       expect(result.tier).toBe(Tier.pro);
+    });
+
+    it('grants nothing for an unsigned answer that is not valid, even with LICENSE_ALLOW_UNSIGNED=true', async () => {
+      mockFetch.mockResolvedValue(response({ valid: false, tier: 'enterprise', expiresAt: null }));
+
+      const service = await createService();
+      const result = await service.validateLicense();
+
+      expect(result.tier).toBe(Tier.community);
+      expect(service.hasFeature(Feature.KEY_ANALYTICS)).toBe(false);
     });
 
     it('falls back to the unsigned paid answer when the server is unreachable', async () => {
