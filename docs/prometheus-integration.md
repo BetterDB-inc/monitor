@@ -60,7 +60,7 @@ switch between every BetterDB instance it scrapes, plus a `ds` datasource
 variable and a `job` variable that picks which scrape job to read when the
 same series arrive over more than one path.
 
-See **[the observability pack README](../deploy/observability/README.md)**
+See **[the observability pack README](https://github.com/BetterDB-inc/monitor/blob/master/deploy/observability/README.md)**
 for how to import a dashboard into an existing Grafana, how to point an
 existing OpenTelemetry Collector at the monitor, and how to run the full
 docker-compose demo.

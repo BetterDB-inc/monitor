@@ -21,6 +21,8 @@ docker run -d \
 
 Open [http://localhost:3001](http://localhost:3001) to access the dashboard.
 
+This command keeps data in memory only, so a restart loses users, settings and history. Before you rely on it, see [Getting Started in Production](production-guide).
+
 Running Kubernetes? Install with Helm instead:
 
 ```bash
@@ -33,6 +35,7 @@ helm install betterdb-monitor betterdb/betterdb-monitor \
 ## Documentation
 
 - [Install](install/) — Run BetterDB via Docker, Helm/Kubernetes, the npm CLI, or as an MCP server
+- [Getting Started in Production](production-guide) - Storage, sign-in, alerts and the first pages to check, for standalone, Sentinel, cluster and managed setups
 - [Configuration Reference](configuration) — Environment variables, Docker setup, and runtime settings
 - [User Control](user-control) — Sign-in, roles, invitations, activity log, and personal MCP tokens for self-hosted workspaces
 - [Updating](updating) — How to upgrade to the latest version for each install method (Docker, CLI, Kubernetes)

@@ -111,16 +111,20 @@ If no header is provided, the default connection is used.
 
 ### Webhooks and Connections
 
-Webhooks can be:
+Every webhook belongs to one connection: the one in `X-Connection-Id` when the webhook is created, or the default connection without the header. This is so in the UI and through the API. A webhook receives the events of its own connection only, so to cover several connections, create a webhook on each.
 
-- **Global**: Fire for events from any connection (created without `X-Connection-Id`)
-- **Connection-scoped**: Fire only for events from a specific connection (created with `X-Connection-Id`)
+Some events also reach the webhooks of other connections:
+
+- `cluster.failover`, `scale.recommended`, `scale.recommendation_cleared` and the `anomaly.detected` alerts raised for a whole cluster go to the webhooks of every connection of the cluster.
+- Spikes on most nodes of a cluster or Sentinel group are grouped into one finding, which goes to the webhooks of the affected nodes.
+
+Other events, `placement.*` among them, stay on the connection they are filed under: for a cluster, the connection you added. Subscribe to `cluster.failover` on that connection's webhook only, or it arrives once per connection. A node that comes back at a new address gets a new connection with no webhook.
 
 ```bash
-# Create a webhook that fires for ALL connections
+# Create a webhook for the default connection
 curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
   -H "Content-Type: application/json" \
-  -d '{"name": "Global Alert", "url": "https://...", "events": ["instance.down"]}'
+  -d '{"name": "Default Alert", "url": "https://...", "events": ["instance.down"]}'
 
 # Create a webhook only for production
 curl -b cookies.txt -c cookies.txt -X POST http://localhost:3001/api/webhooks \
@@ -189,7 +193,7 @@ If `DB_HOST` cannot be reached when BetterDB first starts with it, the connectio
 | `STORAGE_AUTH_TOKEN`      | Conditional | -                 | Turso auth token (startup requires it when `STORAGE_URL` uses `libsql://`, and rejects it when `STORAGE_URL` uses `http://`; a hosted `https://` endpoint needs it too but is not checked at startup - see below) |
 | `STORAGE_SQLITE_FILEPATH` | No          | `./data/audit.db` | SQLite database file path (only for `STORAGE_TYPE=sqlite`)                                                                                                                                                        |
 
-**Warning**: `memory` is for development and testing only. Users and sessions live in the process, so a restart loses them, the instance returns to the register screen, and the next visitor claims the owner account. With [`AUTH_BOOTSTRAP_*`](user-control#creating-the-owner-at-startup) set, the owner is created again at every start instead. Use `sqlite` or `postgres` for anything other people can reach.
+**Warning**: `memory` is for development and testing only. Users and sessions live in the process, so a restart loses them, the instance returns to the register screen, and the next visitor claims the owner account. With [`AUTH_BOOTSTRAP_*`](user-control#creating-the-owner-at-startup) set, the owner is created again at every start instead. Use `postgres` (or `sqlite`, outside the default Docker image) for anything other people can reach.
 
 **Note**: `sqlite` writes to a local file through the `better-sqlite3` native module, which is stripped from the `latest` (no-AI) Docker image - use it for local development, or pick `postgres`, `turso`, or `memory` for Docker deployments.
 
@@ -421,18 +425,17 @@ telemetry and update checks are automatically disabled.
 
 You can also paste/upload it at runtime: **Settings → License → “Air-gapped
 environment? Activate an offline license.”** See
-**[Offline & Air-Gapped Licenses](./offline-licenses.md)** for the full flow,
-verification precedence, and key-rotation runbook.
+**[Offline & Air-Gapped Licenses](./offline-licenses.md)** for the full flow
+and verification precedence.
 
 | Variable                        | Required | Default                                        | Description                                                                                                                          |
 | ------------------------------- | -------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `BETTERDB_LICENSE_KEY`          | No       | -                                              | Online license key (Option 1); validated against `ENTITLEMENT_URL`.                                                                  |
 | `BETTERDB_OFFLINE_LICENSE`      | No       | -                                              | Offline license token as a JWT string (Option 2).                                                                                    |
 | `BETTERDB_OFFLINE_LICENSE_FILE` | No       | -                                              | Path to an offline license `.jwt` (Option 2); falls back to `<data-dir>/license-offline.jwt`.                                        |
-| `BETTERDB_DATA_DIR`             | No       | `/app/data` (Docker) / `./data` (local)        | Directory for persisted license state (`license.jwt`, `license-offline.jwt`, `license-clock.json`), written mode `0600`.             |
+| `BETTERDB_DATA_DIR`             | No       | `/app/data` (Docker) / `./data` (local)        | Directory for persisted state: license files (`license.key`, `license.jwt`, `license-offline.jwt`, `license-clock.json`), `instance-id` and `auth-secret`, all written mode `0600`. |
 | `BETTERDB_TELEMETRY`            | No       | `true`                                         | Enable anonymous telemetry (set `false` to disable; force-disabled in air-gapped mode).                                              |
 | `ENTITLEMENT_URL`               | No       | `https://www.betterdb.com/api/v1/entitlements` | Entitlement validation endpoint (Option 1).                                                                                          |
-| `LICENSE_ALLOW_UNSIGNED`        | No       | `false`                                        | Accept unsigned entitlement responses from a legacy server. Use only during migration — an unsigned paid grant is otherwise refused. |
 | `LICENSE_CACHE_TTL_MS`          | No       | `3600000`                                      | License cache TTL (milliseconds)                                                                                                     |
 | `LICENSE_MAX_STALE_MS`          | No       | `604800000`                                    | Maximum stale license age (milliseconds)                                                                                             |
 | `LICENSE_TIMEOUT_MS`            | No       | `10000`                                        | License validation timeout (milliseconds)                                                                                            |
@@ -453,7 +456,7 @@ verification precedence, and key-rotation runbook.
 
 **Telemetry**: BetterDB Monitor collects anonymous usage telemetry to help improve the product. No personally identifiable information is collected. The telemetry includes:
 
-- Instance ID (deterministic hash derived from DB_HOST, DB_PORT, STORAGE_URL, and license key)
+- Instance ID (a hash of DB_HOST, DB_PORT, STORAGE_URL and HOSTNAME, or a random id when none is set, kept in the data directory)
 - Application version
 - Platform and architecture (e.g., linux, x64)
 - Node.js version
@@ -467,10 +470,7 @@ To disable telemetry, set `BETTERDB_TELEMETRY=false` in your environment variabl
 | --------------------------- | -------- | --------- | ------------------------------------------------------ |
 | `VERSION_CHECK_INTERVAL_MS` | No       | `3600000` | Version check interval (milliseconds, default: 1 hour) |
 
-BetterDB Monitor automatically checks for new versions and displays an update banner in the web UI when a newer version is available. Version information is obtained from:
-
-1. **Entitlement server** (piggybacked on license/telemetry requests) - primary source
-2. **GitHub Releases API** - fallback when entitlement data is unavailable
+BetterDB Monitor automatically checks for new versions and displays an update banner in the web UI when a newer version is available. Version information comes from the entitlement server's answer to the license check.
 
 ### Key Analytics (Pro Tier)
 
@@ -542,7 +542,7 @@ docker run -d \
   betterdb/monitor
 ```
 
-**Note**: `STORAGE_TYPE=memory` loses users and sessions on every restart, so the instance returns to the register screen and the next visitor claims the owner account. Use `sqlite` or `postgres` once other people can reach it.
+**Note**: `STORAGE_TYPE=memory` loses users and sessions on every restart, so the instance returns to the register screen and the next visitor claims the owner account. Use `postgres` (or `sqlite`, outside the default Docker image) once other people can reach it.
 
 #### PostgreSQL Storage
 
@@ -592,7 +592,7 @@ docker run -d \
   betterdb/monitor
 ```
 
-**Note**: `STORAGE_TYPE=memory` loses users and sessions on every restart, so the instance returns to the register screen and the next visitor claims the owner account. Use `sqlite` or `postgres` once other people can reach it.
+**Note**: `STORAGE_TYPE=memory` loses users and sessions on every restart, so the instance returns to the register screen and the next visitor claims the owner account. Use `postgres` (or `sqlite`, outside the default Docker image) once other people can reach it.
 
 **Important**: When not using `--network host`, the `-p` flag port mapping must match the `PORT` environment variable (e.g., `-p 8080:8080 -e PORT=8080`).
 
@@ -634,14 +634,18 @@ docker run -d \
   -v /path/to/betterdb-license.jwt:/run/secrets/betterdb-license.jwt:ro \
   -e BETTERDB_OFFLINE_LICENSE_FILE=/run/secrets/betterdb-license.jwt \
   -v betterdb-data:/app/data \
+  -e CVE_ENABLED=false \
+  -e AUTH_BROKER_DISABLED=true \
   -e STORAGE_TYPE=memory \
   betterdb/monitor
 ```
 
-**Note**: `STORAGE_TYPE=memory` loses users and sessions on every restart, so the instance returns to the register screen and the next visitor claims the owner account. Use `sqlite` or `postgres` once other people can reach it.
+**Note**: `STORAGE_TYPE=memory` loses users and sessions on every restart, so the instance returns to the register screen and the next visitor claims the owner account. Use `postgres` (or `sqlite`, outside the default Docker image) once other people can reach it.
 
-No `BETTERDB_LICENSE_KEY` is set, so the monitor runs **fully offline** — no
-outbound requests, telemetry disabled. Verify with
+No `BETTERDB_LICENSE_KEY` is set, so the monitor runs **offline**: no license
+requests, and telemetry disabled. `CVE_ENABLED=false` stops the CVE scan, which
+otherwise still fetches advisories, and `AUTH_BROKER_DISABLED=true` hides the
+Google and GitHub sign-in buttons, which send the browser to betterdb.com. Verify with
 `curl -b cookies.txt -c cookies.txt http://localhost:3001/api/license/status`
 (`source: offline-token`, `mode: offline`, `airGapped: true`); see
 [Authenticating API Requests](#authenticating-api-requests) for the cookie.
@@ -651,7 +655,8 @@ outbound requests, telemetry disabled. Verify with
 Once running, access the web interface at:
 
 - **Web UI**: `http://localhost:3001` (or your custom port)
-- **Health Check**: `http://localhost:3001/api/health`
+- **Liveness**: `http://localhost:3001/api/health/live`
+- **Database health**: `http://localhost:3001/api/health`
 - **Prometheus Metrics**: `http://localhost:3001/api/prometheus/metrics`
 
 ## HTTP Endpoints
@@ -659,8 +664,10 @@ Once running, access the web interface at:
 | Endpoint                  | Description                   |
 | ------------------------- | ----------------------------- |
 | `/`                       | Web UI dashboard              |
-| `/api/health`             | Health check endpoint (waits on the monitored database) |
+| `/api/health`             | Health of one connection's database (see [Health](#health)). Waits on the monitored database, so do not use it as a liveness probe |
 | `/api/health/live`        | Liveness: answers once the API is up. A probe that sends no cookie and no `Authorization` header does not touch storage. With user control on, a request that includes either resolves the caller against storage first, so a stalled database can delay it. Probes must omit both. |
+| `/api/health/detailed`    | `/api/health` plus uptime, license validation, anomaly detection warm-up and config hazards |
+| `/api/health/all`         | Health of every connection, with an overall status. Needs a session when user control is on |
 | `/docs`                   | Swagger/OpenAPI documentation |
 | `/api/prometheus/metrics` | Prometheus metrics endpoint   |
 
@@ -683,7 +690,7 @@ curl -c cookies.txt -X POST http://localhost:3001/api/auth/sign-in/email \
 curl -b cookies.txt -c cookies.txt http://localhost:3001/api/connections
 ```
 
-These routes stay open without a session: `/api/health` (including `/api/health/live`), `/api/version`,
+These routes stay open without a session: `/api/health`, `/api/health/live` and `/api/health/detailed` (but not `/api/health/all`), `/api/version`,
 `/api/system/workspace`, `/api/prometheus/metrics`, the Swagger UI at `/docs`, the `/api/auth` and
 `/api/invite` routes, and reads under `/api/mcp`. Writes under `/api/mcp` that apply
 changes — approving or rejecting cache and memory proposals — need a session too.
@@ -699,9 +706,14 @@ member takes effect within that window rather than on the next request.
 
 ### Health
 
-| Endpoint  | Method | Description                                                    |
-| --------- | ------ | -------------------------------------------------------------- |
-| `/health` | GET    | Health status of API server, Valkey/Redis, and storage backend |
+| Endpoint           | Method | Description |
+| ------------------ | ------ | ----------- |
+| `/health`          | GET    | Health of one connection's database: `X-Connection-Id`, or the default connection. It pings the database with a 5 second timeout, so it waits while the database stalls. It answers `200` with `status` set to `connected`, `disconnected`, `waiting` or `error`; it does not check the storage backend |
+| `/health/live`     | GET    | Liveness of the API process: `{"status":"ok"}`, with no database or storage call. Use it for liveness, startup and readiness probes. The Docker image's health check uses it |
+| `/health/detailed` | GET    | The same as `/health`, plus uptime, license validation, anomaly detection warm-up and config hazards |
+| `/health/all`      | GET    | Every connection's health, with an overall status of `healthy`, `degraded`, `unhealthy` or `waiting`. `waiting` means there is no connection yet, or every connection is an OpenTelemetry connection with no sample yet. Answers `401` without a session when user control is on |
+
+Without a session, when user control is on, `/health` answers with the status only: no host, port, version or capabilities. `/health/detailed` adds only uptime, the timestamp and whether the license is validated.
 
 ### Version
 
@@ -864,11 +876,11 @@ docker port betterdb-monitor
 
 ## Docker Image Details
 
-- **Base Image**: `node:25-alpine`
+- **Base Image**: `node:26-alpine`
 - **Size**: ~188MB (optimized, no build tools)
 - **Platforms**: `linux/amd64`, `linux/arm64`
 - **Contains**: Backend API + Frontend static files (served by Fastify)
-- **Excluded**: SQLite support (use PostgreSQL or Memory storage)
+- **Excluded**: SQLite support (use PostgreSQL, Turso or Memory storage)
 
 ## Health Check
 
@@ -879,4 +891,4 @@ The Docker image includes a built-in health check that runs every 30 seconds:
 docker inspect --format='{{json .State.Health}}' betterdb-monitor
 ```
 
-The health check validates that the HTTP server is responding on the configured `PORT`.
+The health check requests `/api/health/live` on the configured `PORT`, so it validates that the HTTP server is responding, not the monitored database.

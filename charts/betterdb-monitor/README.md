@@ -51,7 +51,7 @@ The full annotated reference is [values.yaml](values.yaml). The ones that matter
 | `ingress.enabled` | `false` | Standard Ingress block (`className`, `hosts`, `tls`). |
 | `auth.bootstrapAdmin.existingSecret` | `""` | Secret with the email and password of the workspace owner to create at first start (see below). |
 | `auth.bootstrapAdmin.emailKey` / `passwordKey` | `email` / `password` | Keys within that Secret. |
-| `persistence.enabled` | `false` | PVC at `/app/data` for license state (see below). |
+| `persistence.enabled` | `false` | PVC at `/app/data` for license state, the instance id and the session secret (see below). |
 | `hyperspikeOperator.enabled` | `false` | Lets BetterDB read the config drift the hyperspike valkey-operator reports and patch `spec.extraConfig` once an admin approves. Gives the chart's ServiceAccount, per namespace listed, a Role with `get` and `patch` on the listed Valkey resources only. RBAC cannot limit `patch` to one field, so the ServiceAccount could change any part of those resources; BetterDB only ever patches `spec.extraConfig`. See [docs/actions.md](../../docs/actions.md#fix-drift-the-valkey-operator-reports). |
 | `hyperspikeOperator.valkeys` | `[]` | The Valkey resources BetterDB may read and patch, each `{namespace, name}`. Also needs `BETTERDB_CONFIG_ACTIONS=true` in `extraEnv` and `storage.type=postgres`. |
 | `podMemoryLimits.enabled` | `true` | Lets BetterDB read the memory limit of the pods the Valkey nodes it monitors run in, so the fork memory check is judged against the container's limit and not the host's RAM. Gives the chart's ServiceAccount a Role with `list` on pods and endpoint slices only. A pod is found by a node's pod IP, its name behind a headless Service, or the name of its Service. Set `false` where the installer may not create RBAC objects; BetterDB then keeps the host's RAM. See [docs/install/kubernetes.md](../../docs/install/kubernetes.md#memory-limits-of-the-monitored-pods). |
@@ -151,9 +151,11 @@ Two different kinds of state, two different knobs:
   backend. The default `storage.type=memory` keeps it in the pod — fine for
   trying things out, gone on restart. Point `storage.type=postgres` +
   `storage.url` at a PostgreSQL instance for durable history.
-- **License state** (offline tokens, the online outage-grace token) lives on
-  disk under `/app/data`. `persistence.enabled=true` gives it a PVC so paid
-  tiers survive pod rescheduling. The pod runs as UID 1001 and the chart sets
+- **License state** (offline tokens, the online outage-grace token), the
+  instance id and, unless `AUTH_SECRET` is set, the secret that signs sessions
+  and self-hosted Agent tokens live on disk under `/app/data`. `persistence.enabled=true` gives them a PVC
+  so paid tiers survive pod rescheduling and a restart does not sign everyone
+  out. The pod runs as UID 1001 and the chart sets
   `fsGroup: 1001`, so the volume is writable out of the box.
 
 ## Creating the owner at startup
@@ -217,8 +219,11 @@ helm upgrade betterdb-monitor betterdb/betterdb-monitor -n betterdb --reuse-valu
   --set persistence.enabled=true
 ```
 
-With an offline token and no online key, the monitor makes zero outbound
-requests. See [docs/offline-licenses.md](../../docs/offline-licenses.md).
+With an offline token and no online key, the monitor sends no license or
+telemetry requests. The CVE scan still fetches advisories from the internet
+unless you also set `CVE_ENABLED=false` in `extraEnv`. Set
+`AUTH_BROKER_DISABLED=true` there too, to hide the Google and GitHub sign-in
+buttons, which send the browser to betterdb.com. See [docs/offline-licenses.md](../../docs/offline-licenses.md).
 
 ## Upgrade
 
@@ -291,8 +296,3 @@ helm lint charts/betterdb-monitor
 helm plugin install https://github.com/helm-unittest/helm-unittest  # once; Helm 4 also needs --verify=false
 helm unittest charts/betterdb-monitor
 ```
-
-The index commit to master requires the `HELM_PUBLISH_TOKEN` repo secret: a
-fine-grained PAT (contents: read/write on this repo) from a user who bypasses
-the PR-review rule. The workflow commits via GraphQL `createCommitOnBranch`,
-so the commit is GitHub-signed and passes the signed-commits requirement.
