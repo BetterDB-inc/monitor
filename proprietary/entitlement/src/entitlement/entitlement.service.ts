@@ -2,7 +2,7 @@ import { Injectable, Logger, UnauthorizedException, ServiceUnavailableException 
 import { PrismaService } from '../prisma/prisma.service';
 import { Tier, parseTier } from '@betterdb/shared';
 import type { EntitlementResponse, EntitlementRequest } from '@betterdb/shared';
-import { LicenseSigningService } from './license-signing.service';
+import { LicenseSigningService, credentialFingerprint } from './license-signing.service';
 
 // Online entitlement tokens double as the monitor's tamper-proof stale-cache
 // fallback, so their lifetime mirrors the monitor's LICENSE_MAX_STALE_MS (7d).
@@ -85,6 +85,8 @@ export class EntitlementService {
             instanceLimit: 999999,
             mode: 'online',
             licenseExpiresAt: null, // cloud enterprise grants are perpetual
+            // The monitor's credential for a keyless cloud tenant
+            keyFingerprint: credentialFingerprint(`cloud:${tenantId}`),
           },
           new Date(Date.now() + ONLINE_TOKEN_TTL_MS),
         );
@@ -187,6 +189,7 @@ export class EntitlementService {
             instanceLimit: license.instanceLimit,
             mode: 'online',
             licenseExpiresAt: license.expiresAt ?? null,
+            keyFingerprint: credentialFingerprint(licenseKey),
           },
           new Date(Math.min(...expiryCandidates)),
         );

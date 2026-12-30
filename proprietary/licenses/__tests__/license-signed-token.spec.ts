@@ -1,9 +1,10 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
+import { Logger } from '@nestjs/common';
 import { generateKeyPairSync, createHash } from 'crypto';
 import * as fs from 'fs';
 import * as jwt from 'jsonwebtoken';
-import { LicenseService } from '../license.service';
+import { LicenseService, boundedMsFromEnv } from '../license.service';
 import { Tier } from '../types';
 
 // Swap the embedded production keys for a test keypair (lazy getter so the
@@ -68,18 +69,21 @@ describe('LicenseService signed tokens & offline licenses', () => {
     json: jest.fn().mockResolvedValue(data),
   });
 
+  const fingerprint = (credential: string) =>
+    createHash('sha256').update(credential).digest('hex').slice(0, 16);
+
   // Persisted entitlement tokens are stored bound to the key that earned them
   const persistedJwtFile = (token: string, key: string) =>
     JSON.stringify({
-      keyFingerprint: createHash('sha256').update(key).digest('hex').slice(0, 16),
+      keyFingerprint: fingerprint(key),
       token,
     });
 
-  const createService = async (): Promise<LicenseService> => {
+  const createService = async (config: Record<string, unknown> = {}): Promise<LicenseService> => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         LicenseService,
-        { provide: ConfigService, useValue: { get: jest.fn() } },
+        { provide: ConfigService, useValue: { get: jest.fn((key: string) => config[key]) } },
         { provide: 'TELEMETRY_CLIENT', useValue: { capture: jest.fn() } },
       ],
     }).compile();
@@ -879,6 +883,437 @@ describe('LicenseService signed tokens & offline licenses', () => {
       await service.onModuleInit();
 
       expect(service.isClockRollbackSuspected()).toBe(false);
+      service.onModuleDestroy();
+    });
+  });
+
+  describe('cache lifetime', () => {
+    it.each([
+      [undefined, 3_600_000],
+      ['', 3_600_000],
+      ['abc', 3_600_000],
+      ['-5', 60_000],
+      ['1e12', 3_600_000],
+      ['3.6e6', 3_600_000],
+      ['120000', 120_000],
+    ])('reads LICENSE_CACHE_TTL_MS=%p as %p', (raw, expected) => {
+      expect(boundedMsFromEnv(raw, { fallback: 3_600_000, min: 60_000, max: 3_600_000 })).toBe(expected);
+    });
+
+    it('clamps a huge cache TTL so a revoked key drops to community at the next re-validation', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.LICENSE_CACHE_TTL_MS = '999999999999'; // ~31 years
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: signToken({}, { expiresIn: '30d' }) }),
+        );
+
+        const service = await createService();
+        await service.onModuleInit();
+        await service.validationPromise;
+        expect(service.getLicenseTier()).toBe(Tier.pro);
+
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: false, tier: 'community', expiresAt: null, error: 'License has been deactivated' }),
+        );
+        // Two heartbeat intervals (default 1h): the cache must have expired by then
+        await jest.advanceTimersByTimeAsync(2 * 3_600_000 + 1000);
+
+        expect(service.getLicenseTier()).toBe(Tier.community);
+        service.onModuleDestroy();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not serve the cache past the online token exp', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: signToken({}, { expiresIn: '60s' }) }),
+        );
+
+        const service = await createService();
+        expect((await service.validateLicense()).tier).toBe(Tier.pro);
+
+        // Well within the 1h cache TTL, but past the token's exp
+        jest.setSystemTime(Date.now() + 2 * 60 * 1000);
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: false, tier: 'community', expiresAt: null, error: 'License has expired' }),
+        );
+
+        const result = await service.validateLicense();
+        expect(result.tier).toBe(Tier.community);
+        expect(service.getLicenseTier()).toBe(Tier.community);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not serve the cache past a persisted token exp', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        files['license.jwt'] = persistedJwtFile(signToken({}, { expiresIn: '60s' }), 'valid-license-key-12345');
+        mockFetch.mockRejectedValue(new Error('network down'));
+
+        const service = await createService();
+        expect((await service.validateLicense()).tier).toBe(Tier.pro);
+        expect(service.getLicenseSource()).toBe('persisted-jwt');
+
+        jest.setSystemTime(Date.now() + 2 * 60 * 1000);
+        const result = await service.validateLicense();
+        expect(result.tier).toBe(Tier.community);
+        expect(service.getLicenseSource()).not.toBe('persisted-jwt');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('signed token expiry on the read path', () => {
+    it('serves community once the online token expires, without waiting for a heartbeat', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: signToken({}, { expiresIn: '60s' }) }),
+        );
+
+        const service = await createService();
+        expect((await service.validateLicense()).tier).toBe(Tier.pro);
+        const callsBefore = mockFetch.mock.calls.length;
+
+        mockFetch.mockRejectedValue(new Error('network down'));
+        jest.setSystemTime(Date.now() + 2 * 60 * 1000);
+
+        expect(service.hasFeature('anomalyDetection')).toBe(false);
+        expect(service.getLicenseTier()).toBe(Tier.community);
+        expect((await service.ensureValidated()).tier).toBe(Tier.community);
+        expect(service.getVerifiedClaims()).toBeNull();
+        // The expiry also asks the server again
+        expect(mockFetch.mock.calls.length).toBe(callsBefore + 1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('serves community once a persisted token expires', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        files['license.jwt'] = persistedJwtFile(signToken({}, { expiresIn: '60s' }), 'valid-license-key-12345');
+        mockFetch.mockRejectedValue(new Error('network down'));
+
+        const service = await createService();
+        expect((await service.validateLicense()).tier).toBe(Tier.pro);
+        expect(service.getLicenseSource()).toBe('persisted-jwt');
+
+        jest.setSystemTime(Date.now() + 2 * 60 * 1000);
+        expect(service.getLicenseInfo().tier).toBe(Tier.community);
+        expect(service.getLicenseSource()).toBe('community');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('drops a revoked key once its token expires, even with a long heartbeat interval', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: signToken({}, { expiresIn: '2h' }) }),
+        );
+
+        const service = await createService({ VERSION_CHECK_INTERVAL_MS: 86_400_000 });
+        await service.onModuleInit();
+        await service.validationPromise;
+        expect(service.getLicenseTier()).toBe(Tier.pro);
+
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: false, tier: 'community', expiresAt: null, error: 'License has been deactivated' }),
+        );
+        await jest.advanceTimersByTimeAsync(2 * 3_600_000 + 1000);
+
+        expect(service.getLicenseTier()).toBe(Tier.community);
+        service.onModuleDestroy();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('heartbeat cadence', () => {
+    it('re-validates every hour with default settings when the fetch takes time', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        process.env.BETTERDB_TELEMETRY = 'false';
+        mockFetch.mockImplementation(
+          () =>
+            new Promise((resolve) =>
+              setTimeout(
+                () =>
+                  resolve(
+                    createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: signToken() }),
+                  ),
+                5_000,
+              ),
+            ),
+        );
+
+        const service = await createService();
+        await service.onModuleInit();
+        await jest.advanceTimersByTimeAsync(5_000);
+        await service.validationPromise;
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+
+        // Boot finished at +5s; each heartbeat (+1h, +2h, +3h) must reach the server
+        for (let hour = 1; hour <= 3; hour++) {
+          await jest.advanceTimersByTimeAsync(3_600_000);
+          expect(mockFetch).toHaveBeenCalledTimes(1 + hour);
+        }
+        service.onModuleDestroy();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('clamps a version check interval above the timer limit instead of firing every millisecond', async () => {
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+        process.env.BETTERDB_TELEMETRY = 'false';
+        mockFetch.mockResolvedValue(
+          createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: signToken() }),
+        );
+
+        const service = await createService({ VERSION_CHECK_INTERVAL_MS: 3_000_000_000 });
+        expect(service.getVersionInfo().versionCheckIntervalMs).toBe(86_400_000);
+        await service.onModuleInit();
+        await service.validationPromise;
+        const afterBoot = mockFetch.mock.calls.length;
+
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(mockFetch.mock.calls.length).toBe(afterBoot);
+        service.onModuleDestroy();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('warns once when a timing setting is clamped', async () => {
+      process.env.LICENSE_CACHE_TTL_MS = '86400000';
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      try {
+        await createService();
+        const messages = warn.mock.calls.map(([m]) => String(m));
+        expect(messages).toContain('LICENSE_CACHE_TTL_MS=86400000 is above the 1 hour limit; using 3600000');
+        expect(messages.filter((m) => m.startsWith('LICENSE_CACHE_TTL_MS'))).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
+  describe('online token binding', () => {
+    it('checks an in-flight token against the credential it was requested with', async () => {
+      process.env.CLOUD_MODE = 'true';
+      process.env.DB_SCHEMA = 'tenant_acme';
+      const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      try {
+        let release: (value: unknown) => void = () => undefined;
+        mockFetch.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              release = resolve;
+            }),
+        );
+        const service = await createService();
+        const inFlight = service.validateLicense();
+        // Let checkOnline reach fetch before the key changes
+        await new Promise((resolve) => setImmediate(resolve));
+
+        const keyToken = signToken({ kfp: fingerprint('new-license-key-6789') });
+        mockFetch.mockResolvedValueOnce(
+          createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: keyToken }),
+        );
+        expect((await service.activateLicenseKey('new-license-key-6789')).tier).toBe(Tier.pro);
+
+        release(
+          createMockResponse({
+            valid: true,
+            tier: 'enterprise',
+            expiresAt: null,
+            token: signToken({ tier: Tier.enterprise, kfp: fingerprint('cloud:tenant_acme') }),
+          }),
+        );
+        await inFlight;
+
+        const messages = error.mock.calls.map(([m]) => String(m));
+        expect(messages.some((m) => m.includes('different license key'))).toBe(false);
+        expect(service.getLicenseTier()).toBe(Tier.pro);
+        expect(JSON.parse(files['license.jwt']).token).toBe(keyToken);
+      } finally {
+        error.mockRestore();
+        delete process.env.CLOUD_MODE;
+        delete process.env.DB_SCHEMA;
+      }
+    });
+
+    it('refuses a paid online token on a keyless instance', async () => {
+      mockFetch.mockResolvedValue(
+        createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null, token: signToken({ tier: Tier.enterprise }) }),
+      );
+
+      const service = await createService();
+      const result = await service.validateLicense();
+
+      expect(result.tier).toBe(Tier.community);
+      expect(service.getLicenseTier()).toBe(Tier.community);
+      expect(service.getVerifiedClaims()).toBeNull();
+      expect(files['license.jwt']).toBeUndefined();
+    });
+
+    it('refuses a paid online token on a keyless instance on refresh too', async () => {
+      mockFetch.mockResolvedValue(
+        createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null, token: signToken({ tier: Tier.enterprise }) }),
+      );
+
+      const service = await createService();
+      const result = await service.refreshLicense();
+
+      expect(result.tier).toBe(Tier.community);
+      expect(service.getLicenseTier()).toBe(Tier.community);
+    });
+
+    it('accepts a token whose kfp matches the configured key', async () => {
+      process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+      const token = signToken({ kfp: fingerprint('valid-license-key-12345') });
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token }));
+
+      const service = await createService();
+      const result = await service.validateLicense();
+
+      expect(result.tier).toBe(Tier.pro);
+      expect(service.getLicenseSource()).toBe('online');
+      expect(JSON.parse(files['license.jwt']).token).toBe(token);
+    });
+
+    it('accepts a token without kfp (issued before the claim existed)', async () => {
+      process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+      mockFetch.mockResolvedValue(
+        createMockResponse({ valid: true, tier: 'pro', expiresAt: null, token: signToken() }),
+      );
+
+      const service = await createService();
+      expect((await service.validateLicense()).tier).toBe(Tier.pro);
+    });
+
+    it('rejects a token whose kfp belongs to a different key', async () => {
+      process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+      const token = signToken({ tier: Tier.enterprise, kfp: fingerprint('someone-elses-key-123456') });
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null, token }));
+
+      const service = await createService();
+      const result = await service.validateLicense();
+
+      expect(result.tier).toBe(Tier.community);
+      expect(service.getLicenseTier()).toBe(Tier.community);
+      expect(files['license.jwt']).toBeUndefined();
+    });
+
+    it('rejects a mismatched kfp on key activation', async () => {
+      const token = signToken({ tier: Tier.enterprise, kfp: fingerprint('someone-elses-key-123456') });
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null, token }));
+
+      const service = await createService();
+      const info = await service.activateLicenseKey('new-online-key-123456');
+
+      expect(info.valid).toBe(false);
+      expect(service.getLicenseKey()).toBeNull();
+      expect(service.getLicenseTier()).toBe(Tier.community);
+    });
+
+    it('accepts a matching kfp on key activation', async () => {
+      const token = signToken({ tier: Tier.enterprise, kfp: fingerprint('new-online-key-123456') });
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'enterprise', expiresAt: null, token }));
+
+      const service = await createService();
+      const info = await service.activateLicenseKey('new-online-key-123456');
+
+      expect(info.valid).toBe(true);
+      expect(service.getLicenseTier()).toBe(Tier.enterprise);
+    });
+
+    it('ignores a persisted token whose kfp belongs to a different key', async () => {
+      process.env.BETTERDB_LICENSE_KEY = 'valid-license-key-12345';
+      files['license.jwt'] = persistedJwtFile(
+        signToken({ kfp: fingerprint('someone-elses-key-123456') }),
+        'valid-license-key-12345',
+      );
+      mockFetch.mockRejectedValue(new Error('network down'));
+
+      const service = await createService();
+      const result = await service.validateLicense();
+
+      expect(result.tier).toBe(Tier.community);
+      expect(service.getLicenseSource()).not.toBe('persisted-jwt');
+    });
+
+    it('binds cloud tokens to the tenant credential', async () => {
+      process.env.CLOUD_MODE = 'true';
+      process.env.DB_SCHEMA = 'tenant_acme';
+      try {
+        mockFetch.mockResolvedValue(
+          createMockResponse({
+            valid: true,
+            tier: 'enterprise',
+            expiresAt: null,
+            token: signToken({ tier: Tier.enterprise, kfp: fingerprint('cloud:tenant_acme') }),
+          }),
+        );
+        const service = await createService();
+        expect((await service.validateLicense()).tier).toBe(Tier.enterprise);
+
+        mockFetch.mockResolvedValue(
+          createMockResponse({
+            valid: true,
+            tier: 'enterprise',
+            expiresAt: null,
+            token: signToken({ tier: Tier.enterprise, kfp: fingerprint('cloud:tenant_other') }),
+          }),
+        );
+        // A fresh install (no persisted grace token) given another tenant's token
+        files = {};
+        const other = await createService();
+        expect((await other.validateLicense()).tier).toBe(Tier.community);
+      } finally {
+        delete process.env.CLOUD_MODE;
+        delete process.env.DB_SCHEMA;
+      }
+    });
+  });
+
+  describe('activateLicenseKey with an offline license loaded', () => {
+    it('keeps the offline license when the activated key resolves to community', async () => {
+      process.env.BETTERDB_OFFLINE_LICENSE = signToken({ mode: 'offline', tier: Tier.enterprise });
+
+      const service = await createService();
+      await service.onModuleInit();
+      expect(service.isAirGapped()).toBe(true);
+
+      mockFetch.mockResolvedValue(createMockResponse({ valid: true, tier: 'community', expiresAt: null }));
+      const info = await service.activateLicenseKey('community-key-1234567');
+
+      expect(info.valid).toBe(true);
+      expect(info.tier).toBe(Tier.enterprise);
+      expect(service.getLicenseTier()).toBe(Tier.enterprise);
+      expect(service.getLicenseSource()).toBe('offline-token');
+      expect(service.getVerifiedClaims()?.mode).toBe('offline');
+      expect(service.getLicenseKey()).toBe('community-key-1234567');
       service.onModuleDestroy();
     });
   });

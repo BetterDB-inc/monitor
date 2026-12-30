@@ -57,6 +57,9 @@ export function verifyLicenseToken(
   if (payload.mode !== 'online' && payload.mode !== 'offline') {
     throw new LicenseTokenError('License token carries an unknown mode');
   }
+  if (payload.kfp !== undefined && typeof payload.kfp !== 'string') {
+    throw new LicenseTokenError('License token carries a malformed key binding');
+  }
 
   return {
     iss: payload.iss as string,
@@ -68,6 +71,7 @@ export function verifyLicenseToken(
     instanceLimit: typeof payload.instanceLimit === 'number' ? payload.instanceLimit : 1,
     mode: payload.mode,
     licenseExpiresAt: payload.licenseExpiresAt as string | null | undefined,
+    kfp: payload.kfp as string | undefined,
     iat: payload.iat as number,
     exp: payload.exp,
   };

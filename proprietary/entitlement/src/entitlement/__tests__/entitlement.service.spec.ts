@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
 import { Test, TestingModule } from '@nestjs/testing';
+import { createHash } from 'crypto';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { EntitlementService } from '../entitlement.service';
 import { LicenseSigningService } from '../license-signing.service';
@@ -140,6 +141,8 @@ describe('EntitlementService', () => {
           licenseId: 'cloud-tenant:tenant_acme',
           tier: Tier.enterprise,
           mode: 'online',
+          // bound to the monitor's cloud credential, `cloud:<tenant>`
+          keyFingerprint: createHash('sha256').update('cloud:tenant_acme').digest('hex').slice(0, 16),
         }),
         expect.any(Date),
       );
@@ -296,6 +299,8 @@ describe('EntitlementService', () => {
           mode: 'online',
           // the license's real expiry rides as its own claim, not the token exp
           licenseExpiresAt: expiresAt,
+          // bound to the key that asked, as a fingerprint (the key itself is not carried)
+          keyFingerprint: createHash('sha256').update('valid-license-key-12345').digest('hex').slice(0, 16),
         }),
         expect.any(Date),
       );

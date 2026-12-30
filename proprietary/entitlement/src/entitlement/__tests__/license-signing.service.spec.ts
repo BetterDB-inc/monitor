@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { generateKeyPairSync } from 'crypto';
+import { generateKeyPairSync, createHash } from 'crypto';
 import * as jwt from 'jsonwebtoken';
 import { Tier, TIER_FEATURES, LICENSE_JWT_ISSUER } from '@betterdb/shared';
-import { LicenseSigningService } from '../license-signing.service';
+import { LicenseSigningService, credentialFingerprint } from '../license-signing.service';
 
 describe('LicenseSigningService', () => {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', {
@@ -125,6 +125,27 @@ describe('LicenseSigningService', () => {
     const header = jwt.decode(signed.token, { complete: true })!.header;
     expect(header.alg).toBe('RS256');
     expect(header.kid).toBe('lic-test');
+  });
+
+  it('signs the key fingerprint as the kfp claim when given, and omits it otherwise', () => {
+    const service = configuredService();
+    const base = { licenseId: 'l1', tier: Tier.pro, instanceLimit: 1, mode: 'online' as const, licenseExpiresAt: null };
+    const expiresAt = new Date(Date.now() + 60 * 1000);
+
+    const bound = service.signLicenseToken(
+      { ...base, keyFingerprint: credentialFingerprint('valid-license-key-12345') },
+      expiresAt,
+    );
+    const boundClaims = jwt.verify(bound.token, publicKey, { algorithms: ['RS256'] }) as jwt.JwtPayload;
+    expect(boundClaims.kfp).toBe(createHash('sha256').update('valid-license-key-12345').digest('hex').slice(0, 16));
+    expect(boundClaims.kfp).toMatch(/^[0-9a-f]{16}$/);
+    // The key itself never appears in the token
+    expect(bound.token).not.toContain('valid-license-key-12345');
+    expect(JSON.stringify(boundClaims)).not.toContain('valid-license-key-12345');
+
+    const unbound = service.signLicenseToken(base, expiresAt);
+    const unboundClaims = jwt.verify(unbound.token, publicKey, { algorithms: ['RS256'] }) as jwt.JwtPayload;
+    expect(unboundClaims).not.toHaveProperty('kfp');
   });
 
   it('accepts \\n-escaped PEM private keys', () => {

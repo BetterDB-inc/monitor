@@ -44,6 +44,15 @@ describe('license-token.verifier', () => {
       },
     );
 
+  it('passes the kfp key-binding claim through, and leaves it undefined when absent', () => {
+    expect(verifyLicenseToken(signToken({ kfp: '0123456789abcdef' }), keys).kfp).toBe('0123456789abcdef');
+    expect(verifyLicenseToken(signToken(), keys).kfp).toBeUndefined();
+  });
+
+  it('rejects a non-string kfp claim', () => {
+    expect(() => verifyLicenseToken(signToken({ kfp: 12345 }), keys)).toThrow(LicenseTokenError);
+  });
+
   it('verifies a valid token and returns normalized claims', () => {
     const claims = verifyLicenseToken(signToken(), keys);
 

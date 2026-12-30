@@ -153,6 +153,10 @@ export interface LicenseTokenClaims {
   // just the token's short lifetime). null = perpetual license. Absent on tokens
   // minted before this claim existed — consumers fall back to `exp` then.
   licenseExpiresAt?: string | null;
+  // Fingerprint (16-hex sha256) of the credential an online token was issued
+  // to: the license key, or `cloud:<tenant>` for cloud tenants. Absent on
+  // offline tokens and on online tokens minted before this claim existed.
+  kfp?: string;
   iat: number;
   exp: number;
 }

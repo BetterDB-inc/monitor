@@ -10,6 +10,7 @@ import type { LicenseSource, LicenseTokenClaims } from './types';
 import type { InstallMethod, VersionInfo } from '@betterdb/shared';
 import { TelemetryPort } from '@app/common/interfaces/telemetry-port.interface';
 import { verifyLicenseToken, claimsToEntitlement, LicenseTokenError } from './license-token.verifier';
+import { RELEASE_BUILD } from './build-flags';
 
 // Default persisted-state dir: <cwd>/data — a predictable, mountable path
 // (/app/data in the container image, WORKDIR /app) rather than the build-output
@@ -24,6 +25,60 @@ const CLOCK_ROLLBACK_TOLERANCE_MS = 24 * 60 * 60 * 1000;
 const OFFLINE_EXPIRY_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const OFFLINE_EXPIRY_WARN_MS = 30 * 24 * 60 * 60 * 1000;
 const OFFLINE_EXPIRY_ERROR_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Bounds for the licensing timing env vars, applied at startup (env.schema
+// only sets the lower bounds). The cache TTL is capped at 1h, so every
+// heartbeat (VERSION_CHECK_INTERVAL_MS, default hourly) asks the server again
+// once the cached entitlement is that old; independently, a signed token is
+// never served past its exp (enforceSignedTokenExpiry). The stale-cache grace
+// matches the online token lifetime (7d). The heartbeat interval is capped at
+// 24h because setInterval treats a delay above 2^31-1 ms as 1 ms.
+const CACHE_TTL_BOUNDS = { fallback: 3_600_000, min: 60_000, max: 3_600_000 };
+const MAX_STALE_BOUNDS = { fallback: 604_800_000, min: 60_000, max: 604_800_000 };
+const TIMEOUT_BOUNDS = { fallback: 10_000, min: 1_000, max: 30_000 };
+const VERSION_CHECK_INTERVAL_BOUNDS = { fallback: 3_600_000, min: 60_000, max: 86_400_000 };
+
+// A heartbeat treats a cached entitlement this close to its TTL as stale.
+// Without it, a heartbeat whose interval equals the TTL finds the entry a
+// little younger than the TTL (by the latency of the fetch that filled it)
+// and skips the check, so the server is only asked every other interval.
+const HEARTBEAT_TTL_SLACK_MS = 60_000;
+
+/**
+ * Parse a millisecond env value the way env.schema's z.coerce.number() does
+ * (Number(), so '3.6e6' is 3600000 rather than parseInt's 3), falling back to
+ * the default for an unset/empty/non-numeric value and clamping into range.
+ */
+export function boundedMsFromEnv(
+  raw: string | undefined,
+  bounds: { fallback: number; min: number; max: number },
+): number {
+  if (raw === undefined || raw.trim() === '') return bounds.fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return bounds.fallback;
+  return Math.min(bounds.max, Math.max(bounds.min, Math.round(value)));
+}
+
+function describeMs(ms: number): string {
+  const units: Array<[number, string]> = [
+    [86_400_000, 'day'],
+    [3_600_000, 'hour'],
+    [60_000, 'minute'],
+    [1_000, 'second'],
+  ];
+  for (const [size, name] of units) {
+    if (ms % size === 0) {
+      const n = ms / size;
+      return `${n} ${name}${n === 1 ? '' : 's'}`;
+    }
+  }
+  return `${ms}ms`;
+}
+
+/** 16-hex sha256 fingerprint of a credential (license key or cloud tenant). */
+function fingerprintOf(credential: string): string {
+  return createHash('sha256').update(credential).digest('hex').slice(0, 16);
+}
 
 interface CachedEntitlement {
   response: EntitlementResponse;
@@ -65,6 +120,8 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   private offlineExpiryTimer: ReturnType<typeof setInterval> | null = null;
   public validationPromise: Promise<EntitlementResponse> | null = null;
   private isValidated = false;
+  // Re-validation started by the read path after a signed token expired.
+  private expiryRevalidation: Promise<EntitlementResponse> | null = null;
   private validationThrew = false;
 
   // Signed-token state
@@ -112,16 +169,22 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     // to www, and Node's fetch doesn't always preserve POST bodies across
     // cross-host redirects, which would silently break license validation.
     this.entitlementUrl = process.env.ENTITLEMENT_URL || 'https://www.betterdb.com/api/v1/entitlements';
-    this.cacheTtlMs = parseInt(process.env.LICENSE_CACHE_TTL_MS || '3600000', 10);
-    this.maxStaleCacheMs = parseInt(process.env.LICENSE_MAX_STALE_MS || '604800000', 10);
-    this.timeoutMs = parseInt(process.env.LICENSE_TIMEOUT_MS || '10000', 10);
+    this.cacheTtlMs = this.boundedMs('LICENSE_CACHE_TTL_MS', process.env.LICENSE_CACHE_TTL_MS, CACHE_TTL_BOUNDS);
+    this.maxStaleCacheMs = this.boundedMs('LICENSE_MAX_STALE_MS', process.env.LICENSE_MAX_STALE_MS, MAX_STALE_BOUNDS);
+    this.timeoutMs = this.boundedMs('LICENSE_TIMEOUT_MS', process.env.LICENSE_TIMEOUT_MS, TIMEOUT_BOUNDS);
     this.instanceId = this.resolveInstanceId();
     this.telemetryEnabled = process.env.BETTERDB_TELEMETRY !== 'false';
-    this.versionCheckIntervalMs = this.config.get<number>('VERSION_CHECK_INTERVAL_MS') || 3600000;
-    // Escape hatch for legacy entitlement servers that don't sign responses.
-    // Off by default: an unsigned response granting a paid tier is
-    // indistinguishable from a spoofed ENTITLEMENT_URL.
-    this.allowUnsigned = process.env.LICENSE_ALLOW_UNSIGNED === 'true';
+    const interval = this.config.get<number | string>('VERSION_CHECK_INTERVAL_MS');
+    this.versionCheckIntervalMs = this.boundedMs(
+      'VERSION_CHECK_INTERVAL_MS',
+      interval === undefined || interval === null ? undefined : String(interval),
+      VERSION_CHECK_INTERVAL_BOUNDS,
+    );
+    // Escape hatch for legacy entitlement servers that don't sign responses,
+    // honoured only when running from source: release builds ignore it. Off by
+    // default: an unsigned response granting a paid tier is indistinguishable
+    // from a spoofed ENTITLEMENT_URL.
+    this.allowUnsigned = !RELEASE_BUILD && process.env.LICENSE_ALLOW_UNSIGNED === 'true';
 
     // Resolve air-gapped state HERE, in the constructor — it runs before any
     // dependent provider's onModuleInit (e.g. UsageTelemetryService), so
@@ -133,6 +196,30 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       this.airGapped = true;
       this.telemetryEnabled = false;
     }
+  }
+
+  /**
+   * boundedMsFromEnv, plus a warning when a configured value is moved into
+   * range, so an operator can see the value actually in use. Runs once per
+   * setting, from the constructor.
+   */
+  private boundedMs(
+    name: string,
+    raw: string | undefined,
+    bounds: { fallback: number; min: number; max: number },
+  ): number {
+    const value = boundedMsFromEnv(raw, bounds);
+    if (raw !== undefined && raw.trim() !== '') {
+      const configured = Number(raw);
+      if (Number.isFinite(configured) && Math.round(configured) !== value) {
+        const limit =
+          value === bounds.max
+            ? `above the ${describeMs(bounds.max)} limit`
+            : `below the ${describeMs(bounds.min)} minimum`;
+        this.logger.warn(`${name}=${raw.trim()} is ${limit}; using ${value}`);
+      }
+    }
+    return value;
   }
 
   /**
@@ -237,7 +324,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
           this.sendHeartbeat(stats);
         });
       }
-      this.validateLicense().catch(() => {
+      this.validateLicense(false, HEARTBEAT_TTL_SLACK_MS).catch(() => {
         // Re-validation is best-effort
       });
       this.persistClock();
@@ -381,6 +468,37 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Read-path counterpart of enforceOfflineExpiry for online and persisted
+   * signed tokens: once the token behind the cached entitlement passes its
+   * exp, serve community at once instead of waiting for the next heartbeat,
+   * and ask the server again (the key may well still be valid).
+   */
+  private enforceSignedTokenExpiry(): void {
+    if (this.source !== 'online' && this.source !== 'persisted-jwt') return;
+    if (!this.verifiedClaims || this.verifiedClaims.exp * 1000 > Date.now()) return;
+
+    this.logger.warn('Signed entitlement token has expired — serving Community tier until the license is re-validated');
+    // cachedAt 0 = immediately stale, so the re-validation below goes online.
+    this.cache = { response: this.getCommunityEntitlement('Entitlement token expired'), cachedAt: 0 };
+    this.source = 'community';
+    this.verifiedClaims = null;
+
+    if (!this.airGapped && !this.expiryRevalidation) {
+      this.expiryRevalidation = this.validateLicense()
+        .catch(() => this.getLicenseInfo())
+        .finally(() => {
+          this.expiryRevalidation = null;
+        });
+    }
+  }
+
+  /** Expiry checks shared by every read-path getter. */
+  private enforceTokenExpiry(): void {
+    this.enforceOfflineExpiry();
+    this.enforceSignedTokenExpiry();
+  }
+
   private warnOfflineExpiry(): void {
     this.enforceOfflineExpiry();
     if (!this.offlineClaims) return;
@@ -414,13 +532,17 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async validateLicense(forceOnline = false): Promise<EntitlementResponse> {
-    const result = await this.checkEntitlement(forceOnline);
+  /**
+   * @param staleWithinMs treat a cached entitlement as stale once it is within
+   *   this much of the cache TTL (the heartbeat passes HEARTBEAT_TTL_SLACK_MS).
+   */
+  async validateLicense(forceOnline = false, staleWithinMs = 0): Promise<EntitlementResponse> {
+    const result = await this.checkEntitlement(forceOnline, staleWithinMs);
     this.validationThrew = false;
     return result;
   }
 
-  private async checkEntitlement(forceOnline: boolean): Promise<EntitlementResponse> {
+  private async checkEntitlement(forceOnline: boolean, staleWithinMs = 0): Promise<EntitlementResponse> {
     this.enforceOfflineExpiry();
 
     // Offline token with no license key: the token is the sole authority —
@@ -441,7 +563,16 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     // forceOnline bypasses the cache TTL (used by activateOfflineLicense) — but
     // the existing cache is left INTACT so read-path getters keep serving the
     // active tier during the network round-trip instead of falling to community.
-    if (!forceOnline && this.cache && Date.now() - this.cache.cachedAt < this.cacheTtlMs) {
+    // The cache is also stale once the signed token behind it has expired;
+    // the read path drops such an entry to community on its own
+    // (enforceSignedTokenExpiry), this makes the next check go online for it.
+    const tokenExpired = !!this.verifiedClaims && this.verifiedClaims.exp * 1000 <= Date.now();
+    if (
+      !forceOnline &&
+      this.cache &&
+      !tokenExpired &&
+      Date.now() - this.cache.cachedAt < this.cacheTtlMs - staleWithinMs
+    ) {
       this.logger.debug('Using cached entitlement');
       return this.cache.response;
     }
@@ -577,6 +708,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
           this.logger.warn('Persisted entitlement token belongs to a different instance — ignoring');
         } else if (persisted.token) {
           const claims = verifyLicenseToken(persisted.token);
+          this.assertTokenBoundToCredential(claims, this.instanceCredential());
           this.source = 'persisted-jwt';
           this.verifiedClaims = claims;
           this.logger.warn(
@@ -616,8 +748,12 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
 
   private async checkOnline(licenseKeyOverride?: string | null): Promise<EntitlementResponse> {
     const isCloud = isCloudMode();
+    // Captured with the request: a key activated while this check is in
+    // flight must not be compared against a token issued for this request.
+    const requestKey = licenseKeyOverride ?? this.licenseKey ?? ''; // Empty string for keyless instances
+    const requestCredential = licenseKeyOverride ? licenseKeyOverride : this.instanceCredential();
     const payload: EntitlementRequest = {
-      licenseKey: licenseKeyOverride ?? this.licenseKey ?? '', // Empty string for keyless instances
+      licenseKey: requestKey,
       instanceId: this.instanceId,
       eventType: 'license_check',
       deploymentMode: isCloud ? 'cloud' : 'self-hosted',
@@ -661,6 +797,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
         if (claims.mode !== 'online') {
           throw new LicenseTokenError('Entitlement server returned a non-online token');
         }
+        this.assertTokenBoundToCredential(claims, requestCredential);
         // Version info is only trusted from a verified response — apply it
         // after the signature check so a spoofed/unsigned response can't plant
         // an Update-banner link.
@@ -671,7 +808,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
         // still-active key: a key change racing an in-flight check must not
         // overwrite the fallback token (activateLicenseKey persists its own
         // token after commit; validateLicense discards the stale response).
-        if ((licenseKeyOverride ?? this.licenseKey ?? '') === (this.licenseKey ?? '')) {
+        if (requestKey === (this.licenseKey ?? '')) {
           this.verifiedClaims = claims;
           this.persistEntitlementToken(data.token);
         }
@@ -699,8 +836,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
           // token honored), NOT like a license rejection: it says nothing
           // about the license itself, only about this response.
           throw new UnsignedEntitlementError(
-            `Entitlement server granted "${data.tier}" without a signed token — refusing. ` +
-              'Set LICENSE_ALLOW_UNSIGNED=true only if you must talk to a legacy entitlement server.',
+            `Entitlement server granted "${data.tier}" without a signed token — refusing.`,
           );
         }
         if (!this.warnedTokenlessServer) {
@@ -724,7 +860,10 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       // validateLicense branches, activateLicenseKey) flows through here —
       // pin the tier to a known value so a cached EntitlementResponse can never
       // key TIER_FEATURES with an undefined tier and crash the read path.
-      return { ...data, tier: parseTier(data.tier, Tier.community) };
+      // A token-less answer that is not valid grants nothing, whatever tier it
+      // names: features are derived from the tier, so it must be community.
+      const tier = data.valid ? parseTier(data.tier, Tier.community) : Tier.community;
+      return { ...data, tier };
     } finally {
       clearTimeout(timeout);
     }
@@ -748,7 +887,29 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
 
   private credentialFingerprint(): string | null {
     const cred = this.instanceCredential();
-    return cred ? createHash('sha256').update(cred).digest('hex').slice(0, 16) : null;
+    return cred ? fingerprintOf(cred) : null;
+  }
+
+  /**
+   * Reject an online token that was not issued to this instance's credential.
+   * A pure keyless instance never receives a paid online token from the real
+   * server, so one arriving there is refused outright. Otherwise the `kfp`
+   * claim (credential fingerprint, signed by the entitlement service) must
+   * match when present.
+   */
+  private assertTokenBoundToCredential(claims: LicenseTokenClaims, credential: string | null): void {
+    if (!credential) {
+      if (claims.tier !== Tier.community) {
+        throw new LicenseTokenError('Paid entitlement token received without a configured license key');
+      }
+      return;
+    }
+    // Tokens issued before the entitlement service added `kfp` carry no
+    // binding and are accepted. Online tokens live at most 7 days, so this can
+    // be made mandatory once every issued token carries the claim.
+    if (claims.kfp !== undefined && claims.kfp !== fingerprintOf(credential)) {
+      throw new LicenseTokenError('Entitlement token was issued for a different license key');
+    }
   }
 
   private persistEntitlementToken(token: string): void {
@@ -873,7 +1034,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       this.logger.error(`Entitlement validation failed: ${(error as Error).message}`);
       info = this.getCommunityEntitlement(
         error instanceof UnsignedEntitlementError
-          ? 'Entitlement server did not return a signed token — set LICENSE_ALLOW_UNSIGNED=true for legacy servers'
+          ? 'Entitlement server did not return a signed token'
           : LICENSE_VALIDATION_FAILED,
       );
     }
@@ -886,9 +1047,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
     // Commit shared state only after candidate validation succeeds.
     this.stateEpoch++;
     this.licenseKey = key;
-    this.cache = { response: info, cachedAt: Date.now() };
     this.source = 'online';
-    this.validationPromise = Promise.resolve(info);
     this.isValidated = true;
     this.validationThrew = false;
 
@@ -907,6 +1066,14 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       this.clearPersistedToken();
     }
 
+    // Same rule as checkEntitlement: a key that resolves to community does not
+    // displace a loaded, unexpired offline license (an independent grant).
+    // resolveOfflineTokenFallback sets source/verifiedClaims to the offline token.
+    const offline = info.tier === Tier.community ? this.resolveOfflineTokenFallback() : null;
+    const active = offline ?? info;
+    this.cache = { response: active, cachedAt: Date.now() };
+    this.validationPromise = Promise.resolve(active);
+
     if (this.airGapped) {
       this.exitAirGappedMode();
     }
@@ -919,7 +1086,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`Failed to persist license key: ${(error as Error).message}`);
     }
 
-    return info;
+    return active;
   }
 
   /**
@@ -1018,7 +1185,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   }
 
   hasFeature(feature: Feature | string): boolean {
-    this.enforceOfflineExpiry();
+    this.enforceTokenExpiry();
     const entitlement = this.cache?.response || this.getCommunityEntitlement();
     // Derive features from tier using TIER_FEATURES mapping. Fall back to
     // community for an unknown tier: a cache persisted by an older build (before
@@ -1038,16 +1205,17 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   }
 
   getLicenseTier(): Tier {
-    this.enforceOfflineExpiry();
+    this.enforceTokenExpiry();
     return this.cache?.response?.tier || Tier.community;
   }
 
   getLicenseInfo(): EntitlementResponse {
-    this.enforceOfflineExpiry();
+    this.enforceTokenExpiry();
     return this.cache?.response || this.getCommunityEntitlement();
   }
 
   getLicenseSource(): LicenseSource {
+    this.enforceTokenExpiry();
     return this.source;
   }
 
@@ -1062,6 +1230,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
   }
 
   getVerifiedClaims(): LicenseTokenClaims | null {
+    this.enforceTokenExpiry();
     return this.verifiedClaims;
   }
 
@@ -1152,7 +1321,7 @@ export class LicenseService implements OnModuleInit, OnModuleDestroy {
    * Returns cached result if already validated.
    */
   async ensureValidated(timeoutMs = 5000): Promise<EntitlementResponse> {
-    this.enforceOfflineExpiry();
+    this.enforceTokenExpiry();
 
     // Already validated - return cached result
     if (this.isValidated && this.cache) {

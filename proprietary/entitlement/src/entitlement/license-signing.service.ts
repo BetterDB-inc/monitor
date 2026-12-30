@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import * as jwt from 'jsonwebtoken';
-import { randomUUID, createPublicKey } from 'crypto';
+import { randomUUID, createPublicKey, createHash } from 'crypto';
 import { LICENSE_JWT_ISSUER, TIER_FEATURES, Tier } from '@betterdb/shared';
 
 // Public keys the monitor fleet embeds and trusts, keyed by kid. The private
@@ -25,6 +25,16 @@ function normalizePem(pem: string): string {
   return createPublicKey(pem).export({ type: 'spki', format: 'der' }).toString('base64');
 }
 
+/**
+ * 16-hex sha256 fingerprint of the credential an online token is issued to
+ * (the license key, or `cloud:<tenant>`). Must match the monitor's
+ * fingerprint for the same credential (proprietary/licenses/license.service.ts),
+ * which rejects an online token whose `kfp` claim does not match its own.
+ */
+export function credentialFingerprint(credential: string): string {
+  return createHash('sha256').update(credential).digest('hex').slice(0, 16);
+}
+
 export interface LicenseTokenInput {
   licenseId: string;
   tier: Tier;
@@ -40,6 +50,10 @@ export interface LicenseTokenInput {
   // than this token's short `exp`. Distinct from the `expiresAt` arg below, which
   // is the TOKEN's lifetime.
   licenseExpiresAt: Date | null;
+  // Fingerprint of the credential this online token is issued to (see
+  // credentialFingerprint). Binds the token to that credential without
+  // carrying it. Omitted for offline tokens, which are floating.
+  keyFingerprint?: string;
 }
 
 export interface SignedLicenseToken {
@@ -133,6 +147,7 @@ export class LicenseSigningService {
         instanceLimit: input.instanceLimit,
         mode: input.mode,
         licenseExpiresAt: input.licenseExpiresAt ? input.licenseExpiresAt.toISOString() : null,
+        ...(input.keyFingerprint ? { kfp: input.keyFingerprint } : {}),
         exp: Math.floor(expiresAt.getTime() / 1000),
       },
       this.privateKey,
