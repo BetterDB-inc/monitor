@@ -13,7 +13,20 @@ interface WebhookHealthMetrics {
   lastDeliveryAt?: number;
   consecutiveFailures: number;
   isHealthy: boolean;
+  /**
+   * True when the deliveries could not be read. Health is unknown then, so
+   * the sweep must not auto-disable the webhook.
+   */
+  assessmentFailed?: boolean;
 }
+
+// Deliveries that reached a final outcome. Pending and retrying deliveries
+// have no outcome yet, so they do not count towards the success rate.
+const FINISHED_STATUSES: ReadonlySet<DeliveryStatus> = new Set([
+  DeliveryStatus.SUCCESS,
+  DeliveryStatus.FAILED,
+  DeliveryStatus.DEAD_LETTER,
+]);
 
 @Injectable()
 export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
@@ -47,6 +60,12 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
   // - Keeps query performance reasonable (indexed query with LIMIT 100)
   // - Recent deliveries more relevant than ancient history
   private readonly HEALTH_CHECK_SAMPLE_SIZE = 100;
+
+  // Assessment window (24 hours)
+  // Only deliveries from the last 24 hours count, so an old outage does not
+  // disable a webhook that has since recovered. Deliveries created before the
+  // webhook was last updated are also ignored (see checkWebhookHealth).
+  private readonly HEALTH_CHECK_WINDOW_MS = 24 * 60 * 60 * 1000;
 
   // Auto-disable unhealthy webhooks
   // When true, automatically disables webhooks that fail health checks
@@ -117,7 +136,9 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
 
       // Auto-disable unhealthy webhooks if enabled
       if (this.AUTO_DISABLE_ENABLED) {
-        const unhealthyWebhooks = healthChecks.filter(metrics => !metrics.isHealthy);
+        const unhealthyWebhooks = healthChecks.filter(
+          metrics => !metrics.isHealthy && !metrics.assessmentFailed,
+        );
 
         for (const metrics of unhealthyWebhooks) {
           await this.handleUnhealthyWebhook(metrics);
@@ -140,10 +161,18 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
         this.HEALTH_CHECK_SAMPLE_SIZE
       );
 
-      if (deliveries.length === 0) {
+      // Only judge deliveries made since the webhook was last updated. Every
+      // update, including re-enabling it, sets updatedAt, so failures from
+      // before the user fixed and re-enabled the webhook do not disable it
+      // again on the next sweep.
+      const since = Math.max(webhook.updatedAt ?? 0, Date.now() - this.HEALTH_CHECK_WINDOW_MS);
+      const recent = deliveries.filter(d => d.createdAt >= since);
+      const finished = recent.filter(d => FINISHED_STATUSES.has(d.status));
+
+      if (finished.length === 0) {
         return {
           webhookId: webhook.id,
-          successRate: 1.0, // No deliveries = healthy by default
+          successRate: 1.0, // No finished deliveries = healthy by default
           totalDeliveries: 0,
           successfulDeliveries: 0,
           failedDeliveries: 0,
@@ -153,13 +182,13 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
       }
 
       // Calculate metrics
-      const successfulDeliveries = deliveries.filter(d => d.status === DeliveryStatus.SUCCESS).length;
-      const failedDeliveries = deliveries.filter(d => d.status === DeliveryStatus.FAILED).length;
-      const totalDeliveries = deliveries.length;
+      const successfulDeliveries = finished.filter(d => d.status === DeliveryStatus.SUCCESS).length;
+      const failedDeliveries = finished.filter(d => d.status === DeliveryStatus.FAILED).length;
+      const totalDeliveries = finished.length;
       const successRate = successfulDeliveries / totalDeliveries;
 
       // Check for consecutive failures
-      const consecutiveFailures = this.countConsecutiveFailures(deliveries);
+      const consecutiveFailures = this.countConsecutiveFailures(recent);
 
       // Determine health status
       const isHealthy =
@@ -180,7 +209,9 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
       };
 
     } catch (error) {
-      this.logger.error(`Failed to check health for webhook ${webhook.id}:`, error);
+      // A failed read says nothing about the endpoint. Report the health as
+      // unknown so the sweep leaves the webhook alone.
+      this.logger.error(`Failed to check health for webhook ${webhook.id}; skipping auto-disable:`, error);
       return {
         webhookId: webhook.id,
         successRate: 0,
@@ -189,6 +220,7 @@ export class WebhookHealthService implements OnModuleInit, OnModuleDestroy {
         failedDeliveries: 0,
         consecutiveFailures: 0,
         isHealthy: false,
+        assessmentFailed: true,
       };
     }
   }
