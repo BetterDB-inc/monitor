@@ -246,6 +246,8 @@ X-Webhook-Delivery-Id: <delivery-id>
 X-Webhook-Event: <event-type>
 ```
 
+The webhook's custom headers are added after these. A custom header with the same name replaces BetterDB's value, including `Content-Type` and the `X-Webhook-*` signature headers. Five names are never sent from custom headers: `Host`, `Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade`.
+
 ### Failing node on cluster alerts
 
 On a cluster connection, an alert that is about one node names it in `node`:
@@ -1466,7 +1468,9 @@ To prevent alert fatigue from metrics oscillating around thresholds, BetterDB im
 ### Alert State Tracking
 
 BetterDB maintains alert state in memory using an LRU cache:
-- **Max alerts:** 10,000 by default, one entry per alert type × connection × webhook (plus one OTLP compliance entry per connection). Raise it for large fleets with the `WEBHOOK_ALERT_STATE_MAX` environment variable.
+- **Max alerts:** 10,000 by default. Raise it for large fleets with the `WEBHOOK_ALERT_STATE_MAX` environment variable.
+- **Per-webhook entries:** `memory.critical`, `connection.critical`, `slowlog.threshold`, `replication.lag` and `compliance.alert` keep one entry per event × connection × webhook, so each webhook fires and recovers on its own threshold.
+- **Shared entries:** the other events with hysteresis keep one entry that all subscribed webhooks share: `metric_forecast.limit` per connection × metric, `scaling_readiness.low` per connection, `kv_cache.hit_rate_low` per LMCache engine × model, and `kv_cache.eviction_risk` per connection × reason. When that entry fires, every webhook subscribed to the event receives it. `compliance.alert` also keeps one OTLP entry per connection.
 - **TTL:** 24 hours. A condition that is still breached after a day re-fires once as a reminder.
 - **Eviction:** Oldest alerts evicted if limit exceeded; an evicted alert that is still breached re-fires on the next poll
 
