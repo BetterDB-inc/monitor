@@ -354,7 +354,7 @@ export const envSchema = z
     // Offline (air-gapped) license: the signed token itself, or a path to it
     BETTERDB_OFFLINE_LICENSE: z.string().optional(),
     BETTERDB_OFFLINE_LICENSE_FILE: z.string().optional(),
-    // Accept unsigned entitlement responses from legacy servers (insecure)
+    // Read only when running from source; release builds ignore it (proprietary/licenses/build-flags.ts)
     LICENSE_ALLOW_UNSIGNED: z.string().optional(),
     // Directory for persisted licensing state — mount a volume here in
     // containers so the offline license / signed-token grace survive restarts
