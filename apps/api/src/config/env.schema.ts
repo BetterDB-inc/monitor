@@ -360,8 +360,8 @@ export const envSchema = z
     // containers so the offline license / signed-token grace survive restarts
     BETTERDB_DATA_DIR: z.string().optional(),
     ENTITLEMENT_URL: z.string().url().optional(),
-    LICENSE_CACHE_TTL_MS: z.coerce.number().int().min(60000).max(3_600_000).optional(),
-    LICENSE_MAX_STALE_MS: z.coerce.number().int().min(60000).max(604_800_000).optional(),
+    LICENSE_CACHE_TTL_MS: z.coerce.number().int().min(60000).optional(),
+    LICENSE_MAX_STALE_MS: z.coerce.number().int().min(60000).optional(),
     LICENSE_TIMEOUT_MS: z.coerce.number().int().min(1000).max(30000).optional(),
     BETTERDB_TELEMETRY: z
       .string()
