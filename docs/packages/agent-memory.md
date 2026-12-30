@@ -7,7 +7,7 @@ nav_order: 9
 
 # Agent Memory
 
-`@betterdb/agent-memory` is standalone agent memory for [Valkey](https://valkey.io/): the short-term caching tiers from [`@betterdb/agent-cache`](/docs/packages/agent-cache) plus a semantic long-term `MemoryStore` backed by [Valkey Search](https://valkey.io/topics/search/) (`FT.*`).
+`@betterdb/agent-memory` is standalone agent memory for [Valkey](https://valkey.io/): the short-term caching tiers from [`@betterdb/agent-cache`](/packages/agent-cache) plus a semantic long-term `MemoryStore` backed by [Valkey Search](https://valkey.io/topics/search/) (`FT.*`).
 
 Where the cache tiers are exact-match and ephemeral, the memory tier is semantic and durable: store memories with `remember()`, retrieve the most relevant ones with `recall()` (semantic similarity blended with recency and importance), and keep stores bounded with TTLs, capacity eviction, and `consolidate()`.
 
@@ -100,6 +100,6 @@ Set `telemetry: { registry }` to register Prometheus metrics (`agent_memory_*`: 
 
 ## See also
 
-- [Agent Memory (Python)](/docs/packages/agent-memory-python) - the Python port with the same surface and data format.
-- [Agent Cache](/docs/packages/agent-cache) - the short-term llm/tool/session cache tiers bundled into the facade.
-- [Retrieval](/docs/packages/retrieval) - a lower-level vector retrieval SDK without the recency/importance scoring.
+- [Agent Memory (Python)](/packages/agent-memory-python) - the Python port with the same surface and data format.
+- [Agent Cache](/packages/agent-cache) - the short-term llm/tool/session cache tiers bundled into the facade.
+- [Retrieval](/packages/retrieval) - a lower-level vector retrieval SDK without the recency/importance scoring.

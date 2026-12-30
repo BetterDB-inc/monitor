@@ -87,7 +87,7 @@ Slot moves keep their own policy, approvals and verification on the Cluster page
 - **Revert:** none. Start the migration again if it is still wanted.
 - **Highest mode:** Auto.
 - **Install flag:** `BETTERDB_SLOT_MIGRATION=true`.
-- An install without sign-in may approve it, as it can already run the same command from a slot rebalance. The activity log records an anonymous actor with the request IP. In cloud mode, where workspace roles are not checked yet, it needs sign-in like the other kind.
+- An install without sign-in may approve it, as it can already run the same command from a slot rebalance. The activity log records an anonymous actor with the request IP. In a cloud workspace it needs sign-in like the other kind.
 - When the stuck jobs on a node change, the open proposal for that node is replaced by one for the new set. A proposal goes stale as soon as the detector sees one of its jobs making progress again, since the command would stop that job too.
 
 ### Forget a ghost node
@@ -219,7 +219,6 @@ The nodes of a cluster each keep their own configuration, and they drift apart: 
 - **Stop proposing this.** Rejecting a proposal offers **Stop proposing this for `<parameter>` on this cluster**. The choice is lasting, per parameter and per cluster, and also stops an open proposal for it. After a revert, the History row offers the same with **Stop proposing this**. The Settings tab lists the parameters under **Not proposed on this cluster**, where **Remove** lets BetterDB propose them again at once, unless a rejection or revert from the last 7 days still holds one back. A parameter that was reverted, or rejected without this choice, waits 7 days after that revert or rejection ended. If the proposal closed just before the reject (it expired, or someone else rejected it), the choice is still stored and the reject answers with the proposal as it is.
 - **When it comes back.** A node that restarts with its old config file drifts again. The difference is proposed again, and when a fix that still stands set that node to the same value within the last 30 days, and the node holds the value it had before that fix, the proposal says when the value was set and that it changed back.
 - **The `config_drift` event** of [Anomaly Detection](anomaly-detection.md#config_drift) is separate. It compares the nodes of one replication group over its own list of parameters and does not propose anything.
-- **No hazard fix is listed in this release.** The kind can also apply a fix for a confirmed config hazard. The first one planned was `cluster-crc-enabled yes` for the cluster-bus CRC check (valkey#4201). That config is not in any released Valkey, and the open change in Valkey now makes the check always on with no config, so there is nothing to set.
 - **Install flag:** `BETTERDB_CONFIG_ACTIONS=true`.
 - **Highest mode:** Auto. On Auto, `CONFIG REWRITE` is not run.
 - It needs a signed-in admin. An install without sign-in can see the proposals but not approve them.
