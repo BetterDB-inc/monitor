@@ -10,8 +10,8 @@ import { extraConfigValue } from './extra-config';
 import { KubeApiError, KubeNotInClusterError, KubeUnreachableError } from './kube-client';
 
 // The hyperspike valkey-operator (github.com/hyperspike/valkey-operator), hyperspike.io/v1
-// kind Valkey. Behaviour noted here was observed on v0.5.4 on kind; see
-// docs/investigations/hyperspike-drift-validation.md.
+// kind Valkey. Behaviour noted here was observed on v0.5.4 on kind. The CR outputs it was
+// checked against are in proprietary/actions/__tests__/fixtures/hyperspike/.
 
 export const HYPERSPIKE_GROUP = 'hyperspike.io';
 
