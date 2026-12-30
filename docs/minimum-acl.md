@@ -38,7 +38,7 @@ If `ACL SETUSER` rejects a rule with `Unknown command or category name`, your se
 
 Persist the user with `ACL SAVE` (when using an ACL file) or `CONFIG REWRITE`, then set the connection's username and password in BetterDB.
 
-On a cluster, create the same user on every node. BetterDB opens its own connection to each node it discovers and reuses the seed connection's credentials.
+On a cluster, create the same user on every node. BetterDB opens its own connection to each node it discovers and reuses the seed connection's credentials. When `DB_NODE_USERNAME` or `DB_NODE_PASSWORD` is set, the node connections of the connection set by `DB_HOST`, both auto-registered and added with **Connect to this node**, log in with those instead, so create that user on every node as well (see [Cluster Auto-Registration](cluster-auto-registration.md#credentials-and-addressing)).
 
 ## Optional add-ons
 
@@ -219,11 +219,11 @@ The migration analysis report on the source. Add the key sampling rules too.
 | `SLOWLOG GET`, `SLOWLOG LEN` | Slow log page and slow log analytics | Slow log shows as unavailable |
 | `COMMANDLOG GET`, `COMMANDLOG LEN` | COMMANDLOG tabs (Valkey 8.1+) | COMMANDLOG tabs show as unavailable |
 | `LATENCY LATEST`, `HISTOGRAM`, `HISTORY`, `DOCTOR` | Latency page, latency analytics, AI chat | Latency data is empty |
-| `MEMORY STATS`, `MEMORY DOCTOR` | Memory page, MCP and AI chat tools | Memory details are empty |
+| `MEMORY STATS`, `MEMORY DOCTOR` | Memory stats API, MCP and AI chat tools | Memory details are empty |
 | `ACL WHOAMI`, `ACL LOG` | Audit trail of failed auth and denied commands | Audit trail shows as unavailable |
 | `ROLE` | Role lookups, key analytics node selection on clusters | Key analytics can't pick which nodes to scan |
 | `CLUSTER INFO`, `NODES`, `SHARDS`, `MYID` | Cluster page, node discovery, auto-registration, anomaly detection | Cluster views and per-node metrics are missing |
-| `CLUSTER SLOT-STATS` | Slot stats page, hot-slot and orphaned-key detection | Slot stats show as unavailable |
+| `CLUSTER SLOT-STATS` | Slot heatmap and Top Slots on the Cluster page's Overview tab, Prometheus per-slot and per-shard metrics, scaling and placement recommendations, the MCP slot stats route, hot-slot and orphaned-key detection | Slot stats show as unavailable |
 | `CLUSTER GETSLOTMIGRATIONS` | Slot migration progress for atomic slot migrations (Valkey 9.0+) | Atomic migrations don't show; `MIGRATING`/`IMPORTING` moves still do, and their [`slot_migration`](anomaly-detection.md#slot_migration) events open and close as usual. On Valkey 9.0+ no new `hot_shard` anomaly is raised, because the monitor cannot rule out a migration, and stuck or failed atomic migrations raise no [`slot_migration_stuck`](anomaly-detection.md#slot_migration_stuck) event. A `topology_divergence` slot owner disagreement is reported without that check |
 | `CLUSTER MIGRATION STATUS` | Slot migration progress for atomic slot migrations (Redis 8.4+, [add-on](#redis-slot-migrations)) | Redis atomic migrations don't show and open no [`slot_migration`](anomaly-detection.md#slot_migration) event. `hot_shard` anomalies are still raised and rebalance suggestions still made, without holding back for these migrations |
 | `COMMAND INFO` | Classifying commands in cluster node stats, checking whether the server supports `MONITOR` | Node stats can't classify unfamiliar commands |

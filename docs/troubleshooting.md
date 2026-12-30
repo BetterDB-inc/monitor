@@ -85,7 +85,7 @@ Common issues and solutions for BetterDB Monitor.
 
 1. Check if the app started: `docker logs betterdb-monitor`
 2. Verify port mapping matches PORT env var
-3. Health check expects response at `/health` endpoint
+3. Health check expects a response at `/api/health/live`
 4. Wait for start period (5 seconds) to complete
 
 ### "Port already in use"

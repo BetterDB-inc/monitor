@@ -73,12 +73,80 @@ ingress:
   tls:
     - hosts: [monitor.example.com]
       secretName: monitor-tls
+
+persistence:
+  enabled: true                         # license state, instance id, session secret
+
+extraEnv:
+  - name: AUTH_PUBLIC_URL
+    value: "https://monitor.example.com"
+  - name: FRONTEND_URL
+    value: "https://monitor.example.com"
+  - name: TRUST_PROXY
+    value: "10.244.0.10"                # replace: the ingress controller pods' IPs or CIDR
+  - name: ENCRYPTION_KEY
+    valueFrom:
+      secretKeyRef:
+        name: my-monitor-encryption
+        key: encryption-key
+
+# Only needed on chart 0.63.0 and earlier. Later charts use these paths by default.
+livenessProbe:
+  httpGet:
+    path: /api/health/live
+startupProbe:
+  httpGet:
+    path: /api/health/live
+readinessProbe:
+  httpGet:
+    path: /api/health/live
 ```
 
 `auth.bootstrapAdmin` creates the workspace owner at first start, so nobody
 reaching the ingress can register as the owner before you do. See
 [Creating the owner at startup](../user-control.md#creating-the-owner-at-startup)
 for what to do with the Secret afterwards.
+
+`AUTH_PUBLIC_URL` is the address people open in the browser. Behind a TLS
+ingress, set it to the `https://` address, so session cookies are marked
+`Secure`. Without it the API logs a warning at startup, and Google and GitHub
+sign-in stays off. `FRONTEND_URL` gives alert messages their links to
+BetterDB. `TRUST_PROXY` lists the addresses the ingress controller
+connects from, so client IPs, rate limits and the activity log see the
+browser's address and not the ingress pod's. It takes IPs or CIDRs,
+comma-separated, and a host name or other text there stops the API from
+starting, so keep it to addresses. Trust only the
+ingress controller's addresses. The chart has no NetworkPolicy. If you can
+only give a wide range, such as the pod CIDR, add a NetworkPolicy that lets
+only the ingress controller (and Prometheus) reach BetterDB. Pod IPs change when the pods restart, so a NetworkPolicy is easier
+to keep right than a list of pod IPs. With an ingress controller on the host
+network, use the nodes' addresses. `ENCRYPTION_KEY` encrypts the connection passwords stored in
+PostgreSQL; without it they are stored in plain text. Keep the key: if you
+lose it, the encrypted passwords cannot be recovered.
+
+Chart versions after 0.63.0 point all three probes at `/api/health/live`,
+which does no I/O, so a slow Valkey server neither restarts the pod nor takes
+it out of the Service, and the UI stays reachable while you look into it.
+Chart 0.63.0 and earlier probe `/api/health`, which also pings the monitored
+Valkey server and can wait 5 seconds for an answer, longer than the probes'
+3-second timeout. The three probe overrides in the profile fix that on those
+versions, and do nothing on later ones.
+
+The profile covers a standalone server. For the rest of your setup, follow
+[Getting Started in Production](../production-guide.md#before-you-start):
+
+- Set `db.username`, `db.port` and `db.tls`. `db.username` defaults to
+  `default`, and Sentinel listens on 26379, not 6379.
+- Add `SENTINEL_AUTO_REGISTER_NODES` or `CLUSTER_AUTO_REGISTER_NODES`,
+  `DB_NODE_USERNAME` and `DB_NODE_PASSWORD`, and `LOCAL_RETENTION_DAYS` under
+  `extraEnv`.
+- Do not add `AUTH_BOOTSTRAP_*` to `extraEnv`: `auth.bootstrapAdmin` already
+  sets the `_FILE` forms, and both forms together stop the pod from starting.
+  For `WORKSPACE_DISABLED=true`, remove `auth.bootstrapAdmin` as well.
+
+With `AUTH_PUBLIC_URL` set, sign-in works only from that address, so signing
+in through `kubectl port-forward` is refused. Set `AUTH_PUBLIC_URL` once the
+ingress answers, or sign in through the ingress.
 
 ## Persistent storage
 
@@ -89,9 +157,11 @@ Two kinds of state, two knobs:
   is ephemeral — history disappears on pod restart. Set
   `storage.type=postgres` and `storage.url` (or `storage.existingSecret`)
   for history that survives restarts and rescheduling.
-- **License state** (offline tokens, the online outage-grace token) is kept
-  under `/app/data`. Enable `persistence.enabled=true` to back it with a
-  PersistentVolumeClaim so paid tiers survive rescheduling. The chart sets
+- **License state** (offline tokens, the online outage-grace token), the
+  instance id and, unless `AUTH_SECRET` is set, the secret that signs
+  sessions and self-hosted Agent tokens are kept under `/app/data`. Enable `persistence.enabled=true` to
+  back it with a PersistentVolumeClaim so paid tiers survive rescheduling and
+  a pod restart does not sign everyone out. The chart sets
   `fsGroup: 1001` to match the image's non-root user, so no manual `chown`
   is needed (unlike Docker volumes).
 
@@ -128,10 +198,18 @@ license:
     existingSecret: betterdb-license
 persistence:
   enabled: true
+extraEnv:
+  - name: CVE_ENABLED
+    value: "false"
+  - name: AUTH_BROKER_DISABLED
+    value: "true"
 ```
 
-With an offline token and no online key the monitor makes zero outbound
-requests. Details: [Offline licenses](../offline-licenses.md).
+With an offline token and no online key the monitor sends no license or
+telemetry requests. The CVE scan still fetches advisories from the internet
+unless `CVE_ENABLED` is `false`, as above. `AUTH_BROKER_DISABLED` hides the
+Google and GitHub sign-in buttons, which send the browser to betterdb.com. Details:
+[Offline licenses](../offline-licenses.md).
 
 ## Prometheus Operator and Grafana
 

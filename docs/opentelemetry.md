@@ -443,7 +443,7 @@ promotes to a `service_name` label. That is why the
 which is templated on `connection`, works unmodified whether Grafana points
 at Monitor's own `/api/prometheus/metrics` or at the Collector's `:8889`.
 
-See **[the observability pack README](../deploy/observability/README.md)**
+See **[the observability pack README](https://github.com/BetterDB-inc/monitor/blob/master/deploy/observability/README.md)**
 for import instructions and a full docker-compose demo of Monitor, the
 Collector, Prometheus, and Grafana running together.
 
