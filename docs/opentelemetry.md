@@ -395,6 +395,7 @@ When an OTLP endpoint is configured, Monitor also emits discrete monitoring even
 | --------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `OTEL_INGEST_ENABLED`             | `true`   | Enable the OTLP receivers: `/v1/traces` (traces) and `/v1/external/metrics` (metrics ingestion).                                                 |
 | `OTEL_INGEST_TOKEN`               | unset    | Bearer token required to post traces or push metrics. Required in cloud mode.                                                                    |
+| `OTEL_MAX_SPANS_PER_REQUEST`      | `10000`  | Most spans one `/v1/traces` request stores, after the `@betterdb/*` + root filter; the rest are dropped and a warning is logged. Positive integer. |
 | `OTEL_METRICS_STALE_AFTER_MS`     | `300000` | Age after which a pushed metric is ignored; min `60000`. Must exceed the exporter push interval (at least 2x).                                   |
 | `OTLP_DISCOVER_INSTANCES`         | `true`   | Record pushes from unregistered host:ports and list them in the connection switcher. On unless set to `false`, `0`, `no` or `off`.               |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`     | unset    | Base URL of your OTLP/HTTP collector. Setting it enables the metrics and event exports; `/v1/metrics` and `/v1/logs` are appended automatically. |

@@ -1,6 +1,7 @@
 import { Injectable, Inject, Logger } from '@nestjs/common';
 import type { StoredOtelSpan } from '@betterdb/shared';
 import { StoragePort } from '../common/interfaces/storage-port.interface';
+import { otelMaxSpansPerRequest } from '../storage/otel-span-cap';
 
 // Minimal OTLP/JSON shapes (ExportTraceServiceRequest). We only read what we need.
 interface OtlpKeyValue {
@@ -93,10 +94,13 @@ export class OtelIngestService {
   /**
    * Parse an OTLP/JSON ExportTraceServiceRequest, keep spans from a @betterdb/*
    * instrumentation scope plus root spans (for parent context), and persist them.
-   * Returns the number of spans stored.
+   * Keeps at most otelMaxSpansPerRequest() of them, the first in request
+   * order; the rest are dropped. Returns the number of spans stored.
    */
   async ingest(req: OtlpTraceRequest, now: number): Promise<{ stored: number; received: number }> {
     const toStore: StoredOtelSpan[] = [];
+    const maxSpans = otelMaxSpansPerRequest();
+    let overCap = 0;
     let received = 0;
 
     for (const rs of req.resourceSpans ?? []) {
@@ -120,6 +124,10 @@ export class OtelIngestService {
           const endNano = toBig(span.endTimeUnixNano);
           if (!isValidId(span.traceId) || !isValidId(span.spanId)) continue;
           if (parentSpanId !== null && !isValidId(parentSpanId)) continue;
+          if (toStore.length >= maxSpans) {
+            overCap += 1;
+            continue;
+          }
 
           toStore.push({
             traceId: span.traceId,
@@ -142,6 +150,11 @@ export class OtelIngestService {
       }
     }
 
+    if (overCap > 0) {
+      this.logger.warn(
+        `Dropped ${overCap} of ${toStore.length + overCap} spans in one OTLP request over the ${maxSpans}-span limit (OTEL_MAX_SPANS_PER_REQUEST)`,
+      );
+    }
     if (toStore.length === 0) return { stored: 0, received };
     const stored = await this.storage.saveOtelSpans(toStore);
     this.logger.debug(`Ingested ${stored}/${received} spans (kept @betterdb/* + roots)`);
