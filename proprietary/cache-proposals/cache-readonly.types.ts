@@ -4,9 +4,12 @@ export interface CacheListEntry {
   name: string;
   type: CacheType;
   prefix: string;
-  hit_rate: number;
-  total_ops: number;
+  /** Null when the stats could not be read (`stats_unread` says why). */
+  hit_rate: number | null;
+  total_ops: number | null;
+  /** `unknown` when the heartbeat could not be read, which is not `stale`. */
   status: 'live' | 'stale' | 'unknown';
+  stats_unread?: string;
 }
 
 export interface CacheHealthWarning {

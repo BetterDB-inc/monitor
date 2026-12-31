@@ -400,6 +400,13 @@ describe('AiKeyRouter', () => {
     expect(calls).toEqual([{ node: 'n1', command: 'HGETALL', key: REGISTRY_KEY }]);
   });
 
+  it("names the seed as the owner of a member's registry, and a connection without one as its own", () => {
+    expect(makeCluster({}).keys.registryOwner('member')).toBe('seed');
+    expect(makeCluster({}).keys.registryOwner('seed')).toBe('seed');
+    expect(makeCluster({}).keys.registryOwner(undefined)).toBe('seed');
+    expect(makeCluster({ member: false }).keys.registryOwner('member')).toBe('member');
+  });
+
   it('hands a standalone connection its own client back', () => {
     const { keys, seedClient, clusterDiscovery } = makeCluster({ clusterEnabled: false });
 

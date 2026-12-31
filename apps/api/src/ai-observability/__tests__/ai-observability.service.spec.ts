@@ -40,6 +40,7 @@ function makeService(opts: {
   const keys = {
     ownedBySeed: jest.fn(() => opts.ownedBySeed ?? false),
     readerFor: jest.fn(() => opts.reader ?? client),
+    registryOwner: jest.fn((id: string) => id),
     forget: jest.fn(),
   } as unknown as AiKeyRouter;
 

@@ -34,12 +34,12 @@ export class DiscoveryReaderService {
   private readonly noticed = new WeakMap<KeyReader, Set<string>>();
   // Why the last read of the registry through each reader failed.
   private readonly unread = new WeakMap<KeyReader, string>();
-  // The last heartbeat each reader read for each registry field, kept to say
-  // when it was last seen while it cannot be read.
-  private readonly lastSeen = new WeakMap<KeyReader, Map<string, string>>();
-  // Why each heartbeat could not be read the last time, by reader and field,
-  // so a shard that stays down is logged once and not on every poll.
-  private readonly heartbeatNoticed = new WeakMap<KeyReader, Map<string, string>>();
+  // What was seen of the heartbeats of each cluster's registry, by the
+  // connection whose registry it is (the seed, for a member reading while its
+  // seed is not connected), so it outlives a reconnect and a handover.
+  private readonly heartbeats = new Map<string, HeartbeatMemory>();
+  // The same for a reader read with no connection.
+  private readonly readerHeartbeats = new WeakMap<KeyReader, HeartbeatMemory>();
 
   constructor(
     private readonly registry: ConnectionRegistry,
@@ -54,7 +54,15 @@ export class DiscoveryReaderService {
   async discover(connectionId?: string): Promise<AiInstance[]> {
     if (this.keys.ownedBySeed(connectionId)) return [];
     const client = this.registry.get(connectionId);
-    return this.discoverWithClient(this.keys.readerFor(connectionId, client));
+    return this.discoverWithClient(
+      this.keys.readerFor(connectionId, client),
+      this.keys.registryOwner(connectionId) ?? undefined,
+    );
+  }
+
+  /** Drops what was seen of the heartbeats of a removed connection's registry. */
+  forget(connectionId: string): void {
+    this.heartbeats.delete(connectionId);
   }
 
   /**
@@ -67,8 +75,12 @@ export class DiscoveryReaderService {
     return this.unread.get(this.keys.readerFor(connectionId, client)) ?? null;
   }
 
-  /** Same as discover(), but against an explicit reader (used by the poller). */
-  async discoverWithClient(client: KeyReader): Promise<AiInstance[]> {
+  /**
+   * Same as discover(), but against an explicit reader (used by the poller).
+   * `owner` is the connection whose registry this is, which keeps the
+   * heartbeats seen; without one, the reader keeps them.
+   */
+  async discoverWithClient(client: KeyReader, owner?: string): Promise<AiInstance[]> {
     let fields: Record<string, string>;
     try {
       const raw = await client.call('HGETALL', [REGISTRY_KEY]);
@@ -100,13 +112,16 @@ export class DiscoveryReaderService {
       return [];
     }
 
+    const memory = this.memoryOf(client, owner);
+    let redirected = false;
     const instances: AiInstance[] = [];
     for (const [field, value] of Object.entries(fields)) {
       const marker = safeParseMarker(value);
       if (marker === null || !KNOWN_KINDS.has(marker.type)) {
         continue;
       }
-      const heartbeat = await this.readHeartbeat(client, field);
+      const heartbeat = await this.readHeartbeat(client, memory, field);
+      redirected ||= heartbeat.cause === 'redirect';
       instances.push({
         field,
         kind: marker.type as AiInstanceKind,
@@ -125,12 +140,24 @@ export class DiscoveryReaderService {
       });
     }
     // A field gone from the registry has no heartbeat left to remember.
-    for (const seen of [this.lastSeen.get(client), this.heartbeatNoticed.get(client)]) {
-      for (const field of seen?.keys() ?? []) {
-        if (!Object.hasOwn(fields, field)) seen?.delete(field);
+    for (const seen of [memory.lastSeen, memory.noticed]) {
+      for (const field of seen.keys()) {
+        if (!Object.hasOwn(fields, field)) seen.delete(field);
       }
     }
+    // Heartbeats on nodes the connection cannot read are news again once
+    // a pass had none.
+    if (!redirected) memory.redirectNoticed = false;
     return instances;
+  }
+
+  private memoryOf(client: KeyReader, owner: string | undefined): HeartbeatMemory {
+    const known = owner === undefined ? this.readerHeartbeats.get(client) : this.heartbeats.get(owner);
+    if (known) return known;
+    const memory: HeartbeatMemory = { lastSeen: new Map(), noticed: new Map(), redirectNoticed: false };
+    if (owner === undefined) this.readerHeartbeats.set(client, memory);
+    else this.heartbeats.set(owner, memory);
+    return memory;
   }
 
   /**
@@ -141,43 +168,84 @@ export class DiscoveryReaderService {
    */
   private async readHeartbeat(
     client: KeyReader,
+    memory: HeartbeatMemory,
     field: string,
-  ): Promise<{ state: AiHeartbeatState; lastHeartbeat?: string; lastSeen?: string; reason?: string }> {
-    const seen = this.lastSeen.get(client) ?? new Map<string, string>();
-    this.lastSeen.set(client, seen);
+  ): Promise<{
+    state: AiHeartbeatState;
+    lastHeartbeat?: string;
+    lastSeen?: string;
+    reason?: string;
+    cause?: string;
+  }> {
     let raw: unknown;
     try {
       raw = await client.call('GET', [heartbeatKeyFor(field)]);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const unread = unreadOnNode(err, message);
-      const reason = unread ? `it is on ${unread.node} (${message})` : message;
-      this.noticeHeartbeat(client, field, unread?.cause ?? message, reason);
-      return { state: 'unknown', reason, lastSeen: seen.get(field) };
+      const { cause, reason } = heartbeatUnread(err);
+      this.noticeHeartbeat(memory, field, cause, reason);
+      return { state: 'unknown', reason, cause, lastSeen: memory.lastSeen.get(field) };
     }
-    this.heartbeatNoticed.get(client)?.delete(field);
+    memory.noticed.delete(field);
     if (raw === null || raw === undefined) {
-      seen.delete(field);
+      memory.lastSeen.delete(field);
       return { state: 'expired' };
     }
-    seen.set(field, String(raw));
+    memory.lastSeen.set(field, String(raw));
     return { state: 'alive', lastHeartbeat: String(raw) };
   }
 
-  // Logs a heartbeat that could not be read, once for each cause in a row.
-  private noticeHeartbeat(client: KeyReader, field: string, cause: string, reason: string): void {
-    const noticed = this.heartbeatNoticed.get(client) ?? new Map<string, string>();
-    this.heartbeatNoticed.set(client, noticed);
-    if (noticed.get(field) === cause) return;
-    noticed.set(field, cause);
+  // Logs a heartbeat that could not be read once for each cause, until it is
+  // read again. Heartbeats on nodes the connection cannot read at all (through
+  // an agent) are logged once for the registry, not once for each.
+  private noticeHeartbeat(memory: HeartbeatMemory, field: string, cause: string, reason: string): void {
+    if (cause === 'redirect') {
+      if (memory.redirectNoticed) return;
+      memory.redirectNoticed = true;
+      this.logger.log(
+        `Heartbeats of AI instances on cluster nodes this connection could not read are unknown, which is not the same as expired; the first is ${field}: ${reason}`,
+      );
+      return;
+    }
+    const causes = memory.noticed.get(field) ?? new Set<string>();
+    if (causes.has(cause)) return;
+    memory.noticed.set(field, causes.add(cause));
     this.logger.log(
       `Heartbeat of AI instance ${field} could not be read: ${reason}; its liveness is unknown, which is not the same as expired`,
     );
   }
 }
 
-// Why the registry could not be read on the cluster node that holds it, or
-// null for a failure of another kind (the connection's own node, or the key).
+interface HeartbeatMemory {
+  // The last heartbeat read for each registry field, to say when it was last
+  // seen while it cannot be read.
+  lastSeen: Map<string, string>;
+  // The causes already logged for each heartbeat that cannot be read.
+  noticed: Map<string, Set<string>>;
+  // Whether heartbeats on nodes the connection cannot read were logged.
+  redirectNoticed: boolean;
+}
+
+// Why a heartbeat could not be read, naming where the read failed, and the
+// cause it is logged once for.
+function heartbeatUnread(err: unknown): { cause: string; reason: string } {
+  const message = (err instanceof Error ? err.message : String(err)).replace(/\.+$/, '');
+  if (err instanceof NodeReadError && !err.answered && /timed out/i.test(message)) {
+    return {
+      cause: 'unreachable',
+      reason: `it is on cluster node ${err.address}, which did not answer in time (${message})`,
+    };
+  }
+  const unread = unreadOnNode(err, message);
+  if (unread) return { cause: unread.cause, reason: `it is on ${unread.node} (${message})` };
+  if (err instanceof NodeReadError) {
+    return { cause: message, reason: `it is on cluster node ${err.address}, which answered: ${message}` };
+  }
+  return { cause: message, reason: `the read on this connection's own node failed (${message})` };
+}
+
+// Why a key (the registry, or a heartbeat) could not be read on the cluster
+// node that holds it, or null for a failure of another kind (the connection's
+// own node, or the key).
 function unreadOnNode(err: unknown, message: string): { cause: string; node: string } | null {
   if (redirectOf(err)) {
     return { cause: 'redirect', node: 'a cluster node this connection could not read' };

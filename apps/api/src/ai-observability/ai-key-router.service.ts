@@ -180,6 +180,19 @@ export class AiKeyRouter {
     return this.readingSeed(connectionId) !== null;
   }
 
+  /**
+   * The connection whose registry this one reads: the seed that registered
+   * it, for a member (also while the member reads for itself), else itself.
+   */
+  registryOwner(connectionId: string | undefined): string | null {
+    const id = connectionId ?? this.registry.getDefaultId();
+    if (!id) return null;
+    const config = this.registry.getConfig(id);
+    if (!isClusterMember(config)) return id;
+    const seed = this.registry.getConfig(config.membership.seedId);
+    return seed && !isClusterMember(seed) ? seed.id : id;
+  }
+
   /** The seed that reads the AI instances for this member, or null when it reads its own. */
   seedOf(connectionId: string | undefined): { connectionId: string; name: string } | null {
     const seed = this.readingSeed(connectionId);

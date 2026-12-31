@@ -264,26 +264,6 @@ it is down, the AI Cache & Memory page says so and why. It is not shown as a
 connection with no instances. `GET /api/ai/instances` gives the reason in
 `unread`.
 
-The same goes for an instance's heartbeat. When it cannot be read, the
-instance is shown as unknown rather than stale, with the reason. That
-happens when the primary that owns it is down or does not answer in time,
-when the read is denied, when the node answers with an error such as
-`LOADING` or `CLUSTERDOWN`, and when the heartbeat is on a node the
-connection cannot reach at all, as for a cluster reached through an agent,
-where a heartbeat on another node is always unknown. Stale means the
-heartbeat was read and has expired.
-
-The page also shows when the last heartbeat was seen. The monitor keeps
-that in memory, so after it restarts there is none until it reads the
-heartbeat again.
-
-In `GET /api/ai/instances`, `heartbeat` is `alive`, `expired` or `unknown`.
-For `unknown`, `heartbeatUnread` gives the reason and `lastSeenHeartbeat`
-the last heartbeat seen, if any. `lastHeartbeat` is set only for `alive`.
-`alive` is true only for `alive`, so a false `alive` alone does not mean
-the heartbeat expired. The MCP `cache_list` tool reports such a cache with
-`status: "unknown"` instead of `stale`.
-
 This does not need auto-registration: a cluster connection opens its own
 connections to the other primaries, with its own credentials. With
 auto-registration off, several connections to one cluster have no seed
@@ -295,6 +275,34 @@ When the registry sits on a node the connection cannot reach, or that
 denies the read, the API log names the node and the reason, since that is
 not the same as no instance being registered. It says so once for each
 reason, and again only after the registry has been read in between.
+
+An instance's heartbeat is treated the same way. When it cannot be read,
+the instance is shown as unknown rather than stale, with the reason. That
+happens when the primary that owns it is down or does not answer in time,
+when the read is denied, when the node answers with an error such as
+`LOADING` or `CLUSTERDOWN`, and when the heartbeat is on a node the
+connection cannot reach at all: through an agent, a heartbeat on another
+node is always unknown. Stale means the heartbeat was read and has expired.
+The API log names each heartbeat and the reason once for each reason, and
+again only after the heartbeat has been read in between. Heartbeats on
+nodes the connection cannot read at all, as through an agent, are logged
+once for all of them.
+
+The page also shows when the last heartbeat was seen. The monitor keeps
+that in memory for each cluster's registry, so it survives a reconnect and
+a member reading while its seed is not connected. It holds none after the
+monitor restarts, or after it read the heartbeat as expired.
+
+In `GET /api/ai/instances`, `heartbeat` is `alive`, `expired` or `unknown`.
+For `unknown`, `heartbeatUnread` gives the reason and `lastSeenHeartbeat`
+the last heartbeat seen, if any. `lastHeartbeat` is set only for `alive`.
+`alive` is true only for `alive`, so a false `alive` alone does not mean
+the heartbeat expired.
+
+The MCP `cache_list` tool lists such a cache as `unknown` rather than
+`stale`, and a cache whose stats cannot be read with the reason instead of
+its hit rate and ops. It still fails when the registry itself cannot be
+read, and on an agent connection, which it does not support.
 
 Cache proposals, the MCP cache and memory tools and trace correlation read
 their keys the same way, on any connection of the cluster. The other

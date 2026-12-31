@@ -147,6 +147,33 @@ describe('cache and memory reads on a cluster', () => {
     expect(entries[0]).toMatchObject({ total_ops: 10, hit_rate: 0.7 });
   });
 
+  it('lists a cache whose stats it cannot read with the reason, and the others as before', async () => {
+    // support's stats are on n1, the seed's own node, which is down; its heartbeat is on n2.
+    const OTHER = 'support';
+    expect([ownerOf(`${OTHER}:__stats`), ownerOf(heartbeatKeyFor(OTHER))]).toEqual(['n1', 'n2']);
+    const { keys } = makeCluster(
+      {
+        [REGISTRY_KEY]: [NAME, marker('agent_cache'), OTHER, marker('agent_cache').replaceAll(NAME, OTHER)],
+        [`${NAME}:__stats`]: ['llm:hits', '7', 'llm:misses', '3'],
+        [heartbeatKeyFor(OTHER)]: '2026-12-22T00:00:00.000Z',
+      },
+      ['n1'],
+    );
+    const service = new CacheReadonlyService(
+      keys,
+      new CacheResolverService(keys),
+      {} as never,
+      {} as never,
+    );
+
+    const [first, other] = await service.listCaches('seed');
+
+    expect(first).toMatchObject({ name: NAME, status: 'unknown', total_ops: 10, hit_rate: 0.7 });
+    expect(first.stats_unread).toBeUndefined();
+    expect(other).toMatchObject({ name: OTHER, status: 'live', hit_rate: null, total_ops: null });
+    expect(other.stats_unread).toContain('ECONNREFUSED');
+  });
+
   it('reads the threshold a proposal starts from', async () => {
     const { keys, calls } = makeCluster({ [`${NAME}:__config`]: ['threshold', '0.12'] });
     const service = new CacheProposalService(

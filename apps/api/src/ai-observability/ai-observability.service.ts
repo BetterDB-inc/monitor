@@ -86,7 +86,10 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
     // On a cluster the registry, heartbeat and stats keys live on different
     // primaries; the reader sends each read to the one that owns the key.
     const reader = this.keys.readerFor(ctx.connectionId, ctx.client);
-    const instances = await this.discovery.discoverWithClient(reader);
+    const instances = await this.discovery.discoverWithClient(
+      reader,
+      this.keys.registryOwner(ctx.connectionId) ?? undefined,
+    );
     if (instances.length === 0) return;
 
     const samples: Omit<StoredAiCacheSample, 'id' | 'connectionId'>[] = [];
@@ -109,6 +112,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
 
   protected onConnectionRemoved(connectionId: string): void {
     this.keys.forget(connectionId);
+    this.discovery.forget(connectionId);
   }
 
   /** Local prune for self-hosted, only when a window is configured (cloud uses the tier-based sweep). */

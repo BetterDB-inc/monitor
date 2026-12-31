@@ -81,20 +81,27 @@ describe('AiCacheMemory', () => {
         lastSeenHeartbeat: new Date(Date.now() - 120_000).toISOString(),
       });
       show();
-      await screen.findByText(/unknown · v1\.0\.0/);
+      const status = await screen.findByText(/unknown · v1\.0\.0/);
       expect(screen.queryByText(/stale/)).toBeNull();
-      expect(
-        screen.getByText(
-          'Heartbeat could not be read: it is on cluster node 10.0.0.3:6379, which this connection cannot reach. Last heartbeat 2m ago.',
-        ),
-      ).toBeTruthy();
+      const detail =
+        'Heartbeat could not be read: it is on cluster node 10.0.0.3:6379, which this connection cannot reach. Last heartbeat 2m ago.';
+      expect(screen.getByText(detail)).toBeTruthy();
+      expect(status.getAttribute('title')).toBe(detail);
     });
 
-    it('says when it saw no heartbeat before the one it cannot read', async () => {
+    it('says when it holds no last heartbeat for the one it cannot read', async () => {
       withInstance({ heartbeat: 'unknown', heartbeatUnread: 'Command timed out' });
       show();
       expect(
-        await screen.findByText('Heartbeat could not be read: Command timed out. No earlier heartbeat seen.'),
+        await screen.findByText('Heartbeat could not be read: Command timed out. Last heartbeat not known.'),
+      ).toBeTruthy();
+    });
+
+    it('does not end a reason that has its own period with two', async () => {
+      withInstance({ heartbeat: 'unknown', heartbeatUnread: 'Connection is closed.' });
+      show();
+      expect(
+        await screen.findByText('Heartbeat could not be read: Connection is closed. Last heartbeat not known.'),
       ).toBeTruthy();
     });
 
@@ -114,6 +121,12 @@ describe('AiCacheMemory', () => {
       withInstance({ alive: true, heartbeat: undefined });
       show();
       expect((await screen.findByText(/live · v1\.0\.0/)).getAttribute('title')).toBe('Heartbeat live');
+    });
+
+    it('falls back to stale from an API that sends no heartbeat state and not alive', async () => {
+      withInstance({ alive: false, heartbeat: undefined });
+      show();
+      expect((await screen.findByText(/stale · v1\.0\.0/)).getAttribute('title')).toBe('No recent heartbeat');
     });
   });
 });

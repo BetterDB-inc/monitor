@@ -1205,7 +1205,7 @@ const CACHE_NAME_DESC =
 
 server.tool(
   'cache_list',
-  'List all caches (semantic_cache and agent_cache) registered for the active instance, with hit rate, total ops and status: live, stale (heartbeat expired) or unknown (heartbeat could not be read, which is not expired).',
+  'List all caches (semantic_cache and agent_cache) registered for the active instance, with hit rate, total ops and status: live, stale (heartbeat expired) or unknown (heartbeat could not be read, which is not expired). A cache whose stats could not be read is listed with the reason instead of its hit rate and ops.',
   {
     instanceId: z
       .string()
@@ -1221,9 +1221,10 @@ server.tool(
           caches: Array<{
             name: string;
             type: string;
-            hit_rate: number;
-            total_ops: number;
+            hit_rate: number | null;
+            total_ops: number | null;
             status: string;
+            stats_unread?: string;
           }>;
         };
         if (isLicenseError(data)) {
@@ -1234,9 +1235,10 @@ server.tool(
             content: [{ type: 'text' as const, text: 'No caches registered for this instance.' }],
           };
         }
-        const lines = data.caches.map(
-          (c) =>
-            `${c.name} (${c.type}, ${c.status}) — hit rate ${(c.hit_rate * 100).toFixed(1)}%, ops ${c.total_ops}`,
+        const lines = data.caches.map((c) =>
+          c.hit_rate === null || c.total_ops === null
+            ? `${c.name} (${c.type}, ${c.status}) — stats could not be read (${c.stats_unread ?? 'unknown reason'})`
+            : `${c.name} (${c.type}, ${c.status}) — hit rate ${(c.hit_rate * 100).toFixed(1)}%, ops ${c.total_ops}`,
         );
         return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
       } catch (err) {

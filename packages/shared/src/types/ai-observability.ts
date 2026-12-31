@@ -56,8 +56,9 @@ export interface AiInstance {
   /** ISO timestamp from the heartbeat key; set only when `heartbeat` is `alive`. */
   lastHeartbeat?: string;
   /**
-   * When `heartbeat` is `unknown`: the timestamp of the last heartbeat this
-   * monitor process read, if it read one since it started. It may be old.
+   * When `heartbeat` is `unknown`: the timestamp of the last heartbeat the
+   * monitor read for this cluster's registry, if it holds one. It holds none
+   * after it restarts, or after it read the heartbeat as expired. It may be old.
    */
   lastSeenHeartbeat?: string;
 }

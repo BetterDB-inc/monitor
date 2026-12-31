@@ -69,10 +69,9 @@ function heartbeatStatus(instance: AiInstance): {
   if (state === 'unknown') {
     // The timestamp is the writer's clock, so one a little ahead is not in the future.
     const seen = Math.min(Date.parse(instance.lastSeenHeartbeat ?? ''), Date.now());
-    const last = Number.isNaN(seen)
-      ? 'No earlier heartbeat seen.'
-      : `Last heartbeat ${formatTimeAgo(seen)}.`;
-    const detail = `Heartbeat could not be read: ${instance.heartbeatUnread ?? 'unknown reason'}. ${last}`;
+    const last = Number.isNaN(seen) ? 'Last heartbeat not known.' : `Last heartbeat ${formatTimeAgo(seen)}.`;
+    const reason = (instance.heartbeatUnread ?? 'unknown reason').replace(/\.+$/, '');
+    const detail = `Heartbeat could not be read: ${reason}. ${last}`;
     return { label: 'unknown', dot: 'bg-amber-500', title: detail, detail };
   }
   return { label: 'stale', dot: 'bg-gray-400', title: 'No recent heartbeat' };
@@ -118,7 +117,7 @@ function InstanceCard({
           {status.label} · v{instance.version}
         </div>
         {status.detail && (
-          <div className="text-xs text-amber-700 dark:text-amber-500 break-words">{status.detail}</div>
+          <div className="text-xs text-amber-700 dark:text-amber-500 [overflow-wrap:anywhere]">{status.detail}</div>
         )}
       </CardHeader>
       <CardContent>

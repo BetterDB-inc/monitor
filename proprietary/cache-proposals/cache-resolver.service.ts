@@ -85,7 +85,7 @@ export class CacheResolverService {
     connectionId: string,
     name: string,
   ): Promise<ResolvedCache | null> {
-    // On a cluster the registry and the heartbeat are on different primaries.
+    // On a cluster the registry is read on the primary that owns its slot.
     const client = this.keys.clientFor(connectionId);
 
     const raw = await client.hget(REGISTRY_KEY, name);

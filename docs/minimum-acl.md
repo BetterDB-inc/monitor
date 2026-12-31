@@ -94,6 +94,8 @@ A user limited to some databases (Valkey 9.0 and later) needs database 0 on them
 
 An agent connection reads only the node the agent is attached to. A registry on another primary is not discovered through it, and granting these rules on every primary does not change that. A node connection that a cluster seed adopted shows no instances itself: the seed shows them.
 
+A heartbeat this user may not read, or one on a node the connection cannot reach, is shown as unknown, not as stale: BetterDB could not tell whether it expired.
+
 ### ACL auditing
 
 ACL drift detection, config-change webhooks, and the "default user" config hazard check. Config-change webhooks read the ACL user list first, so without this add-on they don't report config setting changes either. `ACL LIST` returns password hashes for every user. Leave this out if that is a concern.

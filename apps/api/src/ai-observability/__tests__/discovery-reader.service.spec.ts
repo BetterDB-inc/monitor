@@ -22,6 +22,7 @@ function makeKeys(ownedBySeed = false): AiKeyRouter {
   return {
     ownedBySeed: jest.fn(() => ownedBySeed),
     readerFor: jest.fn((_id: string | undefined, client: unknown) => client),
+    registryOwner: jest.fn((id: string | undefined) => id ?? null),
   } as unknown as AiKeyRouter;
 }
 
@@ -111,9 +112,12 @@ describe('DiscoveryReaderService.discover', () => {
 
     it.each([
       ['a redirect it could not follow', new Error('MOVED 4719 10.0.0.9:6379'), 'it is on a cluster node this connection could not read (MOVED 4719 10.0.0.9:6379)'],
-      ['a denied read', denied, "NOPERM no permissions to access the 'GET' command"],
+      ['a denied read', denied, "the read on this connection's own node failed (NOPERM no permissions to access the 'GET' command)"],
       ['a denied read on another node', new NodeReadError('10.0.0.3:6379', true, denied), "it is on cluster node 10.0.0.3:6379, which denied the read (NOPERM no permissions to access the 'GET' command)"],
-      ['a timeout', new Error('Command timed out'), 'Command timed out'],
+      ['a timeout on its own node', new Error('Command timed out'), "the read on this connection's own node failed (Command timed out)"],
+      ['a timeout on another node', new NodeReadError('10.0.0.3:6379', false, new Error('Command timed out')), 'it is on cluster node 10.0.0.3:6379, which did not answer in time (Command timed out)'],
+      ['an error another node answered', new NodeReadError('10.0.0.3:6379', true, Object.assign(new Error('LOADING Valkey is loading the dataset in memory'), { name: 'ReplyError' })), 'it is on cluster node 10.0.0.3:6379, which answered: LOADING Valkey is loading the dataset in memory'],
+      ['its own connection closing', new Error('Connection is closed.'), "the read on this connection's own node failed (Connection is closed)"],
     ])('is unknown after %s', async (_name, err, reason) => {
       const { read } = setup();
 
@@ -160,9 +164,85 @@ describe('DiscoveryReaderService.discover', () => {
 
       expect(log.mock.calls.map(([line]) => line)).toEqual([
         'Heartbeat of AI instance app could not be read: it is on cluster node 10.0.0.3:6379, which this connection cannot reach (next try in 0s); its liveness is unknown, which is not the same as expired',
-        "Heartbeat of AI instance app could not be read: NOPERM no permissions to access the 'GET' command; its liveness is unknown, which is not the same as expired",
+        "Heartbeat of AI instance app could not be read: the read on this connection's own node failed (NOPERM no permissions to access the 'GET' command); its liveness is unknown, which is not the same as expired",
         'Heartbeat of AI instance app could not be read: it is on cluster node 10.0.0.3:6379, which this connection cannot reach (next try in 2s); its liveness is unknown, which is not the same as expired',
       ]);
+    });
+
+    it('logs a cause it logged once only again after a read, when causes alternate', async () => {
+      const { read, log } = setup();
+      const unreachable = () => {
+        throw new NodeReadError('10.0.0.3:6379', false, new Error('connect ECONNREFUSED'));
+      };
+      const refused = () => {
+        throw denied;
+      };
+
+      for (const next of [unreachable, refused, unreachable, refused]) await read(next);
+
+      expect(log).toHaveBeenCalledTimes(2);
+    });
+
+    it('logs heartbeats on nodes it cannot read at all once for the registry', async () => {
+      const fields = ['a', 'b', 'c'];
+      let redirect = true;
+      const client = {
+        call: jest.fn(async (cmd: string, args: string[]) => {
+          if (cmd === 'HGETALL') return fields.flatMap((f) => [f, marker({ prefix: f })]);
+          if (redirect) throw new Error('MOVED 4719 10.0.0.9:6379');
+          return args[0] ? '2026-12-30T00:00:00.000Z' : null;
+        }),
+      };
+      const svc = new DiscoveryReaderService({} as ConnectionRegistry, makeKeys());
+      const log = jest.spyOn(loggerOf(svc), 'log').mockImplementation(() => undefined);
+
+      await svc.discoverWithClient(client as never, 'c1');
+      await svc.discoverWithClient(client as never, 'c1');
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(log.mock.calls[0][0]).toContain('the first is a:');
+
+      redirect = false;
+      await svc.discoverWithClient(client as never, 'c1');
+      redirect = true;
+      await svc.discoverWithClient(client as never, 'c1');
+      expect(log).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the last heartbeat for the registry's connection across readers, until it is forgotten", async () => {
+      let up = true;
+      const call = async (cmd: string) => {
+        if (cmd === 'HGETALL') return ['app', marker({ prefix: 'app' })];
+        if (up) return '2026-12-30T00:00:00.000Z';
+        throw new NodeReadError('10.0.0.3:6379', false, new Error('connect ECONNREFUSED'));
+      };
+      const svc = new DiscoveryReaderService({} as ConnectionRegistry, makeKeys());
+      jest.spyOn(loggerOf(svc), 'log').mockImplementation(() => undefined);
+
+      // The seed reads it; then, the seed gone, a member reads with its own reader.
+      await svc.discoverWithClient({ call } as never, 'seed');
+      up = false;
+      const [member] = await svc.discoverWithClient({ call } as never, 'seed');
+      expect(member.heartbeat).toBe('unknown');
+      expect(member.lastSeenHeartbeat).toBe('2026-12-30T00:00:00.000Z');
+
+      svc.forget('seed');
+      const [after] = await svc.discoverWithClient({ call } as never, 'seed');
+      expect(after.lastSeenHeartbeat).toBeUndefined();
+    });
+
+    it("reads with the memory of the connection whose registry it is", async () => {
+      const keys = makeKeys();
+      (keys.registryOwner as jest.Mock).mockReturnValue('seed');
+      const svc = new DiscoveryReaderService(
+        makeRegistry(async (cmd) => (cmd === 'HGETALL' ? [] : null)),
+        keys,
+      );
+      const spy = jest.spyOn(svc, 'discoverWithClient');
+
+      await svc.discover('member');
+
+      expect(keys.registryOwner).toHaveBeenCalledWith('member');
+      expect(spy).toHaveBeenCalledWith(expect.anything(), 'seed');
     });
   });
 
