@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **The LangChain adapter only stores finished answers.** It cached the text of
+  any reply, also when the model was about to call a tool, was cut off by the
+  token limit or was blocked, so a hit returned that text without the tool call
+  and the agent stopped there.
+
 ## [0.15.0] - 2026-12-11
 
 ### Added

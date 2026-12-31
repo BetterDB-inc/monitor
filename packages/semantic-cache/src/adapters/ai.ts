@@ -5,13 +5,14 @@ export interface SemanticCacheMiddlewareOptions {
   /** A pre-configured SemanticCache instance. */
   cache: SemanticCache;
   /**
-   * Extract the prompt text from AI SDK messages.
-   * Default: joins all user message content text parts.
+   * Extract the prompt text from AI SDK messages. An empty string skips the cache.
+   * Default: joins all user message content text parts, and skips the cache when the
+   * conversation does not end with a user message, such as after a tool result.
    */
   extractPrompt?: (params: { prompt: Array<{ role: string; content: unknown }> }) => string;
   /**
-   * Extract the response text from an AI SDK result.
-   * Default: finds the first text content part.
+   * Extract the response text from a finished AI SDK result.
+   * Default: joins the text content parts.
    */
   extractResponse?: (result: { content: Array<{ type: string; text?: string }> }) => string;
 }
@@ -19,6 +20,12 @@ export interface SemanticCacheMiddlewareOptions {
 function defaultExtractPrompt(params: {
   prompt: Array<{ role: string; content: unknown }>;
 }): string {
+  // After a tool result the last user text is still the question of the step before. Looking it
+  // up would replace the model's answer to that result, and an answer stored under it would
+  // keep the next caller from reaching the tool.
+  if (params.prompt[params.prompt.length - 1]?.role !== 'user') {
+    return '';
+  }
   const parts: string[] = [];
   for (const msg of params.prompt) {
     if (msg.role === 'user' && Array.isArray(msg.content)) {
@@ -41,12 +48,44 @@ function defaultExtractPrompt(params: {
 function defaultExtractResponse(result: {
   content: Array<{ type: string; text?: string }>;
 }): string {
-  for (const part of result.content ?? []) {
-    if (part.type === 'text' && part.text) {
-      return part.text;
-    }
+  return (result.content ?? [])
+    .filter((part) => part.type === 'text')
+    .map((part) => part.text ?? '')
+    .join('');
+}
+
+/** Finish reasons of a reply that was cut off, blocked, or waits for a tool. */
+const UNFINISHED_REASONS = new Set(['length', 'content-filter', 'tool-calls', 'error']);
+
+/** What a cached reply can stand in for: it holds text, so a tool call or a file would be lost. */
+const CACHEABLE_PARTS = new Set(['text', 'reasoning', 'source']);
+
+function isFinishedAnswer(result: {
+  content?: Array<{ type: string }>;
+  // A string up to AI SDK 5, an object since 6.
+  finishReason?: string | { unified?: string };
+}): boolean {
+  const reason =
+    typeof result.finishReason === 'object' ? result.finishReason.unified : result.finishReason;
+  return (
+    !UNFINISHED_REASONS.has(reason ?? '') &&
+    (result.content ?? []).every((part) => CACHEABLE_PARTS.has(part.type))
+  );
+}
+
+/** The finish reason and usage of a hit, in the shape the model's specification version has. */
+function cachedCompletion(specificationVersion: string | undefined) {
+  // AI SDK 4 and 5 have v1 and v2 models. The shape below came with v3 and is the same in v4.
+  if (!specificationVersion || specificationVersion === 'v1' || specificationVersion === 'v2') {
+    return { finishReason: 'stop', usage: { inputTokens: 0, outputTokens: 0 } };
   }
-  return '';
+  return {
+    finishReason: { unified: 'stop', raw: undefined },
+    usage: {
+      inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
+      outputTokens: { total: 0, text: 0, reasoning: 0 },
+    },
+  };
 }
 
 /**
@@ -86,7 +125,7 @@ export function createSemanticCacheMiddleware(
   return {
     specificationVersion: 'v3',
 
-    wrapGenerate: async ({ doGenerate, params }) => {
+    wrapGenerate: async ({ doGenerate, params, model }) => {
       await ensureInitialized();
 
       const prompt = extractPrompt(params as unknown as { prompt: Array<{ role: string; content: unknown }> });
@@ -99,13 +138,11 @@ export function createSemanticCacheMiddleware(
             // LanguageModelMiddleware type — we construct it inline to avoid
             // depending on @ai-sdk/provider directly.
             //
-            // AI SDK v6 (specificationVersion v3) uses inputTokens/outputTokens
-            // (not promptTokens/completionTokens). request is required to avoid
-            // "Cannot read properties of undefined" in the SDK pipeline.
+            // request is required to avoid "Cannot read properties of undefined"
+            // in the SDK pipeline.
             return {
               content: [{ type: 'text', text: cached.response }],
-              finishReason: 'stop',
-              usage: { inputTokens: 0, outputTokens: 0 },
+              ...cachedCompletion(model.specificationVersion),
               request: { body: '' },
               warnings: [],
             } as unknown as Awaited<ReturnType<typeof doGenerate>>;
@@ -117,7 +154,7 @@ export function createSemanticCacheMiddleware(
 
       const result = await doGenerate();
 
-      if (prompt) {
+      if (prompt && isFinishedAnswer(result as unknown as Parameters<typeof isFinishedAnswer>[0])) {
         const response = extractResponse(result as unknown as { content: Array<{ type: string; text?: string }> });
         if (response) {
           await cache.store(prompt, response).catch(() => {

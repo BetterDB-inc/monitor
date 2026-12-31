@@ -56,6 +56,69 @@ describe('BetterDBSemanticCache (LangChain adapter)', () => {
     });
   });
 
+  it('gives a chat model its tool call back instead of a cached announcement', async () => {
+    const { BaseChatModel } = await import('@langchain/core/language_models/chat_models');
+    const { AIMessage } = await import('@langchain/core/messages');
+    class ToolCallingModel extends BaseChatModel {
+      _llmType() {
+        return 'test';
+      }
+      async _generate() {
+        const message = new AIMessage({
+          content: 'Let me check the weather.',
+          tool_calls: [{ id: 'call-1', name: 'weather', args: { city: 'Sofia' } }],
+        });
+        return { generations: [{ text: message.text, message }] };
+      }
+    }
+    const entries = new Map<string, string>();
+    const cache = {
+      initialize: async () => {},
+      check: async (prompt: string) => {
+        return entries.has(prompt) ? { hit: true, response: entries.get(prompt) } : { hit: false };
+      },
+      store: async (prompt: string, response: string) => entries.set(prompt, response),
+    };
+    const { BetterDBSemanticCache } = await import('../adapters/langchain');
+    const model = new ToolCallingModel({
+      cache: new BetterDBSemanticCache({ cache: cache as any }),
+    });
+
+    for (let i = 0; i < 2; i++) {
+      const message = await model.invoke('What is the weather in Sofia?');
+      expect(message.tool_calls).toHaveLength(1);
+    }
+    expect(entries.size).toBe(0);
+  });
+
+  it.each([
+    ['OpenAI, token limit', { finish_reason: 'length' }],
+    ['OpenAI, blocked', { finish_reason: 'content_filter' }],
+    ['OpenAI Responses, cut off', { status: 'incomplete' }],
+    ['Anthropic, token limit', { stop_reason: 'max_tokens' }],
+    ['Google, token limit', { finishReason: 'MAX_TOKENS' }],
+    ['Bedrock, guardrail', { finish_reason: 'guardrail_intervened' }],
+    ['Bedrock, blocked', { finish_reason: 'content_filtered' }],
+  ])('update() does not store an unfinished reply: %s', async (_provider, metadata) => {
+    const { AIMessage } = await import('@langchain/core/messages');
+    const adapter = await createAdapter();
+    const message = new AIMessage({ content: 'Never mix', response_metadata: metadata });
+    await adapter.update('Cleaning tips?', 'llm', [{ text: 'Never mix', message } as any]);
+    await adapter.update('Cleaning tips?', 'llm', [{ text: 'Never mix', generationInfo: metadata }]);
+    expect(mockCache.store).not.toHaveBeenCalled();
+  });
+
+  it('update() stores a reply the model finished', async () => {
+    const { AIMessage } = await import('@langchain/core/messages');
+    const adapter = await createAdapter();
+    const message = new AIMessage({
+      content: 'Paris',
+      response_metadata: { finish_reason: 'stop', status: 'completed' },
+    });
+    await adapter.update('Capital of France?', 'llm', [{ text: 'Paris', message } as any]);
+    expect(mockCache.store).toHaveBeenCalledTimes(1);
+  });
+
   it('initialize() is called lazily on first lookup(), not in constructor', async () => {
     const adapter = await createAdapter();
     expect(mockCache.initialize).not.toHaveBeenCalled();

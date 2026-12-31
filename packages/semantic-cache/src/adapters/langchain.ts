@@ -1,5 +1,5 @@
 import { BaseCache } from '@langchain/core/caches';
-import type { Generation } from '@langchain/core/outputs';
+import type { ChatGeneration, Generation } from '@langchain/core/outputs';
 import { AIMessage } from '@langchain/core/messages';
 import { SemanticCache } from '../SemanticCache';
 import type { CacheCheckOptions } from '../types';
@@ -20,6 +20,43 @@ export interface BetterDBSemanticCacheOptions {
    * Default: false.
    */
   filterByModel?: boolean;
+}
+
+/**
+ * Finish reasons, as providers spell them, of a reply that was cut off, blocked, or waits for
+ * a tool.
+ */
+const UNFINISHED_REASONS = new Set([
+  'length',
+  'max_tokens',
+  'max_output_tokens',
+  'model_context_window_exceeded',
+  'content_filter',
+  'content_filtered',
+  'guardrail_intervened',
+  'safety',
+  'refusal',
+  'tool_calls',
+  'tool_use',
+  'function_call',
+  'pause_turn',
+]);
+
+/** LangChain offers every reply to its cache, also one that calls a tool. An entry holds text only. */
+function isFinishedAnswer(generation: Generation): boolean {
+  const message = (generation as Partial<ChatGeneration>).message as Partial<AIMessage> | undefined;
+  if (message?.tool_calls?.length || message?.invalid_tool_calls?.length) {
+    return false;
+  }
+  const info: Record<string, unknown> = {
+    ...message?.response_metadata,
+    ...generation.generationInfo,
+  };
+  const reason = info.finish_reason ?? info.stop_reason ?? info.finishReason;
+  return (
+    info.status !== 'incomplete' &&
+    !(typeof reason === 'string' && UNFINISHED_REASONS.has(reason.toLowerCase()))
+  );
 }
 
 export class BetterDBSemanticCache extends BaseCache {
@@ -66,6 +103,7 @@ export class BetterDBSemanticCache extends BaseCache {
 
   async update(prompt: string, llm_string: string, return_val: Generation[]): Promise<void> {
     await this.ensureInitialized();
+    if (!return_val.every(isFinishedAnswer)) return;
     const text = return_val.map((g) => g.text).join('');
     if (!text) return;
     await this.cache.store(prompt, text, {
