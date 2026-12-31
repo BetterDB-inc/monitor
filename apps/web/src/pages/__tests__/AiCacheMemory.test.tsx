@@ -81,7 +81,8 @@ describe('AiCacheMemory', () => {
       withInstance(instance);
       show();
       await screen.findByText(new RegExp(`${label} · v1\\.0\\.0`));
-      expect(screen.queryByText(/Heartbeat could not be read/)).toBeNull();
+      // The status is in the pill and its title only: no line under it.
+      expect(screen.queryByText(/Heartbeat|heartbeat/)).toBeNull();
     });
 
     it('shows a heartbeat it could not read as unknown, with the reason and the last one seen in view', async () => {

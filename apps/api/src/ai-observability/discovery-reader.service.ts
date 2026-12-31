@@ -38,9 +38,10 @@ export class DiscoveryReaderService {
   // registry it is (the seed, for a member reading the same database while
   // its seed is not connected), so it outlives a reconnect and a handover.
   private readonly registries = new Map<string, RegistryMemory>();
-  // What each connection already logged about heartbeats it could not read.
-  // Kept by connection, not registry: members reading at once can fail on
-  // different heartbeats, and one's read must not make another's news again.
+  // What each connection already logged about heartbeats it could not read,
+  // until it reads them again. Kept by connection, not registry: members
+  // reading at once can fail on different heartbeats, and one's read must not
+  // make another's news again.
   private readonly logged = new Map<string, HeartbeatLog>();
 
   constructor(
@@ -54,10 +55,7 @@ export class DiscoveryReaderService {
    * cluster seed registered has none of its own, as the seed reads them.
    */
   async discover(connectionId?: string): Promise<AiInstance[]> {
-    if (this.keys.ownedBySeed(connectionId)) {
-      if (connectionId !== undefined) this.idle(connectionId);
-      return [];
-    }
+    if (this.keys.ownedBySeed(connectionId)) return [];
     const client = this.registry.get(connectionId);
     const id = connectionId ?? this.registry.getDefaultId() ?? '';
     return this.discoverWithClient(this.keys.readerFor(connectionId, client), {
@@ -77,17 +75,11 @@ export class DiscoveryReaderService {
    * Drops what a connection its seed reads for kept of its registry from when
    * it last read it itself, when that registry is the seed's: the seed keeps
    * it now, and it would come back stale once it reads on its own again. A
-   * member in another database keeps its own, as no one else reads it. What
-   * it logged stays, so a seed that keeps reconnecting does not make it log
-   * each heartbeat it cannot read again every time; a heartbeat read while it
-   * was idle is news again.
+   * member in another database keeps its own, as no one else reads it.
    */
   idle(connectionId: string): void {
     if (this.keys.registryOwner(connectionId) !== connectionId) {
       this.registries.delete(connectionId);
-    }
-    for (const noticed of this.logged.get(connectionId)?.noticed.values() ?? []) {
-      noticed.idled = true;
     }
   }
 
@@ -153,7 +145,7 @@ export class DiscoveryReaderService {
       if (marker === null || !KNOWN_KINDS.has(marker.type)) {
         continue;
       }
-      const heartbeat = await this.readHeartbeat(client, seen, log, field, at.owner === at.connectionId);
+      const heartbeat = await this.readHeartbeat(client, seen, log, field);
       redirected ||= heartbeat.cause === 'redirect';
       instances.push({
         field,
@@ -173,7 +165,7 @@ export class DiscoveryReaderService {
       });
     }
     // A field gone from the registry has no heartbeat left to remember.
-    for (const kept of [seen.heartbeats, log.noticed]) {
+    for (const kept of [seen.lastSeen, log.noticed]) {
       for (const field of kept.keys()) {
         if (!Object.hasOwn(fields, field)) kept.delete(field);
       }
@@ -189,7 +181,7 @@ export class DiscoveryReaderService {
   private registryOf(owner: string, database: number): RegistryMemory {
     const known = this.registries.get(owner);
     if (known?.database === database) return known;
-    const memory: RegistryMemory = { database, heartbeats: new Map() };
+    const memory: RegistryMemory = { database, lastSeen: new Map() };
     this.registries.set(owner, memory);
     return memory;
   }
@@ -213,7 +205,6 @@ export class DiscoveryReaderService {
     seen: RegistryMemory,
     log: HeartbeatLog,
     field: string,
-    byOwner: boolean,
   ): Promise<{
     state: AiHeartbeatState;
     lastHeartbeat?: string;
@@ -221,42 +212,28 @@ export class DiscoveryReaderService {
     reason?: string;
     cause?: string;
   }> {
-    const kept = seen.heartbeats.get(field) ?? { reads: 0 };
-    seen.heartbeats.set(field, kept);
     let raw: unknown;
     try {
       raw = await client.call('GET', [heartbeatKeyFor(field)]);
     } catch (err) {
       const { cause, reason } = heartbeatUnread(err);
-      this.noticeHeartbeat(log, field, cause, reason, kept.reads);
-      return { state: 'unknown', reason, cause, lastSeen: kept.last };
+      this.noticeHeartbeat(log, field, cause, reason);
+      return { state: 'unknown', reason, cause, lastSeen: seen.lastSeen.get(field) };
     }
-    // Only the owner's reads count: they are what makes a heartbeat a member
-    // could not read news again for it after it was idle. Another member's
-    // reads, while this one keeps failing, are not.
-    if (byOwner) kept.reads++;
     log.noticed.delete(field);
     if (raw === null || raw === undefined) {
-      kept.last = undefined;
+      seen.lastSeen.delete(field);
       return { state: 'expired' };
     }
-    kept.last = String(raw);
-    return { state: 'alive', lastHeartbeat: kept.last };
+    seen.lastSeen.set(field, String(raw));
+    return { state: 'alive', lastHeartbeat: String(raw) };
   }
 
   // Logs a heartbeat that could not be read once for each cause, until this
-  // connection reads it again, or the registry's owner (the seed) read it
-  // while this one was idle (`reads` counts the owner's reads). Another
-  // member reading it while this one keeps failing does not make it news
-  // again. Heartbeats on nodes the connection cannot read at all
-  // (through an agent) are logged once for the registry, not once for each.
-  private noticeHeartbeat(
-    log: HeartbeatLog,
-    field: string,
-    cause: string,
-    reason: string,
-    reads: number,
-  ): void {
+  // connection reads it again. Heartbeats on nodes the connection cannot read
+  // at all (through an agent) are logged once for the registry, not once for
+  // each.
+  private noticeHeartbeat(log: HeartbeatLog, field: string, cause: string, reason: string): void {
     if (cause === 'redirect') {
       if (log.redirectNoticed) return;
       log.redirectNoticed = true;
@@ -265,13 +242,9 @@ export class DiscoveryReaderService {
       );
       return;
     }
-    const known = log.noticed.get(field);
-    const stale = known?.idled === true && known.reads !== reads;
-    const noticed = known && !stale ? known : { reads, causes: new Set<string>() };
-    noticed.idled = false;
-    log.noticed.set(field, noticed);
-    if (noticed.causes.has(cause)) return;
-    noticed.causes.add(cause);
+    const causes = log.noticed.get(field) ?? new Set<string>();
+    if (causes.has(cause)) return;
+    log.noticed.set(field, causes.add(cause));
     this.logger.log(
       `Heartbeat of AI instance ${field} could not be read: ${reason}; its liveness is unknown, which is not the same as expired`,
     );
@@ -281,15 +254,13 @@ export class DiscoveryReaderService {
 interface RegistryMemory {
   // The database it was read in.
   database: number;
-  // For each registry field: the last heartbeat read, if one was there, and
-  // how many times the registry's owner read it.
-  heartbeats: Map<string, { last?: string; reads: number }>;
+  // The last heartbeat read for each registry field, while one is there.
+  lastSeen: Map<string, string>;
 }
 
 interface HeartbeatLog {
-  // The causes already logged for each heartbeat that cannot be read, the
-  // owner's read count of it then, and whether the connection was idle since.
-  noticed: Map<string, { reads: number; causes: Set<string>; idled?: boolean }>;
+  // The causes already logged for each heartbeat that cannot be read.
+  noticed: Map<string, Set<string>>;
   // Whether heartbeats on nodes the connection cannot read were logged.
   redirectNoticed: boolean;
 }

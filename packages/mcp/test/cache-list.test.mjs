@@ -24,6 +24,7 @@ function monitorWithOneShardDown() {
               caches: [
                 { name: 'faq', type: 'semantic_cache', prefix: 'faq', hit_rate: 0.7, total_ops: 10, status: 'unknown' },
                 { name: 'support', type: 'agent_cache', prefix: 'support', status: 'live', stats_unread: 'connect ECONNREFUSED' },
+                { name: 'fresh', type: 'agent_cache', prefix: 'fresh', hit_rate: 0, total_ops: 0, status: 'stale' },
               ],
             }),
           );
@@ -58,6 +59,8 @@ test('cache_list shows an unreadable heartbeat as unknown, and unreadable stats 
       [
         'faq (semantic_cache, unknown) — hit rate 70.0%, ops 10',
         'support (agent_cache, live) — stats could not be read (connect ECONNREFUSED)',
+        // No traffic yet is a 0% hit rate, not stats that could not be read.
+        'fresh (agent_cache, stale) — hit rate 0.0%, ops 0',
       ].join('\n'),
     );
     assert.notEqual(result.isError, true);

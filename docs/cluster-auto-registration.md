@@ -287,8 +287,9 @@ The API log names each heartbeat and the reason once for each kind of
 failure on another node (one that cannot be reached or does not answer in
 time, or that denies the read) and once for each other error message (an
 error reply, a failure on the connection's own node), and again only after
-the heartbeat has been read in between, by that connection or, while its
-seed reads for it, by the seed. Each connection logs for itself. Heartbeats on
+that connection has read the heartbeat in between. Each connection logs
+for itself, so a member that takes over from its seed logs what it cannot
+read even if the seed logged it before. Heartbeats on
 nodes the connection cannot read at all, as through an agent, are logged
 once for all of them.
 
