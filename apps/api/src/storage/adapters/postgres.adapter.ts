@@ -596,15 +596,29 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   constructor(private config: PostgresAdapterConfig) {}
 
   /**
-   * pg emits 'error' on the pool when an idle client's backend dies (a
-   * PostgreSQL restart, say). Unhandled, that event crashes the process; the
-   * pool drops the broken client by itself, so logging is enough.
+   * pg emits 'error' on a client whose backend dies (a PostgreSQL restart, a
+   * terminated backend). Unhandled, that event crashes the process. pg-pool
+   * listens only while a client is idle and re-emits it on the pool, so a
+   * client that is checked out (a transaction here, a startup lock, a
+   * better-auth query through getRawDatabaseHandle()) has no listener of its
+   * own. Every client therefore gets one when the pool creates it. The failed
+   * query still rejects and the pool drops a broken idle client by itself, so
+   * logging is enough.
    */
   private createPool(poolConfig: PoolConfig): Pool {
     const pool = new Pool(poolConfig);
-    pool.on('error', (err) => {
-      console.warn(`PostgreSQL idle connection error: ${err.message}`);
+    pool.on('connect', (client) => {
+      // A dying backend can emit twice (its FATAL message, then the socket
+      // closing); one line per connection is enough.
+      let logged = false;
+      client.on('error', (err: Error) => {
+        if (logged) return;
+        logged = true;
+        console.warn(`PostgreSQL connection error: ${err.message}`);
+      });
     });
+    // The idle client's own listener above has already logged the error.
+    pool.on('error', () => undefined);
     return pool;
   }
 
@@ -1628,9 +1642,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     const rows = Array.from(unique.values());
     const COLUMNS = 14;
     const CHUNK = 1000; // 14k params per statement, well under pg's 65535 limit
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
+    await this.inTransaction(async (client) => {
       for (let offset = 0; offset < rows.length; offset += CHUNK) {
         const chunk = rows.slice(offset, offset + CHUNK);
         const values: string[] = [];
@@ -1682,13 +1694,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
           params,
         );
       }
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async getClientAnalyticsRollups(
@@ -1823,20 +1829,12 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private async addAnomalyKindColumn(): Promise<void> {
     if (!this.pool) return;
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
+    await this.inTransaction(async (client) => {
       await client.query('ALTER TABLE anomaly_events ADD COLUMN IF NOT EXISTS kind TEXT');
       for (const sql of POSTGRES_LEGACY_ANOMALY_BACKFILL) {
         await client.query(sql);
       }
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   private async backfillMemoryProposalDiscriminators(): Promise<void> {
@@ -1919,14 +1917,9 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   private async inTransaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
     if (!this.pool) throw new Error('Database not initialized');
+    // A backend that dies mid-transaction is logged by the listener every
+    // client gets in createPool(); the failed query rejects here.
     const client = await this.pool.connect();
-    // A checked-out client has no listener of its own, so a backend that dies
-    // mid-transaction would emit an unhandled 'error' and crash the process.
-    // The failed query still rejects; this only keeps the event from escaping.
-    const onError = (err: Error) => {
-      console.warn(`PostgreSQL connection lost during a transaction: ${err.message}`);
-    };
-    client.on('error', onError);
     let releaseError: Error | undefined;
     try {
       await client.query('BEGIN');
@@ -1941,7 +1934,6 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       });
       throw error;
     } finally {
-      client.removeListener('error', onError);
       client.release(releaseError);
     }
   }
@@ -5107,29 +5099,21 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     // marker written with the sample. Stamping a legacy row also writes a marker so
     // other monitors can refresh that hour. Sequential scans are turned off so those lookups
     // stay on their indexes.
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
+    const result = await this.inTransaction(async (client) => {
       await client.query(LOAD_SAMPLE_WATERMARK_POSTGRES_SETUP);
-      const result = await client.query(LOAD_SAMPLE_WATERMARK_POSTGRES, [
+      return client.query(LOAD_SAMPLE_WATERMARK_POSTGRES, [
         query.clusterId,
         query.from,
         query.to,
         query.storedAfter,
       ]);
-      await client.query('COMMIT');
-      const row = result.rows[0] ?? {};
-      return {
-        latestStoredAt: row.latest === null || row.latest === undefined ? 0 : Number(row.latest),
-        earliestTimestamp:
-          row.earliest === null || row.earliest === undefined ? null : Number(row.earliest),
-      };
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
+    const row = result.rows[0] ?? {};
+    return {
+      latestStoredAt: row.latest === null || row.latest === undefined ? 0 : Number(row.latest),
+      earliestTimestamp:
+        row.earliest === null || row.earliest === undefined ? null : Number(row.earliest),
+    };
   }
 
   async getClusterLoadTotals(query: ClusterNodeLoadSampleQuery): Promise<ClusterLoadTotal[]> {

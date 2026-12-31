@@ -2,6 +2,7 @@ import { execFileSync } from 'child_process';
 import { randomUUID } from 'crypto';
 import { Pool } from 'pg';
 import type {
+  ClientAnalyticsRollup,
   HotKeyEntry,
   KeyPatternSnapshot,
   StoredAiCacheSample,
@@ -26,6 +27,10 @@ const SCHEMA = `batched_inserts_e2e_${process.pid}_${Date.now()}`;
 const CONN = 'conn-many-patterns';
 // Tags the adapter's connections so a test can find and terminate them.
 const APP_NAME = `batched_inserts_adapter_${process.pid}`;
+// A second adapter on the default pool path (no schema option): its tables
+// live in DEFAULT_SCHEMA through the connection's own search_path instead.
+const DEFAULT_SCHEMA = `${SCHEMA}_default`;
+const DEFAULT_APP_NAME = `batched_inserts_default_${process.pid}`;
 
 function postgresRequired(): boolean {
   const flag = process.env.REQUIRE_POSTGRES_TESTS;
@@ -75,10 +80,30 @@ if (reachable === false && postgresRequired() === true) {
   });
 }
 
-function adapterDsn(): string {
+function adapterDsn(appName = APP_NAME, searchPath?: string): string {
   const url = new URL(DSN);
-  url.searchParams.set('application_name', APP_NAME);
+  url.searchParams.set('application_name', appName);
+  if (searchPath) url.searchParams.set('options', `-c search_path=${searchPath}`);
   return url.toString();
+}
+
+function rollup(index: number): ClientAnalyticsRollup {
+  return {
+    connectionId: CONN,
+    bucketStart: index * 60_000,
+    firstCapturedAt: index * 60_000,
+    lastCapturedAt: index * 60_000 + 1,
+    batchCount: 1,
+    rowCount: 1,
+    lastConnections: 1,
+    peakConnections: 1,
+    peakCapturedAt: index * 60_000,
+    byName: {},
+    byUser: {},
+    byUserAndName: {},
+    ips: [`10.0.0.${index % 250}`],
+    updatedAt: index,
+  };
 }
 
 function patternSnapshot(index: number, timestamp: number): KeyPatternSnapshot {
@@ -363,18 +388,21 @@ describePostgres('batched multi-row inserts — postgres', () => {
   }, 60_000);
 
   describe('when the connection is lost', () => {
+    // A client 'error' event with no listener is thrown from pg's socket
+    // callback as an uncaught exception, which jest-circus reports as a failure
+    // of the running test; that is what fails these tests without the listener.
     let warn: jest.SpyInstance;
-    const uncaught: unknown[] = [];
-    const onUncaught = (error: unknown) => uncaught.push(error);
+    let defaultAdapter: PostgresAdapter | undefined;
 
     beforeEach(() => {
-      uncaught.length = 0;
-      process.on('uncaughtException', onUncaught);
       warn = jest.spyOn(console, 'warn');
     });
     afterEach(() => {
-      process.removeListener('uncaughtException', onUncaught);
       warn.mockRestore();
+    });
+    afterAll(async () => {
+      await defaultAdapter?.close();
+      if (pool) await dropSchema(pool, DEFAULT_SCHEMA);
     });
 
     const waitFor = async (check: () => Promise<boolean> | boolean, what: string) => {
@@ -384,19 +412,16 @@ describePostgres('batched multi-row inserts — postgres', () => {
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
     };
+    const warned = () => warn.mock.calls.some((call) => String(call[0]).includes('PostgreSQL connection error'));
 
-    it('rejects a multi-batch save whose backend is terminated, without crashing, and keeps the pool usable', async () => {
-      const timestamp = 9_000;
-      const snapshots = Array.from({ length: 4_000 }, (_, index) => patternSnapshot(index, timestamp));
-
-      // Hold a lock so the save's first batch waits on it, then kill that backend.
+    // Hold an ACCESS EXCLUSIVE lock on `table` so the adapter's statement waits
+    // on it, terminate the waiting backend, and return what `run` settled with.
+    const killWhileBlocked = async (table: string, run: () => Promise<unknown>): Promise<unknown> => {
       const locker = await pool.connect();
       try {
         await locker.query('BEGIN');
-        await locker.query(`LOCK TABLE ${SCHEMA}.key_pattern_snapshots IN ACCESS EXCLUSIVE MODE`);
-
-        const save = adapter.saveKeyPatternSnapshots(snapshots, CONN);
-        const outcome = save.then(
+        await locker.query(`LOCK TABLE ${SCHEMA}.${table} IN ACCESS EXCLUSIVE MODE`);
+        const outcome = run().then(
           () => null,
           (error: unknown) => error,
         );
@@ -407,21 +432,44 @@ describePostgres('batched multi-row inserts — postgres', () => {
             [APP_NAME],
           );
           return waiting.rows.some((row) => row.terminated === true);
-        }, 'the save to block on the lock');
-
-        const error = await outcome;
-        expect(error).toBeInstanceOf(Error);
-        await locker.query('ROLLBACK');
+        }, `the statement to block on the ${table} lock`);
+        return await outcome;
       } finally {
-        locker.release();
+        // Also on a failed wait, so the lock cannot outlive the test and hang afterAll.
+        await locker.query('ROLLBACK').catch(() => undefined);
+        locker.release(true);
       }
+    };
+
+    it('rejects a multi-batch save whose backend is terminated, without crashing, and keeps the pool usable', async () => {
+      const timestamp = 9_000;
+      const snapshots = Array.from({ length: 4_000 }, (_, index) => patternSnapshot(index, timestamp));
+
+      const error = await killWhileBlocked('key_pattern_snapshots', () =>
+        adapter.saveKeyPatternSnapshots(snapshots, CONN),
+      );
+      expect(error).toBeInstanceOf(Error);
 
       // The client's 'error' event reached the listener instead of escaping.
-      await waitFor(() => warn.mock.calls.some((call) => String(call[0]).includes('during a transaction')), 'the warning');
-      expect(uncaught).toEqual([]);
+      await waitFor(warned, 'the warning');
       expect(await count('key_pattern_snapshots', 'connection_id = $1 AND timestamp = $2', [CONN, timestamp])).toBe(0);
 
       await expect(adapter.saveKeyPatternSnapshots(snapshots, CONN)).resolves.toBe(4_000);
+    }, 60_000);
+
+    it('rejects a client analytics rollup upsert whose backend is terminated, without crashing', async () => {
+      const rollups = Array.from({ length: 1_500 }, (_, index) => rollup(index));
+
+      const error = await killWhileBlocked('client_analytics_rollups', () =>
+        adapter.upsertClientAnalyticsRollups(rollups),
+      );
+      expect(error).toBeInstanceOf(Error);
+
+      await waitFor(warned, 'the warning');
+      expect(await count('client_analytics_rollups', 'connection_id = $1', [CONN])).toBe(0);
+
+      await adapter.upsertClientAnalyticsRollups(rollups);
+      expect(await count('client_analytics_rollups', 'connection_id = $1', [CONN])).toBe(1_500);
     }, 60_000);
 
     it('survives the backends of idle pooled connections being terminated', async () => {
@@ -438,9 +486,50 @@ describePostgres('batched multi-row inserts — postgres', () => {
         APP_NAME,
       ]);
 
-      await waitFor(() => warn.mock.calls.some((call) => String(call[0]).includes('idle connection error')), 'the warning');
-      expect(uncaught).toEqual([]);
+      await waitFor(warned, 'the warning');
       await expect(adapter.saveKeyPatternSnapshots([patternSnapshot(1, 10_000)], CONN)).resolves.toBe(1);
+    }, 60_000);
+
+    it('gives the default pool (no schema option) the same listeners', async () => {
+      await pool.query(`CREATE SCHEMA IF NOT EXISTS ${DEFAULT_SCHEMA}`);
+      defaultAdapter = new PostgresAdapter({ connectionString: adapterDsn(DEFAULT_APP_NAME, DEFAULT_SCHEMA) });
+      await defaultAdapter.initialize();
+      const handle = defaultAdapter.getRawDatabaseHandle();
+      if (handle.kind !== 'postgres') throw new Error('expected a postgres handle');
+
+      expect(handle.pool.listenerCount('error')).toBeGreaterThan(0);
+      const client = await handle.pool.connect();
+      try {
+        // pg-pool removes its idle listener on checkout; this one is ours.
+        expect(client.listenerCount('error')).toBe(1);
+        const { rows } = await client.query('SELECT current_schema() AS schema');
+        expect(rows[0].schema).toBe(DEFAULT_SCHEMA);
+      } finally {
+        client.release();
+      }
+    }, 60_000);
+
+    // better-auth's Kysely driver checks clients out of the raw pool and
+    // attaches no listener of its own.
+    it.each([
+      ['the schema pool', () => adapter, APP_NAME],
+      ['the default pool', () => defaultAdapter!, DEFAULT_APP_NAME],
+    ])('survives a raw checkout from %s whose backend is terminated', async (_label, target, appName) => {
+      const handle = target().getRawDatabaseHandle();
+      if (handle.kind !== 'postgres') throw new Error('expected a postgres handle');
+      const client = await handle.pool.connect();
+      try {
+        const { rows } = await client.query('SELECT pg_backend_pid() AS pid, current_setting($1) AS app', [
+          'application_name',
+        ]);
+        expect(rows[0].app).toBe(appName);
+        await pool.query('SELECT pg_terminate_backend($1)', [rows[0].pid]);
+        await waitFor(warned, 'the warning');
+        await expect(client.query('SELECT 1')).rejects.toBeInstanceOf(Error);
+      } finally {
+        client.release(true);
+      }
+      await expect(handle.pool.query('SELECT 1 AS ok')).resolves.toMatchObject({ rows: [{ ok: 1 }] });
     }, 60_000);
   });
 });

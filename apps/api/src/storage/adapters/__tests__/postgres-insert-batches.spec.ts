@@ -1,3 +1,5 @@
+import { EventEmitter } from 'events';
+import type { Pool } from 'pg';
 import { PostgresAdapter } from '../postgres.adapter';
 import {
   MAX_BIND_PARAMS,
@@ -55,8 +57,6 @@ describe('PostgresAdapter batched multi-row inserts', () => {
         return { rowCount: rowCount(params), rows: [] };
       }),
       release,
-      on: jest.fn(),
-      removeListener: jest.fn(),
     };
     const pool = {
       query: jest.fn(async (sql: string, params?: unknown[]) => {
@@ -158,10 +158,36 @@ describe('PostgresAdapter batched multi-row inserts', () => {
 });
 
 describe('PostgresAdapter transaction on a lost connection', () => {
-  it('handles the client error event and destroys the client when ROLLBACK fails', async () => {
-    // A real EventEmitter: emit('error') with no listener throws, which is what
-    // crashes the process when a checked-out client's backend dies.
-    const { EventEmitter } = await import('events');
+  // A real EventEmitter: emit('error') with no listener throws, which is what
+  // crashes the process when a checked-out client's backend dies.
+  const createPool = (adapter: PostgresAdapter) =>
+    (adapter as unknown as { createPool(config: object): Pool }).createPool({
+      connectionString: 'postgres://unused',
+    });
+
+  it('gives every client the pool creates an error listener that logs once', async () => {
+    const adapter = new PostgresAdapter({ connectionString: 'postgres://unused' });
+    const pool = createPool(adapter);
+    const client = new EventEmitter();
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      pool.emit('connect', client);
+      expect(client.listenerCount('error')).toBe(1);
+      // A dying backend emits twice: its FATAL message, then the socket closing.
+      expect(() => client.emit('error', new Error('terminating connection'))).not.toThrow();
+      expect(() => client.emit('error', new Error('Connection terminated unexpectedly'))).not.toThrow();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith('PostgreSQL connection error: terminating connection');
+      // pg-pool re-emits an idle client's error on the pool; already logged above.
+      expect(() => pool.emit('error', new Error('idle'), client)).not.toThrow();
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+      await pool.end();
+    }
+  });
+
+  it('destroys the client when ROLLBACK fails after the connection is lost', async () => {
     const lost = new Error('Connection terminated unexpectedly');
     const rollbackFailed = new Error('Client was closed and is not queryable');
     const client = Object.assign(new EventEmitter(), {
@@ -173,8 +199,10 @@ describe('PostgresAdapter transaction on a lost connection', () => {
       }),
       release: jest.fn(),
     });
-    const pool = { query: jest.fn(), connect: jest.fn(async () => client) };
     const adapter = new PostgresAdapter({ connectionString: 'postgres://unused' });
+    const realPool = createPool(adapter);
+    realPool.emit('connect', client);
+    const pool = { query: jest.fn(), connect: jest.fn(async () => client) };
     (adapter as unknown as { pool: typeof pool }).pool = pool;
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 
@@ -186,10 +214,10 @@ describe('PostgresAdapter transaction on a lost connection', () => {
 
       expect(client.release).toHaveBeenCalledTimes(1);
       expect(client.release).toHaveBeenCalledWith(rollbackFailed);
-      expect(client.listenerCount('error')).toBe(0);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining(lost.message));
     } finally {
       warn.mockRestore();
+      await realPool.end();
     }
   });
 
@@ -200,8 +228,6 @@ describe('PostgresAdapter transaction on a lost connection', () => {
         return { rowCount: 0, rows: [] };
       }),
       release: jest.fn(),
-      on: jest.fn(),
-      removeListener: jest.fn(),
     };
     const pool = { query: jest.fn(), connect: jest.fn(async () => client) };
     const adapter = new PostgresAdapter({ connectionString: 'postgres://unused' });
