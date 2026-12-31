@@ -4,11 +4,13 @@ import {
   DEFAULT_PREVIEW_MAX_KEYS,
   MAX_BATCH_PAUSE_MS,
   MAX_COUNT,
+  MAX_REFUSED_KEYS,
+  describeFailures,
   matchesEverything,
   normalizeBulkDeleteParams,
   runBulkDelete,
 } from '../bulk-delete-engine';
-import { BulkDeleteParams, ScanTarget } from '../types';
+import { BulkDeleteParams, ScanTarget, UnlinkResult } from '../types';
 
 type Page = [cursor: string, keys: string[]];
 
@@ -19,7 +21,9 @@ function makeTarget(name: string, pages: Page[]) {
     idx += 1;
     return { cursor: page[0], keys: page[1] };
   });
-  const unlink = jest.fn(async (keys: string[]) => keys.length);
+  const unlink = jest.fn(async (keys: string[]): Promise<UnlinkResult> => {
+    return { removed: keys.length, failed: 0, error: null };
+  });
   const target: ScanTarget = { name, scan, unlink };
   return { target, scan, unlink };
 }
@@ -173,6 +177,43 @@ describe('runBulkDelete', () => {
     expect(result.perNode.map((n) => n.node)).toEqual(['node-a', 'node-b']);
     expect(a.unlink).toHaveBeenCalledWith(['a1', 'a2']);
     expect(b.unlink).toHaveBeenCalledWith(['b1']);
+  });
+
+  it('counts keys the server refused and names the first reason', async () => {
+    const { target, unlink } = makeTarget('primary', [
+      ['5', ['a', 'b']],
+      ['0', ['c']],
+    ]);
+    unlink.mockResolvedValueOnce({ removed: 1, failed: 1, error: 'MOVED 42 10.0.0.2:6379' });
+
+    const progress = await runBulkDelete([target], params());
+
+    expect(progress).toMatchObject({ matched: 3, deleted: 2, failed: 1 });
+    expect(progress.perNode[0]).toMatchObject({ deleted: 2, failed: 1, cursorDone: true });
+    expect(describeFailures(progress)).toBe(
+      '1 of 3 matched keys could not be deleted: MOVED 42 10.0.0.2:6379',
+    );
+  });
+
+  it('leaves a node that refuses everything and goes on with the next one', async () => {
+    const batch = Array.from({ length: MAX_REFUSED_KEYS / 2 }, (_, i) => `k${i}`);
+    const replica = makeTarget('replica', [
+      ['1', batch],
+      ['2', batch],
+      ['0', batch],
+    ]);
+    replica.unlink.mockImplementation(async (keys) => ({
+      removed: 0,
+      failed: keys.length,
+      error: "READONLY You can't write against a read only replica.",
+    }));
+    const primary = makeTarget('primary', [['0', ['x']]]);
+
+    const progress = await runBulkDelete([replica.target, primary.target], params());
+
+    expect(replica.scan).toHaveBeenCalledTimes(2);
+    expect(progress.perNode[0].cursorDone).toBe(false);
+    expect(progress).toMatchObject({ deleted: 1, failed: MAX_REFUSED_KEYS, nodesDone: 1 });
   });
 
   it('paces between batches but not after the final one', async () => {

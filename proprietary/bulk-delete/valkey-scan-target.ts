@@ -1,5 +1,5 @@
 import type Valkey from 'iovalkey';
-import { ScanOptions, ScanResult, ScanTarget } from './types';
+import { ScanOptions, ScanResult, ScanTarget, UnlinkResult } from './types';
 
 /**
  * Adapt a raw iovalkey client into a ScanTarget the pure engine can drive.
@@ -18,8 +18,9 @@ export function createValkeyScanTarget(name: string, client: Valkey): ScanTarget
       const keys = Array.isArray(reply) && Array.isArray(reply[1]) ? reply[1].map(String) : [];
       return { cursor: nextCursor, keys };
     },
-    async unlink(keys: string[]): Promise<number> {
-      if (keys.length === 0) return 0;
+    async unlink(keys: string[]): Promise<UnlinkResult> {
+      const result: UnlinkResult = { removed: 0, failed: 0, error: null };
+      if (keys.length === 0) return result;
 
       // Delete one key per pipelined command rather than a single variadic
       // UNLINK. A batch from SCAN spans many hash slots, and in cluster mode a
@@ -28,14 +29,20 @@ export function createValkeyScanTarget(name: string, client: Valkey): ScanTarget
       // deletes avoid that while still costing a single round-trip.
       const pipeline = client.pipeline();
       for (const key of keys) pipeline.unlink(key);
-      const results = await pipeline.exec();
-      if (!results) return 0;
+      const replies = await pipeline.exec();
+      if (!replies) throw new Error('UNLINK pipeline returned no replies');
 
-      let removed = 0;
-      for (const [err, res] of results) {
-        if (!err && typeof res === 'number') removed += res;
+      // exec() resolves even when commands fail: a replica answers READONLY, an ACL NOPERM,
+      // and a node whose slot has moved away MOVED. Each of those keys is still there.
+      for (const [err, reply] of replies) {
+        if (err) {
+          result.failed += 1;
+          result.error ??= err.message;
+        } else if (typeof reply === 'number') {
+          result.removed += reply;
+        }
       }
-      return removed;
+      return result;
     },
   };
 }

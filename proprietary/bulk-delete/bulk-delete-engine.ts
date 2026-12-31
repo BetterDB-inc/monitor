@@ -28,6 +28,9 @@ export const MAX_BATCH_PAUSE_MS = 60_000;
 export const DEFAULT_PREVIEW_MAX_KEYS = 10_000;
 export const DEFAULT_PREVIEW_SAMPLE_LIMIT = 50;
 
+/** A node that refused this many keys and deleted none is not walked any further. */
+export const MAX_REFUSED_KEYS = 1_000;
+
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -99,6 +102,8 @@ export function createBulkDeleteProgress(
     mode,
     matched: 0,
     deleted: 0,
+    failed: 0,
+    failure: null,
     batches: 0,
     nodesTotal,
     nodesDone: 0,
@@ -109,10 +114,18 @@ export function createBulkDeleteProgress(
   };
 }
 
+/** Why a finished run did not delete everything it matched, or null when it did. */
+export function describeFailures(progress: BulkDeleteProgress): string | null {
+  if (progress.failed === 0) return null;
+  return `${progress.failed} of ${progress.matched} matched keys could not be deleted: ${progress.failure}`;
+}
+
 /**
  * Walk each target's keyspace with SCAN (MATCH/COUNT[/TYPE]) and, in execute
  * mode, UNLINK matched keys in batches. Pure over the ScanTarget abstraction:
- * no NestJS, no iovalkey. Stops cleanly on cancel or when maxKeys is reached.
+ * no NestJS, no iovalkey. Stops cleanly on cancel or when maxKeys is reached, and
+ * leaves a node that only refuses (MAX_REFUSED_KEYS): one that is read-only or
+ * denies UNLINK would refuse the rest of the keyspace too.
  *
  * The passed-in `progress` object (if any) is mutated in place so an owning job
  * can expose a live reference; otherwise a fresh one is created and returned.
@@ -132,6 +145,7 @@ export async function runBulkDelete(
       node: target.name,
       matched: 0,
       deleted: 0,
+      failed: 0,
       batches: 0,
       cursorDone: false,
     };
@@ -139,6 +153,7 @@ export async function runBulkDelete(
 
     let cursor = '0';
     let stopAll = false;
+    let refused = false;
 
     do {
       if (isCancelled()) {
@@ -176,9 +191,13 @@ export async function runBulkDelete(
         }
 
         if (params.mode === 'execute') {
-          const removed = await target.unlink(keys);
+          const { removed, failed, error } = await target.unlink(keys);
           progress.deleted += removed;
           node.deleted += removed;
+          progress.failed += failed;
+          node.failed += failed;
+          progress.failure ??= error;
+          refused = node.deleted === 0 && node.failed >= MAX_REFUSED_KEYS;
         }
 
         progress.batches += 1;
@@ -186,7 +205,7 @@ export async function runBulkDelete(
         hooks.onProgress?.(progress);
 
         // Pace only between real work, never after the final batch of a walk.
-        if (params.batchPauseMs > 0 && cursor !== '0') {
+        if (params.batchPauseMs > 0 && cursor !== '0' && !refused) {
           await sleep(params.batchPauseMs);
         }
       }
@@ -195,7 +214,7 @@ export async function runBulkDelete(
         stopAll = true;
         break;
       }
-    } while (cursor !== '0');
+    } while (cursor !== '0' && !refused);
 
     node.cursorDone = cursor === '0' && !stopAll;
     if (node.cursorDone) progress.nodesDone += 1;

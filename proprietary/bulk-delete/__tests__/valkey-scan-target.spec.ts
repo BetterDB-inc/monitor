@@ -53,20 +53,20 @@ describe('createValkeyScanTarget', () => {
 
     expect(pipeline).toHaveBeenCalledTimes(1);
     expect(unlinked).toEqual(['a', 'b', 'c']);
-    expect(removed).toBe(3);
+    expect(removed).toEqual({ removed: 3, failed: 0, error: null });
     // The CROSSSLOT-prone variadic form must NOT be used.
     expect(call).not.toHaveBeenCalledWith('UNLINK', expect.anything());
   });
 
-  it('returns 0 for an empty key list without touching the client', async () => {
+  it('does nothing for an empty key list without touching the client', async () => {
     const { client, pipeline } = makeClient();
     const target = createValkeyScanTarget('primary', client);
 
-    expect(await target.unlink([])).toBe(0);
+    expect(await target.unlink([])).toEqual({ removed: 0, failed: 0, error: null });
     expect(pipeline).not.toHaveBeenCalled();
   });
 
-  it('sums only successful pipeline replies', async () => {
+  it('tells refused keys from removed ones and from ones that were already gone', async () => {
     const unlinked: string[] = [];
     const client: any = {
       pipeline: () => {
@@ -91,6 +91,10 @@ describe('createValkeyScanTarget', () => {
     };
     const target = createValkeyScanTarget('primary', client);
 
-    expect(await target.unlink(['a', 'b', 'c'])).toBe(1);
+    expect(await target.unlink(['a', 'b', 'c'])).toEqual({
+      removed: 1,
+      failed: 1,
+      error: 'boom',
+    });
   });
 });
