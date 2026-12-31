@@ -12,8 +12,14 @@ export interface CompositeScoreParams {
   halfLifeSeconds: number;
 }
 
-/** True half-life decay: 1 at age 0, 0.5 at one halfLifeSeconds, approaching 0 beyond. */
+/**
+ * True half-life decay: 1 at age 0, 0.5 at one halfLifeSeconds, approaching 0 beyond.
+ * A negative age (a timestamp ahead of the reader's clock) is treated as age 0 and returns 1.
+ */
 export function recencyDecay(ageSeconds: number, halfLifeSeconds: number): number {
+  if (ageSeconds <= 0) {
+    return 1;
+  }
   return Math.exp((-Math.LN2 * ageSeconds) / halfLifeSeconds);
 }
 

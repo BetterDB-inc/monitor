@@ -64,3 +64,19 @@ def test_fresh_trivial_outranks_stale_important_when_recency_dominates() -> None
 def test_returns_every_key_when_max_is_zero() -> None:
     items = [candidate("a", 0.5, 0), candidate("b", 0.5, 10)]
     assert sorted(select_evictions(items, 0, opts())) == ["a", "b"]
+
+
+def test_clamps_future_last_accessed_at_during_eviction() -> None:
+    items = [
+        EvictionCandidate(
+            key="skewedLow",
+            importance=0.1,
+            last_accessed_at=NOW + HALF_LIFE * 10 * 1000,
+        ),
+        EvictionCandidate(
+            key="currentHigh",
+            importance=0.9,
+            last_accessed_at=NOW,
+        ),
+    ]
+    assert select_evictions(items, 1, opts()) == ["skewedLow"]

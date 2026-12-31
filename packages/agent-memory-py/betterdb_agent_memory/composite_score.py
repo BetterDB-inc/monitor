@@ -6,7 +6,12 @@ from .types import RecallWeights
 
 
 def recency_decay(age_seconds: float, half_life_seconds: float) -> float:
-    """True half-life decay: 1 at age 0, 0.5 at one half_life_seconds, approaching 0 beyond."""
+    """True half-life decay: 1 at age 0, 0.5 at one half_life_seconds, approaching 0 beyond.
+
+    A negative age (a timestamp ahead of the reader's clock) is treated as age 0 and returns 1.0.
+    """
+    if age_seconds <= 0:
+        return 1.0
     return math.exp((-math.log(2) * age_seconds) / half_life_seconds)
 
 

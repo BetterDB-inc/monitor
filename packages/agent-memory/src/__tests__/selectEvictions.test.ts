@@ -62,4 +62,13 @@ describe('selectEvictions', () => {
     const evicted = selectEvictions(items, 0, { now, halfLifeSeconds: HALF_LIFE, weights });
     expect(evicted.sort()).toEqual(['a', 'b']);
   });
+
+  it('clamps recency for future lastAccessedAt so low-importance skewed items are still evicted first', () => {
+    const items = [
+      { key: 'skewedLow', importance: 0.1, lastAccessedAt: now + HALF_LIFE * 10 * 1000 },
+      { key: 'currentHigh', importance: 0.9, lastAccessedAt: now },
+    ];
+    const evicted = selectEvictions(items, 1, { now, halfLifeSeconds: HALF_LIFE, weights });
+    expect(evicted).toEqual(['skewedLow']);
+  });
 });
