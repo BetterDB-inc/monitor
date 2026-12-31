@@ -57,9 +57,10 @@ export interface AiInstance {
   lastHeartbeat?: string;
   /**
    * When `heartbeat` is `unknown`: the timestamp of the last heartbeat the
-   * monitor read for this registry (a member shares its seed's), if it holds
-   * one. It holds none after it restarts, after it read the heartbeat as
-   * expired, or once the connection was removed. It may be old.
+   * monitor read for this registry (a member reading its seed's database
+   * shares the seed's), if it holds one. It holds none after it restarts,
+   * after it read the heartbeat as expired, once the instance left the
+   * registry, or once the connection was removed. It may be old.
    */
   lastSeenHeartbeat?: string;
 }

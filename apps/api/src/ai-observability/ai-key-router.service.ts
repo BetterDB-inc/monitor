@@ -182,19 +182,13 @@ export class AiKeyRouter {
 
   /**
    * The connection whose registry this one reads: the seed that registered
-   * it, for a member in the seed's database (also while the member reads for
-   * itself), else itself. A member in another database reads another
-   * registry: one an auto-registered member reads in database 0 while its
-   * seed uses another.
+   * it, for a member reading the seed's database (also while the member reads
+   * for itself), else itself.
    */
   registryOwner(connectionId: string | undefined): string | null {
     const id = connectionId ?? this.registry.getDefaultId();
     if (!id) return null;
-    const config = this.registry.getConfig(id);
-    if (!isClusterMember(config)) return id;
-    const seed = this.registry.getConfig(config.membership.seedId);
-    if (!seed || isClusterMember(seed)) return id;
-    return (seed.dbIndex ?? 0) === (config.dbIndex ?? 0) ? seed.id : id;
+    return this.sharedSeed(this.registry.getConfig(id))?.id ?? id;
   }
 
   /** The seed that reads the AI instances for this member, or null when it reads its own. */
@@ -205,18 +199,37 @@ export class AiKeyRouter {
 
   // The seed that reads the AI instances for this member, or null when the
   // connection reads its own: it is no member, or a retired one, or its seed
-  // is not connected, so it is not polled. A seed that is a member too (two
-  // connections that adopted each other) reads for no one: each would leave
-  // the keys to the other.
+  // reads another database or is not connected, so it is not polled. A seed
+  // that is a member too (two connections that adopted each other) reads for
+  // no one: each would leave the keys to the other.
   private readingSeed(connectionId: string | undefined): DatabaseConnectionConfig | null {
-    const config = this.registry.getConfig(connectionId);
-    if (!isClusterMember(config)) return null;
-    const seed = this.registry.getConfig(config.membership.seedId);
-    if (!seed || isClusterMember(seed)) return null;
+    const seed = this.sharedSeed(this.registry.getConfig(connectionId));
+    if (!seed) return null;
     try {
       return this.registry.get(seed.id).isConnected() ? seed : null;
     } catch {
       return null;
+    }
+  }
+
+  // The seed whose registry this member reads: the one that registered it,
+  // when that seed is no member itself and both read the same database. An
+  // auto-registered member reads database 0 while its seed may use another.
+  private sharedSeed(config: DatabaseConnectionConfig | null): DatabaseConnectionConfig | null {
+    if (!isClusterMember(config)) return null;
+    const seed = this.registry.getConfig(config.membership.seedId);
+    if (!seed || isClusterMember(seed)) return null;
+    return this.databaseIn(seed) === this.databaseIn(config) ? seed : null;
+  }
+
+  // The database a connection reads: the one its client selected, which is 0
+  // where the server refused the configured one, or the configured one
+  // before it connected.
+  private databaseIn(config: DatabaseConnectionConfig): number {
+    try {
+      return this.registry.get(config.id).getActiveDbIndex?.() ?? config.dbIndex ?? 0;
+    } catch {
+      return config.dbIndex ?? 0;
     }
   }
 

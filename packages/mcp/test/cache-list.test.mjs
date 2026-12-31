@@ -48,8 +48,10 @@ test('cache_list shows an unreadable heartbeat as unknown, and unreadable stats 
     },
   });
   const client = new Client({ name: 'cache-list-test', version: '0.0.0' });
-  await client.connect(transport);
   try {
+    // Inside the try: a server that fails to start must fail the test, not
+    // leave the fake monitor open and the test hanging.
+    await client.connect(transport);
     const result = await client.callTool({ name: 'cache_list', arguments: { instanceId: 'inst-1' } });
     assert.equal(
       result.content[0].text,
@@ -60,7 +62,7 @@ test('cache_list shows an unreadable heartbeat as unknown, and unreadable stats 
     );
     assert.notEqual(result.isError, true);
   } finally {
-    await client.close();
+    await client.close().catch(() => undefined);
     server.close();
   }
 });

@@ -74,12 +74,14 @@ export class DiscoveryReaderService {
   }
 
   /**
-   * Drops what a connection its seed reads for kept of heartbeats when it
-   * last read them itself, so none of it comes back stale once it reads
-   * again on its own.
+   * Drops the last heartbeats a connection its seed reads for kept from when
+   * it last read its registry itself: the seed keeps them now, and they would
+   * come back stale once it reads on its own again. What it logged stays, so
+   * a seed that keeps reconnecting does not make it log each heartbeat it
+   * cannot read again every time.
    */
   idle(connectionId: string): void {
-    this.forget(connectionId);
+    this.lastSeen.delete(connectionId);
   }
 
   /**

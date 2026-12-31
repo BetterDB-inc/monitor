@@ -259,7 +259,7 @@ describe('DiscoveryReaderService.discover', () => {
       expect(log).toHaveBeenCalledTimes(1);
     });
 
-    it('drops what a member kept of its own once its seed reads for it', async () => {
+    it('drops the last heartbeats a member kept of its own once its seed reads for it, but not what it logged', async () => {
       let up = true;
       const call = async (cmd: string) => {
         if (cmd === 'HGETALL') return ['app', marker({ prefix: 'app' })];
@@ -276,10 +276,34 @@ describe('DiscoveryReaderService.discover', () => {
       await svc.discoverWithClient({ call } as never, own);
       svc.idle('member');
 
-      // Released later, it reads on its own again: nothing old comes back.
+      // Released later, it reads on its own again: no old last heartbeat
+      // comes back, and what it logged is not news again, as it would be on
+      // every reconnect of a seed that keeps reconnecting.
       const [instance] = await svc.discoverWithClient({ call } as never, own);
       expect(instance.lastSeenHeartbeat).toBeUndefined();
-      expect(log).toHaveBeenCalledTimes(2);
+      expect(log).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops a member's own last heartbeats once it reads its seed's registry", async () => {
+      let up = true;
+      const call = async (cmd: string) => {
+        if (cmd === 'HGETALL') return ['app', marker({ prefix: 'app' })];
+        if (up) return '2026-12-30T00:00:00.000Z';
+        throw new NodeReadError('10.0.0.3:6379', false, new Error('connect ECONNREFUSED'));
+      };
+      const svc = new DiscoveryReaderService({} as ConnectionRegistry, makeKeys());
+      jest.spyOn(loggerOf(svc), 'log').mockImplementation(() => undefined);
+
+      await svc.discoverWithClient({ call } as never, { connectionId: 'member', owner: 'member' });
+      await svc.discoverWithClient({ call } as never, { connectionId: 'member', owner: 'seed' });
+      svc.forget('seed');
+      up = false;
+
+      const [instance] = await svc.discoverWithClient({ call } as never, {
+        connectionId: 'member',
+        owner: 'member',
+      });
+      expect(instance.lastSeenHeartbeat).toBeUndefined();
     });
 
     it("reads with the memory of the connection whose registry it is", async () => {
@@ -297,13 +321,25 @@ describe('DiscoveryReaderService.discover', () => {
       expect(spy).toHaveBeenCalledWith(expect.anything(), { connectionId: 'member', owner: 'seed' });
     });
 
-    it('reads nothing, and keeps nothing of its own, on a member its seed reads for', async () => {
-      const svc = new DiscoveryReaderService(makeRegistry(() => []), makeKeys(true));
-      const idle = jest.spyOn(svc, 'idle');
+    it('reads nothing, and keeps no last heartbeat of its own, on a member its seed reads for', async () => {
+      let up = true;
+      const call = jest.fn(async (cmd: string) => {
+        if (cmd === 'HGETALL') return ['app', marker({ prefix: 'app' })];
+        if (up) return '2026-12-30T00:00:00.000Z';
+        throw new NodeReadError('10.0.0.3:6379', false, new Error('connect ECONNREFUSED'));
+      });
+      const svc = new DiscoveryReaderService(makeRegistry(call), makeKeys(true));
+      jest.spyOn(loggerOf(svc), 'log').mockImplementation(() => undefined);
+      const own = { connectionId: 'member', owner: 'member' };
+      await svc.discoverWithClient({ call } as never, own);
+      call.mockClear();
 
       await expect(svc.discover('member')).resolves.toEqual([]);
+      expect(call).not.toHaveBeenCalled();
 
-      expect(idle).toHaveBeenCalledWith('member');
+      up = false;
+      const [instance] = await svc.discoverWithClient({ call } as never, own);
+      expect(instance.lastSeenHeartbeat).toBeUndefined();
     });
   });
 

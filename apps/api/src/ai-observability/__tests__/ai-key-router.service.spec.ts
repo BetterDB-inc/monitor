@@ -233,9 +233,11 @@ function makeCluster(opts: {
 
   const configs: Record<string, unknown> = {
     seed: { id: 'seed', name: 'prod cluster', host: opts.agent ? 'agent' : '10.0.0.1' },
+    // As auto-registration adds it: always in database 0.
     member: {
       id: 'member',
       host: '10.0.0.2',
+      dbIndex: 0,
       membership: {
         seedId: opts.member === false ? 'gone' : 'seed',
         nodeId: 'n2',
@@ -418,6 +420,20 @@ describe('AiKeyRouter', () => {
     expect(keys.registryOwner('member')).toBe('member');
   });
 
+  it('goes by the database a connection selected, not the one configured', () => {
+    // The seed was saved with database 3, which the cluster refused: it reads 0.
+    const { keys, registry, seedClient } = makeCluster({});
+    const getConfig = registry.getConfig as jest.Mock;
+    const configs = new Map(
+      ['seed', 'member'].map((id) => [id, { ...getConfig(id), ...(id === 'seed' && { dbIndex: 3 }) }]),
+    );
+    getConfig.mockImplementation((id?: string) => (id ? (configs.get(id) ?? null) : null));
+    (seedClient as unknown as { getActiveDbIndex(): number }).getActiveDbIndex = () => 0;
+
+    expect(keys.registryOwner('member')).toBe('seed');
+    expect(keys.ownedBySeed('member')).toBe(true);
+  });
+
   it('hands a standalone connection its own client back', () => {
     const { keys, seedClient, clusterDiscovery } = makeCluster({ clusterEnabled: false });
 
@@ -440,6 +456,18 @@ describe('AiKeyRouter', () => {
     expect(makeCluster({}).keys.ownedBySeed('seed')).toBe(false);
     // A member whose seed was removed is the only one left to read them.
     expect(makeCluster({ member: false }).keys.ownedBySeed('member')).toBe(false);
+  });
+
+  it('leaves a member in another database than its seed to read its own registry', () => {
+    const { keys, registry } = makeCluster({});
+    const getConfig = registry.getConfig as jest.Mock;
+    const configs = new Map(
+      ['seed', 'member'].map((id) => [id, { ...getConfig(id), ...(id === 'seed' && { dbIndex: 2 }) }]),
+    );
+    getConfig.mockImplementation((id?: string) => (id ? (configs.get(id) ?? null) : null));
+
+    expect(keys.ownedBySeed('member')).toBe(false);
+    expect(keys.seedOf('member')).toBeNull();
   });
 });
 
