@@ -264,13 +264,25 @@ it is down, the AI Cache & Memory page says so and why. It is not shown as a
 connection with no instances. `GET /api/ai/instances` gives the reason in
 `unread`.
 
-The same goes for an instance's heartbeat. When the primary that owns it is
-down, or the read is denied, the instance is shown as unknown rather than
-stale, with the reason and the last heartbeat read before. Stale means the
-heartbeat was read and has expired. In `GET /api/ai/instances`, `heartbeat`
-is `alive`, `expired` or `unknown`, and `heartbeatUnread` gives the reason
-for `unknown`. `alive` is true only for `alive`, so a false `alive` alone
-does not mean the heartbeat expired.
+The same goes for an instance's heartbeat. When it cannot be read, the
+instance is shown as unknown rather than stale, with the reason. That
+happens when the primary that owns it is down or does not answer in time,
+when the read is denied, when the node answers with an error such as
+`LOADING` or `CLUSTERDOWN`, and when the heartbeat is on a node the
+connection cannot reach at all, as for a cluster reached through an agent,
+where a heartbeat on another node is always unknown. Stale means the
+heartbeat was read and has expired.
+
+The page also shows when the last heartbeat was seen. The monitor keeps
+that in memory, so after it restarts there is none until it reads the
+heartbeat again.
+
+In `GET /api/ai/instances`, `heartbeat` is `alive`, `expired` or `unknown`.
+For `unknown`, `heartbeatUnread` gives the reason and `lastSeenHeartbeat`
+the last heartbeat seen, if any. `lastHeartbeat` is set only for `alive`.
+`alive` is true only for `alive`, so a false `alive` alone does not mean
+the heartbeat expired. The MCP `cache_list` tool reports such a cache with
+`status: "unknown"` instead of `stale`.
 
 This does not need auto-registration: a cluster connection opens its own
 connections to the other primaries, with its own credentials. With

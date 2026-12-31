@@ -66,7 +66,6 @@ const SEMANTIC_CACHE: ResolvedCache = {
   prefix: 'sc:prod',
   capabilities: ['threshold_adjust'],
   protocol_version: 1,
-  live: true,
 };
 
 const AGENT_CACHE: ResolvedCache = {
@@ -75,7 +74,6 @@ const AGENT_CACHE: ResolvedCache = {
   prefix: 'ac:prod',
   capabilities: [],
   protocol_version: 1,
-  live: true,
 };
 
 const proposal = (overrides: Partial<StoredCacheProposal>): StoredCacheProposal =>

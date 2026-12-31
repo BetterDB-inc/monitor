@@ -121,6 +121,7 @@ export class DiscoveryReaderService {
         heartbeat: heartbeat.state,
         ...(heartbeat.reason !== undefined && { heartbeatUnread: heartbeat.reason }),
         lastHeartbeat: heartbeat.lastHeartbeat,
+        ...(heartbeat.lastSeen !== undefined && { lastSeenHeartbeat: heartbeat.lastSeen }),
       });
     }
     // A field gone from the registry has no heartbeat left to remember.
@@ -141,7 +142,7 @@ export class DiscoveryReaderService {
   private async readHeartbeat(
     client: KeyReader,
     field: string,
-  ): Promise<{ state: AiHeartbeatState; lastHeartbeat?: string; reason?: string }> {
+  ): Promise<{ state: AiHeartbeatState; lastHeartbeat?: string; lastSeen?: string; reason?: string }> {
     const seen = this.lastSeen.get(client) ?? new Map<string, string>();
     this.lastSeen.set(client, seen);
     let raw: unknown;
@@ -152,7 +153,7 @@ export class DiscoveryReaderService {
       const unread = unreadOnNode(err, message);
       const reason = unread ? `it is on ${unread.node} (${message})` : message;
       this.noticeHeartbeat(client, field, unread?.cause ?? message, reason);
-      return { state: 'unknown', reason, lastHeartbeat: seen.get(field) };
+      return { state: 'unknown', reason, lastSeen: seen.get(field) };
     }
     this.heartbeatNoticed.get(client)?.delete(field);
     if (raw === null || raw === undefined) {

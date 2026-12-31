@@ -74,26 +74,46 @@ describe('AiCacheMemory', () => {
       expect((await screen.findByText(/stale · v1\.0\.0/)).getAttribute('title')).toBe('No recent heartbeat');
     });
 
-    it('shows a heartbeat it could not read as unknown, with the reason and when it was last read', async () => {
+    it('shows a heartbeat it could not read as unknown, with the reason and the last one seen in view', async () => {
       withInstance({
         heartbeat: 'unknown',
         heartbeatUnread: 'it is on cluster node 10.0.0.3:6379, which this connection cannot reach',
-        lastHeartbeat: new Date(Date.now() - 120_000).toISOString(),
+        lastSeenHeartbeat: new Date(Date.now() - 120_000).toISOString(),
       });
       show();
-      const status = await screen.findByText(/unknown · v1\.0\.0/);
+      await screen.findByText(/unknown · v1\.0\.0/);
       expect(screen.queryByText(/stale/)).toBeNull();
-      expect(status.getAttribute('title')).toBe(
-        'Heartbeat could not be read: it is on cluster node 10.0.0.3:6379, which this connection cannot reach. Last heartbeat read 2m ago.',
-      );
+      expect(
+        screen.getByText(
+          'Heartbeat could not be read: it is on cluster node 10.0.0.3:6379, which this connection cannot reach. Last heartbeat 2m ago.',
+        ),
+      ).toBeTruthy();
     });
 
-    it('says when it never read the heartbeat it cannot read', async () => {
+    it('says when it saw no heartbeat before the one it cannot read', async () => {
       withInstance({ heartbeat: 'unknown', heartbeatUnread: 'Command timed out' });
       show();
-      expect((await screen.findByText(/unknown · v1\.0\.0/)).getAttribute('title')).toBe(
-        'Heartbeat could not be read: Command timed out. No heartbeat was read before.',
-      );
+      expect(
+        await screen.findByText('Heartbeat could not be read: Command timed out. No earlier heartbeat seen.'),
+      ).toBeTruthy();
+    });
+
+    it('does not put a heartbeat written by a clock ahead in the future', async () => {
+      withInstance({
+        heartbeat: 'unknown',
+        heartbeatUnread: 'Command timed out',
+        lastSeenHeartbeat: new Date(Date.now() + 5_000).toISOString(),
+      });
+      show();
+      expect(
+        await screen.findByText('Heartbeat could not be read: Command timed out. Last heartbeat 0s ago.'),
+      ).toBeTruthy();
+    });
+
+    it('falls back to alive from an API that sends no heartbeat state', async () => {
+      withInstance({ alive: true, heartbeat: undefined });
+      show();
+      expect((await screen.findByText(/live · v1\.0\.0/)).getAttribute('title')).toBe('Heartbeat live');
     });
   });
 });

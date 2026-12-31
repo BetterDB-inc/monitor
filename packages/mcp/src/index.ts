@@ -1205,7 +1205,7 @@ const CACHE_NAME_DESC =
 
 server.tool(
   'cache_list',
-  'List all caches (semantic_cache and agent_cache) registered for the active instance, with hit rate and total ops.',
+  'List all caches (semantic_cache and agent_cache) registered for the active instance, with hit rate, total ops and status: live, stale (heartbeat expired) or unknown (heartbeat could not be read, which is not expired).',
   {
     instanceId: z
       .string()
@@ -2162,7 +2162,7 @@ server.tool(
 
 server.tool(
   'ai_list_instances',
-  'List AI component instances (semantic caches, agent caches, agent memory stores, retrieval pipelines) auto-discovered on the connected Valkey/Redis instance, with liveness and the latest stored metrics sample. Liveness is the heartbeat field: alive, expired, or unknown when the heartbeat could not be read (heartbeatUnread says why); treat unknown as unknown, never as expired. This is the superset discovery view across all AI components — use cache_list for cache-specific live stats and memory_stores for memory-store details. Use the returned instance field value as the field parameter of ai_instance_history.',
+  'List AI component instances (semantic caches, agent caches, agent memory stores, retrieval pipelines) auto-discovered on the connected Valkey/Redis instance, with liveness and the latest stored metrics sample. Liveness is the heartbeat field: alive, expired, or unknown when the heartbeat could not be read (heartbeatUnread says why, lastSeenHeartbeat is the last one seen); treat unknown as unknown, never as expired. This is the superset discovery view across all AI components — use cache_list for cache-specific live stats and memory_stores for memory-store details. Use the returned instance field value as the field parameter of ai_instance_history.',
   {
     instanceId: z.string().optional().describe('Optional instance ID override'),
   },

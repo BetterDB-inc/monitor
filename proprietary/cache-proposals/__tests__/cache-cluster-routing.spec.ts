@@ -25,12 +25,14 @@ const ownerOf = (key: string) =>
     return slot >= RANGES[id][0] && slot <= RANGES[id][1];
   }) as string;
 
-function makeCluster(data: Record<string, unknown>) {
+// `down` lists the nodes that refuse every command.
+function makeCluster(data: Record<string, unknown>, down: string[] = []) {
   const calls: Array<{ node: string; command: string; key: string }> = [];
   const raw = (node: string) => ({
     options: { db: 0 },
     call: async (command: string, key: string) => {
       calls.push({ node, command, key });
+      if (down.includes(node)) throw new Error('connect ECONNREFUSED');
       if (ownerOf(key) !== node) throw new Error(`MOVED ${calculateSlot(key)} 10.0.0.9:6379`);
       return data[key] ?? null;
     },
@@ -79,7 +81,7 @@ describe('cache and memory reads on a cluster', () => {
     ]);
   });
 
-  it('resolves a cache as live through a seed that owns neither its registry nor its stats', async () => {
+  it('resolves a cache through a seed that owns neither its registry nor its stats', async () => {
     const { keys, calls } = makeCluster({
       [REGISTRY_KEY]: marker('agent_cache'),
       [heartbeatKeyFor(NAME)]: '2026-12-22T00:00:00.000Z',
@@ -88,8 +90,16 @@ describe('cache and memory reads on a cluster', () => {
 
     const cache = await resolver.resolveCacheByName('seed', NAME);
 
-    expect(cache).toMatchObject({ name: NAME, type: 'agent_cache', live: true });
-    expect(calls.map((c) => `${c.node} ${c.command}`)).toEqual(['n2 HGET', 'n1 GET']);
+    expect(cache).toMatchObject({ name: NAME, type: 'agent_cache' });
+    expect(calls.map((c) => `${c.node} ${c.command}`)).toEqual(['n2 HGET']);
+  });
+
+  it('resolves a cache while the primary that owns its heartbeat is down', async () => {
+    const { keys } = makeCluster({ [REGISTRY_KEY]: marker('agent_cache') }, ['n1']);
+
+    const cache = await new CacheResolverService(keys).resolveCacheByName('seed', NAME);
+
+    expect(cache).toMatchObject({ name: NAME, type: 'agent_cache' });
   });
 
   it('lists the caches with their stats', async () => {
@@ -108,6 +118,33 @@ describe('cache and memory reads on a cluster', () => {
     const [entry] = await service.listCaches('seed');
 
     expect(entry).toMatchObject({ name: NAME, status: 'live', total_ops: 10, hit_rate: 0.7 });
+  });
+
+  it('lists a cache whose heartbeat it cannot read as unknown, and the others as before', async () => {
+    const OTHER = 'qa';
+    const { keys } = makeCluster(
+      {
+        [REGISTRY_KEY]: [NAME, marker('agent_cache'), OTHER, marker('agent_cache').replaceAll(NAME, OTHER)],
+        [`${NAME}:__stats`]: ['llm:hits', '7', 'llm:misses', '3'],
+      },
+      ['n1'],
+    );
+    // The other cache's heartbeat is on a primary that answers, and has expired.
+    expect(ownerOf(heartbeatKeyFor(OTHER))).not.toBe('n1');
+    const service = new CacheReadonlyService(
+      keys,
+      new CacheResolverService(keys),
+      {} as never,
+      {} as never,
+    );
+
+    const entries = await service.listCaches('seed');
+
+    expect(entries.map((e) => [e.name, e.status])).toEqual([
+      [NAME, 'unknown'],
+      [OTHER, 'stale'],
+    ]);
+    expect(entries[0]).toMatchObject({ total_ops: 10, hit_rate: 0.7 });
   });
 
   it('reads the threshold a proposal starts from', async () => {

@@ -101,8 +101,7 @@ export class CacheReadonlyService {
     const entries: CacheListEntry[] = [];
     for (const marker of markers) {
       const stats = await this.readBaseStats(client, marker.prefix);
-      const heartbeat = await client.get(heartbeatKeyFor(marker.name));
-      const status: CacheListEntry['status'] = heartbeat === null ? 'stale' : 'live';
+      const status = await this.heartbeatStatus(client, marker.name);
       entries.push({
         name: marker.name,
         type: marker.type,
@@ -1124,6 +1123,16 @@ export class CacheReadonlyService {
   }
 
   // Each key on the primary that owns it, on a cluster.
+  // A heartbeat on a primary that cannot be reached is unknown, not stale,
+  // and does not fail the list of the other caches.
+  private async heartbeatStatus(client: AiKeyClient, name: string): Promise<CacheListEntry['status']> {
+    try {
+      return (await client.get(heartbeatKeyFor(name))) === null ? 'stale' : 'live';
+    } catch {
+      return 'unknown';
+    }
+  }
+
   private getClient(connectionId: string): AiKeyClient {
     return this.keys.clientFor(connectionId);
   }

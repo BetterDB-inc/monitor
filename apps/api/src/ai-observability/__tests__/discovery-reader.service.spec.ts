@@ -125,19 +125,23 @@ describe('DiscoveryReaderService.discover', () => {
       expect(instance.heartbeatUnread).toBe(reason);
     });
 
-    it('keeps the last heartbeat it read, until one is read as expired', async () => {
+    it('keeps the last heartbeat it read apart from lastHeartbeat, until one is read as expired', async () => {
       const { read } = setup();
       const down = () => {
         throw new Error('Command timed out');
       };
 
-      expect((await read(down)).lastHeartbeat).toBeUndefined();
-      expect((await read(() => '2026-12-30T00:00:00.000Z')).heartbeat).toBe('alive');
+      expect((await read(down)).lastSeenHeartbeat).toBeUndefined();
+      const alive = await read(() => '2026-12-30T00:00:00.000Z');
+      expect(alive.heartbeat).toBe('alive');
+      expect(alive.lastSeenHeartbeat).toBeUndefined();
       const unknown = await read(down);
       expect(unknown.heartbeat).toBe('unknown');
-      expect(unknown.lastHeartbeat).toBe('2026-12-30T00:00:00.000Z');
+      // lastHeartbeat keeps meaning a heartbeat that is there now.
+      expect(unknown.lastHeartbeat).toBeUndefined();
+      expect(unknown.lastSeenHeartbeat).toBe('2026-12-30T00:00:00.000Z');
       expect((await read(() => null)).heartbeat).toBe('expired');
-      expect((await read(down)).lastHeartbeat).toBeUndefined();
+      expect((await read(down)).lastSeenHeartbeat).toBeUndefined();
     });
 
     it('logs each cause once while it stays unread, and again after a read', async () => {

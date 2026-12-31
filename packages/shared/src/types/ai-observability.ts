@@ -53,11 +53,13 @@ export interface AiInstance {
   heartbeat: AiHeartbeatState;
   /** Why the heartbeat could not be read; set only when `heartbeat` is `unknown`. */
   heartbeatUnread?: string;
-  /**
-   * ISO timestamp from the heartbeat key, if present. When `heartbeat` is
-   * `unknown`, the last one this monitor read, if it read one.
-   */
+  /** ISO timestamp from the heartbeat key; set only when `heartbeat` is `alive`. */
   lastHeartbeat?: string;
+  /**
+   * When `heartbeat` is `unknown`: the timestamp of the last heartbeat this
+   * monitor process read, if it read one since it started. It may be old.
+   */
+  lastSeenHeartbeat?: string;
 }
 
 export type AiHeartbeatState = 'alive' | 'expired' | 'unknown';
