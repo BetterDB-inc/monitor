@@ -10,9 +10,10 @@ const POSTHOG_HOST = process.env.POSTHOG_HOST ?? 'https://eu.i.posthog.com';
 /**
  * The PostHog URL for a relayed request: the routed path after `/ingest/`
  * placed under POSTHOG_HOST, with the original query string. Returns null
- * when the routed path has `.` or `..` segments or a backslash, which the URL
- * parser would resolve out of a POSTHOG_HOST path prefix, or when the result
- * would not be on the POSTHOG_HOST origin.
+ * when the result is not on the POSTHOG_HOST origin or not under its path
+ * prefix. The URL parser resolves dot segments, including encoded ones, and
+ * drops tabs and newlines, so the prefix is checked on the parsed result; the
+ * check on the routed path only refuses the plain cases early.
  */
 function upstreamUrl(req: FastifyRequest): string | null {
   const routed = (req.params as Record<string, string | undefined> | undefined)?.['*'] ?? '';
@@ -23,10 +24,14 @@ function upstreamUrl(req: FastifyRequest): string | null {
   const query = queryIdx >= 0 ? req.url.slice(queryIdx) : '';
   try {
     const base = new URL(POSTHOG_HOST);
+    const prefix = base.pathname.replace(/\/+$/, '');
     const target = new URL(base.origin);
-    target.pathname = `${base.pathname.replace(/\/+$/, '')}/${routed}`;
+    target.pathname = `${prefix}/${routed}`;
     target.search = query;
-    return target.origin === base.origin ? target.toString() : null;
+    if (target.origin !== base.origin || !target.pathname.startsWith(`${prefix}/`)) {
+      return null;
+    }
+    return target.toString();
   } catch {
     return null;
   }

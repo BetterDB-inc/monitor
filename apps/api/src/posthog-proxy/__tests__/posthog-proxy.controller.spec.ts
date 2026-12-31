@@ -23,7 +23,7 @@ type ReqOverrides = Partial<{
 
 // The router's wildcard parameter: the decoded path after `/ingest/`.
 function routedPath(url: string): string {
-  const match = /\/ingest\/(.*)$/.exec(decodeURIComponent(url.split('?')[0]));
+  const match = /\/ingest\/(.*)$/s.exec(decodeURIComponent(url.split('?')[0]));
   return match ? match[1] : '';
 }
 
@@ -198,12 +198,45 @@ describe('PosthogProxyController', () => {
           expect.any(Object),
         );
 
-        const refusedFetch = jest.spyOn(global, 'fetch').mockResolvedValue({} as Response);
-        refusedFetch.mockClear();
-        const reply = makeReply();
-        await prefixed.proxy(makeReq({ url: '/ingest/..%2F..%2Fadmin?x=1' }), reply as any);
-        expect(refusedFetch).not.toHaveBeenCalled();
-        expect(reply.status).toHaveBeenCalledWith(400);
+        for (const url of [
+          '/ingest/..%2F..%2Fadmin?x=1',
+          '/ingest/%252e%252e/admin',
+          '/ingest/.%252e/admin',
+          '/ingest/%252e./admin',
+          '/ingest/.%09./admin',
+          '/ingest/%09..%2Fadmin',
+          '/ingest/e%2F..%0A%2F..%0A%2Fadmin',
+          '/ingest/e%2F.%0D.%2F.%0D.%2Fadmin',
+          '/ingest/e%2F.%0D.%2F..%2Fadmin',
+        ]) {
+          const refusedFetch = jest.spyOn(global, 'fetch').mockResolvedValue({} as Response);
+          refusedFetch.mockClear();
+          const reply = makeReply();
+          await prefixed.proxy(makeReq({ url }), reply as any);
+          expect(refusedFetch).not.toHaveBeenCalled();
+          expect(reply.status).toHaveBeenCalledWith(400);
+        }
+
+        // Dot segments that stay inside the prefix are resolved and relayed.
+        const nested = mockFetchResponse(200, '{}');
+        nested.mockClear();
+        await prefixed.proxy(
+          makeReq({ url: '/ingest/static/%252e%252e/array.js' }),
+          makeReply() as any,
+        );
+        expect(nested).toHaveBeenCalledWith(
+          'https://proxy.example.com/posthog/array.js',
+          expect.any(Object),
+        );
+
+        // An encoded slash stays encoded, so the dots are not a segment of their own.
+        const encodedSlash = mockFetchResponse(200, '{}');
+        encodedSlash.mockClear();
+        await prefixed.proxy(makeReq({ url: '/ingest/%252E%252E%252Fadmin' }), makeReply() as any);
+        expect(encodedSlash).toHaveBeenCalledWith(
+          'https://proxy.example.com/posthog/%2E%2E%2Fadmin',
+          expect.any(Object),
+        );
       } finally {
         if (previous === undefined) delete process.env.POSTHOG_HOST;
         else process.env.POSTHOG_HOST = previous;
