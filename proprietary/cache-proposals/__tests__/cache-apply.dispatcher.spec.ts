@@ -219,6 +219,27 @@ describe('CacheApplyDispatcher', () => {
     expect(client.scanCalls).toEqual(['ac:prod:session:user-1:*']);
   });
 
+  it('agent invalidate by session scans encoded and legacy patterns for colon thread ids', async () => {
+    const client = new FakeClient();
+    const dispatcher = buildDispatcher(AGENT_CACHE, client);
+    await dispatcher.dispatch(
+      proposal({
+        cache_name: 'ac:prod',
+        cache_type: 'agent_cache',
+        proposal_type: 'invalidate',
+        proposal_payload: {
+          filter_kind: 'session',
+          filter_value: 'acme:bob',
+          estimated_affected: 5,
+        },
+      }),
+    );
+    expect(client.scanCalls).toEqual([
+      'ac:prod:session:@acme%3Abob:*',
+      'ac:prod:session:acme:bob:*',
+    ]);
+  });
+
   it('uses cache.prefix (not cache.name) when constructing Valkey keys', async () => {
     const client = new FakeClient();
     const renamedCache: ResolvedCache = {

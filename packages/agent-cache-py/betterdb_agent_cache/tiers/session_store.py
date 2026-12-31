@@ -6,100 +6,20 @@ from typing import TYPE_CHECKING, Any
 
 from ..cluster import cluster_scan
 from ..errors import ValkeyCommandError
+from ..session_thread_encoding import (
+    field_from_session_key,
+    field_scan_prefixes,
+    key_belongs_to_thread,
+    legacy_thread_prefix,
+    nested_legacy_child_segments_in_batch,
+    scan_patterns_for_thread,
+    thread_id_segment,
+    thread_uses_escaped_segment,
+)
 from ..utils import escape_glob_pattern
 
 if TYPE_CHECKING:
     from ..telemetry import Telemetry
-
-
-_ESCAPED_THREAD_MARKER = "@"
-
-
-def _encode_thread_id(thread_id: str) -> str:
-    return thread_id.replace("%", "%25").replace(":", "%3A")
-
-
-def _thread_uses_escaped_segment(thread_id: str) -> bool:
-    return ":" in thread_id or "%" in thread_id
-
-
-def _thread_id_segment(thread_id: str) -> str:
-    if not _thread_uses_escaped_segment(thread_id):
-        return thread_id
-    return f"{_ESCAPED_THREAD_MARKER}{_encode_thread_id(thread_id)}"
-
-
-def _legacy_thread_prefix(name: str, thread_id: str) -> str:
-    return f"{name}:session:{thread_id}:"
-
-
-def _session_prefix_for_thread(name: str, thread_id: str) -> str:
-    return f"{name}:session:{_thread_id_segment(thread_id)}:"
-
-
-def _is_direct_legacy_field_key(key: str, name: str, thread_id: str) -> bool:
-    prefix = f"{name}:session:{thread_id}:"
-    if not key.startswith(prefix):
-        return False
-    tail = key[len(prefix) :]
-    if ":" not in tail:
-        return True
-    if tail.startswith("checkpoint:"):
-        return True
-    if tail.startswith("writes:"):
-        return True
-    if tail.endswith("__checkpoint_latest"):
-        return True
-    return False
-
-
-def _key_belongs_to_thread(key: str, name: str, thread_id: str) -> bool:
-    escaped_prefix = _session_prefix_for_thread(name, thread_id)
-    if key.startswith(escaped_prefix):
-        if _thread_uses_escaped_segment(thread_id):
-            return True
-        return _is_direct_legacy_field_key(key, name, thread_id)
-    if _thread_uses_escaped_segment(thread_id) and key.startswith(
-        _legacy_thread_prefix(name, thread_id)
-    ):
-        return True
-    if not _thread_uses_escaped_segment(thread_id) and _is_direct_legacy_field_key(
-        key, name, thread_id
-    ):
-        return True
-    return False
-
-
-def _field_scan_prefixes(name: str, thread_id: str, field_prefix: str) -> list[str]:
-    prefixes = [f"{name}:session:{_thread_id_segment(thread_id)}:{field_prefix}"]
-    if _thread_uses_escaped_segment(thread_id):
-        prefixes.append(f"{name}:session:{thread_id}:{field_prefix}")
-    return prefixes
-
-
-def _field_from_session_key(key: str, name: str, thread_id: str) -> str | None:
-    escaped_prefix = _session_prefix_for_thread(name, thread_id)
-    if key.startswith(escaped_prefix):
-        return key[len(escaped_prefix) :]
-    legacy_prefix = _legacy_thread_prefix(name, thread_id)
-    if key.startswith(legacy_prefix):
-        return key[len(legacy_prefix) :]
-    plain_prefix = f"{name}:session:{thread_id}:"
-    if key.startswith(plain_prefix) and _is_direct_legacy_field_key(key, name, thread_id):
-        return key[len(plain_prefix) :]
-    return None
-
-
-def _scan_patterns_for_thread(name: str, thread_id: str) -> list[str]:
-    escaped_pattern = (
-        f"{escape_glob_pattern(name)}:session:{escape_glob_pattern(_thread_id_segment(thread_id))}:*"
-    )
-    if _thread_uses_escaped_segment(thread_id):
-        return [
-            escaped_pattern,
-            f"{escape_glob_pattern(name)}:session:{escape_glob_pattern(thread_id)}:*",
-        ]
-    return [escaped_pattern]
 
 
 class SessionTracker:
@@ -159,10 +79,10 @@ class SessionStore:
         self._tracker = SessionTracker()
 
     def _build_key(self, thread_id: str, field: str) -> str:
-        return f"{self._name}:session:{_thread_id_segment(thread_id)}:{field}"
+        return f"{self._name}:session:{thread_id_segment(thread_id)}:{field}"
 
     def _legacy_build_key(self, thread_id: str, field: str) -> str:
-        return f"{_legacy_thread_prefix(self._name, thread_id)}{field}"
+        return f"{legacy_thread_prefix(self._name, thread_id)}{field}"
 
     async def get(self, thread_id: str, field: str) -> str | None:
         start = time.monotonic()
@@ -176,7 +96,7 @@ class SessionStore:
                 hit_key = key
                 try:
                     raw = await self._client.get(key)
-                    if raw is None and _thread_uses_escaped_segment(thread_id):
+                    if raw is None and thread_uses_escaped_segment(thread_id):
                         legacy_key = self._legacy_build_key(thread_id, field)
                         raw = await self._client.get(legacy_key)
                         if raw is not None:
@@ -228,6 +148,12 @@ class SessionStore:
                 except Exception as exc:
                     raise ValkeyCommandError("SET", exc) from exc
 
+                if thread_uses_escaped_segment(thread_id):
+                    try:
+                        await self._client.delete(self._legacy_build_key(thread_id, field))
+                    except Exception:
+                        pass
+
                 try:
                     await self._client.hincrby(self._stats_key, "session:writes", 1)
                 except Exception:
@@ -260,8 +186,11 @@ class SessionStore:
                 result: dict[str, str] = {}
 
                 async def on_keys(keys: list[str], client: Any) -> None:
+                    nested = nested_legacy_child_segments_in_batch(keys, self._name, thread_id)
                     owned_keys = [
-                        k for k in keys if _key_belongs_to_thread(k, self._name, thread_id)
+                        k
+                        for k in keys
+                        if key_belongs_to_thread(k, self._name, thread_id, nested)
                     ]
                     if not owned_keys:
                         return
@@ -277,8 +206,8 @@ class SessionStore:
                     for k, raw in zip(owned_keys, values):
                         if raw is None:
                             continue
-                        field = _field_from_session_key(k, self._name, thread_id)
-                        if field is None:
+                        field = field_from_session_key(k, self._name, thread_id, nested)
+                        if field is None or field in result:
                             continue
                         result[field] = raw.decode() if isinstance(raw, bytes) else raw
                         keys_to_refresh.append(k)
@@ -292,7 +221,9 @@ class SessionStore:
                         except Exception:
                             pass
 
-                for pattern in _scan_patterns_for_thread(self._name, thread_id):
+                for pattern in scan_patterns_for_thread(
+                    self._name, thread_id, escape_glob_pattern
+                ):
                     await cluster_scan(self._client, pattern, on_keys)
                 span.set_attribute("cache.field_count", len(result))
                 return result
@@ -307,25 +238,21 @@ class SessionStore:
         """Scan fields matching a prefix without refreshing TTL."""
         result: dict[str, str] = {}
 
-        def scan_pattern(segment: str) -> str:
-            return (
-                f"{escape_glob_pattern(self._name)}:session:{escape_glob_pattern(segment)}"
-                f":{escape_glob_pattern(field_prefix)}*"
+        patterns = [
+            p.replace(":*", f":{escape_glob_pattern(field_prefix)}*")
+            for p in scan_patterns_for_thread(
+                self._name, thread_id, escape_glob_pattern
             )
-
-        patterns = (
-            [scan_pattern(_thread_id_segment(thread_id)), scan_pattern(thread_id)]
-            if _thread_uses_escaped_segment(thread_id)
-            else [scan_pattern(_thread_id_segment(thread_id))]
-        )
+        ]
 
         async def on_keys(keys: list[str], client: Any) -> None:
+            nested = nested_legacy_child_segments_in_batch(keys, self._name, thread_id)
             owned_keys = [
                 k
                 for k in keys
                 if any(
                     k.startswith(prefix)
-                    for prefix in _field_scan_prefixes(self._name, thread_id, field_prefix)
+                    for prefix in field_scan_prefixes(self._name, thread_id, field_prefix)
                 )
             ]
             if not owned_keys:
@@ -340,8 +267,8 @@ class SessionStore:
             for k, raw in zip(owned_keys, values):
                 if raw is None:
                     continue
-                field = _field_from_session_key(k, self._name, thread_id)
-                if field is None or not field.startswith(field_prefix):
+                field = field_from_session_key(k, self._name, thread_id, nested)
+                if field is None or not field.startswith(field_prefix) or field in result:
                     continue
                 result[field] = raw.decode() if isinstance(raw, bytes) else raw
 
@@ -353,7 +280,7 @@ class SessionStore:
         key = self._build_key(thread_id, field)
         try:
             deleted = await self._client.delete(key)
-            if _thread_uses_escaped_segment(thread_id):
+            if thread_uses_escaped_segment(thread_id):
                 deleted += await self._client.delete(self._legacy_build_key(thread_id, field))
             return deleted > 0
         except Exception as exc:
@@ -369,8 +296,11 @@ class SessionStore:
 
                 async def on_keys(keys: list[str], client: Any) -> None:
                     nonlocal deleted_count
+                    nested = nested_legacy_child_segments_in_batch(keys, self._name, thread_id)
                     owned_keys = [
-                        k for k in keys if _key_belongs_to_thread(k, self._name, thread_id)
+                        k
+                        for k in keys
+                        if key_belongs_to_thread(k, self._name, thread_id, nested)
                     ]
                     if not owned_keys:
                         return
@@ -384,7 +314,9 @@ class SessionStore:
                     for count in results:
                         deleted_count += count or 0
 
-                for pattern in _scan_patterns_for_thread(self._name, thread_id):
+                for pattern in scan_patterns_for_thread(
+                    self._name, thread_id, escape_glob_pattern
+                ):
                     await cluster_scan(self._client, pattern, on_keys)
 
                 if self._tracker.remove(thread_id):
@@ -409,8 +341,11 @@ class SessionStore:
 
                 async def on_keys(keys: list[str], client: Any) -> None:
                     nonlocal touched_count
+                    nested = nested_legacy_child_segments_in_batch(keys, self._name, thread_id)
                     owned_keys = [
-                        k for k in keys if _key_belongs_to_thread(k, self._name, thread_id)
+                        k
+                        for k in keys
+                        if key_belongs_to_thread(k, self._name, thread_id, nested)
                     ]
                     if not owned_keys:
                         return
@@ -423,7 +358,9 @@ class SessionStore:
                     except Exception as exc:
                         raise ValkeyCommandError("EXPIRE", exc) from exc
 
-                for pattern in _scan_patterns_for_thread(self._name, thread_id):
+                for pattern in scan_patterns_for_thread(
+                    self._name, thread_id, escape_glob_pattern
+                ):
                     await cluster_scan(self._client, pattern, on_keys)
                 span.set_attribute("cache.touched_count_approx", touched_count)
 

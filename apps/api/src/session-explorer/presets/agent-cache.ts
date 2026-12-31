@@ -33,9 +33,13 @@ const threadIdSegment = (threadId: string): string =>
     ? `${ESCAPED_THREAD_MARKER}${encodeThreadId(threadId)}`
     : threadId;
 
+const isCanonicalEscapedThreadSegment = (segment: string): boolean =>
+  segment.startsWith(ESCAPED_THREAD_MARKER) &&
+  segment.slice(ESCAPED_THREAD_MARKER.length).includes('%');
+
 const decodeEscapedThreadSegment = (segment: string): string | null => {
-  if (!segment.startsWith(ESCAPED_THREAD_MARKER)) {
-    return segment;
+  if (!isCanonicalEscapedThreadSegment(segment)) {
+    return segment.startsWith(ESCAPED_THREAD_MARKER) ? null : segment;
   }
   try {
     return decodeURIComponent(segment.slice(ESCAPED_THREAD_MARKER.length));
@@ -169,20 +173,17 @@ function writeOf(tail: string): WriteKey | null {
 }
 
 function partsOfBody(threadId: string, body: string): KeyParts | null {
-  const latestTail = LATEST_SUFFIX.slice(1);
-  if (body.endsWith(latestTail)) {
+  if (body === LATEST_SUFFIX.slice(1)) {
     return { threadId, kind: 'latest' };
   }
-  const writesTail = WRITES_MARKER.slice(1);
-  const checkpointTail = CHECKPOINT_MARKER.slice(1);
-  const writeAt = body.lastIndexOf(writesTail);
-  const checkpointAt = body.lastIndexOf(checkpointTail);
-  if (writeAt > checkpointAt) {
-    const write = writeOf(body.slice(writeAt + writesTail.length));
+  const writeAt = body.lastIndexOf(WRITES_MARKER);
+  const checkpointAt = body.lastIndexOf(CHECKPOINT_MARKER);
+  if (writeAt > checkpointAt && writeAt >= 0) {
+    const write = writeOf(body.slice(writeAt + WRITES_MARKER.length));
     if (write) return { threadId, kind: 'write', write };
   }
   if (checkpointAt >= 0) {
-    const checkpointId = body.slice(checkpointAt + checkpointTail.length);
+    const checkpointId = body.slice(checkpointAt + CHECKPOINT_MARKER.length);
     if (!checkpointId.includes(':')) {
       return { threadId, kind: 'checkpoint', checkpointId };
     }
@@ -225,7 +226,11 @@ function partsOf(rest: string): KeyParts | null {
   if (rest.startsWith(ESCAPED_THREAD_MARKER)) {
     const colon = rest.indexOf(':', ESCAPED_THREAD_MARKER.length);
     if (colon < 0) return null;
-    const threadId = decodeEscapedThreadSegment(rest.slice(0, colon));
+    const segment = rest.slice(0, colon);
+    if (!isCanonicalEscapedThreadSegment(segment)) {
+      return partsOfLegacy(rest);
+    }
+    const threadId = decodeEscapedThreadSegment(segment);
     if (threadId === null) return null;
     return partsOfBody(threadId, rest.slice(colon + 1));
   }
@@ -381,9 +386,18 @@ export function createAgentCachePreset(pattern?: string): PresetDefinition {
     id: 'agent-cache',
     defaultPattern,
     sessionIdOf: (key) => partsOfKey(key)?.threadId ?? null,
-    sessionLookup: (sessionId) => ({
-      match: `${base === null ? `*${SESSION_MARKER}` : escapeGlob(base)}${escapeGlob(threadIdSegment(sessionId))}:*`,
-    }),
+    sessionLookup: (sessionId) => {
+      const globBase = base === null ? `*${SESSION_MARKER}` : escapeGlob(base);
+      if (threadUsesEscapedSegment(sessionId)) {
+        return {
+          matches: [
+            `${globBase}${escapeGlob(threadIdSegment(sessionId))}:*`,
+            `${globBase}${escapeGlob(sessionId)}:*`,
+          ],
+        };
+      }
+      return { match: `${globBase}${escapeGlob(sessionId)}:*` };
+    },
     parseKey,
     selectKeys,
     selection: 'latest checkpoint and its pending writes',

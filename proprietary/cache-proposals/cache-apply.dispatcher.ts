@@ -20,6 +20,30 @@ import type { TuningMetricsSnapshot } from './cache-readonly.types';
 import { computeMetricsFromSimilarityWindow } from './similarity-metrics.utils';
 
 const FT_SEARCH_LIMIT = 1000;
+const ESCAPED_THREAD_MARKER = '@';
+
+function encodeAgentCacheThreadId(threadId: string): string {
+  return threadId.replace(/%/g, '%25').replace(/:/g, '%3A');
+}
+
+function agentCacheThreadSegment(threadId: string): string {
+  if (!threadId.includes(':') && !threadId.includes('%')) {
+    return threadId;
+  }
+  return `${ESCAPED_THREAD_MARKER}${encodeAgentCacheThreadId(threadId)}`;
+}
+
+function agentCacheSessionInvalidatePatterns(prefix: string, sessionId: string): string[] {
+  const globPrefix = escapeGlob(prefix);
+  const globSession = escapeGlob(sessionId);
+  if (sessionId.includes(':') || sessionId.includes('%')) {
+    return [
+      `${globPrefix}:session:${escapeGlob(agentCacheThreadSegment(sessionId))}:*`,
+      `${globPrefix}:session:${globSession}:*`,
+    ];
+  }
+  return [`${globPrefix}:session:${globSession}:*`];
+}
 const TUNING_HISTORY_KEY_SUFFIX = ':__tuning_history';
 const TUNING_HISTORY_MAX_ENTRIES = 10;
 
@@ -345,8 +369,13 @@ export class CacheApplyDispatcher {
       };
     }
     if (payload.filter_kind === 'session') {
-      const pattern = `${escapeGlob(cache.prefix)}:session:${escapeGlob(payload.filter_value)}:*`;
-      const deleted = await scanAndDelete(pattern);
+      let deleted = 0;
+      for (const pattern of agentCacheSessionInvalidatePatterns(
+        cache.prefix,
+        payload.filter_value,
+      )) {
+        deleted += await scanAndDelete(pattern);
+      }
       return {
         actualAffected: deleted,
         details: { filter_kind: 'session', session_id: payload.filter_value },

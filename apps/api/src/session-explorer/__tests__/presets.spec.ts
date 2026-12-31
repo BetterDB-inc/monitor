@@ -198,8 +198,10 @@ describe('session presets against captured fixtures', () => {
     expect(preset.sessionIdOf('sxfix:ac:session:@a%2520b:checkpoint:abc')).toBe('a%20b');
     expect(preset.sessionIdOf('sxfix:ac:session:acme%3Abob:last_intent')).toBe('acme%3Abob');
     expect(preset.sessionLookup?.('acme:bob')).toEqual({
-      match: '*:session:@acme%3Abob:*',
+      matches: ['*:session:@acme%3Abob:*', '*:session:acme:bob:*'],
     });
+    expect(preset.sessionIdOf('sxfix:ac:session:@alice:last_intent')).toBe('@alice');
+    expect(preset.sessionLookup?.('@alice')).toEqual({ match: '*:session:@alice:*' });
   });
 
   it('agent-cache takes the namespace prefix from an escaped or narrowed pattern', () => {

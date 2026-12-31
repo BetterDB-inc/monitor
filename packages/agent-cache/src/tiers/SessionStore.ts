@@ -3,104 +3,17 @@ import type { Telemetry } from '../telemetry';
 import { ValkeyCommandError } from '../errors';
 import { escapeGlobPattern } from '../utils';
 import { clusterScan } from '../cluster';
-
-const ESCAPED_THREAD_MARKER = '@';
-
-function encodeThreadId(threadId: string): string {
-  return threadId.replace(/%/g, '%25').replace(/:/g, '%3A');
-}
-
-function threadUsesEscapedSegment(threadId: string): boolean {
-  return threadId.includes(':') || threadId.includes('%');
-}
-
-function threadIdSegment(threadId: string): string {
-  if (!threadUsesEscapedSegment(threadId)) {
-    return threadId;
-  }
-  return `${ESCAPED_THREAD_MARKER}${encodeThreadId(threadId)}`;
-}
-
-function legacyThreadPrefix(name: string, threadId: string): string {
-  return `${name}:session:${threadId}:`;
-}
-
-function sessionPrefixForThread(name: string, threadId: string): string {
-  return `${name}:session:${threadIdSegment(threadId)}:`;
-}
-
-function isDirectLegacyFieldKey(key: string, name: string, threadId: string): boolean {
-  const prefix = `${name}:session:${threadId}:`;
-  if (!key.startsWith(prefix)) {
-    return false;
-  }
-  const tail = key.slice(prefix.length);
-  if (!tail.includes(':')) {
-    return true;
-  }
-  if (tail.startsWith('checkpoint:')) {
-    return true;
-  }
-  if (tail.startsWith('writes:')) {
-    return true;
-  }
-  if (tail.endsWith('__checkpoint_latest')) {
-    return true;
-  }
-  return false;
-}
-
-function keyBelongsToThread(key: string, name: string, threadId: string): boolean {
-  const escapedPrefix = sessionPrefixForThread(name, threadId);
-  if (key.startsWith(escapedPrefix)) {
-    if (threadUsesEscapedSegment(threadId)) {
-      return true;
-    }
-    return isDirectLegacyFieldKey(key, name, threadId);
-  }
-  if (threadUsesEscapedSegment(threadId) && key.startsWith(legacyThreadPrefix(name, threadId))) {
-    return true;
-  }
-  if (!threadUsesEscapedSegment(threadId) && isDirectLegacyFieldKey(key, name, threadId)) {
-    return true;
-  }
-  return false;
-}
-
-function fieldScanPrefixes(name: string, threadId: string, fieldPrefix: string): string[] {
-  const prefixes = [`${name}:session:${threadIdSegment(threadId)}:${fieldPrefix}`];
-  if (threadUsesEscapedSegment(threadId)) {
-    prefixes.push(`${name}:session:${threadId}:${fieldPrefix}`);
-  }
-  return prefixes;
-}
-
-function fieldFromSessionKey(key: string, name: string, threadId: string): string | null {
-  const escapedPrefix = sessionPrefixForThread(name, threadId);
-  if (key.startsWith(escapedPrefix)) {
-    return key.slice(escapedPrefix.length);
-  }
-  const legacyPrefix = legacyThreadPrefix(name, threadId);
-  if (key.startsWith(legacyPrefix)) {
-    return key.slice(legacyPrefix.length);
-  }
-  const plainPrefix = `${name}:session:${threadId}:`;
-  if (key.startsWith(plainPrefix) && isDirectLegacyFieldKey(key, name, threadId)) {
-    return key.slice(plainPrefix.length);
-  }
-  return null;
-}
-
-function scanPatternsForThread(name: string, threadId: string): string[] {
-  const escapedPattern = `${escapeGlobPattern(name)}:session:${escapeGlobPattern(threadIdSegment(threadId))}:*`;
-  if (threadUsesEscapedSegment(threadId)) {
-    return [
-      escapedPattern,
-      `${escapeGlobPattern(name)}:session:${escapeGlobPattern(threadId)}:*`,
-    ];
-  }
-  return [escapedPattern];
-}
+import {
+  fieldFromSessionKey,
+  fieldScanPrefixes,
+  keyBelongsToThread,
+  legacyThreadPrefix,
+  nestedLegacyChildSegmentsInBatch,
+  scanPatternsForThread,
+  sessionPrefixForThread,
+  threadIdSegment,
+  threadUsesEscapedSegment,
+} from '../session-thread-encoding';
 
 export interface SessionStoreConfig {
   client: Valkey;
@@ -285,6 +198,13 @@ export class SessionStore {
           } else {
             await this.client.set(key, value);
           }
+          if (threadUsesEscapedSegment(threadId)) {
+            try {
+              await this.client.del(this.legacyBuildKey(threadId, field));
+            } catch {
+              // Stale legacy removal must not fail the write.
+            }
+          }
         } catch (err) {
           throw new ValkeyCommandError('SET', err);
         }
@@ -342,11 +262,13 @@ export class SessionStore {
 
         const collectKeys = async (pattern: string) => {
         await clusterScan(this.client, pattern, async (keys, nodeClient) => {
-          const ownedKeys = keys.filter((key) => keyBelongsToThread(key, this.name, threadId));
+          const nestedChildren = nestedLegacyChildSegmentsInBatch(keys, this.name, threadId);
+          const ownedKeys = keys.filter((key) =>
+            keyBelongsToThread(key, this.name, threadId, nestedChildren),
+          );
           if (ownedKeys.length === 0) {
             return;
           }
-          // Pipeline GET — individual commands avoid CROSSSLOT in cluster mode
           const getPipeline = nodeClient.pipeline();
           for (const key of ownedKeys) getPipeline.get(key);
 
@@ -361,13 +283,12 @@ export class SessionStore {
           for (let i = 0; i < ownedKeys.length; i++) {
             const [err, value] = getResults[i];
             if (err || value === null) continue;
-            const field = fieldFromSessionKey(ownedKeys[i], this.name, threadId);
-            if (field === null) continue;
+            const field = fieldFromSessionKey(ownedKeys[i], this.name, threadId, nestedChildren);
+            if (field === null || field in result) continue;
             result[field] = value;
             keysToRefresh.push(ownedKeys[i]);
           }
 
-          // Refresh TTL per batch on this node (sliding window)
           if (ttl !== undefined && keysToRefresh.length > 0) {
             const expPipeline = nodeClient.pipeline();
             for (const key of keysToRefresh) expPipeline.expire(key, ttl);
@@ -380,7 +301,7 @@ export class SessionStore {
         });
         };
 
-        for (const pattern of scanPatternsForThread(this.name, threadId)) {
+        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
           await collectKeys(pattern);
         }
 
@@ -404,15 +325,13 @@ export class SessionStore {
   async scanFieldsByPrefix(threadId: string, fieldPrefix: string): Promise<Record<string, string>> {
     const result: Record<string, string> = {};
 
-    const scanPattern = (segment: string) =>
-      `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(segment)}:${escapeGlobPattern(fieldPrefix)}*`;
-
-    const patterns = threadUsesEscapedSegment(threadId)
-      ? [scanPattern(threadIdSegment(threadId)), scanPattern(threadId)]
-      : [scanPattern(threadIdSegment(threadId))];
+    const patterns = scanPatternsForThread(this.name, threadId, escapeGlobPattern).map((p) =>
+      p.replace(/:\*$/, `:${escapeGlobPattern(fieldPrefix)}*`),
+    );
 
     const collect = async (pattern: string) => {
       await clusterScan(this.client, pattern, async (keys, nodeClient) => {
+        const nestedChildren = nestedLegacyChildSegmentsInBatch(keys, this.name, threadId);
         const ownedKeys = keys.filter((key) =>
           fieldScanPrefixes(this.name, threadId, fieldPrefix).some((prefix) => key.startsWith(prefix)),
         );
@@ -432,8 +351,8 @@ export class SessionStore {
         for (let i = 0; i < ownedKeys.length; i++) {
           const [err, value] = getResults[i];
           if (err || value === null) continue;
-          const field = fieldFromSessionKey(ownedKeys[i], this.name, threadId);
-          if (field === null || !field.startsWith(fieldPrefix)) continue;
+          const field = fieldFromSessionKey(ownedKeys[i], this.name, threadId, nestedChildren);
+          if (field === null || !field.startsWith(fieldPrefix) || field in result) continue;
           result[field] = value;
         }
       });
@@ -469,7 +388,10 @@ export class SessionStore {
 
         const deleteKeys = async (pattern: string) => {
         await clusterScan(this.client, pattern, async (keys, nodeClient) => {
-          const ownedKeys = keys.filter((key) => keyBelongsToThread(key, this.name, threadId));
+          const nestedChildren = nestedLegacyChildSegmentsInBatch(keys, this.name, threadId);
+          const ownedKeys = keys.filter((key) =>
+            keyBelongsToThread(key, this.name, threadId, nestedChildren),
+          );
           if (ownedKeys.length === 0) {
             return;
           }
@@ -488,7 +410,7 @@ export class SessionStore {
         });
         };
 
-        for (const pattern of scanPatternsForThread(this.name, threadId)) {
+        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
           await deleteKeys(pattern);
         }
 
@@ -540,7 +462,10 @@ export class SessionStore {
 
         const touchKeys = async (pattern: string) => {
         await clusterScan(this.client, pattern, async (keys, nodeClient) => {
-          const ownedKeys = keys.filter((key) => keyBelongsToThread(key, this.name, threadId));
+          const nestedChildren = nestedLegacyChildSegmentsInBatch(keys, this.name, threadId);
+          const ownedKeys = keys.filter((key) =>
+            keyBelongsToThread(key, this.name, threadId, nestedChildren),
+          );
           if (ownedKeys.length === 0) {
             return;
           }
@@ -560,7 +485,7 @@ export class SessionStore {
         });
         };
 
-        for (const pattern of scanPatternsForThread(this.name, threadId)) {
+        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
           await touchKeys(pattern);
         }
 

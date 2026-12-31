@@ -265,15 +265,29 @@ export async function keysForSessionOn(
 ): Promise<SessionKeysResult> {
   const lookup = preset.sessionLookup?.(sessionId);
   if (lookup && 'key' in lookup) return lookupKey(primaries, pattern, lookup.key);
-  const scan = await scanAll(
-    readable(primaries),
-    lookup?.match ?? pattern,
-    { keyCap, pages },
-    (key) => preset.sessionIdOf(key) === sessionId && (!lookup || globMatches(pattern, key)),
-  );
+
+  const matchPatterns =
+    lookup && 'matches' in lookup ? lookup.matches : [lookup?.match ?? pattern];
+
+  const allKeys: string[] = [];
+  let truncated = false;
+  const failed = new Set(unreadable(primaries));
+
+  for (const matchPattern of matchPatterns) {
+    const scan = await scanAll(
+      readable(primaries),
+      matchPattern,
+      { keyCap, pages },
+      (key) => preset.sessionIdOf(key) === sessionId && (!lookup || globMatches(pattern, key)),
+    );
+    allKeys.push(...scan.nodes.flatMap(({ keys }) => keys));
+    truncated = truncated || scan.truncated;
+    for (const route of scan.failed) failed.add(route);
+  }
+
   return {
-    keys: scan.nodes.flatMap(({ keys }) => keys),
-    truncated: scan.truncated,
-    failed: union(unreadable(primaries), scan.failed),
+    keys: [...new Set(allKeys)],
+    truncated,
+    failed: union(unreadable(primaries), failed),
   };
 }

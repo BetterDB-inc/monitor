@@ -509,6 +509,84 @@ async def test_touch_scans_encoded_thread_id():
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_get_all_includes_colon_field_names_for_plain_thread():
+    store, client = _make_store()
+    client.scan = AsyncMock(
+        return_value=(
+            0,
+            [
+                b"test:session:thread-1:msg:1",
+                b"test:session:thread-1:checkpoint_ts:1000",
+            ],
+        )
+    )
+    pipe = MagicMock()
+    pipe.get = MagicMock(return_value=pipe)
+    pipe.execute = AsyncMock(return_value=[b"one", b"ts"])
+    client.pipeline = MagicMock(return_value=pipe)
+
+    result = await store.get_all("thread-1")
+
+    assert result == {"msg:1": "one", "checkpoint_ts:1000": "ts"}
+
+
+@pytest.mark.asyncio
+async def test_destroy_plain_parent_leaves_nested_checkpoint_pointer():
+    store, client = _make_store()
+    client.scan = AsyncMock(
+        return_value=(
+            0,
+            [
+                b"test:session:acme:step",
+                b"test:session:acme:bob:__checkpoint_latest",
+                b"test:session:@acme%3Abob:__checkpoint_latest",
+            ],
+        )
+    )
+    pipe = MagicMock()
+    pipe.delete = MagicMock(return_value=pipe)
+    pipe.execute = AsyncMock(return_value=[1])
+    client.pipeline = MagicMock(return_value=pipe)
+
+    await store.destroy_thread("acme")
+
+    pipe.delete.assert_any_call("test:session:acme:step")
+    assert "test:session:acme:bob:__checkpoint_latest" not in [
+        c.args[0] for c in pipe.delete.call_args_list
+    ]
+
+
+@pytest.mark.asyncio
+async def test_set_removes_legacy_key_and_get_all_prefers_encoded():
+    store, client = _make_store()
+    client.set = AsyncMock()
+    client.delete = AsyncMock(return_value=1)
+    client.scan = AsyncMock(
+        side_effect=[
+            (
+                0,
+                [
+                    b"test:session:@acme%3Abob:step",
+                    b"test:session:acme:bob:step",
+                ],
+            ),
+            (0, []),
+        ]
+    )
+    pipe = MagicMock()
+    pipe.get = MagicMock(return_value=pipe)
+    pipe.execute = AsyncMock(return_value=[b"new", b"stale"])
+    client.pipeline = MagicMock(return_value=pipe)
+
+    await store.set("acme:bob", "step", "new")
+    client.delete.assert_awaited_with("test:session:acme:bob:step")
+
+    result = await store.get_all("acme:bob")
+    assert result == {"step": "new"}
+
+
+@pytest.mark.asyncio
 async def test_delete_removes_both_escaped_and_legacy_keys():
     store, client = _make_store()
     client.delete = AsyncMock(return_value=1)

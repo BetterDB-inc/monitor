@@ -573,5 +573,80 @@ describe('SessionStore', () => {
       expect(client.del).toHaveBeenCalledWith('test_ac:session:@acme%3Abob:step');
       expect(client.del).toHaveBeenCalledWith('test_ac:session:acme:bob:step');
     });
+
+    it('includes colon-containing field names for plain thread ids in getAll', async () => {
+      (client.scan as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+        '0',
+        ['test_ac:session:thread-1:msg:1', 'test_ac:session:thread-1:checkpoint_ts:1000'],
+      ]);
+      const mockGetPipeline = {
+        get: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([[null, 'one'], [null, 'ts']]),
+      };
+      const mockExpPipeline = {
+        expire: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([]),
+      };
+      (client.pipeline as ReturnType<typeof vi.fn>)
+        .mockReturnValueOnce(mockGetPipeline)
+        .mockReturnValueOnce(mockExpPipeline);
+
+      const all = await store.getAll('thread-1');
+
+      expect(all).toEqual({ 'msg:1': 'one', 'checkpoint_ts:1000': 'ts' });
+    });
+
+    it('does not delete nested legacy checkpoint pointers when destroying a plain parent', async () => {
+      (client.scan as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+        '0',
+        [
+          'test_ac:session:acme:step',
+          'test_ac:session:acme:bob:__checkpoint_latest',
+          'test_ac:session:@acme%3Abob:__checkpoint_latest',
+        ],
+      ]);
+      const mockDelPipeline = {
+        del: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([[null, 1]]),
+      };
+      (client.pipeline as ReturnType<typeof vi.fn>).mockReturnValue(mockDelPipeline);
+
+      await store.destroyThread('acme');
+
+      expect(mockDelPipeline.del).toHaveBeenCalledWith('test_ac:session:acme:step');
+      expect(mockDelPipeline.del).not.toHaveBeenCalledWith(
+        'test_ac:session:acme:bob:__checkpoint_latest',
+      );
+    });
+
+    it('removes legacy field on encoded set and prefers encoded values in getAll', async () => {
+      (client.set as ReturnType<typeof vi.fn>).mockResolvedValue('OK');
+      (client.del as ReturnType<typeof vi.fn>).mockResolvedValue(1);
+
+      await store.set('acme:bob', 'step', 'new');
+
+      expect(client.del).toHaveBeenCalledWith('test_ac:session:acme:bob:step');
+
+      (client.scan as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce([
+          '0',
+          ['test_ac:session:@acme%3Abob:step', 'test_ac:session:acme:bob:step'],
+        ])
+        .mockResolvedValueOnce(['0', []]);
+      const mockGetPipeline = {
+        get: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([[null, 'new'], [null, 'stale']]),
+      };
+      const mockExpPipeline = {
+        expire: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([]),
+      };
+      (client.pipeline as ReturnType<typeof vi.fn>)
+        .mockReturnValueOnce(mockGetPipeline)
+        .mockReturnValueOnce(mockExpPipeline);
+
+      const all = await store.getAll('acme:bob');
+      expect(all).toEqual({ step: 'new' });
+    });
   });
 });
