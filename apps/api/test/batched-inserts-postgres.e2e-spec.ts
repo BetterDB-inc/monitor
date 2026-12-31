@@ -414,6 +414,16 @@ describePostgres('batched multi-row inserts — postgres', () => {
     };
     const warned = () => warn.mock.calls.some((call) => String(call[0]).includes('PostgreSQL connection error'));
 
+    // Created on first use, so each test that needs it also runs on its own.
+    const getDefaultAdapter = async (): Promise<PostgresAdapter> => {
+      if (!defaultAdapter) {
+        await pool.query(`CREATE SCHEMA IF NOT EXISTS ${DEFAULT_SCHEMA}`);
+        defaultAdapter = new PostgresAdapter({ connectionString: adapterDsn(DEFAULT_APP_NAME, DEFAULT_SCHEMA) });
+        await defaultAdapter.initialize();
+      }
+      return defaultAdapter;
+    };
+
     // Hold an ACCESS EXCLUSIVE lock on `table` so the adapter's statement waits
     // on it, terminate the waiting backend, and return what `run` settled with.
     const killWhileBlocked = async (table: string, run: () => Promise<unknown>): Promise<unknown> => {
@@ -491,10 +501,7 @@ describePostgres('batched multi-row inserts — postgres', () => {
     }, 60_000);
 
     it('gives the default pool (no schema option) the same listeners', async () => {
-      await pool.query(`CREATE SCHEMA IF NOT EXISTS ${DEFAULT_SCHEMA}`);
-      defaultAdapter = new PostgresAdapter({ connectionString: adapterDsn(DEFAULT_APP_NAME, DEFAULT_SCHEMA) });
-      await defaultAdapter.initialize();
-      const handle = defaultAdapter.getRawDatabaseHandle();
+      const handle = (await getDefaultAdapter()).getRawDatabaseHandle();
       if (handle.kind !== 'postgres') throw new Error('expected a postgres handle');
 
       expect(handle.pool.listenerCount('error')).toBeGreaterThan(0);
@@ -509,13 +516,13 @@ describePostgres('batched multi-row inserts — postgres', () => {
       }
     }, 60_000);
 
-    // better-auth's Kysely driver checks clients out of the raw pool and
-    // attaches no listener of its own.
+    // better-auth's Kysely driver checks clients out of the raw pool, attaches
+    // no listener of its own, and releases them with a plain release().
     it.each([
-      ['the schema pool', () => adapter, APP_NAME],
-      ['the default pool', () => defaultAdapter!, DEFAULT_APP_NAME],
+      ['the schema pool', async () => adapter, APP_NAME],
+      ['the default pool', getDefaultAdapter, DEFAULT_APP_NAME],
     ])('survives a raw checkout from %s whose backend is terminated', async (_label, target, appName) => {
-      const handle = target().getRawDatabaseHandle();
+      const handle = (await target()).getRawDatabaseHandle();
       if (handle.kind !== 'postgres') throw new Error('expected a postgres handle');
       const client = await handle.pool.connect();
       try {
@@ -527,7 +534,8 @@ describePostgres('batched multi-row inserts — postgres', () => {
         await waitFor(warned, 'the warning');
         await expect(client.query('SELECT 1')).rejects.toBeInstanceOf(Error);
       } finally {
-        client.release(true);
+        // pg-pool drops a client that is no longer queryable.
+        client.release();
       }
       await expect(handle.pool.query('SELECT 1 AS ok')).resolves.toMatchObject({ rows: [{ ok: 1 }] });
     }, 60_000);

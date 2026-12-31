@@ -171,7 +171,7 @@ export class OtelIngestService {
     return { stored, received, rejected: overCap };
   }
 
-  private warnOverCap(dropped: number, kept: number, maxSpans: number, now: number): void {
+  private warnOverCap(dropped: number, total: number, maxSpans: number, now: number): void {
     if (this.capWarnedAt !== null && now - this.capWarnedAt < CAP_WARN_INTERVAL_MS) {
       this.cappedRequestsSinceWarn += 1;
       this.cappedSpansSinceWarn += dropped;
@@ -182,7 +182,7 @@ export class OtelIngestService {
         ? `; ${this.cappedRequestsSinceWarn} more request(s) over the limit dropped ${this.cappedSpansSinceWarn} span(s) since the last warning`
         : '';
     this.logger.warn(
-      `Dropped ${dropped} of ${kept} spans in one OTLP request over the ${maxSpans}-span limit (OTEL_MAX_SPANS_PER_REQUEST)${since}`,
+      `Dropped ${dropped} of ${total} spans in one OTLP request over the ${maxSpans}-span limit (OTEL_MAX_SPANS_PER_REQUEST)${since}`,
     );
     this.capWarnedAt = now;
     this.cappedRequestsSinceWarn = 0;

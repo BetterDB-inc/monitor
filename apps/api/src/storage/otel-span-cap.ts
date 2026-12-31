@@ -28,7 +28,7 @@ export function otelSpanCap(): number {
  * Most spans one OTLP request may store; the rest of the request is dropped
  * and reported back to the exporter as rejected (partial success).
  *
- * One 1 MiB /v1/traces body can carry ~100,000 minimal spans, and storing each
+ * One 1 MiB /v1/traces body can carry ~116,000 minimal spans, and storing each
  * of them costs a row in a multi-batch insert. Real exporters send far fewer
  * per request (the OTel SDK batch processor exports at most 512 spans at a
  * time; the Collector's batch processor sends once 8,192 have queued, its

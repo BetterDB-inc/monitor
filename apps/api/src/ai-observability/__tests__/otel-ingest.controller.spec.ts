@@ -150,7 +150,8 @@ const WireRequest = WIRE.lookupType('opentelemetry.proto.collector.trace.v1.Expo
 const WireResponse = WIRE.lookupType('opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse');
 
 describe('OtelIngestController.ingestTraces over the per-request span cap', () => {
-  const env = process.env.OTEL_MAX_SPANS_PER_REQUEST;
+  const ENV_KEYS = ['OTEL_MAX_SPANS_PER_REQUEST', 'OTEL_INGEST_ENABLED', 'OTEL_INGEST_TOKEN', 'CLOUD_MODE'] as const;
+  let savedEnv: Record<string, string | undefined>;
   let warn: jest.SpyInstance;
 
   function makeRealCtrl() {
@@ -202,13 +203,20 @@ describe('OtelIngestController.ingestTraces over the per-request span cap', () =
   }
 
   beforeEach(() => {
+    savedEnv = {};
+    for (const k of ENV_KEYS) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
     process.env.OTEL_MAX_SPANS_PER_REQUEST = '3';
     warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
   });
   afterEach(() => {
     warn.mockRestore();
-    if (env === undefined) delete process.env.OTEL_MAX_SPANS_PER_REQUEST;
-    else process.env.OTEL_MAX_SPANS_PER_REQUEST = env;
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
+      else delete process.env[k];
+    }
   });
 
   it('caps a JSON request and reports the dropped spans as partial success', async () => {
