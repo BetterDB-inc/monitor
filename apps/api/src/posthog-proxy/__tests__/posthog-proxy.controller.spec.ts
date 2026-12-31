@@ -155,8 +155,6 @@ describe('PosthogProxyController', () => {
       '/ingest/%2F%2Fexample.org:8443/e/',
       '/ingest/@example.org/e/',
       '/ingest/:8443/e/',
-      '/ingest/%5C%5Cexample.org/e/',
-      '/ingest/..%2F..%2F%2Fexample.org/e/',
       '/ingest/e%3F@example.org/',
       '/ingest/e%23@example.org/',
     ])('keeps %s on the configured host and port', async (url) => {
@@ -167,6 +165,49 @@ describe('PosthogProxyController', () => {
       expect(target.origin).toBe(origin);
       expect(target.hostname).toBe(new URL(POSTHOG_HOST).hostname);
       expect(target.port).toBe(new URL(POSTHOG_HOST).port);
+    });
+
+    it.each([
+      '/ingest/%5C%5Cexample.org/e/',
+      '/ingest/..%2F..%2F%2Fexample.org/e/',
+      '/ingest/../admin',
+      '/ingest/..%2Fadmin?x=1',
+      '/ingest/e/./x',
+      '/ingest/e%2F..%2F..%2Fadmin',
+    ])('refuses %s with 400 and no upstream request', async (url) => {
+      const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({} as Response);
+      const reply = makeReply();
+      await controller.proxy(makeReq({ url }), reply as any);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(reply.status).toHaveBeenCalledWith(400);
+    });
+
+    it('keeps a relayed path under a POSTHOG_HOST path prefix', async () => {
+      const previous = process.env.POSTHOG_HOST;
+      process.env.POSTHOG_HOST = 'https://proxy.example.com/posthog/';
+      try {
+        let Prefixed: typeof PosthogProxyController | undefined;
+        jest.isolateModules(() => {
+          Prefixed = require('../posthog-proxy.controller').PosthogProxyController;
+        });
+        const prefixed = new Prefixed!(makeConfig(undefined));
+        const fetchSpy = mockFetchResponse(200, '{}');
+        await prefixed.proxy(makeReq({ url: '/ingest/e/?v=1' }), makeReply() as any);
+        expect(fetchSpy).toHaveBeenCalledWith(
+          'https://proxy.example.com/posthog/e/?v=1',
+          expect.any(Object),
+        );
+
+        const refusedFetch = jest.spyOn(global, 'fetch').mockResolvedValue({} as Response);
+        refusedFetch.mockClear();
+        const reply = makeReply();
+        await prefixed.proxy(makeReq({ url: '/ingest/..%2F..%2Fadmin?x=1' }), reply as any);
+        expect(refusedFetch).not.toHaveBeenCalled();
+        expect(reply.status).toHaveBeenCalledWith(400);
+      } finally {
+        if (previous === undefined) delete process.env.POSTHOG_HOST;
+        else process.env.POSTHOG_HOST = previous;
+      }
     });
 
     it('uses the routed path, not the raw URL', async () => {

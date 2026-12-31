@@ -10,10 +10,15 @@ const POSTHOG_HOST = process.env.POSTHOG_HOST ?? 'https://eu.i.posthog.com';
 /**
  * The PostHog URL for a relayed request: the routed path after `/ingest/`
  * placed under POSTHOG_HOST, with the original query string. Returns null
- * when the result would not be on the POSTHOG_HOST origin.
+ * when the routed path has `.` or `..` segments or a backslash, which the URL
+ * parser would resolve out of a POSTHOG_HOST path prefix, or when the result
+ * would not be on the POSTHOG_HOST origin.
  */
 function upstreamUrl(req: FastifyRequest): string | null {
   const routed = (req.params as Record<string, string | undefined> | undefined)?.['*'] ?? '';
+  if (routed.includes('\\') || routed.split('/').some((s) => s === '.' || s === '..')) {
+    return null;
+  }
   const queryIdx = req.url.indexOf('?');
   const query = queryIdx >= 0 ? req.url.slice(queryIdx) : '';
   try {

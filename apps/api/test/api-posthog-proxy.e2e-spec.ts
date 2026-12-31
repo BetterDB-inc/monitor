@@ -119,7 +119,6 @@ describe('PostHog Proxy (E2E)', () => {
       '/%69ngest/x/ingest:8443/e/',
       '/%69ngest/x/ingest.example.org:8443/e/?a=1',
       '/ingest/%2F%2Fexample.org:8443/e/',
-      '/ingest/%5C%5Cexample.org/e/',
     ])('keeps %s on the configured host and port', async (path) => {
       const fetchSpy = mockPosthog(200, '{}');
 
@@ -127,6 +126,19 @@ describe('PostHog Proxy (E2E)', () => {
 
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       expect(new URL(fetchSpy.mock.calls[0][0] as string).origin).toBe(origin);
+    });
+
+    it.each([
+      '/ingest/%5C%5Cexample.org/e/',
+      '/ingest/..%2F..%2Fadmin?x=1',
+      '/ingest/e%2F..%2F..%2Fadmin',
+    ])('refuses %s with 400 and no upstream request', async (path) => {
+      const fetchSpy = mockPosthog(200, '{}');
+      fetchSpy.mockClear();
+
+      await request(app.getHttpServer()).post(path).send({ event: 'x' }).expect(400);
+
+      expect(fetchSpy).not.toHaveBeenCalled();
     });
   });
 
