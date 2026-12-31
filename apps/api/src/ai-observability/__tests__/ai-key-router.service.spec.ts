@@ -488,10 +488,23 @@ describe('AiKeyRouter', () => {
     // An adopted member saved with database 5, which the cluster refused: it reads 0, as the seed.
     const keys = withDatabases({ seed: { configured: 0, active: 0 }, member: { configured: 5, active: 0 } });
     expect(keys.registryOwner('member')).toBe('seed');
+    expect(keys.databaseOf('member')).toBe(0);
 
     // The other way round: the seed reads 0, the member really reads 5.
     const apart = withDatabases({ seed: { configured: 0, active: 0 }, member: { configured: 5, active: 5 } });
     expect(apart.registryOwner('member')).toBe('member');
+    expect(apart.databaseOf('member')).toBe(5);
+  });
+
+  it('falls back to the configured database for a connection without a client', () => {
+    const keys = withDatabases({ seed: { configured: 0, active: 0 }, member: { configured: 4, active: 4 } });
+    const { registry } = (keys as unknown as { registry: ConnectionRegistry });
+    (registry.get as jest.Mock).mockImplementation(() => {
+      throw new Error('Connection not found');
+    });
+
+    expect(keys.databaseOf('member')).toBe(4);
+    expect(keys.databaseOf('gone')).toBe(0);
   });
 });
 

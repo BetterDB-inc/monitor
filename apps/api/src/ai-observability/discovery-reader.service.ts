@@ -153,7 +153,7 @@ export class DiscoveryReaderService {
       if (marker === null || !KNOWN_KINDS.has(marker.type)) {
         continue;
       }
-      const heartbeat = await this.readHeartbeat(client, seen, log, field);
+      const heartbeat = await this.readHeartbeat(client, seen, log, field, at.owner === at.connectionId);
       redirected ||= heartbeat.cause === 'redirect';
       instances.push({
         field,
@@ -213,6 +213,7 @@ export class DiscoveryReaderService {
     seen: RegistryMemory,
     log: HeartbeatLog,
     field: string,
+    byOwner: boolean,
   ): Promise<{
     state: AiHeartbeatState;
     lastHeartbeat?: string;
@@ -230,7 +231,10 @@ export class DiscoveryReaderService {
       this.noticeHeartbeat(log, field, cause, reason, kept.reads);
       return { state: 'unknown', reason, cause, lastSeen: kept.last };
     }
-    kept.reads++;
+    // Only the owner's reads count: they are what makes a heartbeat a member
+    // could not read news again for it after it was idle. Another member's
+    // reads, while this one keeps failing, are not.
+    if (byOwner) kept.reads++;
     log.noticed.delete(field);
     if (raw === null || raw === undefined) {
       kept.last = undefined;
@@ -241,10 +245,10 @@ export class DiscoveryReaderService {
   }
 
   // Logs a heartbeat that could not be read once for each cause, until this
-  // connection reads it again, or another connection reading the same
-  // registry read it while this one was idle (`reads` counts those reads).
-  // Another member reading it while this one keeps failing does not make it
-  // news again. Heartbeats on nodes the connection cannot read at all
+  // connection reads it again, or the registry's owner (the seed) read it
+  // while this one was idle (`reads` counts the owner's reads). Another
+  // member reading it while this one keeps failing does not make it news
+  // again. Heartbeats on nodes the connection cannot read at all
   // (through an agent) are logged once for the registry, not once for each.
   private noticeHeartbeat(
     log: HeartbeatLog,
@@ -278,14 +282,13 @@ interface RegistryMemory {
   // The database it was read in.
   database: number;
   // For each registry field: the last heartbeat read, if one was there, and
-  // how many times it was read.
+  // how many times the registry's owner read it.
   heartbeats: Map<string, { last?: string; reads: number }>;
 }
 
 interface HeartbeatLog {
   // The causes already logged for each heartbeat that cannot be read, the
-  // registry's read count of it then, and whether the connection was idle
-  // since.
+  // owner's read count of it then, and whether the connection was idle since.
   noticed: Map<string, { reads: number; causes: Set<string>; idled?: boolean }>;
   // Whether heartbeats on nodes the connection cannot read were logged.
   redirectNoticed: boolean;
