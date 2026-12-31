@@ -92,6 +92,7 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
     const instances = await this.discovery.discoverWithClient(reader, {
       connectionId: ctx.connectionId,
       owner: this.keys.registryOwner(ctx.connectionId) ?? ctx.connectionId,
+      database: this.keys.databaseOf(ctx.connectionId),
     });
     if (instances.length === 0) return;
 

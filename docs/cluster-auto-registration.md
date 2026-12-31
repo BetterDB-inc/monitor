@@ -257,11 +257,7 @@ the seed that shows them; history it stored before this stays under it and
 is not moved to the seed. While the seed is not connected, each of these
 connections reads for itself, and the samples taken then are stored under
 the connection that took them. A retired adopted connection also reads for
-itself. So does one that reads another database than the seed: the
-database a connection selected, which is 0 where the cluster refused the
-one configured. A connection auto-registration adds is always in database
-0, so with a seed in another database each one reads the registry of
-database 0 and lists its instances.
+itself.
 
 When the registry cannot be read, for example because the primary that owns
 it is down, the AI Cache & Memory page says so and why. It is not shown as a
@@ -291,19 +287,23 @@ The API log names each heartbeat and the reason once for each kind of
 failure on another node (one that cannot be reached or does not answer in
 time, or that denies the read) and once for each other error message (an
 error reply, a failure on the connection's own node), and again only after
-the heartbeat has been read in between. Each connection logs for itself,
-and remembers what it logged while its seed reads for it. Heartbeats on
+the heartbeat has been read in between, by that connection or, while its
+seed reads for it, by the seed. Each connection logs for itself. Heartbeats on
 nodes the connection cannot read at all, as through an agent, are logged
 once for all of them.
 
 For a heartbeat that cannot be read, the page also shows when it was last
 seen. The monitor keeps that in memory for each registry it reads, by
-connection, so it survives a reconnect. A member reading its seed's
-database shares what the seed saw, so it also survives the member reading
-while its seed is not connected. It is gone after the monitor restarts,
-after it read the heartbeat as expired, once the instance leaves the
-registry, and once the monitor sees that the connection was removed. An
-agent connection whose agent reconnects within one poll keeps it.
+connection, so it survives a reconnect. A member reading the same database
+as its seed shares what the seed saw, so it also survives the member
+reading while its seed is not connected. That is the database each
+connection selected, which is 0 where the cluster refused the one
+configured; a connection auto-registration adds is always in database 0. It
+is gone after the monitor restarts, after it read the heartbeat as expired,
+once the instance leaves the registry, when the connection becomes a
+member sharing its seed's, and once the monitor sees that the connection
+whose registry it is was removed. An agent connection whose agent
+reconnects within one poll keeps it.
 
 In `GET /api/ai/instances`, `heartbeat` is `alive`, `expired` or `unknown`.
 For `unknown`, `heartbeatUnread` gives the reason and `lastSeenHeartbeat`
@@ -317,12 +317,12 @@ its hit rate and ops. It still fails when the registry itself cannot be
 read, and on an agent connection, which it does not support.
 
 Cache proposals, the MCP cache and memory tools and trace correlation also
-read each key on the primary that owns its slot. Through an agent, cache
-proposals and the MCP cache and memory tools do not work, and trace
-correlation reads only the node the agent is attached to. The other
-primaries are read in the seed's database: when that is not database 0,
-each read there runs as `MULTI`, `SELECT`, the read, `SELECT 0`, `EXEC`, so
-the shared connection is back in database 0 whatever the read answers.
+read each key on the primary that owns its slot. The other primaries are
+read in the database of the connection reading: when that is not database
+0, each read there runs as `MULTI`, `SELECT`, the read, `SELECT 0`, `EXEC`,
+so the shared connection is back in database 0 whatever the read answers.
+Through an agent, cache proposals and the MCP cache and memory tools do not
+work, and trace correlation reads only the node the agent is attached to.
 
 Approving a cache or memory proposal writes the same way: each key is
 changed on the primary that owns it, and a `DEL` of keys in several slots

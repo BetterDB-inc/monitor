@@ -199,17 +199,25 @@ export class AiKeyRouter {
 
   // The seed that reads the AI instances for this member, or null when the
   // connection reads its own: it is no member, or a retired one, or its seed
-  // reads another database or is not connected, so it is not polled. A seed
-  // that is a member too (two connections that adopted each other) reads for
-  // no one: each would leave the keys to the other.
+  // is not connected, so it is not polled. A seed that is a member too (two
+  // connections that adopted each other) reads for no one: each would leave
+  // the keys to the other.
   private readingSeed(connectionId: string | undefined): DatabaseConnectionConfig | null {
-    const seed = this.sharedSeed(this.registry.getConfig(connectionId));
-    if (!seed) return null;
+    const config = this.registry.getConfig(connectionId);
+    if (!isClusterMember(config)) return null;
+    const seed = this.registry.getConfig(config.membership.seedId);
+    if (!seed || isClusterMember(seed)) return null;
     try {
       return this.registry.get(seed.id).isConnected() ? seed : null;
     } catch {
       return null;
     }
+  }
+
+  /** The database a connection reads (see databaseIn), 0 for one not known. */
+  databaseOf(connectionId: string): number {
+    const config = this.registry.getConfig(connectionId);
+    return config ? this.databaseIn(config) : 0;
   }
 
   // The seed whose registry this member reads: the one that registered it,

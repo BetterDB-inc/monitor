@@ -458,16 +458,40 @@ describe('AiKeyRouter', () => {
     expect(makeCluster({ member: false }).keys.ownedBySeed('member')).toBe(false);
   });
 
-  it('leaves a member in another database than its seed to read its own registry', () => {
-    const { keys, registry } = makeCluster({});
-    const getConfig = registry.getConfig as jest.Mock;
+  // Each connection with its own client, which selected `active`.
+  function withDatabases(dbs: Record<string, { configured?: number; active: number }>) {
+    const cluster = makeCluster({});
+    const getConfig = cluster.registry.getConfig as jest.Mock;
     const configs = new Map(
-      ['seed', 'member'].map((id) => [id, { ...getConfig(id), ...(id === 'seed' && { dbIndex: 2 }) }]),
+      Object.entries(dbs).map(([id, db]) => [id, { ...getConfig(id), dbIndex: db.configured }]),
     );
     getConfig.mockImplementation((id?: string) => (id ? (configs.get(id) ?? null) : null));
+    (cluster.registry.get as jest.Mock).mockImplementation((id: string) => ({
+      ...cluster.seedClient,
+      isConnected: () => true,
+      getActiveDbIndex: () => dbs[id].active,
+    }));
+    return cluster.keys;
+  }
 
-    expect(keys.ownedBySeed('member')).toBe(false);
-    expect(keys.seedOf('member')).toBeNull();
+  it("keeps a member in another database than its seed its own registry's owner, still read by the seed", () => {
+    const keys = withDatabases({ seed: { configured: 2, active: 2 }, member: { configured: 0, active: 0 } });
+
+    expect(keys.registryOwner('member')).toBe('member');
+    expect(keys.databaseOf('member')).toBe(0);
+    expect(keys.databaseOf('seed')).toBe(2);
+    // Which connection reads for a member does not go by the database.
+    expect(keys.ownedBySeed('member')).toBe(true);
+  });
+
+  it("goes by each connection's own selected database, not the seed's for both", () => {
+    // An adopted member saved with database 5, which the cluster refused: it reads 0, as the seed.
+    const keys = withDatabases({ seed: { configured: 0, active: 0 }, member: { configured: 5, active: 0 } });
+    expect(keys.registryOwner('member')).toBe('seed');
+
+    // The other way round: the seed reads 0, the member really reads 5.
+    const apart = withDatabases({ seed: { configured: 0, active: 0 }, member: { configured: 5, active: 5 } });
+    expect(apart.registryOwner('member')).toBe('member');
   });
 });
 

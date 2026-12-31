@@ -43,6 +43,7 @@ function makeService(opts: {
     ownedBySeed: jest.fn(() => opts.ownedBySeed ?? false),
     readerFor: jest.fn(() => opts.reader ?? client),
     registryOwner: jest.fn((id: string) => id),
+    databaseOf: jest.fn(() => 0),
     forget: jest.fn(),
   } as unknown as AiKeyRouter;
 
@@ -215,7 +216,7 @@ describe('AiObservabilityService.pollConnection', () => {
 
     expect(keys.readerFor).toHaveBeenCalledWith('c1', ctx.client);
     expect(reader.call).toHaveBeenCalledWith('HGETALL', ['app:__stats']);
-    expect(discovery.discoverWithClient).toHaveBeenCalledWith(reader, { connectionId: 'c1', owner: 'c1' });
+    expect(discovery.discoverWithClient).toHaveBeenCalledWith(reader, { connectionId: 'c1', owner: 'c1', database: 0 });
     expect(saved).toHaveLength(1);
     expect(saved[0][0].hits).toBe(7);
     expect(saved[0][0].misses).toBe(3);
@@ -249,6 +250,7 @@ describe('AiObservabilityService.pollConnection', () => {
     expect(discovery.discoverWithClient).toHaveBeenCalledWith(ctx.client, {
       connectionId: 'c1',
       owner: 'seed',
+      database: 0,
     });
   });
 

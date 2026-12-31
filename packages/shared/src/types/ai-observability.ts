@@ -60,7 +60,8 @@ export interface AiInstance {
    * monitor read for this registry (a member reading its seed's database
    * shares the seed's), if it holds one. It holds none after it restarts,
    * after it read the heartbeat as expired, once the instance left the
-   * registry, or once the connection was removed. It may be old.
+   * registry, or once the connection whose registry it is was removed. It
+   * may be old.
    */
   lastSeenHeartbeat?: string;
 }
