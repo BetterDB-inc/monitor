@@ -87,6 +87,7 @@ describe('MetricForecastingService', () => {
   let service: MetricForecastingService;
   let storage: MemoryAdapter;
   let settingsService: { getCachedSettings: jest.Mock };
+  let registry: { list: jest.Mock; getConfig: jest.Mock };
 
   beforeEach(async () => {
     storage = new MemoryAdapter();
@@ -96,15 +97,14 @@ describe('MetricForecastingService', () => {
       getCachedSettings: jest.fn().mockReturnValue(mockGlobalSettings()),
     };
 
+    registry = { list: jest.fn().mockReturnValue([]), getConfig: jest.fn() };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         MetricForecastingService,
         { provide: 'STORAGE_CLIENT', useValue: storage },
         { provide: SettingsService, useValue: settingsService },
-        {
-          provide: ConnectionRegistry,
-          useValue: { list: jest.fn().mockReturnValue([]), getConfig: jest.fn() },
-        },
+        { provide: ConnectionRegistry, useValue: registry },
       ],
     }).compile();
 
@@ -370,6 +370,24 @@ describe('MetricForecastingService', () => {
       expect(settings.enabled).toBe(true);
       expect(settings.ceiling).toBeNull();
       expect(settings.rollingWindowMs).toBe(21600000);
+    });
+
+    it('stores the defaults on first access for a registered connection', async () => {
+      registry.getConfig.mockImplementation((id: string) =>
+        id === 'conn-1' ? { host: 'localhost', port: 6379 } : null,
+      );
+      await service.getSettings('conn-1', 'usedMemory');
+      expect(await storage.getMetricForecastSettings('conn-1', 'usedMemory')).not.toBeNull();
+    });
+
+    it('stores nothing on reads for an id that is not a registered connection', async () => {
+      registry.getConfig.mockReturnValue(null);
+      const settings = await service.getSettings('not-registered', 'usedMemory');
+      expect(settings.enabled).toBe(true);
+      await service.getForecast('not-registered', 'opsPerSec');
+      expect(await storage.getMetricForecastSettings('not-registered', 'usedMemory')).toBeNull();
+      expect(await storage.getMetricForecastSettings('not-registered', 'opsPerSec')).toBeNull();
+      expect(await storage.getActiveMetricForecastSettings()).toEqual([]);
     });
 
     it('update merges with existing settings', async () => {
@@ -692,6 +710,32 @@ describe('MetricForecastingService', () => {
       expect(webhookService.dispatchMetricForecastLimit).toHaveBeenCalledTimes(1);
       const call = webhookService.dispatchMetricForecastLimit.mock.calls[0][0];
       expect(call.timeToLimitMs).toBeGreaterThan(1_800_000);
+    });
+
+    it('skips stored settings whose connection is no longer registered', async () => {
+      const now = Date.now();
+      for (const id of ['conn-1', 'gone']) {
+        await storage.saveMemorySnapshots(
+          generateSnapshots({
+            count: 60, startTime: now - 60 * 60_000, intervalMs: 60_000,
+            startOps: 40_000, endOps: 50_000, connectionId: id,
+          }),
+          id,
+        );
+        await storage.saveMetricForecastSettings(
+          makeSettings({ connectionId: id, ceiling: 80_000, alertThresholdMs: 4 * 3_600_000 }),
+        );
+      }
+      connectionRegistry.getConfig.mockImplementation((id: string) =>
+        id === 'conn-1' ? { host: 'localhost', port: 6380 } : null,
+      );
+
+      await (service as any).checkAlerts();
+
+      expect(webhookService.dispatchMetricForecastLimit).toHaveBeenCalledTimes(1);
+      expect(webhookService.dispatchMetricForecastLimit).toHaveBeenCalledWith(
+        expect.objectContaining({ connectionId: 'conn-1' }),
+      );
     });
 
     it('does not dispatch for disabled settings', async () => {

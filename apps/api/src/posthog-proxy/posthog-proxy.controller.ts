@@ -7,6 +7,38 @@ import { isNegativeEnvValue } from '../common/utils/env-bool';
 
 const POSTHOG_HOST = process.env.POSTHOG_HOST ?? 'https://eu.i.posthog.com';
 
+/**
+ * The PostHog URL for a relayed request: the routed path after `/ingest/`
+ * placed under POSTHOG_HOST, with the original query string. Returns null
+ * when the result is not on the POSTHOG_HOST origin or not under its path
+ * prefix. The URL parser resolves dot segments, including encoded ones, and
+ * drops tabs and newlines, so the prefix is checked on the parsed result. The
+ * routed path is also refused when it still holds a `%` or `;` after the
+ * router's decoding: PostHog paths have neither, and a server behind
+ * POSTHOG_HOST may decode them again or read `..;` as `..`.
+ */
+function upstreamUrl(req: FastifyRequest): string | null {
+  const routed = (req.params as Record<string, string | undefined> | undefined)?.['*'] ?? '';
+  if (/[\\%;]/.test(routed) || routed.split('/').some((s) => s === '.' || s === '..')) {
+    return null;
+  }
+  const queryIdx = req.url.indexOf('?');
+  const query = queryIdx >= 0 ? req.url.slice(queryIdx) : '';
+  try {
+    const base = new URL(POSTHOG_HOST);
+    const prefix = base.pathname.replace(/\/+$/, '');
+    const target = new URL(base.origin);
+    target.pathname = `${prefix}/${routed}`;
+    target.search = query;
+    if (target.origin !== base.origin || !target.pathname.startsWith(`${prefix}/`)) {
+      return null;
+    }
+    return target.toString();
+  } catch {
+    return null;
+  }
+}
+
 @SkipThrottle()
 @Controller('ingest')
 export class PosthogProxyController {
@@ -24,14 +56,18 @@ export class PosthogProxyController {
     // operator has turned telemetry off (BETTERDB_TELEMETRY) or the license
     // has forced it off (air-gapped).
     if (!this.telemetryEnabled()) {
-      reply.status(403).header('content-type', 'application/json').send('{"error":"telemetry disabled"}');
+      reply
+        .status(403)
+        .header('content-type', 'application/json')
+        .send('{"error":"telemetry disabled"}');
       return;
     }
 
-    // Strip everything up to and including /ingest to get the downstream path + query string
-    const ingestIdx = req.url.indexOf('/ingest');
-    const downstream = ingestIdx >= 0 ? req.url.slice(ingestIdx + '/ingest'.length) : '/';
-    const targetUrl = `${POSTHOG_HOST}${downstream}`;
+    const targetUrl = upstreamUrl(req);
+    if (targetUrl === null) {
+      reply.status(400).header('content-type', 'application/json').send('{"error":"bad path"}');
+      return;
+    }
 
     const hasBody = !['GET', 'HEAD'].includes(req.method);
     const response = await fetch(targetUrl, {

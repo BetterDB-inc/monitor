@@ -265,6 +265,9 @@ export class MetricForecastingService implements OnModuleInit, OnModuleDestroy {
       alertThresholdMs: globalSettings.metricForecastingDefaultAlertThresholdMs,
       updatedAt: Date.now(),
     };
+    // Defaults are saved (and so picked up by the alert check) only for a
+    // registered connection; any other id gets them without a stored row.
+    if (!this.connectionRegistry.getConfig(connectionId)) return newSettings;
     return this.storage.saveMetricForecastSettings(newSettings);
   }
 
@@ -381,6 +384,9 @@ export class MetricForecastingService implements OnModuleInit, OnModuleDestroy {
     try {
       const activeSettings = await this.storage.getActiveMetricForecastSettings();
       for (const settings of activeSettings) {
+        // Rows left behind by removed connections are not forecast.
+        const config = this.connectionRegistry.getConfig(settings.connectionId);
+        if (!config) continue;
         try {
           const forecast = await this.getForecast(settings.connectionId, settings.metricKind);
           if (!forecast.enabled || forecast.insufficientData) continue;
@@ -391,7 +397,6 @@ export class MetricForecastingService implements OnModuleInit, OnModuleDestroy {
               `timeToLimit=${forecast.timeToLimitMs}, threshold=${settings.alertThresholdMs}, ` +
               `trend=${forecast.trendDirection}`,
           );
-          const config = this.connectionRegistry.getConfig(settings.connectionId);
           await this.webhookEventsProService.dispatchMetricForecastLimit({
             event: WebhookEventType.METRIC_FORECAST_LIMIT,
             metricKind: settings.metricKind,
@@ -401,7 +406,7 @@ export class MetricForecastingService implements OnModuleInit, OnModuleDestroy {
             threshold: settings.alertThresholdMs,
             growthRate: forecast.growthRate,
             timestamp: Date.now(),
-            instance: config ? { host: config.host, port: config.port } : undefined,
+            instance: { host: config.host, port: config.port },
             connectionId: settings.connectionId,
           });
         } catch (error) {
