@@ -2,6 +2,7 @@ import { Client, ClientBase, ClientConfig, Pool, PoolClient, PoolConfig } from '
 import { KV_CACHE_SAMPLE_COUNTER_COLUMNS } from './kv-cache-sample-columns';
 import { isTrueFlag } from '../../config/env-normalize';
 import { chunkedPostgresDelete } from './postgres-chunked-delete';
+import { insertBatches, valuesPlaceholders } from './postgres-insert-batches';
 import { decodeCounterSnapshots, encodeCounterSnapshots } from './capture-counter-snapshots.codec';
 import { LOG_RUN_ID_UNIQUE_INDEXES } from './log-run-id-indexes';
 import { POSTGRES_LEGACY_ANOMALY_BACKFILL } from './anomaly-kind-backfill';
@@ -286,6 +287,13 @@ import { readCveDataset, readCveScanResult } from './cve-storage.schema';
 
 // 18 columns a row keeps one insert well under the 65535 parameters postgres allows.
 const LOAD_SAMPLE_INSERT_BATCH = 500;
+
+const KEY_PATTERN_SNAPSHOT_COLUMNS = 20;
+const CLIENT_SNAPSHOT_COLUMNS = 20;
+const HOT_KEY_COLUMNS = 13;
+const AI_CACHE_SAMPLE_COLUMNS = 15;
+const OTEL_SPAN_COLUMNS = 15;
+const VECTOR_INDEX_SNAPSHOT_COLUMNS = 13;
 
 /** addr with a trailing ':<digits>' port stripped; mirrors clientAddrIp(). */
 const PG_CLIENT_IP_EXPR = "regexp_replace(addr, ':[0-9]+$', '')";
@@ -1137,15 +1145,15 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       return 0;
     }
 
-    const values: string[] = [];
-    const params: any[] = [];
-    let paramIndex = 1;
-
-    for (const client of clients) {
-      values.push(
-        `($${paramIndex}, $${paramIndex + 1}, $${paramIndex + 2}, $${paramIndex + 3}, $${paramIndex + 4}, $${paramIndex + 5}, $${paramIndex + 6}, $${paramIndex + 7}, $${paramIndex + 8}, $${paramIndex + 9}, $${paramIndex + 10}, $${paramIndex + 11}, $${paramIndex + 12}, $${paramIndex + 13}, $${paramIndex + 14}, $${paramIndex + 15}, $${paramIndex + 16}, $${paramIndex + 17}, $${paramIndex + 18}, $${paramIndex + 19})`,
-      );
-      params.push(
+    await this.insertInBatches(clients, CLIENT_SNAPSHOT_COLUMNS, (batch) => ({
+      text: `
+      INSERT INTO client_snapshots (
+        client_id, addr, name, user_name, db, cmd, age, idle, flags,
+        sub, psub, qbuf, qbuf_free, obl, oll, omem,
+        captured_at, source_host, source_port, connection_id
+      ) VALUES ${valuesPlaceholders(batch.length, CLIENT_SNAPSHOT_COLUMNS)}
+    `,
+      values: batch.flatMap((client) => [
         client.clientId,
         client.addr,
         client.name || null,
@@ -1166,19 +1174,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         client.sourceHost,
         client.sourcePort,
         connectionId,
-      );
-      paramIndex += 20;
-    }
-
-    const query = `
-      INSERT INTO client_snapshots (
-        client_id, addr, name, user_name, db, cmd, age, idle, flags,
-        sub, psub, qbuf, qbuf_free, obl, oll, omem,
-        captured_at, source_host, source_port, connection_id
-      ) VALUES ${values.join(', ')}
-    `;
-
-    await this.pool.query(query, params);
+      ]),
+    }));
     return clients.length;
   }
 
@@ -1920,6 +1917,33 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * Runs a multi-row insert in batches that stay under PostgreSQL's
+   * bind-parameter limit. Several batches run in one transaction, so the rows
+   * are saved whole or not at all. Returns the summed rowCount.
+   */
+  private async insertInBatches<T>(
+    rows: readonly T[],
+    columns: number,
+    statement: (batch: T[]) => { text: string; values: unknown[] },
+  ): Promise<number> {
+    if (!this.pool) throw new Error('Database not initialized');
+    const batches = insertBatches(rows, columns);
+    if (batches.length === 0) return 0;
+    if (batches.length === 1) {
+      const { text, values } = statement(batches[0]);
+      return (await this.pool.query(text, values)).rowCount ?? 0;
+    }
+    return this.inTransaction(async (client) => {
+      let inserted = 0;
+      for (const batch of batches) {
+        const { text, values } = statement(batch);
+        inserted += (await client.query(text, values)).rowCount ?? 0;
+      }
+      return inserted;
+    });
   }
 
   private async ensurePlacementPolicies(): Promise<void> {
@@ -3319,12 +3343,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   async saveAnomalyEvents(events: StoredAnomalyEvent[], connectionId: string): Promise<number> {
     if (!this.pool || events.length === 0) return 0;
-    const result = await this.pool.query(
-      anomalyEventUpsert(events.length),
-      events.flatMap((event) => anomalyEventParams(event, connectionId)),
-    );
-
-    return result.rowCount ?? 0;
+    return this.insertInBatches(events, ANOMALY_EVENT_WIDTH, (batch) => ({
+      text: anomalyEventUpsert(batch.length),
+      values: batch.flatMap((event) => anomalyEventParams(event, connectionId)),
+    }));
   }
 
   async getAnomalyEvents(options: AnomalyQueryOptions = {}): Promise<StoredAnomalyEvent[]> {
@@ -3758,15 +3780,17 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<number> {
     if (!this.pool || snapshots.length === 0) return 0;
 
-    const values: string[] = [];
-    const params: any[] = [];
-    let paramIndex = 1;
-
-    for (const snapshot of snapshots) {
-      values.push(
-        `($${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++})`,
-      );
-      params.push(
+    await this.insertInBatches(snapshots, KEY_PATTERN_SNAPSHOT_COLUMNS, (batch) => ({
+      text: `
+      INSERT INTO key_pattern_snapshots (
+        id, timestamp, pattern, key_count, sampled_key_count,
+        keys_with_ttl, keys_expiring_soon, total_memory_bytes,
+        avg_memory_bytes, max_memory_bytes, avg_access_frequency,
+        hot_key_count, cold_key_count, avg_idle_time_seconds,
+        stale_key_count, avg_ttl_seconds, min_ttl_seconds, max_ttl_seconds, connection_id, db
+      ) VALUES ${valuesPlaceholders(batch.length, KEY_PATTERN_SNAPSHOT_COLUMNS)}
+    `,
+      values: batch.flatMap((snapshot) => [
         snapshot.id,
         snapshot.timestamp,
         snapshot.pattern,
@@ -3787,21 +3811,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         snapshot.maxTtlSeconds ?? null,
         connectionId,
         snapshot.db ?? 0,
-      );
-    }
-
-    await this.pool.query(
-      `
-      INSERT INTO key_pattern_snapshots (
-        id, timestamp, pattern, key_count, sampled_key_count,
-        keys_with_ttl, keys_expiring_soon, total_memory_bytes,
-        avg_memory_bytes, max_memory_bytes, avg_access_frequency,
-        hot_key_count, cold_key_count, avg_idle_time_seconds,
-        stale_key_count, avg_ttl_seconds, min_ttl_seconds, max_ttl_seconds, connection_id, db
-      ) VALUES ${values.join(', ')}
-    `,
-      params,
-    );
+      ]),
+    }));
 
     return snapshots.length;
   }
@@ -4104,15 +4115,14 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   async saveHotKeys(entries: HotKeyEntry[], connectionId: string): Promise<number> {
     if (!this.pool || entries.length === 0) return 0;
 
-    const values: string[] = [];
-    const params: any[] = [];
-    let paramIndex = 1;
-
-    for (const entry of entries) {
-      values.push(
-        `($${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++})`,
-      );
-      params.push(
+    await this.insertInBatches(entries, HOT_KEY_COLUMNS, (batch) => ({
+      text: `
+      INSERT INTO hot_key_stats (
+        id, key_name, connection_id, captured_at, signal_type,
+        freq_score, idle_seconds, memory_bytes, cardinality, key_type, ttl, rank, db
+      ) VALUES ${valuesPlaceholders(batch.length, HOT_KEY_COLUMNS)}
+    `,
+      values: batch.flatMap((entry) => [
         entry.id,
         entry.keyName,
         connectionId,
@@ -4126,18 +4136,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         entry.ttl ?? null,
         entry.rank,
         entry.db ?? 0,
-      );
-    }
-
-    await this.pool.query(
-      `
-      INSERT INTO hot_key_stats (
-        id, key_name, connection_id, captured_at, signal_type,
-        freq_score, idle_seconds, memory_bytes, cardinality, key_type, ttl, rank, db
-      ) VALUES ${values.join(', ')}
-    `,
-      params,
-    );
+      ]),
+    }));
 
     return entries.length;
   }
@@ -7068,17 +7068,14 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<number> {
     if (!this.pool || samples.length === 0) return 0;
 
-    const values: any[] = [];
-    const placeholders: string[] = [];
-    let paramIndex = 1;
-
-    for (const s of samples) {
-      const row: string[] = [];
-      for (let i = 0; i < 15; i++) {
-        row.push(`$${paramIndex++}`);
-      }
-      placeholders.push(`(${row.join(', ')})`);
-      values.push(
+    return this.insertInBatches(samples, AI_CACHE_SAMPLE_COLUMNS, (batch) => ({
+      text: `
+      INSERT INTO ai_cache_samples
+        (id, connection_id, instance_field, instance_name, kind, timestamp,
+         hits, misses, hit_rate, cost_saved_micros, evictions, items, index_bytes, threshold, extra)
+      VALUES ${valuesPlaceholders(batch.length, AI_CACHE_SAMPLE_COLUMNS)}
+    `,
+      values: batch.flatMap((s) => [
         randomUUID(),
         connectionId,
         s.instanceField,
@@ -7094,17 +7091,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         s.indexBytes,
         s.threshold,
         s.extra,
-      );
-    }
-
-    const query = `
-      INSERT INTO ai_cache_samples
-        (id, connection_id, instance_field, instance_name, kind, timestamp,
-         hits, misses, hit_rate, cost_saved_micros, evictions, items, index_bytes, threshold, extra)
-      VALUES ${placeholders.join(', ')}
-    `;
-    const result = await this.pool.query(query, values);
-    return result.rowCount ?? 0;
+      ]),
+    }));
   }
 
   async getAiCacheHistory(options: AiCacheHistoryQueryOptions): Promise<StoredAiCacheSample[]> {
@@ -7197,14 +7185,29 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
     for (const s of spans) deduped.set(`${s.traceId} ${s.spanId}`, s);
     spans = [...deduped.values()];
 
-    const values: any[] = [];
-    const placeholders: string[] = [];
-    let p = 1;
-    for (const s of spans) {
-      const row: string[] = [];
-      for (let i = 0; i < 15; i++) row.push(`$${p++}`);
-      placeholders.push(`(${row.join(', ')})`);
-      values.push(
+    const inserted = await this.insertInBatches(spans, OTEL_SPAN_COLUMNS, (batch) => ({
+      text: `
+      INSERT INTO otel_spans
+        (trace_id, span_id, parent_span_id, name, scope_name, service_name, kind,
+         start_time_unix_nano, end_time_unix_nano, start_time_ms, duration_ns,
+         status_code, status_message, attributes, ingested_at)
+      VALUES ${valuesPlaceholders(batch.length, OTEL_SPAN_COLUMNS)}
+      ON CONFLICT (trace_id, span_id) DO UPDATE SET
+        parent_span_id = EXCLUDED.parent_span_id,
+        name = EXCLUDED.name,
+        scope_name = EXCLUDED.scope_name,
+        service_name = EXCLUDED.service_name,
+        kind = EXCLUDED.kind,
+        start_time_unix_nano = EXCLUDED.start_time_unix_nano,
+        end_time_unix_nano = EXCLUDED.end_time_unix_nano,
+        start_time_ms = EXCLUDED.start_time_ms,
+        duration_ns = EXCLUDED.duration_ns,
+        status_code = EXCLUDED.status_code,
+        status_message = EXCLUDED.status_message,
+        attributes = EXCLUDED.attributes,
+        ingested_at = EXCLUDED.ingested_at
+    `,
+      values: batch.flatMap((s) => [
         s.traceId,
         s.spanId,
         s.parentSpanId,
@@ -7220,33 +7223,10 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         s.statusMessage,
         s.attributes,
         s.ingestedAt,
-      );
-    }
-
-    const query = `
-      INSERT INTO otel_spans
-        (trace_id, span_id, parent_span_id, name, scope_name, service_name, kind,
-         start_time_unix_nano, end_time_unix_nano, start_time_ms, duration_ns,
-         status_code, status_message, attributes, ingested_at)
-      VALUES ${placeholders.join(', ')}
-      ON CONFLICT (trace_id, span_id) DO UPDATE SET
-        parent_span_id = EXCLUDED.parent_span_id,
-        name = EXCLUDED.name,
-        scope_name = EXCLUDED.scope_name,
-        service_name = EXCLUDED.service_name,
-        kind = EXCLUDED.kind,
-        start_time_unix_nano = EXCLUDED.start_time_unix_nano,
-        end_time_unix_nano = EXCLUDED.end_time_unix_nano,
-        start_time_ms = EXCLUDED.start_time_ms,
-        duration_ns = EXCLUDED.duration_ns,
-        status_code = EXCLUDED.status_code,
-        status_message = EXCLUDED.status_message,
-        attributes = EXCLUDED.attributes,
-        ingested_at = EXCLUDED.ingested_at
-    `;
-    const result = await this.pool.query(query, values);
+      ]),
+    }));
     await this.maybeEnforceOtelSpanCapOnSave(spans.length);
-    return result.rowCount ?? 0;
+    return inserted;
   }
 
   // Inserts since the cap was last checked on save. The time-based retention
@@ -7842,17 +7822,19 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   ): Promise<number> {
     if (!this.pool || snapshots.length === 0) return 0;
 
-    const values: any[] = [];
-    const placeholders: string[] = [];
-    let paramIndex = 1;
-
-    for (const snapshot of snapshots) {
-      const placeholderRow: string[] = [];
-      for (let i = 0; i < 13; i++) {
-        placeholderRow.push(`$${paramIndex++}`);
-      }
-      placeholders.push(`(${placeholderRow.join(', ')})`);
-      values.push(
+    return this.insertInBatches(snapshots, VECTOR_INDEX_SNAPSHOT_COLUMNS, (batch) => ({
+      text: `
+      INSERT INTO vector_index_snapshots (
+        id, timestamp, connection_id, index_name,
+        num_docs, num_records, num_deleted_docs,
+        indexing_failures, indexing_failures_delta,
+        percent_indexed, indexing_state, total_indexing_time,
+        memory_size_mb
+      )
+      VALUES ${valuesPlaceholders(batch.length, VECTOR_INDEX_SNAPSHOT_COLUMNS)}
+      ON CONFLICT (id) DO NOTHING
+    `,
+      values: batch.flatMap((snapshot) => [
         snapshot.id,
         snapshot.timestamp,
         connectionId,
@@ -7866,23 +7848,8 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
         snapshot.indexingState,
         snapshot.totalIndexingTime,
         snapshot.memorySizeMb,
-      );
-    }
-
-    const query = `
-      INSERT INTO vector_index_snapshots (
-        id, timestamp, connection_id, index_name,
-        num_docs, num_records, num_deleted_docs,
-        indexing_failures, indexing_failures_delta,
-        percent_indexed, indexing_state, total_indexing_time,
-        memory_size_mb
-      )
-      VALUES ${placeholders.join(', ')}
-      ON CONFLICT (id) DO NOTHING
-    `;
-
-    const result = await this.pool.query(query, values);
-    return result.rowCount ?? 0;
+      ]),
+    }));
   }
 
   async getVectorIndexSnapshots(
