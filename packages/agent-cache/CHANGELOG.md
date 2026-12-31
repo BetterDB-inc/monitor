@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Vercel AI SDK adapter: `topK`, `presencePenalty`, `frequencyPenalty` and `providerOptions` are now part of the cache key.** Previously, calls that differed only in one of these (e.g. `providerOptions.openai.reasoningEffort`) returned the same cached response. Calls that set any of them will miss once after the upgrade. The keys of all other calls are unchanged.
+
 ## [0.13.0] - 2026-12-18
 
 ### Added
