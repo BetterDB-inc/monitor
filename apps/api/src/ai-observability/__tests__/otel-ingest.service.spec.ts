@@ -84,6 +84,8 @@ describe('OtelIngestService.ingest', () => {
 
     expect(res.received).toBe(3);
     expect(res.stored).toBe(2);
+    // Filtered spans are not reported back to the exporter as rejected.
+    expect(res.rejected).toBe(0);
     expect(saved.map((s) => s.spanId).sort()).toEqual(['cache', 'root']);
     expect(saved.find((s) => s.spanId === 'fetch')).toBeUndefined();
   });
@@ -141,7 +143,7 @@ describe('OtelIngestService.ingest', () => {
   it('stores nothing for an empty request', async () => {
     const { svc, saved } = makeService();
     const res = await svc.ingest({}, NOW);
-    expect(res).toEqual({ stored: 0, received: 0 });
+    expect(res).toEqual({ stored: 0, received: 0, rejected: 0 });
     expect(saved).toHaveLength(0);
   });
 
@@ -373,19 +375,18 @@ describe('OtelIngestService.ingest', () => {
   });
 
   describe('per-request span cap', () => {
-    // A request of `count` spans: a non-betterdb child (filtered out) between
-    // every pair of @betterdb/* spans, so the cap counts kept spans, not raw ones.
+    // A request of `count` @betterdb/* spans, preceded by a separate scope block
+    // of as many non-betterdb children (filtered out), so the cap counts kept
+    // spans, not raw ones.
     function manySpans(count: number): OtlpTraceRequest {
-      const spans = Array.from({ length: count }, (_, i) => [
-        {
-          traceId: 't',
-          spanId: `s${i}`,
-          parentSpanId: 'root',
-          name: `span-${i}`,
-          startTimeUnixNano: '1700000000000000000',
-          endTimeUnixNano: '1700000000001000000',
-        },
-      ]).flat();
+      const spans = Array.from({ length: count }, (_, i) => ({
+        traceId: 't',
+        spanId: `s${i}`,
+        parentSpanId: 'root',
+        name: `span-${i}`,
+        startTimeUnixNano: '1700000000000000000',
+        endTimeUnixNano: '1700000000001000000',
+      }));
       return {
         resourceSpans: [
           {
@@ -421,7 +422,8 @@ describe('OtelIngestService.ingest', () => {
       const { svc, saved } = makeService();
       const result = await svc.ingest(manySpans(10_250), NOW);
 
-      expect(result).toEqual({ stored: 10_000, received: 20_500 });
+      // The 10,250 filtered spans count as received, not as rejected.
+      expect(result).toEqual({ stored: 10_000, received: 20_500, rejected: 250 });
       expect(saved).toHaveLength(10_000);
       expect(saved[0].spanId).toBe('s0');
       expect(saved[9_999].spanId).toBe('s9999');
@@ -429,25 +431,53 @@ describe('OtelIngestService.ingest', () => {
       expect(warn.mock.calls[0][0]).toContain('Dropped 250 of 10250 spans');
     });
 
-    it('stores everything and does not warn at or under the cap', async () => {
+    it.each([
+      ['at', 5],
+      ['under', 4],
+    ])('stores everything and does not warn %s the cap', async (_label, count) => {
       process.env.OTEL_MAX_SPANS_PER_REQUEST = '5';
       const { svc, saved } = makeService();
-      await svc.ingest(manySpans(5), NOW);
-      expect(saved.map((span) => span.spanId)).toEqual(['s0', 's1', 's2', 's3', 's4']);
+      const result = await svc.ingest(manySpans(count), NOW);
+      expect(saved.map((span) => span.spanId)).toEqual(Array.from({ length: count }, (_, i) => `s${i}`));
+      expect(result.rejected).toBe(0);
       expect(warn).not.toHaveBeenCalled();
     });
 
-    it('reads OTEL_MAX_SPANS_PER_REQUEST and ignores an invalid value', async () => {
+    it('reads OTEL_MAX_SPANS_PER_REQUEST', async () => {
       process.env.OTEL_MAX_SPANS_PER_REQUEST = '3';
-      const capped = makeService();
-      await capped.svc.ingest(manySpans(5), NOW);
-      expect(capped.saved.map((span) => span.spanId)).toEqual(['s0', 's1', 's2']);
+      const { svc, saved } = makeService();
+      const result = await svc.ingest(manySpans(5), NOW);
+      expect(saved.map((span) => span.spanId)).toEqual(['s0', 's1', 's2']);
+      expect(result.rejected).toBe(2);
       expect(warn.mock.calls[0][0]).toContain('Dropped 2 of 5 spans');
+    });
 
-      process.env.OTEL_MAX_SPANS_PER_REQUEST = 'lots';
-      const fallback = makeService();
-      await fallback.svc.ingest(manySpans(5), NOW);
-      expect(fallback.saved).toHaveLength(5);
+    // default + 1 spans: a value read as "no cap" would store all of them, a
+    // value read as a smaller cap would store fewer.
+    it.each(['lots', '0', '-5', '2.5'])('falls back to the default cap for OTEL_MAX_SPANS_PER_REQUEST=%s', async (value) => {
+      process.env.OTEL_MAX_SPANS_PER_REQUEST = value;
+      const { svc, saved } = makeService();
+      const result = await svc.ingest(manySpans(DEFAULT_OTEL_MAX_SPANS_PER_REQUEST + 1), NOW);
+      expect(saved).toHaveLength(DEFAULT_OTEL_MAX_SPANS_PER_REQUEST);
+      expect(result.rejected).toBe(1);
+    });
+
+    it('warns at most once per five minutes and reports the requests capped in between', async () => {
+      process.env.OTEL_MAX_SPANS_PER_REQUEST = '3';
+      const { svc } = makeService();
+      await svc.ingest(manySpans(5), NOW);
+      await svc.ingest(manySpans(6), NOW + 1_000);
+      await svc.ingest(manySpans(7), NOW + 299_999);
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      await svc.ingest(manySpans(4), NOW + 300_000);
+      expect(warn).toHaveBeenCalledTimes(2);
+      expect(warn.mock.calls[1][0]).toContain('Dropped 1 of 4 spans');
+      expect(warn.mock.calls[1][0]).toContain('2 more request(s) over the limit dropped 7 span(s) since the last warning');
+
+      await svc.ingest(manySpans(5), NOW + 600_000);
+      expect(warn).toHaveBeenCalledTimes(3);
+      expect(warn.mock.calls[2][0]).not.toContain('since the last warning');
     });
   });
 });

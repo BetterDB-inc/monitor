@@ -1,11 +1,14 @@
-import { HttpException, HttpStatus } from '@nestjs/common';
+import { HttpException, HttpStatus, Logger } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
+import * as protobuf from 'protobufjs';
+import type { StoredOtelSpan } from '@betterdb/shared';
+import type { StoragePort } from '../../common/interfaces/storage-port.interface';
 import { OtelIngestController } from '../otel-ingest.controller';
-import type { OtelIngestService } from '../otel-ingest.service';
+import { OtelIngestService } from '../otel-ingest.service';
 
 function makeCtrl() {
   const ingest = {
-    ingest: jest.fn(async () => ({ stored: 0, received: 0 })),
+    ingest: jest.fn(async () => ({ stored: 0, received: 0, rejected: 0 })),
   } as unknown as OtelIngestService & { ingest: jest.Mock };
   return { ctrl: new OtelIngestController(ingest), ingest };
 }
@@ -127,5 +130,123 @@ describe('OtelIngestController.ingestTraces', () => {
     await expect(
       ctrl.ingestTraces(fakeReply(), { resourceSpans: [] }, 'application/json'),
     ).rejects.toMatchObject({ status: HttpStatus.NOT_FOUND });
+  });
+});
+
+// Encoded independently of the controller's own proto, so a wrong field number
+// on either side shows up.
+const WIRE = protobuf.parse(`
+syntax = "proto3";
+package opentelemetry.proto.collector.trace.v1;
+message ExportTraceServiceRequest { repeated ResourceSpans resource_spans = 1; }
+message ResourceSpans { repeated ScopeSpans scope_spans = 2; }
+message ScopeSpans { InstrumentationScope scope = 1; repeated Span spans = 2; }
+message InstrumentationScope { string name = 1; }
+message Span { bytes trace_id = 1; bytes span_id = 2; bytes parent_span_id = 4; string name = 5; }
+message ExportTraceServiceResponse { ExportTracePartialSuccess partial_success = 1; }
+message ExportTracePartialSuccess { int64 rejected_spans = 1; string error_message = 2; }
+`).root;
+const WireRequest = WIRE.lookupType('opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest');
+const WireResponse = WIRE.lookupType('opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse');
+
+describe('OtelIngestController.ingestTraces over the per-request span cap', () => {
+  const env = process.env.OTEL_MAX_SPANS_PER_REQUEST;
+  let warn: jest.SpyInstance;
+
+  function makeRealCtrl() {
+    const saved: StoredOtelSpan[] = [];
+    const storage = {
+      saveOtelSpans: jest.fn(async (spans: StoredOtelSpan[]) => {
+        saved.push(...spans);
+        return spans.length;
+      }),
+    } as unknown as StoragePort;
+    return { ctrl: new OtelIngestController(new OtelIngestService(storage)), saved };
+  }
+
+  // `count` root spans from a @betterdb/* scope, plus one filtered non-betterdb child.
+  function spans(count: number) {
+    return Array.from({ length: count }, (_, i) => ({ traceId: `${i}`.padStart(32, 'a'), spanId: `${i}`.padStart(16, 'b') }));
+  }
+  function jsonBody(count: number) {
+    return {
+      resourceSpans: [
+        {
+          scopeSpans: [
+            { scope: { name: 'other' }, spans: [{ traceId: 'f'.repeat(32), spanId: 'f'.repeat(16), parentSpanId: 'e'.repeat(16) }] },
+            { scope: { name: '@betterdb/agent-cache' }, spans: spans(count).map((s) => ({ ...s, name: 'x' })) },
+          ],
+        },
+      ],
+    };
+  }
+  function protobufBody(count: number): Buffer {
+    const hex = (h: string) => Buffer.from(h, 'hex');
+    const message = WireRequest.fromObject({
+      resourceSpans: [
+        {
+          scopeSpans: [
+            {
+              scope: { name: 'other' },
+              spans: [{ traceId: hex('f'.repeat(32)), spanId: hex('f'.repeat(16)), parentSpanId: hex('e'.repeat(16)) }],
+            },
+            {
+              scope: { name: '@betterdb/agent-cache' },
+              spans: spans(count).map((s) => ({ traceId: hex(s.traceId), spanId: hex(s.spanId), name: 'x' })),
+            },
+          ],
+        },
+      ],
+    });
+    return Buffer.from(WireRequest.encode(message).finish());
+  }
+
+  beforeEach(() => {
+    process.env.OTEL_MAX_SPANS_PER_REQUEST = '3';
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    warn.mockRestore();
+    if (env === undefined) delete process.env.OTEL_MAX_SPANS_PER_REQUEST;
+    else process.env.OTEL_MAX_SPANS_PER_REQUEST = env;
+  });
+
+  it('caps a JSON request and reports the dropped spans as partial success', async () => {
+    const { ctrl, saved } = makeRealCtrl();
+    const res = await ctrl.ingestTraces(fakeReply(), jsonBody(5), 'application/json');
+    expect(saved).toHaveLength(3);
+    expect(res).toEqual({
+      partialSuccess: {
+        rejectedSpans: '2',
+        errorMessage: 'dropped 2 span(s) over the per-request limit (OTEL_MAX_SPANS_PER_REQUEST)',
+      },
+    });
+  });
+
+  it('caps a protobuf request and encodes the partial success in the response', async () => {
+    const { ctrl, saved } = makeRealCtrl();
+    const reply = fakeReply();
+    const res = await ctrl.ingestTraces(reply, protobufBody(5), 'application/x-protobuf');
+    expect(saved).toHaveLength(3);
+    expect(reply.header).toHaveBeenCalledWith('content-type', 'application/x-protobuf');
+    const decoded = WireResponse.toObject(WireResponse.decode(res as Buffer), { longs: String });
+    expect(decoded).toEqual({
+      partialSuccess: {
+        rejectedSpans: '2',
+        errorMessage: 'dropped 2 span(s) over the per-request limit (OTEL_MAX_SPANS_PER_REQUEST)',
+      },
+    });
+  });
+
+  it.each([
+    ['JSON', 'application/json'],
+    ['protobuf', 'application/x-protobuf'],
+  ])('answers a %s request at the cap with full success; the filtered span is not rejected', async (_label, type) => {
+    const { ctrl, saved } = makeRealCtrl();
+    const body = type === 'application/json' ? jsonBody(3) : protobufBody(3);
+    const res = await ctrl.ingestTraces(fakeReply(), body as never, type);
+    expect(saved).toHaveLength(3);
+    if (type === 'application/json') expect(res).toEqual({});
+    else expect((res as Buffer).length).toBe(0);
   });
 });

@@ -85,9 +85,23 @@ export const DROPPED_ATTRIBUTES_KEY = 'betterdb.dropped_attributes_count';
 /** OTLP timestamps are fixed64 nanos; anything outside is not a real time. */
 const MAX_UNIX_NANO = 2n ** 64n - 1n;
 
+/** At most one over-cap warning per interval; a flood of capped requests would otherwise log one each. */
+const CAP_WARN_INTERVAL_MS = 5 * 60 * 1000;
+
+export interface OtelIngestResult {
+  stored: number;
+  /** Spans in the request, including the ones filtered out or rejected. */
+  received: number;
+  /** Spans dropped by the per-request cap (OTEL_MAX_SPANS_PER_REQUEST). */
+  rejected: number;
+}
+
 @Injectable()
 export class OtelIngestService {
   private readonly logger = new Logger(OtelIngestService.name);
+  private capWarnedAt: number | null = null;
+  private cappedRequestsSinceWarn = 0;
+  private cappedSpansSinceWarn = 0;
 
   constructor(@Inject('STORAGE_CLIENT') private readonly storage: StoragePort) {}
 
@@ -95,9 +109,9 @@ export class OtelIngestService {
    * Parse an OTLP/JSON ExportTraceServiceRequest, keep spans from a @betterdb/*
    * instrumentation scope plus root spans (for parent context), and persist them.
    * Keeps at most otelMaxSpansPerRequest() of them, the first in request
-   * order; the rest are dropped. Returns the number of spans stored.
+   * order; the rest are dropped and counted as rejected.
    */
-  async ingest(req: OtlpTraceRequest, now: number): Promise<{ stored: number; received: number }> {
+  async ingest(req: OtlpTraceRequest, now: number): Promise<OtelIngestResult> {
     const toStore: StoredOtelSpan[] = [];
     const maxSpans = otelMaxSpansPerRequest();
     let overCap = 0;
@@ -150,15 +164,29 @@ export class OtelIngestService {
       }
     }
 
-    if (overCap > 0) {
-      this.logger.warn(
-        `Dropped ${overCap} of ${toStore.length + overCap} spans in one OTLP request over the ${maxSpans}-span limit (OTEL_MAX_SPANS_PER_REQUEST)`,
-      );
-    }
-    if (toStore.length === 0) return { stored: 0, received };
+    if (overCap > 0) this.warnOverCap(overCap, toStore.length + overCap, maxSpans, now);
+    if (toStore.length === 0) return { stored: 0, received, rejected: overCap };
     const stored = await this.storage.saveOtelSpans(toStore);
     this.logger.debug(`Ingested ${stored}/${received} spans (kept @betterdb/* + roots)`);
-    return { stored, received };
+    return { stored, received, rejected: overCap };
+  }
+
+  private warnOverCap(dropped: number, kept: number, maxSpans: number, now: number): void {
+    if (this.capWarnedAt !== null && now - this.capWarnedAt < CAP_WARN_INTERVAL_MS) {
+      this.cappedRequestsSinceWarn += 1;
+      this.cappedSpansSinceWarn += dropped;
+      return;
+    }
+    const since =
+      this.cappedRequestsSinceWarn > 0
+        ? `; ${this.cappedRequestsSinceWarn} more request(s) over the limit dropped ${this.cappedSpansSinceWarn} span(s) since the last warning`
+        : '';
+    this.logger.warn(
+      `Dropped ${dropped} of ${kept} spans in one OTLP request over the ${maxSpans}-span limit (OTEL_MAX_SPANS_PER_REQUEST)${since}`,
+    );
+    this.capWarnedAt = now;
+    this.cappedRequestsSinceWarn = 0;
+    this.cappedSpansSinceWarn = 0;
   }
 }
 

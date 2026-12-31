@@ -69,7 +69,7 @@ describe('OTLP request body parsing', () => {
 
   beforeEach(() => {
     metricsIngest.mockReset().mockReturnValue(cleanResult);
-    tracesIngest.mockReset().mockResolvedValue({ stored: 0, received: 0 });
+    tracesIngest.mockReset().mockResolvedValue({ stored: 0, received: 0, rejected: 0 });
   });
 
   const post = (url: string, contentType: string, payload: Buffer, encoding?: string) =>
