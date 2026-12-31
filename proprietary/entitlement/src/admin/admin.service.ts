@@ -118,7 +118,9 @@ export class AdminService {
   async updateLicense(id: string, data: { active?: boolean; expiresAt?: Date; instanceLimit?: number }) {
     const license = await this.prisma.license.update({
       where: { id },
-      data,
+      // An admin's decision outranks billing: a license they deactivate must not come
+      // back with the customer's next payment.
+      data: data.active === undefined ? data : { ...data, suspendedBySubscriptionId: null },
     });
 
     this.logger.log(`Updated license: ${id}`);
