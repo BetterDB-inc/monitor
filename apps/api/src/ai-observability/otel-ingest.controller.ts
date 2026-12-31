@@ -11,8 +11,8 @@ import {
 import type { FastifyReply } from 'fastify';
 import { Throttle } from '@nestjs/throttler';
 import { ApiTags, ApiOperation, ApiExcludeEndpoint } from '@nestjs/swagger';
-import { OtelIngestService, OtlpTraceRequest } from './otel-ingest.service';
-import { decodeOtlpTraceProtobuf } from './otlp-protobuf';
+import { OtelIngestService, OtlpTraceRequest, type OtelIngestResult } from './otel-ingest.service';
+import { decodeOtlpTraceProtobuf, encodeOtlpTraceResponse, type TracePartialSuccess } from './otlp-protobuf';
 import { assertOtlpIngestAuthorized } from './otel-ingest-auth';
 import { assertOtlpTraceShape } from './otlp-json-shape';
 
@@ -38,6 +38,23 @@ import { assertOtlpTraceShape } from './otlp-json-shape';
  */
 const OTLP_ROUTE_THROTTLE = { default: { limit: 600, ttl: 60_000 } };
 
+type JsonResponse = Record<string, never> | { partialSuccess: { rejectedSpans: string; errorMessage: string } };
+
+/**
+ * Only spans dropped by the per-request cap are reported as rejected. Spans
+ * filtered out on purpose (neither @betterdb/* nor a root) or skipped for an
+ * invalid id are not: the exporter cannot do anything about them, and counting
+ * every filtered span would make a normal application's exports look like
+ * failures.
+ */
+function toTracePartialSuccess(result: OtelIngestResult): TracePartialSuccess | null {
+  if (result.rejected <= 0) return null;
+  return {
+    rejectedSpans: result.rejected,
+    errorMessage: `dropped ${result.rejected} span(s) over the per-request limit (OTEL_MAX_SPANS_PER_REQUEST)`,
+  };
+}
+
 @ApiTags('ai-observability')
 @Controller('v1')
 export class OtelIngestController {
@@ -53,7 +70,7 @@ export class OtelIngestController {
     @Body() body: OtlpTraceRequest | Buffer,
     @Headers('content-type') contentType?: string,
     @Headers('authorization') auth?: string,
-  ): Promise<Buffer | Record<string, never>> {
+  ): Promise<Buffer | JsonResponse> {
     assertOtlpIngestAuthorized(auth);
 
     const isProtobuf = (contentType ?? '').includes('application/x-protobuf');
@@ -76,15 +93,21 @@ export class OtelIngestController {
     }
 
     // Stamp receive time here (Date.now is unavailable inside pure helpers only).
-    await this.ingest.ingest(request, Date.now());
+    const partial = toTracePartialSuccess(await this.ingest.ingest(request, Date.now()));
 
     // OTLP/HTTP requires the response to match the request encoding. An empty
     // ExportTraceServiceResponse signals full success in both: `{}` for JSON,
-    // zero bytes for protobuf.
+    // zero bytes for protobuf. Spans the cap dropped come back as partial_success.
     if (isProtobuf) {
       reply.header('content-type', 'application/x-protobuf');
-      return Buffer.alloc(0);
+      return encodeOtlpTraceResponse(partial);
     }
-    return {};
+    if (!partial) return {};
+    return {
+      partialSuccess: {
+        rejectedSpans: String(partial.rejectedSpans),
+        errorMessage: partial.errorMessage,
+      },
+    };
   }
 }

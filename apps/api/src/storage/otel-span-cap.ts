@@ -25,6 +25,28 @@ export function otelSpanCap(): number {
 }
 
 /**
+ * Most spans one OTLP request may store; the rest of the request is dropped
+ * and reported back to the exporter as rejected (partial success).
+ *
+ * One 1 MiB /v1/traces body can carry ~100,000 minimal spans, and storing each
+ * of them costs a row in a multi-batch insert. Real exporters send far fewer
+ * per request (the OTel SDK batch processor exports at most 512 spans at a
+ * time; the Collector's batch processor sends once 8,192 have queued, its
+ * send_batch_size trigger, and its send_batch_max_size defaults to 0, no upper
+ * bound), so the default only affects oversized or hostile requests.
+ * OTEL_MAX_SPANS_PER_REQUEST tunes it (positive integer; invalid values fall
+ * back to the default).
+ */
+export const DEFAULT_OTEL_MAX_SPANS_PER_REQUEST = 10_000;
+
+export function otelMaxSpansPerRequest(): number {
+  const raw = process.env.OTEL_MAX_SPANS_PER_REQUEST;
+  if (!raw) return DEFAULT_OTEL_MAX_SPANS_PER_REQUEST;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_OTEL_MAX_SPANS_PER_REQUEST;
+}
+
+/**
  * Low-water mark the store is drained to once it exceeds the cap. Evicting
  * all the way down to this — rather than stopping the moment the count is
  * back at the cap — means the expensive eviction pass (rebuild the per-trace

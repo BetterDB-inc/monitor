@@ -19,6 +19,8 @@ syntax = "proto3";
 package opentelemetry.proto.collector.trace.v1;
 
 message ExportTraceServiceRequest { repeated ResourceSpans resource_spans = 1; }
+message ExportTraceServiceResponse { ExportTracePartialSuccess partial_success = 1; }
+message ExportTracePartialSuccess { int64 rejected_spans = 1; string error_message = 2; }
 message ResourceSpans { Resource resource = 1; repeated ScopeSpans scope_spans = 2; }
 message Resource { repeated KeyValue attributes = 1; }
 message ScopeSpans { InstrumentationScope scope = 1; repeated Span spans = 2; }
@@ -46,9 +48,21 @@ message AnyValue {
 message Status { string message = 2; uint32 code = 3; }
 `;
 
-const RequestType = protobuf
-  .parse(PROTO_SRC, { keepCase: false })
-  .root.lookupType('opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest');
+const traceRoot = protobuf.parse(PROTO_SRC, { keepCase: false }).root;
+const RequestType = traceRoot.lookupType('opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest');
+const ResponseType = traceRoot.lookupType('opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse');
+
+export interface TracePartialSuccess {
+  rejectedSpans: number;
+  errorMessage: string;
+}
+
+/** ExportTraceServiceResponse bytes; zero bytes (full success) when nothing was rejected. */
+export function encodeOtlpTraceResponse(partial: TracePartialSuccess | null): Buffer {
+  if (!partial) return Buffer.alloc(0);
+  const message = ResponseType.fromObject({ partialSuccess: partial });
+  return Buffer.from(ResponseType.encode(message).finish());
+}
 
 /** Decode OTLP/protobuf trace bytes into the OtlpTraceRequest shape. */
 export function decodeOtlpTraceProtobuf(buf: Buffer | Uint8Array): OtlpTraceRequest {

@@ -6,6 +6,8 @@ import {
 } from '../otel-ingest.service';
 import type { StoragePort } from '../../common/interfaces/storage-port.interface';
 import type { StoredOtelSpan } from '@betterdb/shared';
+import { Logger } from '@nestjs/common';
+import { DEFAULT_OTEL_MAX_SPANS_PER_REQUEST } from '../../storage/otel-span-cap';
 
 function makeService() {
   const saved: StoredOtelSpan[] = [];
@@ -82,6 +84,8 @@ describe('OtelIngestService.ingest', () => {
 
     expect(res.received).toBe(3);
     expect(res.stored).toBe(2);
+    // Filtered spans are not reported back to the exporter as rejected.
+    expect(res.rejected).toBe(0);
     expect(saved.map((s) => s.spanId).sort()).toEqual(['cache', 'root']);
     expect(saved.find((s) => s.spanId === 'fetch')).toBeUndefined();
   });
@@ -139,7 +143,7 @@ describe('OtelIngestService.ingest', () => {
   it('stores nothing for an empty request', async () => {
     const { svc, saved } = makeService();
     const res = await svc.ingest({}, NOW);
-    expect(res).toEqual({ stored: 0, received: 0 });
+    expect(res).toEqual({ stored: 0, received: 0, rejected: 0 });
     expect(saved).toHaveLength(0);
   });
 
@@ -367,6 +371,113 @@ describe('OtelIngestService.ingest', () => {
         NOW,
       );
       expect(JSON.parse(saved[0].attributes)).toEqual({ 'cache.hit': true });
+    });
+  });
+
+  describe('per-request span cap', () => {
+    // A request of `count` @betterdb/* spans, preceded by a separate scope block
+    // of as many non-betterdb children (filtered out), so the cap counts kept
+    // spans, not raw ones.
+    function manySpans(count: number): OtlpTraceRequest {
+      const spans = Array.from({ length: count }, (_, i) => ({
+        traceId: 't',
+        spanId: `s${i}`,
+        parentSpanId: 'root',
+        name: `span-${i}`,
+        startTimeUnixNano: '1700000000000000000',
+        endTimeUnixNano: '1700000000001000000',
+      }));
+      return {
+        resourceSpans: [
+          {
+            scopeSpans: [
+              {
+                scope: { name: 'other' },
+                spans: spans.map((span) => ({ ...span, spanId: `x${span.spanId}` })),
+              },
+              { scope: { name: '@betterdb/agent-cache' }, spans },
+            ],
+          },
+        ],
+      };
+    }
+
+    const env = process.env.OTEL_MAX_SPANS_PER_REQUEST;
+    let warn: jest.SpyInstance;
+    beforeEach(() => {
+      warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    });
+    afterEach(() => {
+      warn.mockRestore();
+      if (env === undefined) delete process.env.OTEL_MAX_SPANS_PER_REQUEST;
+      else process.env.OTEL_MAX_SPANS_PER_REQUEST = env;
+    });
+
+    it('defaults to 10,000 spans', () => {
+      expect(DEFAULT_OTEL_MAX_SPANS_PER_REQUEST).toBe(10_000);
+    });
+
+    it('keeps the first spans up to the default cap and warns once with the dropped count', async () => {
+      delete process.env.OTEL_MAX_SPANS_PER_REQUEST;
+      const { svc, saved } = makeService();
+      const result = await svc.ingest(manySpans(10_250), NOW);
+
+      // The 10,250 filtered spans count as received, not as rejected.
+      expect(result).toEqual({ stored: 10_000, received: 20_500, rejected: 250 });
+      expect(saved).toHaveLength(10_000);
+      expect(saved[0].spanId).toBe('s0');
+      expect(saved[9_999].spanId).toBe('s9999');
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain('Dropped 250 of 10250 spans');
+    });
+
+    it.each([
+      ['at', 5],
+      ['under', 4],
+    ])('stores everything and does not warn %s the cap', async (_label, count) => {
+      process.env.OTEL_MAX_SPANS_PER_REQUEST = '5';
+      const { svc, saved } = makeService();
+      const result = await svc.ingest(manySpans(count), NOW);
+      expect(saved.map((span) => span.spanId)).toEqual(Array.from({ length: count }, (_, i) => `s${i}`));
+      expect(result.rejected).toBe(0);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('reads OTEL_MAX_SPANS_PER_REQUEST', async () => {
+      process.env.OTEL_MAX_SPANS_PER_REQUEST = '3';
+      const { svc, saved } = makeService();
+      const result = await svc.ingest(manySpans(5), NOW);
+      expect(saved.map((span) => span.spanId)).toEqual(['s0', 's1', 's2']);
+      expect(result.rejected).toBe(2);
+      expect(warn.mock.calls[0][0]).toContain('Dropped 2 of 5 spans');
+    });
+
+    // default + 1 spans: a value read as "no cap" would store all of them, a
+    // value read as a smaller cap would store fewer.
+    it.each(['lots', '0', '-5', '2.5'])('falls back to the default cap for OTEL_MAX_SPANS_PER_REQUEST=%s', async (value) => {
+      process.env.OTEL_MAX_SPANS_PER_REQUEST = value;
+      const { svc, saved } = makeService();
+      const result = await svc.ingest(manySpans(DEFAULT_OTEL_MAX_SPANS_PER_REQUEST + 1), NOW);
+      expect(saved).toHaveLength(DEFAULT_OTEL_MAX_SPANS_PER_REQUEST);
+      expect(result.rejected).toBe(1);
+    });
+
+    it('warns at most once per five minutes and reports the requests capped in between', async () => {
+      process.env.OTEL_MAX_SPANS_PER_REQUEST = '3';
+      const { svc } = makeService();
+      await svc.ingest(manySpans(5), NOW);
+      await svc.ingest(manySpans(6), NOW + 1_000);
+      await svc.ingest(manySpans(7), NOW + 299_999);
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      await svc.ingest(manySpans(4), NOW + 300_000);
+      expect(warn).toHaveBeenCalledTimes(2);
+      expect(warn.mock.calls[1][0]).toContain('Dropped 1 of 4 spans');
+      expect(warn.mock.calls[1][0]).toContain('2 more request(s) over the limit dropped 7 span(s) since the last warning');
+
+      await svc.ingest(manySpans(5), NOW + 600_000);
+      expect(warn).toHaveBeenCalledTimes(3);
+      expect(warn.mock.calls[2][0]).not.toContain('since the last warning');
     });
   });
 });

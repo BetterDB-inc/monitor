@@ -269,7 +269,7 @@ describe('OtelMetricsIngestController.ingestMetrics', () => {
 
   describe('auth parity with /v1/traces', () => {
     const traces = () =>
-      new OtelIngestController({ ingest: jest.fn(async () => ({ stored: 0, received: 0 })) } as unknown as OtelIngestService);
+      new OtelIngestController({ ingest: jest.fn(async () => ({ stored: 0, received: 0, rejected: 0 })) } as unknown as OtelIngestService);
 
     const statusOf = async (fn: () => unknown): Promise<number | null> => {
       try {
