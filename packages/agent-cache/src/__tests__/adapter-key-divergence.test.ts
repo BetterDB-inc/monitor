@@ -179,6 +179,39 @@ describe('Vercel AI SDK adapter — cache key divergence', () => {
     expect(llmCacheHash(p1)).not.toBe(llmCacheHash(p2));
   });
 
+  it.each([
+    ['topK', { topK: 1 }, { topK: 40 }],
+    ['presencePenalty', { presencePenalty: 0 }, { presencePenalty: 1.5 }],
+    ['frequencyPenalty', { frequencyPenalty: 0 }, { frequencyPenalty: 1.5 }],
+    [
+      'providerOptions',
+      { providerOptions: { openai: { reasoningEffort: 'low' } } },
+      { providerOptions: { openai: { reasoningEffort: 'high' } } },
+    ],
+  ])('changing %s changes the key', async (_name, first, second) => {
+    const mock = createMockAgentCache();
+    const mw = createAgentCacheMiddleware({ cache: mock });
+
+    const p1 = await vercelParams(mw, first, mock);
+    const p2 = await vercelParams(mw, second, mock);
+    const p1Again = await vercelParams(mw, first, mock);
+
+    expect(llmCacheHash(p1)).not.toBe(llmCacheHash(p2));
+    expect(llmCacheHash(p1)).toBe(llmCacheHash(p1Again));
+  });
+
+  it('a call without these params keeps its key', async () => {
+    const mock = createMockAgentCache();
+    const mw = createAgentCacheMiddleware({ cache: mock });
+
+    const vercel = await vercelParams(mw, {}, mock);
+
+    expect(vercel).not.toHaveProperty('providerParams');
+    expect(llmCacheHash(vercel)).toBe(
+      llmCacheHash({ model: 'gpt-4o', messages: BASE_PROMPT }),
+    );
+  });
+
   // --- Case 5: Canonical-shape parity ---
 
   it('Vercel flat tool shape produces same key as hand-written canonical shape', async () => {

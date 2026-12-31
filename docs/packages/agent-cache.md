@@ -290,7 +290,7 @@ const model = wrapLanguageModel({
 
 The middleware intercepts both non-streaming `doGenerate` and streaming `doStream` calls. On a cache hit, the model is not called and the response includes `providerMetadata: { agentCache: { hit: true } }` so consumers can distinguish cached responses from real zero-token calls; a cached streaming response is replayed as a single `text-delta` chunk followed by `finish`. On a streaming cache miss, the upstream stream flows to the caller unchanged while the text is accumulated and stored on finish. Responses containing tool-call parts are not cached (in either mode) to avoid breaking tool-calling workflows.
 
-Tool definitions, seed, stop sequences, response format, and tool choice are all included in the cache key automatically. Requests with identical messages but different tools (or different generation parameters) will not collide.
+Tool definitions, seed, stop sequences, response format, tool choice, `topK`, presence and frequency penalties, and `providerOptions` are all included in the cache key automatically. Requests with identical messages but different tools (or different generation parameters) will not collide.
 
 ### LlamaIndex
 

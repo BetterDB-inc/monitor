@@ -44,6 +44,10 @@ interface AiSdkParams {
   seed?: number;
   stopSequences?: string[];
   responseFormat?: unknown;
+  topK?: number;
+  presencePenalty?: number;
+  frequencyPenalty?: number;
+  providerOptions?: Record<string, unknown>;
 }
 
 function defaultExtractModel(params: unknown, model?: unknown): string {
@@ -101,6 +105,15 @@ function extractLlmParams(params: unknown, extractModel: (params: unknown, model
   if (p.seed != null) result.seed = p.seed;
   if (p.stopSequences != null) result.stop = p.stopSequences;
   if (p.responseFormat != null) result.responseFormat = p.responseFormat;
+
+  // No first-class field for these. Left unset when the call has none of them,
+  // so the keys of such calls stay the same.
+  const providerParams: Record<string, unknown> = {};
+  if (p.topK != null) providerParams.topK = p.topK;
+  if (p.presencePenalty != null) providerParams.presencePenalty = p.presencePenalty;
+  if (p.frequencyPenalty != null) providerParams.frequencyPenalty = p.frequencyPenalty;
+  if (p.providerOptions != null) providerParams.providerOptions = p.providerOptions;
+  if (Object.keys(providerParams).length > 0) result.providerParams = providerParams;
 
   return result;
 }
