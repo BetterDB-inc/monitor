@@ -17,7 +17,8 @@ import {
   type AiInstanceWithSample,
   type AiInstancesResponse,
 } from '../api/aiObservability';
-import type { AiInstanceKind, StoredAiCacheSample } from '@betterdb/shared';
+import type { AiInstance, AiInstanceKind, StoredAiCacheSample } from '@betterdb/shared';
+import { formatTimeAgo } from '../lib/formatters';
 
 const INSTANCES_POLL_MS = 10_000;
 
@@ -50,6 +51,25 @@ function cumHitRate(s: { hits: number; misses: number }): number | null {
   return total > 0 ? s.hits / total : null;
 }
 
+/** The liveness pill: unknown is not stale, as nothing showed the heartbeat expired. */
+function heartbeatStatus(instance: AiInstance): { label: string; dot: string; title: string } {
+  if (instance.heartbeat === 'alive') {
+    return { label: 'live', dot: 'bg-green-500', title: 'Heartbeat live' };
+  }
+  if (instance.heartbeat === 'unknown') {
+    const seen = Date.parse(instance.lastHeartbeat ?? '');
+    const last = Number.isNaN(seen)
+      ? 'No heartbeat was read before.'
+      : `Last heartbeat read ${formatTimeAgo(seen)}.`;
+    return {
+      label: 'unknown',
+      dot: 'bg-amber-500',
+      title: `Heartbeat could not be read: ${instance.heartbeatUnread ?? 'unknown reason'}. ${last}`,
+    };
+  }
+  return { label: 'stale', dot: 'bg-gray-400', title: 'No recent heartbeat' };
+}
+
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div>
@@ -69,6 +89,7 @@ function InstanceCard({
   onSelect: () => void;
 }) {
   const { instance, latest } = row;
+  const status = heartbeatStatus(instance);
   return (
     <Card
       onClick={onSelect}
@@ -84,12 +105,9 @@ function InstanceCard({
             {KIND_LABEL[instance.kind]}
           </span>
         </div>
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <span
-            className={`inline-block w-2 h-2 rounded-full ${instance.alive ? 'bg-green-500' : 'bg-gray-400'}`}
-            title={instance.alive ? 'Heartbeat live' : 'No recent heartbeat'}
-          />
-          {instance.alive ? 'live' : 'stale'} · v{instance.version}
+        <div className="flex items-center gap-1.5 text-xs text-muted-foreground" title={status.title}>
+          <span className={`inline-block w-2 h-2 rounded-full ${status.dot}`} />
+          {status.label} · v{instance.version}
         </div>
       </CardHeader>
       <CardContent>

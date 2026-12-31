@@ -57,6 +57,7 @@ const agentCache: AiInstance = {
   capabilities: [],
   statsKey: 'app:__stats',
   alive: true,
+  heartbeat: 'alive',
 };
 
 const poll = (svc: AiObservabilityService, ctx: unknown) =>
@@ -119,6 +120,7 @@ describe('AiObservabilityService.pollConnection', () => {
       statsKey: 'app:__mem_stats',
       indexName: 'app:mem:idx',
       alive: true,
+      heartbeat: 'alive',
     };
     const { svc, ctx, saved } = makeService({
       instances: [memInstance],

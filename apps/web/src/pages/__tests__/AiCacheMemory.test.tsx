@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { AiInstance } from '@betterdb/shared';
 
 const { getInstances } = vi.hoisted(() => ({ getInstances: vi.fn() }));
 
@@ -39,5 +40,60 @@ describe('AiCacheMemory', () => {
     expect(await screen.findByText(NOT_READ)).toBeTruthy();
     expect(screen.getByText(/Command timed out/)).toBeTruthy();
     expect(screen.queryByText(NONE_FOUND)).toBeNull();
+  });
+
+  describe('heartbeat', () => {
+    const withInstance = (instance: Partial<AiInstance>) =>
+      getInstances.mockResolvedValue({
+        instances: [
+          {
+            instance: {
+              field: 'faq',
+              kind: 'semantic_cache',
+              name: 'faq',
+              version: '1.0.0',
+              capabilities: [],
+              alive: false,
+              heartbeat: 'expired',
+              ...instance,
+            },
+            latest: null,
+          },
+        ],
+      });
+
+    it('shows a live heartbeat as live', async () => {
+      withInstance({ alive: true, heartbeat: 'alive', lastHeartbeat: new Date().toISOString() });
+      show();
+      expect((await screen.findByText(/live · v1\.0\.0/)).getAttribute('title')).toBe('Heartbeat live');
+    });
+
+    it('shows an expired heartbeat as stale', async () => {
+      withInstance({});
+      show();
+      expect((await screen.findByText(/stale · v1\.0\.0/)).getAttribute('title')).toBe('No recent heartbeat');
+    });
+
+    it('shows a heartbeat it could not read as unknown, with the reason and when it was last read', async () => {
+      withInstance({
+        heartbeat: 'unknown',
+        heartbeatUnread: 'it is on cluster node 10.0.0.3:6379, which this connection cannot reach',
+        lastHeartbeat: new Date(Date.now() - 120_000).toISOString(),
+      });
+      show();
+      const status = await screen.findByText(/unknown · v1\.0\.0/);
+      expect(screen.queryByText(/stale/)).toBeNull();
+      expect(status.getAttribute('title')).toBe(
+        'Heartbeat could not be read: it is on cluster node 10.0.0.3:6379, which this connection cannot reach. Last heartbeat read 2m ago.',
+      );
+    });
+
+    it('says when it never read the heartbeat it cannot read', async () => {
+      withInstance({ heartbeat: 'unknown', heartbeatUnread: 'Command timed out' });
+      show();
+      expect((await screen.findByText(/unknown · v1\.0\.0/)).getAttribute('title')).toBe(
+        'Heartbeat could not be read: Command timed out. No heartbeat was read before.',
+      );
+    });
   });
 });

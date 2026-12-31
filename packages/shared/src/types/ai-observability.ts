@@ -40,11 +40,27 @@ export interface AiInstance {
   indexName?: string;
   startedAt?: string;
   hostname?: string;
-  /** True when a fresh heartbeat key exists. */
+  /**
+   * True when a fresh heartbeat key exists. False both when it expired and
+   * when it could not be read: check `heartbeat` before acting on a false.
+   */
   alive: boolean;
-  /** ISO timestamp from the heartbeat key, if present. */
+  /**
+   * `expired` only when the heartbeat key was read and is gone; `unknown` when
+   * it could not be read (its node unreachable, a redirect not followed, the
+   * read denied). Nothing should treat `unknown` as `expired`.
+   */
+  heartbeat: AiHeartbeatState;
+  /** Why the heartbeat could not be read; set only when `heartbeat` is `unknown`. */
+  heartbeatUnread?: string;
+  /**
+   * ISO timestamp from the heartbeat key, if present. When `heartbeat` is
+   * `unknown`, the last one this monitor read, if it read one.
+   */
   lastHeartbeat?: string;
 }
+
+export type AiHeartbeatState = 'alive' | 'expired' | 'unknown';
 
 // ---- Phase 1 storage: ai_cache_samples time series ----
 

@@ -264,6 +264,14 @@ it is down, the AI Cache & Memory page says so and why. It is not shown as a
 connection with no instances. `GET /api/ai/instances` gives the reason in
 `unread`.
 
+The same goes for an instance's heartbeat. When the primary that owns it is
+down, or the read is denied, the instance is shown as unknown rather than
+stale, with the reason and the last heartbeat read before. Stale means the
+heartbeat was read and has expired. In `GET /api/ai/instances`, `heartbeat`
+is `alive`, `expired` or `unknown`, and `heartbeatUnread` gives the reason
+for `unknown`. `alive` is true only for `alive`, so a false `alive` alone
+does not mean the heartbeat expired.
+
 This does not need auto-registration: a cluster connection opens its own
 connections to the other primaries, with its own credentials. With
 auto-registration off, several connections to one cluster have no seed

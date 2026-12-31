@@ -320,6 +320,20 @@ describe('AiKeyRouter', () => {
     const [instance] = await discovery.discover('seed');
 
     expect(instance.alive).toBe(false);
+    expect(instance.heartbeat).toBe('expired');
+  });
+
+  it('reads a heartbeat on a primary that is down as unknown, not expired', async () => {
+    // The registry is on n2, which answers; the heartbeat is on n1, which does not.
+    const { discovery } = makeCluster({ seed: 'n2', down: ['n1'] });
+    jest.spyOn(loggerOf(discovery), 'log').mockImplementation(() => undefined);
+
+    const [instance] = await discovery.discover('seed');
+
+    expect(instance.field).toBe(FIELD);
+    expect(instance.alive).toBe(false);
+    expect(instance.heartbeat).toBe('unknown');
+    expect(instance.heartbeatUnread).toContain('10.0.0.1:6379');
   });
 
   it('returns nothing, and logs nothing, for an empty registry', async () => {

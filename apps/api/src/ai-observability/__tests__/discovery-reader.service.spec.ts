@@ -25,6 +25,8 @@ function makeKeys(ownedBySeed = false): AiKeyRouter {
   } as unknown as AiKeyRouter;
 }
 
+const loggerOf = (svc: DiscoveryReaderService) => (svc as unknown as { logger: Logger }).logger;
+
 function marker(overrides: Record<string, unknown>): string {
   return JSON.stringify({
     type: 'agent_cache',
@@ -63,8 +65,101 @@ describe('DiscoveryReaderService.discover', () => {
     expect(byField['app:mem'].kind).toBe('agent_memory');
     expect(byField['app:mem'].name).toBe('app');
     expect(byField['app:mem'].indexName).toBe('app:mem:idx');
+    expect(byField['app'].heartbeat).toBe('alive');
     expect(byField['app_sc'].alive).toBe(false);
+    expect(byField['app_sc'].heartbeat).toBe('expired');
+    expect(byField['app_sc'].heartbeatUnread).toBeUndefined();
     expect(byField['app_sc'].lastHeartbeat).toBeUndefined();
+  });
+
+  describe('a heartbeat it could not read', () => {
+    const denied = Object.assign(new Error("NOPERM no permissions to access the 'GET' command"), {
+      name: 'ReplyError',
+    });
+
+    // A registry with one instance, whose heartbeat answers what `heartbeat` gives.
+    function setup() {
+      let heartbeat: () => unknown = () => '2026-12-30T00:00:00.000Z';
+      const client = {
+        call: jest.fn(async (cmd: string) =>
+          cmd === 'HGETALL' ? ['app', marker({ prefix: 'app' })] : heartbeat(),
+        ),
+      };
+      const svc = new DiscoveryReaderService({} as ConnectionRegistry, makeKeys());
+      const log = jest.spyOn(loggerOf(svc), 'log').mockImplementation(() => undefined);
+      const read = async (next: () => unknown) => {
+        heartbeat = next;
+        const [instance] = await svc.discoverWithClient(client as never);
+        return instance;
+      };
+      return { read, log };
+    }
+
+    it('is unknown, not expired, with the reason, on a node that cannot be reached', async () => {
+      const { read } = setup();
+
+      const instance = await read(() => {
+        throw new NodeReadError('10.0.0.3:6379', false, new Error('connect ECONNREFUSED'));
+      });
+
+      expect(instance.heartbeat).toBe('unknown');
+      expect(instance.alive).toBe(false);
+      expect(instance.heartbeatUnread).toBe(
+        'it is on cluster node 10.0.0.3:6379, which this connection cannot reach (connect ECONNREFUSED)',
+      );
+    });
+
+    it.each([
+      ['a redirect it could not follow', new Error('MOVED 4719 10.0.0.9:6379'), 'it is on a cluster node this connection could not read (MOVED 4719 10.0.0.9:6379)'],
+      ['a denied read', denied, "NOPERM no permissions to access the 'GET' command"],
+      ['a denied read on another node', new NodeReadError('10.0.0.3:6379', true, denied), "it is on cluster node 10.0.0.3:6379, which denied the read (NOPERM no permissions to access the 'GET' command)"],
+      ['a timeout', new Error('Command timed out'), 'Command timed out'],
+    ])('is unknown after %s', async (_name, err, reason) => {
+      const { read } = setup();
+
+      const instance = await read(() => {
+        throw err;
+      });
+
+      expect(instance.heartbeat).toBe('unknown');
+      expect(instance.heartbeatUnread).toBe(reason);
+    });
+
+    it('keeps the last heartbeat it read, until one is read as expired', async () => {
+      const { read } = setup();
+      const down = () => {
+        throw new Error('Command timed out');
+      };
+
+      expect((await read(down)).lastHeartbeat).toBeUndefined();
+      expect((await read(() => '2026-12-30T00:00:00.000Z')).heartbeat).toBe('alive');
+      const unknown = await read(down);
+      expect(unknown.heartbeat).toBe('unknown');
+      expect(unknown.lastHeartbeat).toBe('2026-12-30T00:00:00.000Z');
+      expect((await read(() => null)).heartbeat).toBe('expired');
+      expect((await read(down)).lastHeartbeat).toBeUndefined();
+    });
+
+    it('logs each cause once while it stays unread, and again after a read', async () => {
+      const { read, log } = setup();
+      const unreachable = () => {
+        throw new NodeReadError('10.0.0.3:6379', false, new Error(`next try in ${log.mock.calls.length}s`));
+      };
+
+      await read(unreachable);
+      await read(unreachable);
+      await read(() => {
+        throw denied;
+      });
+      await read(() => '2026-12-30T00:00:00.000Z');
+      await read(unreachable);
+
+      expect(log.mock.calls.map(([line]) => line)).toEqual([
+        'Heartbeat of AI instance app could not be read: it is on cluster node 10.0.0.3:6379, which this connection cannot reach (next try in 0s); its liveness is unknown, which is not the same as expired',
+        "Heartbeat of AI instance app could not be read: NOPERM no permissions to access the 'GET' command; its liveness is unknown, which is not the same as expired",
+        'Heartbeat of AI instance app could not be read: it is on cluster node 10.0.0.3:6379, which this connection cannot reach (next try in 2s); its liveness is unknown, which is not the same as expired',
+      ]);
+    });
   });
 
   it('skips malformed markers and unknown types', async () => {

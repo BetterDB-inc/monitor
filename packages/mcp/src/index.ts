@@ -2162,7 +2162,7 @@ server.tool(
 
 server.tool(
   'ai_list_instances',
-  'List AI component instances (semantic caches, agent caches, agent memory stores, retrieval pipelines) auto-discovered on the connected Valkey/Redis instance, with liveness and the latest stored metrics sample. This is the superset discovery view across all AI components — use cache_list for cache-specific live stats and memory_stores for memory-store details. Use the returned instance field value as the field parameter of ai_instance_history.',
+  'List AI component instances (semantic caches, agent caches, agent memory stores, retrieval pipelines) auto-discovered on the connected Valkey/Redis instance, with liveness and the latest stored metrics sample. Liveness is the heartbeat field: alive, expired, or unknown when the heartbeat could not be read (heartbeatUnread says why); treat unknown as unknown, never as expired. This is the superset discovery view across all AI components — use cache_list for cache-specific live stats and memory_stores for memory-store details. Use the returned instance field value as the field parameter of ai_instance_history.',
   {
     instanceId: z.string().optional().describe('Optional instance ID override'),
   },

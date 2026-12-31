@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import {
   REGISTRY_KEY,
   heartbeatKeyFor,
+  type AiHeartbeatState,
   type AiInstance,
   type AiInstanceKind,
   type AiInstanceMarker,
@@ -33,6 +34,12 @@ export class DiscoveryReaderService {
   private readonly noticed = new WeakMap<KeyReader, Set<string>>();
   // Why the last read of the registry through each reader failed.
   private readonly unread = new WeakMap<KeyReader, string>();
+  // The last heartbeat each reader read for each registry field, kept to say
+  // when it was last seen while it cannot be read.
+  private readonly lastSeen = new WeakMap<KeyReader, Map<string, string>>();
+  // Why each heartbeat could not be read the last time, by reader and field,
+  // so a shard that stays down is logged once and not on every poll.
+  private readonly heartbeatNoticed = new WeakMap<KeyReader, Map<string, string>>();
 
   constructor(
     private readonly registry: ConnectionRegistry,
@@ -110,24 +117,61 @@ export class DiscoveryReaderService {
         indexName: marker.index_name,
         startedAt: marker.started_at,
         hostname: marker.hostname,
-        alive: heartbeat !== null,
-        lastHeartbeat: heartbeat ?? undefined,
+        alive: heartbeat.state === 'alive',
+        heartbeat: heartbeat.state,
+        ...(heartbeat.reason !== undefined && { heartbeatUnread: heartbeat.reason }),
+        lastHeartbeat: heartbeat.lastHeartbeat,
       });
+    }
+    // A field gone from the registry has no heartbeat left to remember.
+    for (const seen of [this.lastSeen.get(client), this.heartbeatNoticed.get(client)]) {
+      for (const field of seen?.keys() ?? []) {
+        if (!Object.hasOwn(fields, field)) seen?.delete(field);
+      }
     }
     return instances;
   }
 
+  /**
+   * Reads one heartbeat. Only a read that answered with no key is `expired`:
+   * a read that failed says nothing about the instance, so it is `unknown`,
+   * with the reason and the last heartbeat read before, and never fails
+   * discovery.
+   */
   private async readHeartbeat(
     client: KeyReader,
     field: string,
-  ): Promise<string | null> {
+  ): Promise<{ state: AiHeartbeatState; lastHeartbeat?: string; reason?: string }> {
+    const seen = this.lastSeen.get(client) ?? new Map<string, string>();
+    this.lastSeen.set(client, seen);
+    let raw: unknown;
     try {
-      const raw = await client.call('GET', [heartbeatKeyFor(field)]);
-      return raw === null || raw === undefined ? null : String(raw);
-    } catch {
-      // A missing/expired heartbeat just means "not alive"; don't fail discovery.
-      return null;
+      raw = await client.call('GET', [heartbeatKeyFor(field)]);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const unread = unreadOnNode(err, message);
+      const reason = unread ? `it is on ${unread.node} (${message})` : message;
+      this.noticeHeartbeat(client, field, unread?.cause ?? message, reason);
+      return { state: 'unknown', reason, lastHeartbeat: seen.get(field) };
     }
+    this.heartbeatNoticed.get(client)?.delete(field);
+    if (raw === null || raw === undefined) {
+      seen.delete(field);
+      return { state: 'expired' };
+    }
+    seen.set(field, String(raw));
+    return { state: 'alive', lastHeartbeat: String(raw) };
+  }
+
+  // Logs a heartbeat that could not be read, once for each cause in a row.
+  private noticeHeartbeat(client: KeyReader, field: string, cause: string, reason: string): void {
+    const noticed = this.heartbeatNoticed.get(client) ?? new Map<string, string>();
+    this.heartbeatNoticed.set(client, noticed);
+    if (noticed.get(field) === cause) return;
+    noticed.set(field, cause);
+    this.logger.log(
+      `Heartbeat of AI instance ${field} could not be read: ${reason}; its liveness is unknown, which is not the same as expired`,
+    );
   }
 }
 
