@@ -16,9 +16,18 @@ export const CVE_REFRESH_DEADLINE_MS = 5 * 60 * 1000;
 
 export const CVE_MITRE_TIME_BUDGET_MS = 90 * 1000;
 
-export function isCveEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+export function isCveEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+  airGapped = false,
+): boolean {
   if (env.CVE_ENABLED !== undefined) {
     return env.CVE_ENABLED !== 'false';
+  }
+
+  // An air-gapped license has no route to the advisory feeds, so the scan
+  // stays off unless CVE_ENABLED says otherwise.
+  if (airGapped) {
+    return false;
   }
 
   return env.NODE_ENV !== 'test';

@@ -36,6 +36,7 @@ import {
 import { MetricForecastingService } from '../metric-forecasting/metric-forecasting.service';
 import { ALL_METRIC_KINDS, type KvCacheModelFootprint } from '@betterdb/shared';
 import { isCveEnabled } from '../cve/cve.constants';
+import { LicenseService } from '@proprietary/licenses';
 import { OtelEventDispatcherService } from '../otel-telemetry/otel-event-dispatcher.service';
 import {
   diffClusterTopology,
@@ -551,6 +552,8 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
     private readonly shardLoadService?: ShardLoadService,
     @Optional()
     private readonly clusterIdentity?: ClusterIdentityService,
+    @Optional()
+    private readonly licenseService?: LicenseService,
   ) {
     super(connectionRegistry);
     this.pollIntervalMs = Number(
@@ -1609,7 +1612,7 @@ export class PrometheusService extends MultiConnectionPoller implements OnModule
   private async updateCveMetrics(connectionId: string, connLabel: string): Promise<void> {
     const state = this.getConnectionState(connectionId);
     const now = Date.now();
-    if (isCveEnabled() === false) {
+    if (isCveEnabled(process.env, this.licenseService?.isAirGapped() ?? false) === false) {
       if (state.lastCveConnLabel) {
         this.removeCveSeries(state.lastCveConnLabel);
         state.lastCveConnLabel = null;
