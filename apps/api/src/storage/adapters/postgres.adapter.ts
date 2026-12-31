@@ -285,7 +285,8 @@ import type { ActivityRepository } from '../../common/interfaces/activity-reposi
 import { encodeCveSnapshots } from './cve-snapshots.codec';
 import { readCveDataset, readCveScanResult } from './cve-storage.schema';
 
-// 18 columns a row keeps one insert well under the 65535 parameters postgres allows.
+// 21 bound columns a row (stored_at and commit_xid are SQL expressions, not
+// parameters), so 500 rows is 10,500 parameters, well under postgres's 65,535.
 const LOAD_SAMPLE_INSERT_BATCH = 500;
 
 const KEY_PATTERN_SNAPSHOT_COLUMNS = 20;
@@ -594,6 +595,19 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
   constructor(private config: PostgresAdapterConfig) {}
 
+  /**
+   * pg emits 'error' on the pool when an idle client's backend dies (a
+   * PostgreSQL restart, say). Unhandled, that event crashes the process; the
+   * pool drops the broken client by itself, so logging is enough.
+   */
+  private createPool(poolConfig: PoolConfig): Pool {
+    const pool = new Pool(poolConfig);
+    pool.on('error', (err) => {
+      console.warn(`PostgreSQL idle connection error: ${err.message}`);
+    });
+    return pool;
+  }
+
   async initialize(): Promise<void> {
     try {
       // Enable SSL if STORAGE_SSL_CA is set (URL or file path)
@@ -735,7 +749,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
       }
 
       this.clientConfig = { ...poolConfig };
-      this.pool = new Pool(poolConfig);
+      this.pool = this.createPool(poolConfig);
 
       const schemaName = this.config.schema;
 
@@ -752,7 +766,7 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
 
         // Recreate pool with search_path set on every connection
         await this.pool.end();
-        this.pool = new Pool(poolConfig);
+        this.pool = this.createPool(poolConfig);
         this.pool.on('connect', (client) => {
           client.query(`SET search_path TO ${schemaName}, public`).catch((err: unknown) => {
             console.error(`Failed to set search_path for schema ${schemaName}:`, err);
@@ -1906,16 +1920,29 @@ export class PostgresAdapter implements StoragePort, RawDatabaseHandleProvider {
   private async inTransaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
     if (!this.pool) throw new Error('Database not initialized');
     const client = await this.pool.connect();
+    // A checked-out client has no listener of its own, so a backend that dies
+    // mid-transaction would emit an unhandled 'error' and crash the process.
+    // The failed query still rejects; this only keeps the event from escaping.
+    const onError = (err: Error) => {
+      console.warn(`PostgreSQL connection lost during a transaction: ${err.message}`);
+    };
+    client.on('error', onError);
+    let releaseError: Error | undefined;
     try {
       await client.query('BEGIN');
       const result = await work(client);
       await client.query('COMMIT');
       return result;
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      await client.query('ROLLBACK').catch((rollbackError: unknown) => {
+        // The connection is unusable; destroy it rather than return it to the pool.
+        releaseError =
+          rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError));
+      });
       throw error;
     } finally {
-      client.release();
+      client.removeListener('error', onError);
+      client.release(releaseError);
     }
   }
 

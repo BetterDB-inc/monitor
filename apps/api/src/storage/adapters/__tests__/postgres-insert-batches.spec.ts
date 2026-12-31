@@ -40,7 +40,10 @@ describe('postgres insert batches', () => {
 describe('PostgresAdapter batched multi-row inserts', () => {
   type Call = { sql: string; params: unknown[] | undefined };
 
-  function adapterWith(failOnInsert?: number) {
+  // rowCount is the rows one statement carried (its params / its columns), as
+  // PostgreSQL reports for an insert where every row lands.
+  function adapterWith(columns: number, failOnInsert?: number) {
+    const rowCount = (params?: unknown[]) => (params ? params.length / columns : 0);
     const poolCalls: Call[] = [];
     const clientCalls: Call[] = [];
     const release = jest.fn();
@@ -49,14 +52,16 @@ describe('PostgresAdapter batched multi-row inserts', () => {
       query: jest.fn(async (sql: string, params?: unknown[]) => {
         clientCalls.push({ sql, params });
         if (/^\s*INSERT/i.test(sql) && ++inserts === failOnInsert) throw new Error('insert failed');
-        return { rowCount: params ? params.length : 0, rows: [] };
+        return { rowCount: rowCount(params), rows: [] };
       }),
       release,
+      on: jest.fn(),
+      removeListener: jest.fn(),
     };
     const pool = {
       query: jest.fn(async (sql: string, params?: unknown[]) => {
         poolCalls.push({ sql, params });
-        return { rowCount: params ? params.length : 0, rows: [] };
+        return { rowCount: rowCount(params), rows: [] };
       }),
       connect: jest.fn(async () => client),
     };
@@ -108,16 +113,18 @@ describe('PostgresAdapter batched multi-row inserts', () => {
     const overLimit = Math.floor(MAX_BIND_PARAMS / columns) + 1;
 
     it('keeps one statement on the pool when the rows fit', async () => {
-      const { adapter, poolCalls } = adapterWith();
-      await save(adapter, 3);
+      const { adapter, poolCalls } = adapterWith(columns);
+      await expect(save(adapter, 3)).resolves.toBe(3);
       const inserts = poolCalls.filter((call) => /^\s*INSERT/i.test(call.sql));
       expect(inserts).toHaveLength(1);
       expect(inserts[0].params).toHaveLength(3 * columns);
     });
 
     it('splits a collection over the parameter limit into statements under it, in one transaction', async () => {
-      const { adapter, poolCalls, clientCalls, release } = adapterWith();
-      await save(adapter, overLimit);
+      const { adapter, poolCalls, clientCalls, release } = adapterWith(columns);
+      // Every save resolves to the rows it stored: either the rows passed in or
+      // the rowCount summed over the batches. Both equal overLimit here.
+      await expect(save(adapter, overLimit)).resolves.toBe(overLimit);
 
       expect(poolCalls.filter((call) => /^\s*INSERT/i.test(call.sql))).toHaveLength(0);
       expect(clientCalls[0].sql).toBe('BEGIN');
@@ -137,7 +144,7 @@ describe('PostgresAdapter batched multi-row inserts', () => {
     });
 
     it('rolls back every batch when a later one fails', async () => {
-      const { adapter, clientCalls, release } = adapterWith(2);
+      const { adapter, clientCalls, release } = adapterWith(columns, 2);
       await expect(save(adapter, overLimit)).rejects.toThrow('insert failed');
       expect(clientCalls.map((call) => call.sql.trim().split(/\s/)[0])).toEqual([
         'BEGIN',
@@ -147,5 +154,62 @@ describe('PostgresAdapter batched multi-row inserts', () => {
       ]);
       expect(release).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('PostgresAdapter transaction on a lost connection', () => {
+  it('handles the client error event and destroys the client when ROLLBACK fails', async () => {
+    // A real EventEmitter: emit('error') with no listener throws, which is what
+    // crashes the process when a checked-out client's backend dies.
+    const { EventEmitter } = await import('events');
+    const lost = new Error('Connection terminated unexpectedly');
+    const rollbackFailed = new Error('Client was closed and is not queryable');
+    const client = Object.assign(new EventEmitter(), {
+      query: jest.fn(async (sql: string) => {
+        if (sql === 'BEGIN') return { rowCount: 0, rows: [] };
+        if (sql === 'ROLLBACK') throw rollbackFailed;
+        client.emit('error', lost);
+        throw lost;
+      }),
+      release: jest.fn(),
+    });
+    const pool = { query: jest.fn(), connect: jest.fn(async () => client) };
+    const adapter = new PostgresAdapter({ connectionString: 'postgres://unused' });
+    (adapter as unknown as { pool: typeof pool }).pool = pool;
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const rows = Array.from({ length: Math.floor(MAX_BIND_PARAMS / 13) + 1 }, (_, index) => ({
+        id: `row-${index}`,
+      }));
+      await expect(adapter.saveHotKeys(rows as never, 'conn')).rejects.toBe(lost);
+
+      expect(client.release).toHaveBeenCalledTimes(1);
+      expect(client.release).toHaveBeenCalledWith(rollbackFailed);
+      expect(client.listenerCount('error')).toBe(0);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(lost.message));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('returns the client to the pool when ROLLBACK succeeds', async () => {
+    const client = {
+      query: jest.fn(async (sql: string) => {
+        if (/^\s*INSERT/i.test(sql)) throw new Error('insert failed');
+        return { rowCount: 0, rows: [] };
+      }),
+      release: jest.fn(),
+      on: jest.fn(),
+      removeListener: jest.fn(),
+    };
+    const pool = { query: jest.fn(), connect: jest.fn(async () => client) };
+    const adapter = new PostgresAdapter({ connectionString: 'postgres://unused' });
+    (adapter as unknown as { pool: typeof pool }).pool = pool;
+    const rows = Array.from({ length: Math.floor(MAX_BIND_PARAMS / 13) + 1 }, (_, index) => ({
+      id: `row-${index}`,
+    }));
+    await expect(adapter.saveHotKeys(rows as never, 'conn')).rejects.toThrow('insert failed');
+    expect(client.release).toHaveBeenCalledWith(undefined);
   });
 });
