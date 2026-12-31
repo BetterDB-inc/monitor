@@ -35,6 +35,8 @@ function makeService(opts: {
   const discovery = {
     discoverWithClient: jest.fn(async () => opts.instances),
     discover: jest.fn(async () => opts.instances),
+    forget: jest.fn(),
+    idle: jest.fn(),
   } as unknown as DiscoveryReaderService;
   // Outside cluster mode the router hands the connection's own client back.
   const keys = {
@@ -201,7 +203,7 @@ describe('AiObservabilityService.pollConnection', () => {
     const reader = {
       call: jest.fn(async () => ['llm:hits', '7', 'llm:misses', '3']),
     };
-    const { svc, ctx, saved, keys } = makeService({
+    const { svc, ctx, saved, keys, discovery } = makeService({
       instances: [agentCache],
       call: () => {
         throw new Error('MOVED 14057 10.0.0.3:6379');
@@ -213,6 +215,7 @@ describe('AiObservabilityService.pollConnection', () => {
 
     expect(keys.readerFor).toHaveBeenCalledWith('c1', ctx.client);
     expect(reader.call).toHaveBeenCalledWith('HGETALL', ['app:__stats']);
+    expect(discovery.discoverWithClient).toHaveBeenCalledWith(reader, { connectionId: 'c1', owner: 'c1' });
     expect(saved).toHaveLength(1);
     expect(saved[0][0].hits).toBe(7);
     expect(saved[0][0].misses).toBe(3);
@@ -230,9 +233,31 @@ describe('AiObservabilityService.pollConnection', () => {
     (svc as unknown as { lastPruneAt: number }).lastPruneAt = 0; // deferred first interval elapsed
     await poll(svc, ctx);
     expect(discovery.discoverWithClient).not.toHaveBeenCalled();
+    expect(discovery.idle).toHaveBeenCalledWith('c1');
     expect(call).not.toHaveBeenCalled();
     expect(storage.saveAiCacheSamples).not.toHaveBeenCalled();
     expect(storage.pruneOldAiCacheSamples).toHaveBeenCalledTimes(1);
     if (prev !== undefined) process.env.CLOUD_MODE = prev;
+  });
+
+  it("reads with the memory of the seed whose registry a member reads", async () => {
+    const { svc, ctx, discovery, keys } = makeService({ instances: [], call: () => null });
+    (keys.registryOwner as jest.Mock).mockReturnValue('seed');
+
+    await poll(svc, ctx);
+
+    expect(discovery.discoverWithClient).toHaveBeenCalledWith(ctx.client, {
+      connectionId: 'c1',
+      owner: 'seed',
+    });
+  });
+
+  it('drops what a removed connection kept of heartbeats', () => {
+    const { svc, discovery, keys } = makeService({ instances: [], call: () => null });
+
+    (svc as unknown as { onConnectionRemoved(id: string): void }).onConnectionRemoved('c1');
+
+    expect(keys.forget).toHaveBeenCalledWith('c1');
+    expect(discovery.forget).toHaveBeenCalledWith('c1');
   });
 });

@@ -74,6 +74,16 @@ describe('AiCacheMemory', () => {
       expect((await screen.findByText(/stale · v1\.0\.0/)).getAttribute('title')).toBe('No recent heartbeat');
     });
 
+    it.each([
+      ['live', { alive: true, heartbeat: 'alive' as const }],
+      ['stale', {}],
+    ])('shows no heartbeat detail when %s', async (label, instance) => {
+      withInstance(instance);
+      show();
+      await screen.findByText(new RegExp(`${label} · v1\\.0\\.0`));
+      expect(screen.queryByText(/Heartbeat could not be read/)).toBeNull();
+    });
+
     it('shows a heartbeat it could not read as unknown, with the reason and the last one seen in view', async () => {
       withInstance({
         heartbeat: 'unknown',

@@ -81,15 +81,18 @@ export class AiObservabilityService extends MultiConnectionPoller implements OnM
 
     // A member a cluster seed registered reaches the same registry as its
     // seed, which samples it: polling here too would store each sample twice.
-    if (this.keys.ownedBySeed(ctx.connectionId)) return;
+    if (this.keys.ownedBySeed(ctx.connectionId)) {
+      this.discovery.idle(ctx.connectionId);
+      return;
+    }
 
     // On a cluster the registry, heartbeat and stats keys live on different
     // primaries; the reader sends each read to the one that owns the key.
     const reader = this.keys.readerFor(ctx.connectionId, ctx.client);
-    const instances = await this.discovery.discoverWithClient(
-      reader,
-      this.keys.registryOwner(ctx.connectionId) ?? undefined,
-    );
+    const instances = await this.discovery.discoverWithClient(reader, {
+      connectionId: ctx.connectionId,
+      owner: this.keys.registryOwner(ctx.connectionId) ?? ctx.connectionId,
+    });
     if (instances.length === 0) return;
 
     const samples: Omit<StoredAiCacheSample, 'id' | 'connectionId'>[] = [];

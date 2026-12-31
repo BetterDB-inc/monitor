@@ -283,15 +283,21 @@ when the read is denied, when the node answers with an error such as
 `LOADING` or `CLUSTERDOWN`, and when the heartbeat is on a node the
 connection cannot reach at all: through an agent, a heartbeat on another
 node is always unknown. Stale means the heartbeat was read and has expired.
-The API log names each heartbeat and the reason once for each reason, and
-again only after the heartbeat has been read in between. Heartbeats on
+The API log names each heartbeat and the reason once for each kind of
+failure (a node that cannot be reached or does not answer in time, a denied
+read, an error reply), and again only after the heartbeat has been read in
+between. Each connection logs for itself. Heartbeats on
 nodes the connection cannot read at all, as through an agent, are logged
 once for all of them.
 
 The page also shows when the last heartbeat was seen. The monitor keeps
-that in memory for each cluster's registry, so it survives a reconnect and
-a member reading while its seed is not connected. It holds none after the
-monitor restarts, or after it read the heartbeat as expired.
+that in memory for each registry it reads. A member in its seed's database
+reads the seed's registry and shares what the seed saw, so the last
+heartbeat survives a reconnect and a member reading while its seed is not
+connected. It is gone after the monitor restarts, after it read the
+heartbeat as expired, once the instance leaves the registry, and when the
+connection is removed, as an agent connection is when its agent
+disconnects.
 
 In `GET /api/ai/instances`, `heartbeat` is `alive`, `expired` or `unknown`.
 For `unknown`, `heartbeatUnread` gives the reason and `lastSeenHeartbeat`
@@ -304,8 +310,9 @@ The MCP `cache_list` tool lists such a cache as `unknown` rather than
 its hit rate and ops. It still fails when the registry itself cannot be
 read, and on an agent connection, which it does not support.
 
-Cache proposals, the MCP cache and memory tools and trace correlation read
-their keys the same way, on any connection of the cluster. The other
+Cache proposals, the MCP cache and memory tools and trace correlation also
+read each key on the primary that owns its slot, on any connection of the
+cluster that is not reached through an agent. The other
 primaries are read in the seed's database: when that is not database 0,
 each read there runs as `MULTI`, `SELECT`, the read, `SELECT 0`, `EXEC`, so
 the shared connection is back in database 0 whatever the read answers.

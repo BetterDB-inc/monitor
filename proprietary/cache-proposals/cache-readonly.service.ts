@@ -113,8 +113,6 @@ export class CacheReadonlyService {
           name: marker.name,
           type: marker.type,
           prefix: marker.prefix,
-          hit_rate: null,
-          total_ops: null,
           status,
           stats_unread: message,
         });

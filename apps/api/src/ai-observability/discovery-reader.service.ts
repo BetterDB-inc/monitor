@@ -34,12 +34,15 @@ export class DiscoveryReaderService {
   private readonly noticed = new WeakMap<KeyReader, Set<string>>();
   // Why the last read of the registry through each reader failed.
   private readonly unread = new WeakMap<KeyReader, string>();
-  // What was seen of the heartbeats of each cluster's registry, by the
-  // connection whose registry it is (the seed, for a member reading while its
-  // seed is not connected), so it outlives a reconnect and a handover.
-  private readonly heartbeats = new Map<string, HeartbeatMemory>();
-  // The same for a reader read with no connection.
-  private readonly readerHeartbeats = new WeakMap<KeyReader, HeartbeatMemory>();
+  // The last heartbeat read for each field of a registry, by the connection
+  // whose registry it is (the seed, for a member reading the same database
+  // while its seed is not connected), so it outlives a reconnect and a
+  // handover.
+  private readonly lastSeen = new Map<string, Map<string, string>>();
+  // What each connection already logged about heartbeats it could not read.
+  // Kept by connection, not registry: members reading at once can fail on
+  // different heartbeats, and one's read must not make another's news again.
+  private readonly logged = new Map<string, HeartbeatLog>();
 
   constructor(
     private readonly registry: ConnectionRegistry,
@@ -52,17 +55,31 @@ export class DiscoveryReaderService {
    * cluster seed registered has none of its own, as the seed reads them.
    */
   async discover(connectionId?: string): Promise<AiInstance[]> {
-    if (this.keys.ownedBySeed(connectionId)) return [];
+    if (this.keys.ownedBySeed(connectionId)) {
+      if (connectionId !== undefined) this.idle(connectionId);
+      return [];
+    }
     const client = this.registry.get(connectionId);
-    return this.discoverWithClient(
-      this.keys.readerFor(connectionId, client),
-      this.keys.registryOwner(connectionId) ?? undefined,
-    );
+    const id = connectionId ?? this.registry.getDefaultId() ?? '';
+    return this.discoverWithClient(this.keys.readerFor(connectionId, client), {
+      connectionId: id,
+      owner: this.keys.registryOwner(id) ?? id,
+    });
   }
 
-  /** Drops what was seen of the heartbeats of a removed connection's registry. */
+  /** Drops what a removed connection kept of heartbeats. */
   forget(connectionId: string): void {
-    this.heartbeats.delete(connectionId);
+    this.lastSeen.delete(connectionId);
+    this.logged.delete(connectionId);
+  }
+
+  /**
+   * Drops what a connection its seed reads for kept of heartbeats when it
+   * last read them itself, so none of it comes back stale once it reads
+   * again on its own.
+   */
+  idle(connectionId: string): void {
+    this.forget(connectionId);
   }
 
   /**
@@ -77,10 +94,13 @@ export class DiscoveryReaderService {
 
   /**
    * Same as discover(), but against an explicit reader (used by the poller).
-   * `owner` is the connection whose registry this is, which keeps the
-   * heartbeats seen; without one, the reader keeps them.
+   * `connectionId` is the connection reading; `owner` the one whose registry
+   * it reads (AiKeyRouter.registryOwner), which keeps the last heartbeats.
    */
-  async discoverWithClient(client: KeyReader, owner?: string): Promise<AiInstance[]> {
+  async discoverWithClient(
+    client: KeyReader,
+    at: { connectionId: string; owner: string },
+  ): Promise<AiInstance[]> {
     let fields: Record<string, string>;
     try {
       const raw = await client.call('HGETALL', [REGISTRY_KEY]);
@@ -112,7 +132,10 @@ export class DiscoveryReaderService {
       return [];
     }
 
-    const memory = this.memoryOf(client, owner);
+    const seen = this.lastSeenOf(at.owner);
+    const log = this.logOf(at.connectionId);
+    // What it kept under its own id is stale while it reads its seed's.
+    if (at.owner !== at.connectionId) this.lastSeen.delete(at.connectionId);
     let redirected = false;
     const instances: AiInstance[] = [];
     for (const [field, value] of Object.entries(fields)) {
@@ -120,7 +143,7 @@ export class DiscoveryReaderService {
       if (marker === null || !KNOWN_KINDS.has(marker.type)) {
         continue;
       }
-      const heartbeat = await this.readHeartbeat(client, memory, field);
+      const heartbeat = await this.readHeartbeat(client, seen, log, field);
       redirected ||= heartbeat.cause === 'redirect';
       instances.push({
         field,
@@ -140,24 +163,31 @@ export class DiscoveryReaderService {
       });
     }
     // A field gone from the registry has no heartbeat left to remember.
-    for (const seen of [memory.lastSeen, memory.noticed]) {
-      for (const field of seen.keys()) {
-        if (!Object.hasOwn(fields, field)) seen.delete(field);
+    for (const kept of [seen, log.noticed]) {
+      for (const field of kept.keys()) {
+        if (!Object.hasOwn(fields, field)) kept.delete(field);
       }
     }
     // Heartbeats on nodes the connection cannot read are news again once
     // a pass had none.
-    if (!redirected) memory.redirectNoticed = false;
+    if (!redirected) log.redirectNoticed = false;
     return instances;
   }
 
-  private memoryOf(client: KeyReader, owner: string | undefined): HeartbeatMemory {
-    const known = owner === undefined ? this.readerHeartbeats.get(client) : this.heartbeats.get(owner);
+  private lastSeenOf(owner: string): Map<string, string> {
+    const known = this.lastSeen.get(owner);
     if (known) return known;
-    const memory: HeartbeatMemory = { lastSeen: new Map(), noticed: new Map(), redirectNoticed: false };
-    if (owner === undefined) this.readerHeartbeats.set(client, memory);
-    else this.heartbeats.set(owner, memory);
-    return memory;
+    const seen = new Map<string, string>();
+    this.lastSeen.set(owner, seen);
+    return seen;
+  }
+
+  private logOf(connectionId: string): HeartbeatLog {
+    const known = this.logged.get(connectionId);
+    if (known) return known;
+    const log: HeartbeatLog = { noticed: new Map(), redirectNoticed: false };
+    this.logged.set(connectionId, log);
+    return log;
   }
 
   /**
@@ -168,7 +198,8 @@ export class DiscoveryReaderService {
    */
   private async readHeartbeat(
     client: KeyReader,
-    memory: HeartbeatMemory,
+    seen: Map<string, string>,
+    log: HeartbeatLog,
     field: string,
   ): Promise<{
     state: AiHeartbeatState;
@@ -182,43 +213,40 @@ export class DiscoveryReaderService {
       raw = await client.call('GET', [heartbeatKeyFor(field)]);
     } catch (err) {
       const { cause, reason } = heartbeatUnread(err);
-      this.noticeHeartbeat(memory, field, cause, reason);
-      return { state: 'unknown', reason, cause, lastSeen: memory.lastSeen.get(field) };
+      this.noticeHeartbeat(log, field, cause, reason);
+      return { state: 'unknown', reason, cause, lastSeen: seen.get(field) };
     }
-    memory.noticed.delete(field);
+    log.noticed.delete(field);
     if (raw === null || raw === undefined) {
-      memory.lastSeen.delete(field);
+      seen.delete(field);
       return { state: 'expired' };
     }
-    memory.lastSeen.set(field, String(raw));
+    seen.set(field, String(raw));
     return { state: 'alive', lastHeartbeat: String(raw) };
   }
 
   // Logs a heartbeat that could not be read once for each cause, until it is
   // read again. Heartbeats on nodes the connection cannot read at all (through
   // an agent) are logged once for the registry, not once for each.
-  private noticeHeartbeat(memory: HeartbeatMemory, field: string, cause: string, reason: string): void {
+  private noticeHeartbeat(log: HeartbeatLog, field: string, cause: string, reason: string): void {
     if (cause === 'redirect') {
-      if (memory.redirectNoticed) return;
-      memory.redirectNoticed = true;
+      if (log.redirectNoticed) return;
+      log.redirectNoticed = true;
       this.logger.log(
         `Heartbeats of AI instances on cluster nodes this connection could not read are unknown, which is not the same as expired; the first is ${field}: ${reason}`,
       );
       return;
     }
-    const causes = memory.noticed.get(field) ?? new Set<string>();
+    const causes = log.noticed.get(field) ?? new Set<string>();
     if (causes.has(cause)) return;
-    memory.noticed.set(field, causes.add(cause));
+    log.noticed.set(field, causes.add(cause));
     this.logger.log(
       `Heartbeat of AI instance ${field} could not be read: ${reason}; its liveness is unknown, which is not the same as expired`,
     );
   }
 }
 
-interface HeartbeatMemory {
-  // The last heartbeat read for each registry field, to say when it was last
-  // seen while it cannot be read.
-  lastSeen: Map<string, string>;
+interface HeartbeatLog {
   // The causes already logged for each heartbeat that cannot be read.
   noticed: Map<string, Set<string>>;
   // Whether heartbeats on nodes the connection cannot read were logged.

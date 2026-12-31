@@ -4,9 +4,12 @@ export interface CacheListEntry {
   name: string;
   type: CacheType;
   prefix: string;
-  /** Null when the stats could not be read (`stats_unread` says why). */
-  hit_rate: number | null;
-  total_ops: number | null;
+  /**
+   * Left out when the stats could not be read (`stats_unread` says why):
+   * a null would read as a 0% hit rate in an older MCP client.
+   */
+  hit_rate?: number;
+  total_ops?: number;
   /** `unknown` when the heartbeat could not be read, which is not `stale`. */
   status: 'live' | 'stale' | 'unknown';
   stats_unread?: string;

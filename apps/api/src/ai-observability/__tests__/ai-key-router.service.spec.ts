@@ -407,6 +407,17 @@ describe('AiKeyRouter', () => {
     expect(makeCluster({ member: false }).keys.registryOwner('member')).toBe('member');
   });
 
+  it("names a member in another database than its seed as its own registry's owner", () => {
+    const { keys, registry } = makeCluster({});
+    const getConfig = registry.getConfig as jest.Mock;
+    const configs = new Map(
+      ['seed', 'member'].map((id) => [id, { ...getConfig(id), ...(id === 'seed' && { dbIndex: 2 }) }]),
+    );
+    getConfig.mockImplementation((id?: string) => (id ? (configs.get(id) ?? null) : null));
+
+    expect(keys.registryOwner('member')).toBe('member');
+  });
+
   it('hands a standalone connection its own client back', () => {
     const { keys, seedClient, clusterDiscovery } = makeCluster({ clusterEnabled: false });
 

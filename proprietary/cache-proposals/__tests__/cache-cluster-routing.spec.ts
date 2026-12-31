@@ -170,7 +170,10 @@ describe('cache and memory reads on a cluster', () => {
 
     expect(first).toMatchObject({ name: NAME, status: 'unknown', total_ops: 10, hit_rate: 0.7 });
     expect(first.stats_unread).toBeUndefined();
-    expect(other).toMatchObject({ name: OTHER, status: 'live', hit_rate: null, total_ops: null });
+    expect(other).toMatchObject({ name: OTHER, status: 'live' });
+    // Left out, not null: an older MCP client would show null as a 0% hit rate.
+    expect(other).not.toHaveProperty('hit_rate');
+    expect(other).not.toHaveProperty('total_ops');
     expect(other.stats_unread).toContain('ECONNREFUSED');
   });
 

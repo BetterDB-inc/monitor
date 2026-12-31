@@ -1,0 +1,66 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const SERVER = fileURLToPath(new URL('../dist/index.js', import.meta.url));
+
+// A monitor whose cluster has a primary down: one cache's heartbeat and
+// another's stats are on it.
+function monitorWithOneShardDown() {
+  return new Promise((resolve) => {
+    const server = http
+      .createServer((req, res) => {
+        res.setHeader('content-type', 'application/json');
+        if (req.method === 'GET' && req.url === '/api/mcp/instances') {
+          res.end(JSON.stringify({ instances: [{ id: 'inst-1' }] }));
+          return;
+        }
+        if (req.method === 'GET' && req.url === '/api/mcp/instance/inst-1/caches') {
+          res.end(
+            JSON.stringify({
+              caches: [
+                { name: 'faq', type: 'semantic_cache', prefix: 'faq', hit_rate: 0.7, total_ops: 10, status: 'unknown' },
+                { name: 'support', type: 'agent_cache', prefix: 'support', status: 'live', stats_unread: 'connect ECONNREFUSED' },
+              ],
+            }),
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ statusCode: 404, message: `Cannot ${req.method} ${req.url}` }));
+      })
+      .listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+test('cache_list shows an unreadable heartbeat as unknown, and unreadable stats with the reason', async () => {
+  const server = await monitorWithOneShardDown();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER],
+    env: {
+      PATH: process.env.PATH ?? '',
+      BETTERDB_URL: `http://127.0.0.1:${server.address().port}`,
+      BETTERDB_MCP_TELEMETRY: 'false',
+    },
+  });
+  const client = new Client({ name: 'cache-list-test', version: '0.0.0' });
+  await client.connect(transport);
+  try {
+    const result = await client.callTool({ name: 'cache_list', arguments: { instanceId: 'inst-1' } });
+    assert.equal(
+      result.content[0].text,
+      [
+        'faq (semantic_cache, unknown) — hit rate 70.0%, ops 10',
+        'support (agent_cache, live) — stats could not be read (connect ECONNREFUSED)',
+      ].join('\n'),
+    );
+    assert.notEqual(result.isError, true);
+  } finally {
+    await client.close();
+    server.close();
+  }
+});

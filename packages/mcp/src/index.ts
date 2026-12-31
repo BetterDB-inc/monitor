@@ -1221,8 +1221,8 @@ server.tool(
           caches: Array<{
             name: string;
             type: string;
-            hit_rate: number | null;
-            total_ops: number | null;
+            hit_rate?: number;
+            total_ops?: number;
             status: string;
             stats_unread?: string;
           }>;
@@ -1236,7 +1236,7 @@ server.tool(
           };
         }
         const lines = data.caches.map((c) =>
-          c.hit_rate === null || c.total_ops === null
+          c.hit_rate == null || c.total_ops == null
             ? `${c.name} (${c.type}, ${c.status}) — stats could not be read (${c.stats_unread ?? 'unknown reason'})`
             : `${c.name} (${c.type}, ${c.status}) — hit rate ${(c.hit_rate * 100).toFixed(1)}%, ops ${c.total_ops}`,
         );
