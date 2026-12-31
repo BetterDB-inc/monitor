@@ -207,6 +207,11 @@ describe('PosthogProxyController', () => {
           '/ingest/%09..%2Fadmin',
           '/ingest/e%2F..%0A%2F..%0A%2Fadmin',
           '/ingest/e%2F.%0D.%2F.%0D.%2Fadmin',
+          '/ingest/%252e%252e%252fadmin',
+          '/ingest/%252e%252e%255cadmin',
+          '/ingest/..;/admin',
+          '/ingest/..%3B/admin',
+          '/ingest/e/%2541',
           '/ingest/e%2F.%0D.%2F..%2Fadmin',
         ]) {
           const refusedFetch = jest.spyOn(global, 'fetch').mockResolvedValue({} as Response);
@@ -220,21 +225,9 @@ describe('PosthogProxyController', () => {
         // Dot segments that stay inside the prefix are resolved and relayed.
         const nested = mockFetchResponse(200, '{}');
         nested.mockClear();
-        await prefixed.proxy(
-          makeReq({ url: '/ingest/static/%252e%252e/array.js' }),
-          makeReply() as any,
-        );
+        await prefixed.proxy(makeReq({ url: '/ingest/static/.%09./array.js' }), makeReply() as any);
         expect(nested).toHaveBeenCalledWith(
           'https://proxy.example.com/posthog/array.js',
-          expect.any(Object),
-        );
-
-        // An encoded slash stays encoded, so the dots are not a segment of their own.
-        const encodedSlash = mockFetchResponse(200, '{}');
-        encodedSlash.mockClear();
-        await prefixed.proxy(makeReq({ url: '/ingest/%252E%252E%252Fadmin' }), makeReply() as any);
-        expect(encodedSlash).toHaveBeenCalledWith(
-          'https://proxy.example.com/posthog/%2E%2E%2Fadmin',
           expect.any(Object),
         );
       } finally {

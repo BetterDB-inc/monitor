@@ -12,12 +12,14 @@ const POSTHOG_HOST = process.env.POSTHOG_HOST ?? 'https://eu.i.posthog.com';
  * placed under POSTHOG_HOST, with the original query string. Returns null
  * when the result is not on the POSTHOG_HOST origin or not under its path
  * prefix. The URL parser resolves dot segments, including encoded ones, and
- * drops tabs and newlines, so the prefix is checked on the parsed result; the
- * check on the routed path only refuses the plain cases early.
+ * drops tabs and newlines, so the prefix is checked on the parsed result. The
+ * routed path is also refused when it still holds a `%` or `;` after the
+ * router's decoding: PostHog paths have neither, and a server behind
+ * POSTHOG_HOST may decode them again or read `..;` as `..`.
  */
 function upstreamUrl(req: FastifyRequest): string | null {
   const routed = (req.params as Record<string, string | undefined> | undefined)?.['*'] ?? '';
-  if (routed.includes('\\') || routed.split('/').some((s) => s === '.' || s === '..')) {
+  if (/[\\%;]/.test(routed) || routed.split('/').some((s) => s === '.' || s === '..')) {
     return null;
   }
   const queryIdx = req.url.indexOf('?');
