@@ -160,12 +160,66 @@ async def test_before_is_resolved_in_its_own_namespace() -> None:
         assert await _listed(saver, root, before=before) == [("", "c1")]
 
 
-def test_loads_with_a_checkpoint_library_that_has_no_writes_idx_map(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.asyncio
+async def test_before_can_be_a_checkpoint_of_another_namespace(saver: Any) -> None:
+    await _put(saver, "", "c1", 1)
+    await _put(saver, "agent", "s2", 2)
+    await _put(saver, "", "s3", 3)
+    await _put(saver, "agent", "s4", 4)
+
+    # How LangGraph finds a subgraph's checkpoint when its parent is replayed from s3.
+    before = _config("p", checkpoint_id="s3")
+    subgraph = _config("p", checkpoint_ns="agent")
+
+    assert await _listed(saver, subgraph, before=before, limit=1) == [("agent", "s2")]
+
+
+@pytest.mark.asyncio
+async def test_replaying_a_parent_restores_its_subgraph(saver: Any) -> None:
+    inner = StateGraph(ListState)
+    inner.add_node("count", lambda s: {"items": [len(s["items"])]})
+    inner.add_edge(START, "count")
+    inner.add_edge("count", END)
+    subgraph = inner.compile(checkpointer=True)  # keeps its state between the parent's turns
+
+    async def agent(state: ListState) -> dict:
+        return {"items": [(await subgraph.ainvoke({"items": ["in"]}))["items"]]}
+
+    outer = StateGraph(ListState)
+    outer.add_node("agent", agent)
+    outer.add_edge(START, "agent")
+    outer.add_edge("agent", END)
+    app = outer.compile(checkpointer=saver)
+    for turn in ("t1", "t2", "t3"):
+        await app.ainvoke({"items": [turn]}, _config("r"))
+
+    before_agent = [s async for s in app.aget_state_history(_config("r")) if s.next == ("agent",)]
+    second_turn = before_agent[1]
+    result = await app.ainvoke(None, second_turn.config)
+
+    # The subgraph has its first turn, and not the third.
+    assert result["items"] == ["t1", ["in", 1], "t2", ["in", 1, "in", 3]]
+
+
+@pytest.mark.asyncio
+async def test_filters_by_what_the_run_was_configured_with(saver: Any) -> None:
+    app = _chatbot(saver)
+    for thread_id, user_id in (("u1", "amy"), ("u2", "bob")):
+        config = {**_config(thread_id, user_id=user_id), "metadata": {"tenant": "acme"}}
+        await app.ainvoke({"messages": [HumanMessage("hi")]}, config)
+
+    assert len(await _listed(saver, _config("u1"), filter={"user_id": "amy"})) == 3
+    assert len(await _listed(saver, _config("u1"), filter={"tenant": "acme"})) == 3
+    assert await _listed(saver, _config("u2"), filter={"user_id": "amy"}) == []
+
+
+@pytest.mark.parametrize("missing", ["WRITES_IDX_MAP", "get_checkpoint_metadata"])
+def test_loads_with_an_older_checkpoint_library(
+    missing: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delattr(checkpoint_base, "WRITES_IDX_MAP")
+    monkeypatch.delattr(checkpoint_base, missing)
     spec = importlib.util.spec_from_file_location(
-        "betterdb_agent_cache.adapters._langgraph_without_idx_map", adapter.__file__
+        "betterdb_agent_cache.adapters._langgraph_older_library", adapter.__file__
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

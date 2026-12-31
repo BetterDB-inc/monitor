@@ -71,6 +71,13 @@ except ImportError:
     # The first langgraph-checkpoint 1.0 releases number every write by its position.
     WRITES_IDX_MAP = {}
 
+try:
+    from langgraph.checkpoint.base import get_checkpoint_metadata
+except ImportError:
+    # Older langgraph-checkpoint releases have no such helper.
+    def get_checkpoint_metadata(config: Any, metadata: Any) -> Any:  # type: ignore[misc]
+        return metadata
+
 from ..errors import AgentCacheUsageError
 
 if TYPE_CHECKING:
@@ -208,7 +215,9 @@ class BetterDBSaver(BaseCheckpointSaver):
         if latest is None or _checkpoint_ref(latest)[0] == ns:
             return latest
         if _is_checkpoint_envelope(latest):
-            return None  # the root graph's: this subgraph has not stored anything yet
+            # The root graph's. A new subgraph has stored nothing yet, and looking for checkpoints
+            # from an older version would scan the thread for every one of them.
+            return None
 
         # Older versions shared one latest pointer between all namespaces, and another one wrote it
         # last. The checkpoints themselves are intact, so take the newest of this namespace.
@@ -253,21 +262,9 @@ class BetterDBSaver(BaseCheckpointSaver):
                     checkpoints.append(data)
         checkpoints.sort(key=_sort_key, reverse=True)
 
-        before_configurable = (before or {}).get("configurable") or {}
-        before_id: str | None = before_configurable.get("checkpoint_id")
-        if before_id:
-            before_ns = before_configurable.get("checkpoint_ns", wanted_ns)
-            index = next(
-                (
-                    i
-                    for i, (ns, checkpoint_id, _) in enumerate(map(_checkpoint_ref, checkpoints))
-                    if checkpoint_id == before_id and before_ns in (None, ns)
-                ),
-                None,
-            )
-            if index is None:
-                return
-            checkpoints = checkpoints[index + 1:]
+        # Ids sort by creation time. As in LangGraph's own savers, `before` is only compared, never
+        # looked up: on a replay a subgraph is listed with the id of its parent's checkpoint.
+        before_id: str | None = ((before or {}).get("configurable") or {}).get("checkpoint_id")
 
         yielded = 0
         for data in checkpoints:
@@ -277,6 +274,8 @@ class BetterDBSaver(BaseCheckpointSaver):
             if wanted_ns is not None and ns != wanted_ns:
                 continue
             if wanted_id is not None and checkpoint_id != wanted_id:
+                continue
+            if before_id and checkpoint_id >= before_id:
                 continue
             writes = writes_by_ns.get(ns, {})
             if not _is_checkpoint_envelope(data):
@@ -308,7 +307,7 @@ class BetterDBSaver(BaseCheckpointSaver):
             "parent_config": _stored_config(thread_id, ns, parent_id) if parent_id else None,
             "ts": checkpoint.get("ts"),
             "checkpoint": self._encode(checkpoint),
-            "metadata": self._encode(metadata),
+            "metadata": self._encode(get_checkpoint_metadata(config, metadata)),
         })
 
         # The checkpoint first, so the latest pointer never names one that is not there.

@@ -420,6 +420,8 @@ checkpointer = BetterDBSaver(cache=cache)
 graph = StateGraph(schema).add_node("agent", agent_node).compile(checkpointer=checkpointer)
 ```
 
+State is read back with LangGraph's `JsonPlusSerializer`, which builds the classes named in the stored data, as LangGraph's Redis and Postgres savers do. If others can write to your Valkey, set `LANGGRAPH_STRICT_MSGPACK=true` before starting the process to restrict which classes it builds.
+
 ## Pluggable binary normalizer
 
 Controls how binary content (images, audio, documents) is reduced to a stable string before hashing. Zero-latency by default — no network calls.
