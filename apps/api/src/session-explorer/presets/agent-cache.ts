@@ -33,9 +33,21 @@ const threadIdSegment = (threadId: string): string =>
     ? `${ESCAPED_THREAD_MARKER}${encodeThreadId(threadId)}`
     : threadId;
 
-const isCanonicalEscapedThreadSegment = (segment: string): boolean =>
-  segment.startsWith(ESCAPED_THREAD_MARKER) &&
-  segment.slice(ESCAPED_THREAD_MARKER.length).includes('%');
+const isCanonicalEscapedThreadSegment = (segment: string): boolean => {
+  if (!segment.startsWith(ESCAPED_THREAD_MARKER)) {
+    return false;
+  }
+  const encoded = segment.slice(ESCAPED_THREAD_MARKER.length);
+  if (!encoded.includes('%')) {
+    return false;
+  }
+  try {
+    const decoded = decodeURIComponent(encoded);
+    return threadUsesEscapedSegment(decoded) && encodeThreadId(decoded) === encoded;
+  } catch {
+    return false;
+  }
+};
 
 const decodeEscapedThreadSegment = (segment: string): string | null => {
   if (!isCanonicalEscapedThreadSegment(segment)) {
@@ -49,9 +61,11 @@ const decodeEscapedThreadSegment = (segment: string): string | null => {
 };
 
 const SESSION_MARKER = ':session:';
-const CHECKPOINT_MARKER = ':checkpoint:';
+const CHECKPOINT_PREFIX = 'checkpoint:';
+const CHECKPOINT_MARKER = `:${CHECKPOINT_PREFIX}`;
 const LATEST_SUFFIX = ':__checkpoint_latest';
-const WRITES_MARKER = ':writes:';
+const WRITES_PREFIX = 'writes:';
+const WRITES_MARKER = `:${WRITES_PREFIX}`;
 const MESSAGES_CHANNEL = 'messages';
 const INTERRUPT_CHANNEL = '__interrupt__';
 const RESUME_CHANNEL = '__resume__';
@@ -174,18 +188,16 @@ function writeOf(tail: string): WriteKey | null {
 
 function partsOfBody(threadId: string, body: string): KeyParts | null {
   if (body === LATEST_SUFFIX.slice(1)) {
-    return { threadId, kind: 'latest' };
+    return emptyThreadId({ threadId, kind: 'latest' });
   }
-  const writeAt = body.lastIndexOf(WRITES_MARKER);
-  const checkpointAt = body.lastIndexOf(CHECKPOINT_MARKER);
-  if (writeAt > checkpointAt && writeAt >= 0) {
-    const write = writeOf(body.slice(writeAt + WRITES_MARKER.length));
-    if (write) return { threadId, kind: 'write', write };
+  if (body.startsWith(WRITES_PREFIX)) {
+    const write = writeOf(body.slice(WRITES_PREFIX.length));
+    if (write) return emptyThreadId({ threadId, kind: 'write', write });
   }
-  if (checkpointAt >= 0) {
-    const checkpointId = body.slice(checkpointAt + CHECKPOINT_MARKER.length);
+  if (body.startsWith(CHECKPOINT_PREFIX)) {
+    const checkpointId = body.slice(CHECKPOINT_PREFIX.length);
     if (!checkpointId.includes(':')) {
-      return { threadId, kind: 'checkpoint', checkpointId };
+      return emptyThreadId({ threadId, kind: 'checkpoint', checkpointId });
     }
   }
   return body.length > 0 ? emptyThreadId({ threadId, kind: 'field' }) : null;

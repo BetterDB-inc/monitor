@@ -596,3 +596,91 @@ async def test_delete_removes_both_escaped_and_legacy_keys():
     assert deleted is True
     client.delete.assert_any_await("test:session:@acme%3Abob:step")
     client.delete.assert_any_await("test:session:acme:bob:step")
+
+
+@pytest.mark.asyncio
+async def test_destroy_plain_parent_detects_nested_legacy_child_across_pages():
+    store, client = _make_store()
+    client.scan = AsyncMock(
+        side_effect=[
+            (1, [b"test:session:acme:step", b"test:session:acme:bob:step"]),
+            (0, [b"test:session:acme:bob:__checkpoint_latest"]),
+        ]
+    )
+    pipe = MagicMock()
+    pipe.delete = MagicMock(return_value=pipe)
+    pipe.execute = AsyncMock(return_value=[1])
+    client.pipeline = MagicMock(return_value=pipe)
+
+    await store.destroy_thread("acme")
+
+    deleted_keys = [c.args[0] for c in pipe.delete.call_args_list]
+    assert deleted_keys == ["test:session:acme:step"]
+
+
+@pytest.mark.asyncio
+async def test_destroy_escaped_thread_preserves_nested_legacy_child():
+    store, client = _make_store()
+    client.scan = AsyncMock(
+        side_effect=[
+            (0, [b"test:session:@acme%3Abob:step"]),
+            (
+                0,
+                [
+                    b"test:session:acme:bob:step",
+                    b"test:session:acme:bob:carl:step",
+                    b"test:session:acme:bob:carl:__checkpoint_latest",
+                ],
+            ),
+        ]
+    )
+    pipe = MagicMock()
+    pipe.delete = MagicMock(return_value=pipe)
+    pipe.execute = AsyncMock(return_value=[1, 1])
+    client.pipeline = MagicMock(return_value=pipe)
+
+    await store.destroy_thread("acme:bob")
+
+    deleted_keys = [c.args[0] for c in pipe.delete.call_args_list]
+    assert deleted_keys == ["test:session:@acme%3Abob:step", "test:session:acme:bob:step"]
+
+
+@pytest.mark.asyncio
+async def test_touch_escaped_thread_preserves_nested_legacy_child():
+    store, client = _make_store(default_ttl=300)
+    client.scan = AsyncMock(
+        side_effect=[
+            (0, [b"test:session:@acme%3Abob:step"]),
+            (
+                0,
+                [
+                    b"test:session:acme:bob:step",
+                    b"test:session:acme:bob:carl:step",
+                    b"test:session:acme:bob:carl:__checkpoint_latest",
+                ],
+            ),
+        ]
+    )
+    pipe = MagicMock()
+    pipe.expire = MagicMock(return_value=pipe)
+    pipe.execute = AsyncMock(return_value=[True, True])
+    client.pipeline = MagicMock(return_value=pipe)
+
+    await store.touch("acme:bob")
+
+    touched_keys = [c.args[0] for c in pipe.expire.call_args_list]
+    assert touched_keys == ["test:session:@acme%3Abob:step", "test:session:acme:bob:step"]
+
+
+def test_is_canonical_escaped_thread_segment_checks_round_trip():
+    from betterdb_agent_cache.session_thread_encoding import (
+        is_canonical_escaped_thread_segment,
+    )
+
+    assert is_canonical_escaped_thread_segment("@acme%3Abob") is True
+    assert is_canonical_escaped_thread_segment("@@alice%3A1") is True
+    assert is_canonical_escaped_thread_segment("@%40alice%3A1") is False
+    assert is_canonical_escaped_thread_segment("@alice") is False
+    assert is_canonical_escaped_thread_segment("@acme%3abob") is False
+    assert is_canonical_escaped_thread_segment("@foo%20bar") is False
+    assert is_canonical_escaped_thread_segment("@foo%bar") is False

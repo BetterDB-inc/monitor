@@ -341,9 +341,9 @@ export class CacheApplyDispatcher {
         underlying: err instanceof Error ? err.message : String(err),
       });
     }
-    const scanAndDelete = async (pattern: string): Promise<number> => {
+    const scanAndDelete = async (pattern: string, priorDeleted: number = 0): Promise<number> => {
       try {
-        return await scanAndDeleteOn(primaries, client, pattern);
+        return await scanAndDeleteOn(primaries, client, pattern, priorDeleted);
       } catch (err) {
         throw new ApplyFailedError(proposalId, `SCAN and DEL failed during invalidate: ${reasonOf(err)}`, {
           reason: 'valkey_command_failed',
@@ -374,7 +374,7 @@ export class CacheApplyDispatcher {
         cache.prefix,
         payload.filter_value,
       )) {
-        deleted += await scanAndDelete(pattern);
+        deleted += await scanAndDelete(pattern, deleted);
       }
       return {
         actualAffected: deleted,
@@ -413,6 +413,7 @@ async function scanAndDeleteOn(
   primaries: PrimaryCommands[],
   client: AiKeyWriter,
   pattern: string,
+  priorDeleted: number = 0,
 ): Promise<number> {
   let deleted = 0;
   try {
@@ -436,7 +437,7 @@ async function scanAndDeleteOn(
     }
   } catch (err) {
     throw new Error(
-      `${err instanceof Error ? err.message : err} (${deleted} keys deleted before it)`,
+      `${err instanceof Error ? err.message : err} (${priorDeleted + deleted} keys deleted before it)`,
     );
   }
   return deleted;

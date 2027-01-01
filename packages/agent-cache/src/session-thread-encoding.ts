@@ -19,7 +19,16 @@ export function isCanonicalEscapedThreadSegment(segment: string): boolean {
   if (!segment.startsWith(ESCAPED_THREAD_MARKER)) {
     return false;
   }
-  return segment.slice(ESCAPED_THREAD_MARKER.length).includes('%');
+  const encoded = segment.slice(ESCAPED_THREAD_MARKER.length);
+  if (!encoded.includes('%')) {
+    return false;
+  }
+  try {
+    const decoded = decodeURIComponent(encoded);
+    return threadUsesEscapedSegment(decoded) && encodeThreadId(decoded) === encoded;
+  } catch {
+    return false;
+  }
 }
 
 export function decodeEscapedThreadSegment(segment: string): string | null {
@@ -102,9 +111,6 @@ export function nestedLegacyChildSegmentsInBatch(
   name: string,
   parentThreadId: string,
 ): Set<string> {
-  if (threadUsesEscapedSegment(parentThreadId)) {
-    return new Set();
-  }
   const children = nestedChildSegmentsFromEncodedKeys(keys, name, parentThreadId);
   for (const child of nestedChildSegmentsFromPlainReservedTails(keys, name, parentThreadId)) {
     children.add(child);
@@ -142,20 +148,10 @@ export function keyBelongsToThread(
   threadId: string,
   nestedChildren: ReadonlySet<string>,
 ): boolean {
-  const escapedPrefix = sessionPrefixForThread(name, threadId);
-  if (key.startsWith(escapedPrefix)) {
-    if (threadUsesEscapedSegment(threadId)) {
-      return true;
-    }
-    return isDirectLegacyFieldKey(key, name, threadId, nestedChildren);
-  }
-  if (threadUsesEscapedSegment(threadId) && key.startsWith(legacyThreadPrefix(name, threadId))) {
+  if (threadUsesEscapedSegment(threadId) && key.startsWith(sessionPrefixForThread(name, threadId))) {
     return true;
   }
-  if (!threadUsesEscapedSegment(threadId) && isDirectLegacyFieldKey(key, name, threadId, nestedChildren)) {
-    return true;
-  }
-  return false;
+  return isDirectLegacyFieldKey(key, name, threadId, nestedChildren);
 }
 
 export function fieldScanPrefixes(
@@ -176,17 +172,15 @@ export function fieldFromSessionKey(
   threadId: string,
   nestedChildren: ReadonlySet<string>,
 ): string | null {
-  const escapedPrefix = sessionPrefixForThread(name, threadId);
-  if (key.startsWith(escapedPrefix)) {
-    return key.slice(escapedPrefix.length);
+  if (threadUsesEscapedSegment(threadId)) {
+    const escapedPrefix = sessionPrefixForThread(name, threadId);
+    if (key.startsWith(escapedPrefix)) {
+      return key.slice(escapedPrefix.length);
+    }
   }
   const legacyPrefix = legacyThreadPrefix(name, threadId);
-  if (key.startsWith(legacyPrefix)) {
+  if (key.startsWith(legacyPrefix) && isDirectLegacyFieldKey(key, name, threadId, nestedChildren)) {
     return key.slice(legacyPrefix.length);
-  }
-  const plainPrefix = `${name}:session:${threadId}:`;
-  if (key.startsWith(plainPrefix) && isDirectLegacyFieldKey(key, name, threadId, nestedChildren)) {
-    return key.slice(plainPrefix.length);
   }
   return null;
 }

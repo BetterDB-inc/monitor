@@ -20,7 +20,16 @@ def thread_id_segment(thread_id: str) -> str:
 def is_canonical_escaped_thread_segment(segment: str) -> bool:
     if not segment.startswith(_ESCAPED_THREAD_MARKER):
         return False
-    return "%" in segment[len(_ESCAPED_THREAD_MARKER) :]
+    encoded = segment[len(_ESCAPED_THREAD_MARKER) :]
+    if "%" not in encoded:
+        return False
+    from urllib.parse import unquote
+
+    try:
+        decoded = unquote(encoded, errors="strict")
+    except Exception:
+        return False
+    return thread_uses_escaped_segment(decoded) and encode_thread_id(decoded) == encoded
 
 
 def decode_escaped_thread_segment(segment: str) -> str | None:
@@ -99,8 +108,6 @@ def _nested_child_segments_from_plain_reserved_tails(
 def nested_legacy_child_segments_in_batch(
     keys: list[str], name: str, parent_thread_id: str
 ) -> set[str]:
-    if thread_uses_escaped_segment(parent_thread_id):
-        return set()
     children = _nested_child_segments_from_encoded_keys(keys, name, parent_thread_id)
     children |= _nested_child_segments_from_plain_reserved_tails(keys, name, parent_thread_id)
     return children
@@ -126,20 +133,11 @@ def is_direct_legacy_field_key(
 def key_belongs_to_thread(
     key: str, name: str, thread_id: str, nested_children: set[str]
 ) -> bool:
-    escaped_prefix = session_prefix_for_thread(name, thread_id)
-    if key.startswith(escaped_prefix):
-        if thread_uses_escaped_segment(thread_id):
-            return True
-        return is_direct_legacy_field_key(key, name, thread_id, nested_children)
     if thread_uses_escaped_segment(thread_id) and key.startswith(
-        legacy_thread_prefix(name, thread_id)
+        session_prefix_for_thread(name, thread_id)
     ):
         return True
-    if not thread_uses_escaped_segment(thread_id) and is_direct_legacy_field_key(
-        key, name, thread_id, nested_children
-    ):
-        return True
-    return False
+    return is_direct_legacy_field_key(key, name, thread_id, nested_children)
 
 
 def field_scan_prefixes(name: str, thread_id: str, field_prefix: str) -> list[str]:
@@ -152,17 +150,15 @@ def field_scan_prefixes(name: str, thread_id: str, field_prefix: str) -> list[st
 def field_from_session_key(
     key: str, name: str, thread_id: str, nested_children: set[str]
 ) -> str | None:
-    escaped_prefix = session_prefix_for_thread(name, thread_id)
-    if key.startswith(escaped_prefix):
-        return key[len(escaped_prefix) :]
+    if thread_uses_escaped_segment(thread_id):
+        escaped_prefix = session_prefix_for_thread(name, thread_id)
+        if key.startswith(escaped_prefix):
+            return key[len(escaped_prefix) :]
     legacy_prefix = legacy_thread_prefix(name, thread_id)
-    if key.startswith(legacy_prefix):
-        return key[len(legacy_prefix) :]
-    plain_prefix = f"{name}:session:{thread_id}:"
-    if key.startswith(plain_prefix) and is_direct_legacy_field_key(
+    if key.startswith(legacy_prefix) and is_direct_legacy_field_key(
         key, name, thread_id, nested_children
     ):
-        return key[len(plain_prefix) :]
+        return key[len(legacy_prefix) :]
     return None
 
 

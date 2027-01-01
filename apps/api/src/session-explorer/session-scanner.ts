@@ -32,6 +32,7 @@ interface ScanOutcome {
   keys: string[];
   exhausted: boolean;
   overflowed: boolean;
+  pagesScanned: number;
 }
 
 interface NodeKeys {
@@ -87,7 +88,7 @@ async function scanNode(
       keys.push(key);
     }
   } while (cursor !== '0' && !overflowed && scanned < pages);
-  return { keys, exhausted: cursor === '0' && !overflowed, overflowed };
+  return { keys, exhausted: cursor === '0' && !overflowed, overflowed, pagesScanned: scanned };
 }
 
 async function scanAll(
@@ -95,24 +96,33 @@ async function scanAll(
   pattern: string,
   limits: ScanLimits,
   accept: KeyFilter = acceptAll,
+  seen: Set<string> = new Set<string>(),
+  remainingPagesByRoute?: Map<ReadableRoute, number>,
 ): Promise<ScanAllOutcome> {
   const nodes: NodeKeys[] = [];
-  const seen = new Set<string>();
   let scannedKeys = 0;
   let truncated = false;
   const failed = new Set<PrimaryRoute>();
   let lastError: unknown;
 
   for (const route of routes) {
+    const pageLimit = remainingPagesByRoute?.get(route) ?? limits.pages;
+    if (pageLimit <= 0) {
+      truncated = true;
+      continue;
+    }
     try {
-      const { keys, exhausted, overflowed } = await scanNode(
+      const { keys, exhausted, overflowed, pagesScanned } = await scanNode(
         route,
         pattern,
         limits.keyCap - scannedKeys,
-        limits.pages,
+        pageLimit,
         accept,
         seen,
       );
+      if (remainingPagesByRoute) {
+        remainingPagesByRoute.set(route, Math.max(0, pageLimit - pagesScanned));
+      }
       scannedKeys += keys.length;
       nodes.push({ route, keys });
       truncated ||= !exhausted;
@@ -270,23 +280,47 @@ export async function keysForSessionOn(
     lookup && 'matches' in lookup ? lookup.matches : [lookup?.match ?? pattern];
 
   const allKeys: string[] = [];
+  const seen = new Set<string>();
+  const readableRoutes = readable(primaries);
+  const remainingPagesByRoute = new Map<ReadableRoute, number>(
+    readableRoutes.map((route) => [route, pages]),
+  );
+  let remainingKeys = keyCap;
   let truncated = false;
   const failed = new Set(unreadable(primaries));
+  let succeededPatterns = 0;
+  let lastError: unknown;
 
   for (const matchPattern of matchPatterns) {
-    const scan = await scanAll(
-      readable(primaries),
-      matchPattern,
-      { keyCap, pages },
-      (key) => preset.sessionIdOf(key) === sessionId && (!lookup || globMatches(pattern, key)),
-    );
-    allKeys.push(...scan.nodes.flatMap(({ keys }) => keys));
-    truncated = truncated || scan.truncated;
-    for (const route of scan.failed) failed.add(route);
+    if (remainingKeys <= 0) {
+      truncated = true;
+      break;
+    }
+    try {
+      const scan = await scanAll(
+        readableRoutes,
+        matchPattern,
+        { keyCap: remainingKeys, pages },
+        (key) => preset.sessionIdOf(key) === sessionId && (!lookup || globMatches(pattern, key)),
+        seen,
+        remainingPagesByRoute,
+      );
+      succeededPatterns++;
+      const batchKeys = scan.nodes.flatMap(({ keys }) => keys);
+      allKeys.push(...batchKeys);
+      remainingKeys -= scan.scannedKeys;
+      truncated = truncated || scan.truncated;
+      for (const route of scan.failed) failed.add(route);
+    } catch (err) {
+      lastError = err;
+      for (const route of readableRoutes) failed.add(route);
+    }
   }
 
+  if (succeededPatterns === 0 && lastError !== undefined) throw lastError;
+
   return {
-    keys: [...new Set(allKeys)],
+    keys: allKeys,
     truncated,
     failed: union(unreadable(primaries), failed),
   };

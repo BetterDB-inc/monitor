@@ -298,17 +298,14 @@ describe('SessionStore', () => {
           'test_ac:session:thread-1:writes:cp-1|task-1|b|0',
         ]]);
 
-      const mockGetPipeline1 = {
+      const mockGetPipeline = {
         get: vi.fn().mockReturnThis(),
-        exec: vi.fn().mockResolvedValue([[null, '"val-a"']]),
+        exec: vi.fn().mockResolvedValue([
+          [null, '"val-a"'],
+          [null, '"val-b"'],
+        ]),
       };
-      const mockGetPipeline2 = {
-        get: vi.fn().mockReturnThis(),
-        exec: vi.fn().mockResolvedValue([[null, '"val-b"']]),
-      };
-      (client.pipeline as ReturnType<typeof vi.fn>)
-        .mockReturnValueOnce(mockGetPipeline1)
-        .mockReturnValueOnce(mockGetPipeline2);
+      (client.pipeline as ReturnType<typeof vi.fn>).mockReturnValueOnce(mockGetPipeline);
 
       const result = await store.scanFieldsByPrefix('thread-1', 'writes:cp-1|');
 
@@ -647,6 +644,113 @@ describe('SessionStore', () => {
 
       const all = await store.getAll('acme:bob');
       expect(all).toEqual({ step: 'new' });
+    });
+
+    it('preserves inherited Object property names like constructor and toString in getAll and scanFieldsByPrefix', async () => {
+      (client.scan as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+        '0',
+        ['test_ac:session:thread-1:constructor', 'test_ac:session:thread-1:toString'],
+      ]);
+      const mockGetPipeline = {
+        get: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([[null, 'c'], [null, 's']]),
+      };
+      const mockExpPipeline = {
+        expire: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([]),
+      };
+      (client.pipeline as ReturnType<typeof vi.fn>)
+        .mockReturnValueOnce(mockGetPipeline)
+        .mockReturnValueOnce(mockExpPipeline);
+
+      const all = await store.getAll('thread-1');
+      expect(all.constructor).toBe('c');
+      expect(all.toString).toBe('s');
+      expect(Object.hasOwn(all, 'constructor')).toBe(true);
+      expect(Object.hasOwn(all, 'toString')).toBe(true);
+
+      (client.scan as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+        '0',
+        ['test_ac:session:thread-1:toString'],
+      ]);
+      const prefixGetPipeline = {
+        get: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([[null, 's']]),
+      };
+      (client.pipeline as ReturnType<typeof vi.fn>).mockReturnValueOnce(prefixGetPipeline);
+
+      const prefixed = await store.scanFieldsByPrefix('thread-1', 'to');
+      expect(Object.hasOwn(prefixed, 'toString')).toBe(true);
+      expect(prefixed.toString).toBe('s');
+    });
+
+    it('preserves literal dollar-sign prefixes in scanFieldsByPrefix MATCH patterns', async () => {
+      (client.scan as ReturnType<typeof vi.fn>).mockResolvedValue(['0', []]);
+
+      await store.scanFieldsByPrefix('acme', '$&');
+      expect(client.scan).toHaveBeenCalledWith(
+        '0',
+        'MATCH',
+        'test_ac:session:acme:$&*',
+        'COUNT',
+        100,
+      );
+
+      (client.scan as ReturnType<typeof vi.fn>).mockClear();
+      await store.scanFieldsByPrefix('acme', 'x$$y');
+      expect(client.scan).toHaveBeenCalledWith(
+        '0',
+        'MATCH',
+        'test_ac:session:acme:x$$y*',
+        'COUNT',
+        100,
+      );
+    });
+
+    it('detects nested legacy threads across separate SCAN pages before destroying parent', async () => {
+      (client.scan as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce(['1', ['test_ac:session:acme:step', 'test_ac:session:acme:bob:step']])
+        .mockResolvedValueOnce(['0', ['test_ac:session:acme:bob:__checkpoint_latest']]);
+      const mockDelPipeline = {
+        del: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([[null, 1]]),
+      };
+      (client.pipeline as ReturnType<typeof vi.fn>).mockReturnValue(mockDelPipeline);
+
+      await store.destroyThread('acme');
+
+      expect(mockDelPipeline.del).toHaveBeenCalledWith('test_ac:session:acme:step');
+      expect(mockDelPipeline.del).not.toHaveBeenCalledWith('test_ac:session:acme:bob:step');
+      expect(mockDelPipeline.del).not.toHaveBeenCalledWith(
+        'test_ac:session:acme:bob:__checkpoint_latest',
+      );
+    });
+
+    it('does not delete nested legacy child keys when destroying an escaped thread id', async () => {
+      (client.scan as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce(['0', ['test_ac:session:@acme%3Abob:step']])
+        .mockResolvedValueOnce([
+          '0',
+          [
+            'test_ac:session:acme:bob:step',
+            'test_ac:session:acme:bob:carl:step',
+            'test_ac:session:acme:bob:carl:__checkpoint_latest',
+          ],
+        ]);
+      const mockDelPipeline = {
+        del: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([[null, 1], [null, 1]]),
+      };
+      (client.pipeline as ReturnType<typeof vi.fn>).mockReturnValue(mockDelPipeline);
+
+      await store.destroyThread('acme:bob');
+
+      expect(mockDelPipeline.del).toHaveBeenCalledWith('test_ac:session:@acme%3Abob:step');
+      expect(mockDelPipeline.del).toHaveBeenCalledWith('test_ac:session:acme:bob:step');
+      expect(mockDelPipeline.del).not.toHaveBeenCalledWith('test_ac:session:acme:bob:carl:step');
+      expect(mockDelPipeline.del).not.toHaveBeenCalledWith(
+        'test_ac:session:acme:bob:carl:__checkpoint_latest',
+      );
     });
   });
 });

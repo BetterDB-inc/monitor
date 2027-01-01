@@ -259,16 +259,35 @@ export class SessionStore {
 
         const result: Record<string, string> = {};
         const ttl = this.tierTtl ?? this.defaultTtl;
+        const scannedEntries: Array<{ key: string; nodeClient: Valkey }> = [];
 
-        const collectKeys = async (pattern: string) => {
-        await clusterScan(this.client, pattern, async (keys, nodeClient) => {
-          const nestedChildren = nestedLegacyChildSegmentsInBatch(keys, this.name, threadId);
-          const ownedKeys = keys.filter((key) =>
-            keyBelongsToThread(key, this.name, threadId, nestedChildren),
-          );
-          if (ownedKeys.length === 0) {
-            return;
+        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
+          await clusterScan(this.client, pattern, async (keys, nodeClient) => {
+            for (const key of keys) {
+              scannedEntries.push({ key, nodeClient });
+            }
+          });
+        }
+
+        const nestedChildren = nestedLegacyChildSegmentsInBatch(
+          scannedEntries.map((entry) => entry.key),
+          this.name,
+          threadId,
+        );
+        const byNode = new Map<Valkey, string[]>();
+        for (const { key, nodeClient } of scannedEntries) {
+          if (!keyBelongsToThread(key, this.name, threadId, nestedChildren)) {
+            continue;
           }
+          const list = byNode.get(nodeClient);
+          if (list) {
+            list.push(key);
+          } else {
+            byNode.set(nodeClient, [key]);
+          }
+        }
+
+        for (const [nodeClient, ownedKeys] of byNode) {
           const getPipeline = nodeClient.pipeline();
           for (const key of ownedKeys) getPipeline.get(key);
 
@@ -284,7 +303,7 @@ export class SessionStore {
             const [err, value] = getResults[i];
             if (err || value === null) continue;
             const field = fieldFromSessionKey(ownedKeys[i], this.name, threadId, nestedChildren);
-            if (field === null || field in result) continue;
+            if (field === null || Object.hasOwn(result, field)) continue;
             result[field] = value;
             keysToRefresh.push(ownedKeys[i]);
           }
@@ -298,11 +317,6 @@ export class SessionStore {
               // TTL refresh failure should not break the read
             }
           }
-        });
-        };
-
-        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
-          await collectKeys(pattern);
         }
 
         span.setAttribute('cache.field_count', Object.keys(result).length);
@@ -326,40 +340,58 @@ export class SessionStore {
     const result: Record<string, string> = {};
 
     const patterns = scanPatternsForThread(this.name, threadId, escapeGlobPattern).map((p) =>
-      p.replace(/:\*$/, `:${escapeGlobPattern(fieldPrefix)}*`),
+      p.replace(/:\*$/, () => `:${escapeGlobPattern(fieldPrefix)}*`),
     );
-
-    const collect = async (pattern: string) => {
-      await clusterScan(this.client, pattern, async (keys, nodeClient) => {
-        const nestedChildren = nestedLegacyChildSegmentsInBatch(keys, this.name, threadId);
-        const ownedKeys = keys.filter((key) =>
-          fieldScanPrefixes(this.name, threadId, fieldPrefix).some((prefix) => key.startsWith(prefix)),
-        );
-        if (ownedKeys.length === 0) {
-          return;
-        }
-        const pipeline = nodeClient.pipeline();
-        for (const key of ownedKeys) pipeline.get(key);
-
-        let getResults: Array<[Error | null, string | null]>;
-        try {
-          getResults = await pipeline.exec() as Array<[Error | null, string | null]>;
-        } catch (err) {
-          throw new ValkeyCommandError('GET', err);
-        }
-
-        for (let i = 0; i < ownedKeys.length; i++) {
-          const [err, value] = getResults[i];
-          if (err || value === null) continue;
-          const field = fieldFromSessionKey(ownedKeys[i], this.name, threadId, nestedChildren);
-          if (field === null || !field.startsWith(fieldPrefix) || field in result) continue;
-          result[field] = value;
-        }
-      });
-    };
+    const prefixes = fieldScanPrefixes(this.name, threadId, fieldPrefix);
+    const scannedEntries: Array<{ key: string; nodeClient: Valkey }> = [];
 
     for (const pattern of patterns) {
-      await collect(pattern);
+      await clusterScan(this.client, pattern, async (keys, nodeClient) => {
+        for (const key of keys) {
+          scannedEntries.push({ key, nodeClient });
+        }
+      });
+    }
+
+    const nestedChildren = nestedLegacyChildSegmentsInBatch(
+      scannedEntries.map((entry) => entry.key),
+      this.name,
+      threadId,
+    );
+    const byNode = new Map<Valkey, string[]>();
+    for (const { key, nodeClient } of scannedEntries) {
+      if (
+        !prefixes.some((prefix) => key.startsWith(prefix)) ||
+        !keyBelongsToThread(key, this.name, threadId, nestedChildren)
+      ) {
+        continue;
+      }
+      const list = byNode.get(nodeClient);
+      if (list) {
+        list.push(key);
+      } else {
+        byNode.set(nodeClient, [key]);
+      }
+    }
+
+    for (const [nodeClient, ownedKeys] of byNode) {
+      const pipeline = nodeClient.pipeline();
+      for (const key of ownedKeys) pipeline.get(key);
+
+      let getResults: Array<[Error | null, string | null]>;
+      try {
+        getResults = await pipeline.exec() as Array<[Error | null, string | null]>;
+      } catch (err) {
+        throw new ValkeyCommandError('GET', err);
+      }
+
+      for (let i = 0; i < ownedKeys.length; i++) {
+        const [err, value] = getResults[i];
+        if (err || value === null) continue;
+        const field = fieldFromSessionKey(ownedKeys[i], this.name, threadId, nestedChildren);
+        if (field === null || !field.startsWith(fieldPrefix) || Object.hasOwn(result, field)) continue;
+        result[field] = value;
+      }
     }
 
     return result;
@@ -385,16 +417,37 @@ export class SessionStore {
         span.setAttribute('cache.thread_id', threadId);
 
         let deletedCount = 0;
+        const scannedEntries: Array<{ key: string; nodeClient: Valkey }> = [];
 
-        const deleteKeys = async (pattern: string) => {
-        await clusterScan(this.client, pattern, async (keys, nodeClient) => {
-          const nestedChildren = nestedLegacyChildSegmentsInBatch(keys, this.name, threadId);
-          const ownedKeys = keys.filter((key) =>
-            keyBelongsToThread(key, this.name, threadId, nestedChildren),
-          );
-          if (ownedKeys.length === 0) {
-            return;
+        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
+          await clusterScan(this.client, pattern, async (keys, nodeClient) => {
+            for (const key of keys) {
+              scannedEntries.push({ key, nodeClient });
+            }
+          });
+        }
+
+        const nestedChildren = nestedLegacyChildSegmentsInBatch(
+          scannedEntries.map((entry) => entry.key),
+          this.name,
+          threadId,
+        );
+        const byNode = new Map<Valkey, string[]>();
+        const seen = new Set<string>();
+        for (const { key, nodeClient } of scannedEntries) {
+          if (seen.has(key) || !keyBelongsToThread(key, this.name, threadId, nestedChildren)) {
+            continue;
           }
+          seen.add(key);
+          const list = byNode.get(nodeClient);
+          if (list) {
+            list.push(key);
+          } else {
+            byNode.set(nodeClient, [key]);
+          }
+        }
+
+        for (const [nodeClient, ownedKeys] of byNode) {
           const pipeline = nodeClient.pipeline();
           for (const key of ownedKeys) pipeline.del(key);
           let delResults: Array<[Error | null, number]>;
@@ -407,11 +460,6 @@ export class SessionStore {
             if (err) throw new ValkeyCommandError('DEL', err);
             deletedCount += count ?? 0;
           }
-        });
-        };
-
-        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
-          await deleteKeys(pattern);
         }
 
         // Decrement active sessions gauge
@@ -459,16 +507,37 @@ export class SessionStore {
         }
 
         let touchedCount = 0;
+        const scannedEntries: Array<{ key: string; nodeClient: Valkey }> = [];
 
-        const touchKeys = async (pattern: string) => {
-        await clusterScan(this.client, pattern, async (keys, nodeClient) => {
-          const nestedChildren = nestedLegacyChildSegmentsInBatch(keys, this.name, threadId);
-          const ownedKeys = keys.filter((key) =>
-            keyBelongsToThread(key, this.name, threadId, nestedChildren),
-          );
-          if (ownedKeys.length === 0) {
-            return;
+        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
+          await clusterScan(this.client, pattern, async (keys, nodeClient) => {
+            for (const key of keys) {
+              scannedEntries.push({ key, nodeClient });
+            }
+          });
+        }
+
+        const nestedChildren = nestedLegacyChildSegmentsInBatch(
+          scannedEntries.map((entry) => entry.key),
+          this.name,
+          threadId,
+        );
+        const byNode = new Map<Valkey, string[]>();
+        const seen = new Set<string>();
+        for (const { key, nodeClient } of scannedEntries) {
+          if (seen.has(key) || !keyBelongsToThread(key, this.name, threadId, nestedChildren)) {
+            continue;
           }
+          seen.add(key);
+          const list = byNode.get(nodeClient);
+          if (list) {
+            list.push(key);
+          } else {
+            byNode.set(nodeClient, [key]);
+          }
+        }
+
+        for (const [nodeClient, ownedKeys] of byNode) {
           const pipeline = nodeClient.pipeline();
           for (const key of ownedKeys) pipeline.expire(key, ttl);
           try {
@@ -482,11 +551,6 @@ export class SessionStore {
           } catch (err) {
             throw new ValkeyCommandError('EXPIRE', err);
           }
-        });
-        };
-
-        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
-          await touchKeys(pattern);
         }
 
         span.setAttribute('cache.touched_count_approx', touchedCount);
