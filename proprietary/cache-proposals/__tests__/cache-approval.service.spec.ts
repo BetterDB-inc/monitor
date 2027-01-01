@@ -189,6 +189,26 @@ describe('CacheProposalService.approve', () => {
     await expect(proposeThreshold(h)).resolves.toEqual(expect.any(String));
   });
 
+  it.each(['approved', 'edited_and_approved'])(
+    'still applies when the %s audit cannot be written',
+    async (eventType) => {
+      const h = buildHarness();
+      const id = await proposeThreshold(h);
+      const append = h.storage.appendCacheProposalAudit.bind(h.storage);
+      jest.spyOn(h.storage, 'appendCacheProposalAudit').mockImplementation(async (input) => {
+        if (input.event_type === eventType) throw new Error('storage is down');
+        return append(input);
+      });
+      const input = { proposalId: id, actor: 'user-1', actorSource: 'ui' as const };
+      const result =
+        eventType === 'approved'
+          ? await h.service.approve(input)
+          : await h.service.editAndApprove({ ...input, edits: { newThreshold: 0.9 } });
+      expect(result.proposal.status).toBe('applied');
+      expect(h.dispatcher.calls.length).toBe(1);
+    },
+  );
+
   it('records actor_source = "mcp" on audit', async () => {
     const h = buildHarness();
     const id = await proposeThreshold(h);

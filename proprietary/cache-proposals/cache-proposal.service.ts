@@ -602,7 +602,7 @@ export class CacheProposalService {
       const reread = await this.storage.getCacheProposal(input.proposalId);
       throw new ProposalNotPendingError(input.proposalId, reread?.status ?? 'unknown');
     }
-    await this.appendAudit({
+    await this.auditApproval({
       proposalId: approved.id,
       eventType: 'edited_and_approved',
       eventPayload: { edits: input.edits },
@@ -670,7 +670,7 @@ export class CacheProposalService {
       }
       throw new ProposalNotPendingError(input.proposalId, reread?.status ?? 'unknown');
     }
-    await this.appendAudit({
+    await this.auditApproval({
       proposalId: approved.id,
       eventType: 'approved',
       eventPayload: null,
@@ -715,6 +715,20 @@ export class CacheProposalService {
       throw new ProposalExpiredError(proposalId, existing.expires_at);
     }
     return existing;
+  }
+
+  // A failure is logged, not thrown: the proposal is approved by now, and no
+  // other call applies it.
+  private async auditApproval(
+    args: Parameters<CacheProposalService['appendAudit']>[0],
+  ): Promise<void> {
+    try {
+      await this.appendAudit(args);
+    } catch (err) {
+      this.logger.error(
+        `Failed to write ${args.eventType} audit for proposal ${args.proposalId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private async appendAudit(args: {

@@ -247,7 +247,7 @@ Apart from `ACL LOG RESET` (see above) and `SENTINEL CONFIG SET` (see [Sentinel]
 | `BGSAVE` | Approving a **Retry a failed snapshot** action, only with `BETTERDB_PERSISTENCE_ACTIONS=true` (see [Actions](actions.md#retry-a-failed-snapshot)) |
 | `CONFIG SET`, `CONFIG REWRITE` | Approving or reverting an **Apply a recommended config change** action, only with `BETTERDB_CONFIG_ACTIONS=true` (see [Actions](actions.md)). `CONFIG REWRITE` only when you ask for the file to be written |
 | `CONFIG SET` | Approving or reverting **Set the node back** on a **Fix drift the Valkey operator reports** action, only with `BETTERDB_CONFIG_ACTIONS=true` (see [Actions](actions.md#fix-drift-the-valkey-operator-reports)) |
-| `HSET`, `LPUSH`, `LTRIM`, `DEL` on cache keys | Approving a semantic-cache or agent-cache proposal. `LTRIM` caps the tuning history; without it the history list keeps growing. On a cluster the user needs them on every primary, with `SCAN` and `PING` for an invalidation, which lists each primary's keys and first checks that each answers. |
+| `HSET`, `LPUSH`, `LTRIM`, `DEL` on cache keys | Approving a semantic-cache or agent-cache proposal. `LTRIM` caps the tuning history; without it the history list keeps growing. On a cluster the user needs them on every primary, with `SCAN`, `PING` and `CLUSTER NODES` for an invalidation, which lists each primary's keys, first checks that each answers, and notices slots that moved meanwhile. |
 | `DEL` on memory keys | Approving an agent memory forget proposal. On a cluster, on every primary, with `PING` for a forget by scope, which first checks that each primary answers. |
 | Anything you type | The CLI terminal. Safe mode blocks dangerous commands unless `BETTERDB_UNSAFE_CLI=true`. |
 

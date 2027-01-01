@@ -56,7 +56,7 @@ export class AgentConnectionNotSupportedError extends CacheProposalError {
   constructor() {
     super(
       'AGENT_CONNECTION_NOT_SUPPORTED',
-      'AI caches are not supported on a connection through an agent',
+      'The MCP cache tools and cache proposals do not work on a connection through an agent',
     );
     this.name = 'AgentConnectionNotSupportedError';
   }

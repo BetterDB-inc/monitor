@@ -528,7 +528,7 @@ describe('CacheProposalService — readCurrentThreshold reads dispatcher-written
 });
 
 describe('cache proposals on a connection through an agent', () => {
-  const MESSAGE = 'AI caches are not supported on a connection through an agent';
+  const MESSAGE = 'The MCP cache tools and cache proposals do not work on a connection through an agent';
   const registry = {
     getConfig: () => ({ host: 'agent' }),
     get: () => ({
