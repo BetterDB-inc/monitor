@@ -29,6 +29,42 @@ except ImportError:
 if TYPE_CHECKING:
     from ..semantic_cache import SemanticCache
 
+# Finish reasons, as providers spell them, of a reply that was cut off, blocked, or
+# waits for a tool.
+_UNFINISHED_REASONS = frozenset({
+    "length",
+    "max_tokens",
+    "max_output_tokens",
+    "model_context_window_exceeded",
+    "content_filter",
+    "content_filtered",
+    "guardrail_intervened",
+    "safety",
+    "refusal",
+    "tool_calls",
+    "tool_use",
+    "function_call",
+    "pause_turn",
+})
+
+
+def _is_finished_answer(generation: Any) -> bool:
+    """LangChain offers every reply to its cache, also one that calls a tool.
+
+    An entry holds text only, so a hit on such a reply would drop the call.
+    """
+    message = getattr(generation, "message", None)
+    if getattr(message, "tool_calls", None) or getattr(message, "invalid_tool_calls", None):
+        return False
+    info = {
+        **(getattr(message, "response_metadata", None) or {}),
+        **(getattr(generation, "generation_info", None) or {}),
+    }
+    reason = info.get("finish_reason") or info.get("stop_reason") or info.get("finishReason")
+    if info.get("status") == "incomplete":
+        return False
+    return not (isinstance(reason, str) and reason.lower() in _UNFINISHED_REASONS)
+
 
 class BetterDBSemanticCache(BaseCache):
     """LangChain BaseCache backed by SemanticCache.
@@ -81,6 +117,8 @@ class BetterDBSemanticCache(BaseCache):
         self, prompt: str, llm_string: str, return_val: Sequence[Any]
     ) -> None:
         await self._ensure_initialized()
+        if not all(_is_finished_answer(g) for g in return_val):
+            return
         text = "".join(
             g.text if hasattr(g, "text") else (g.get("text", "") if isinstance(g, dict) else "")
             for g in return_val

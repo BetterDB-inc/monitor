@@ -224,6 +224,10 @@ Cost savings scale with the model. Observed values from live examples:
 | `@betterdb/semantic-cache/llamaindex` | `prepareSemanticParams` | LlamaIndex ChatMessage[] |
 | `@betterdb/semantic-cache/langgraph` | `BetterDBSemanticStore` | LangGraph BaseStore |
 
+The LangChain cache and the AI SDK middleware store finished text answers only. A reply that calls a
+tool, was cut off or was blocked is never cached, and the middleware also leaves the steps of a tool
+loop to the model, because the key is the user's text and does not contain the tool's result.
+
 ## Embedding Helpers
 
 | Import | Default model | Dimensions |

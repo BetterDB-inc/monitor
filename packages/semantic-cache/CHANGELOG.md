@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The AI SDK middleware and the LangChain adapter only store finished
+  answers.** Both cached the text of any reply, also when the model was about
+  to call a tool, was cut off by the token limit or was blocked. A hit then
+  returned "Let me check the weather." as the final answer, without the tool
+  call. Because every step of an AI SDK tool loop has the same user text, even
+  the first run on an empty cache ended that way.
+- The AI SDK middleware no longer looks up or stores a step that follows a tool
+  result: the key is the user's text and does not contain that result. Pass
+  `extractPrompt` to decide this yourself.
+- The AI SDK middleware stores all text parts of a reply, not only the first,
+  and a hit reports `finishReason: 'stop'` and zero usage on AI SDK 6 and 7,
+  where both were `undefined`.
+
 ## [0.15.0] - 2026-12-18
 
 ### Added
