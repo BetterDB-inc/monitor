@@ -197,13 +197,16 @@ Spot-checks the target after migration to verify data integrity.
 Steps:
 
 1. **Key count** — `DBSIZE` on both sides. Computes discrepancy percentage.
-2. **Sample validation** — SCAN ~500 random keys and compare type + value.
-   Large keys (>100 elements) are compared by element count only to avoid
-   timeouts.
+2. **Sample validation** — SCAN ~500 random keys and compare type + value,
+   and whether the key has a TTL on both sides. The remaining time is not
+   compared, because it changes between the two reads. The TTL check is skipped
+   when either side denies `PTTL` with `NOPERM`. For large keys (>100 elements)
+   the element count is compared instead of the values, to avoid timeouts.
 3. **Baseline comparison** (optional) — If a migration start time is provided
    and BetterDB has >= 5 pre-migration memory snapshots, compares opsPerSec,
    usedMemory, fragmentation ratio, and CPU usage against the pre-migration
-   baseline.
+   baseline. The result is shown for information and does not count as an issue:
+   before cutover the target has no application traffic to compare.
 
 A validation **passes** when the issue count is 0 and the key count discrepancy
 is below 1%.

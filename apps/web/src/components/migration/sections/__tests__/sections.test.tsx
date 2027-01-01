@@ -215,6 +215,7 @@ describe('BaselineSection', () => {
     expect(screen.getByText('Used Memory')).toBeDefined();
     expect(screen.getByText('Mem Fragmentation')).toBeDefined();
     expect(screen.getByText('CPU Sys')).toBeDefined();
+    expect(screen.getByText('120.50%')).toBeDefined();
   });
 
   it('should render info tooltip icons for each metric', () => {

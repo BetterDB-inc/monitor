@@ -85,7 +85,7 @@ export function targetLacksHfeError(fieldCount: number): Error {
  */
 export async function callHfeForKey(
   client: Valkey,
-  key: string,
+  key: string | Buffer,
   command: string,
   ...args: (string | Buffer)[]
 ): Promise<unknown> {
