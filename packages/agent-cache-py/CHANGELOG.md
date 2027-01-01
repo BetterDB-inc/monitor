@@ -10,6 +10,40 @@
 - Responses that do not end the turn (`end_turn=False`, a `checkpoint_reason`, or
   a terminal event the SDK rejected) are no longer stored. A cache hit lost that
   decision and ended the run with the progress message as its final output.
+- **`BetterDBSaver` no longer drops LangGraph messages.** State was saved with `json.dumps`
+  and every value it could not encode was silently removed: `HumanMessage` / `AIMessage`,
+  Pydantic models, dataclasses, `datetime`, `bytes`. A graph with `MessagesState` forgot the
+  whole conversation between turns. State now goes through the saver's `serde`
+  (`JsonPlusSerializer`), as in LangGraph's own savers.
+- **A subgraph keeps its checkpoints apart from its parent's.** `checkpoint_ns` was ignored,
+  so a subgraph overwrote the thread's latest checkpoint and resuming after an interrupt
+  inside it lost the answer. `alist()` honours `checkpoint_ns`.
+- Interrupts are kept, so `aget_state(...).tasks[i].interrupts` is no longer empty;
+  `aput_writes()` accepts `task_path`; pending writes come back in the order a live run
+  applies them; `alist()` applies `limit` after `filter`.
+- `alist(before=...)` returns the checkpoints older than the given id, also when that
+  checkpoint is in another namespace. Replaying a parent graph restores its subgraphs.
+- Checkpoint metadata includes the config's metadata and configurable keys (`user_id`,
+  `run_id`, ...), as in LangGraph's own savers, so `alist(filter={"user_id": ...})` matches.
+
+### Breaking changes
+
+- **There is no rollback for LangGraph threads.** Checkpoints and writes are stored in a new
+  envelope that older versions cannot read. During a rolling deploy, a process on an older
+  version fails to load any thread this version has written, and going back to 0.14.0 does
+  not recover those threads. Upgrade every process that shares a cache together.
+- **`aput()` and `aput_writes()` raise a `TypeError` for a value the serde cannot encode**,
+  where it used to be dropped. A graph with a plain class instance in its state ran on
+  0.14.0 and fails now: use a dataclass or a Pydantic model, or keep the object out of the
+  state.
+
+### Changed
+
+- Existing threads are still read (values dropped when they were written cannot be
+  recovered), and a latest pointer that a subgraph had overwritten is recovered from the
+  root checkpoints. The exception is a subgraph compiled with `checkpointer=True`: it starts
+  empty on its first run after the upgrade.
+- The `langgraph` extra needs `langgraph>=0.2.0`, the first with typed serialization.
 
 ## [0.14.0] - 2026-12-18
 
