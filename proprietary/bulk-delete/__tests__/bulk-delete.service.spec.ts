@@ -65,8 +65,8 @@ describe('BulkDeleteService', () => {
   };
   let cluster: { discoverNodes: jest.Mock; getNodeConnection: jest.Mock };
 
-  const makeRegistry = (client: any) => ({
-    get: jest.fn(() => ({ getClient: () => client })),
+  const makeRegistry = (client: any, capabilities: object = {}) => ({
+    get: jest.fn(() => ({ getClient: () => client, getCapabilities: () => capabilities })),
     getConfig: jest.fn(() => ({ host: 'h', port: 6379 })),
   });
 
@@ -79,8 +79,12 @@ describe('BulkDeleteService', () => {
     cluster = { discoverNodes: jest.fn(), getNodeConnection: jest.fn() };
   });
 
-  const build = (client: any) =>
-    new BulkDeleteService(makeRegistry(client) as any, cluster as any, storage as any);
+  const build = (client: any, capabilities?: object) =>
+    new BulkDeleteService(
+      makeRegistry(client, capabilities) as any,
+      cluster as any,
+      storage as any,
+    );
 
   it('preview runs as a dry-run job and reports matches without deleting', async () => {
     const { client, set, call } = makeFakeClient(['a:1', 'a:2', 'b:1']);
@@ -132,7 +136,9 @@ describe('BulkDeleteService', () => {
     const { client } = makeFakeClient([]);
     const service = build(client);
 
-    expect(() => service.startExecution('conn-1', { match: '' })).toThrow(BulkDeleteValidationError);
+    expect(() => service.startExecution('conn-1', { match: '' })).toThrow(
+      BulkDeleteValidationError,
+    );
     expect(() => service.startPreview('conn-1', { match: '*' })).toThrow(BulkDeleteValidationError);
   });
 
@@ -259,6 +265,65 @@ describe('BulkDeleteService', () => {
     expect(job.deleted).toBe(2);
     expect(set.has('b:1')).toBe(true);
     expect(cluster.getNodeConnection).not.toHaveBeenCalled();
+  });
+
+  it.each(['Command timed out', 'CLUSTERDOWN Hash slot not served'])(
+    'fails instead of walking one node of a cluster when discovery fails: %s',
+    async (message) => {
+      const { client, set } = makeFakeClient(['a:1', 'a:2']);
+      const service = build(client);
+      cluster.discoverNodes.mockRejectedValue(new Error(message));
+
+      const { jobId } = service.startExecution('conn-1', { match: 'a:*', scope: 'cluster' });
+      const job = await waitForJob(service, jobId, 'conn-1');
+
+      expect(job).toMatchObject({ status: 'failed', deleted: 0 });
+      expect(job.error).toBe(`Could not list the primaries of the cluster: ${message}`);
+      expect(set.size).toBe(2);
+    },
+  );
+
+  it.each([
+    { clusterProbeFailed: false, status: 'completed', left: 0 },
+    { clusterProbeFailed: true, status: 'failed', left: 2 },
+  ])(
+    'trusts clusterEnabled: false only when the server was asked (probe failed: $clusterProbeFailed)',
+    async ({ clusterProbeFailed, status, left }) => {
+      const { client, set } = makeFakeClient(['a:1', 'a:2']);
+      const service = build(client, { clusterEnabled: false, clusterProbeFailed });
+      cluster.discoverNodes.mockRejectedValue(new Error("ERR unknown command 'CLUSTER'"));
+
+      const { jobId } = service.startExecution('conn-1', { match: 'a:*', scope: 'cluster' });
+      const job = await waitForJob(service, jobId, 'conn-1');
+
+      expect(job.status).toBe(status);
+      expect(set.size).toBe(left);
+    },
+  );
+
+  it('fails, in the job and in the audit, when the server refuses to delete keys', async () => {
+    const { client } = makeFakeClient(['a:1', 'a:2']);
+    const denied = new Error("NOPERM User monitor has no permissions to run the 'unlink' command");
+    client.pipeline = () => {
+      const replies: [Error, null][] = [];
+      const chain = {
+        unlink: () => {
+          replies.push([denied, null]);
+          return chain;
+        },
+        exec: async () => replies,
+      };
+      return chain;
+    };
+    const service = build(client);
+
+    const { jobId } = service.startExecution('conn-1', { match: 'a:*' });
+    const job = await waitForJob(service, jobId, 'conn-1');
+
+    const error = `2 of 2 matched keys could not be deleted: ${denied.message}`;
+    expect(job).toMatchObject({ status: 'failed', matched: 2, deleted: 0, failed: 2, error });
+    const finalAudit = storage.saveBulkDeleteAudit.mock.calls.at(-1)![0] as StoredBulkDeleteAudit;
+    expect(finalAudit).toMatchObject({ status: 'failed', matched: 2, deleted: 0, error });
   });
 
   it('orders the final audit write after the initial one (no stale running overwrite)', async () => {

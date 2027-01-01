@@ -2,9 +2,11 @@ import { randomUUID } from 'crypto';
 import { ConflictException, Inject, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { StoragePort, StoredBulkDeleteAudit } from '@app/common/interfaces/storage-port.interface';
 import { ConnectionRegistry } from '@app/connections/connection-registry.service';
-import { ClusterDiscoveryService } from '@app/cluster/cluster-discovery.service';
+import { ClusterDiscoveryService, DiscoveredNode } from '@app/cluster/cluster-discovery.service';
+import { DatabasePort } from '@app/common/interfaces/database-port.interface';
 import {
   createBulkDeleteProgress,
+  describeFailures,
   normalizeBulkDeleteParams,
   runBulkDelete,
 } from './bulk-delete-engine';
@@ -55,6 +57,8 @@ export interface BulkDeleteJobView {
   error: string | null;
   matched: number;
   deleted: number;
+  /** Matched keys the server refused to delete; `error` says why. */
+  failed: number;
   batches: number;
   nodesTotal: number;
   nodesDone: number;
@@ -63,6 +67,17 @@ export interface BulkDeleteJobView {
   sampleKeys: string[];
   perNode: BulkDeleteProgress['perNode'];
   skipped: SkippedNode[];
+}
+
+function isClusterDisabled(db: DatabasePort, message: string): boolean {
+  if (/cluster support disabled/i.test(message)) return true;
+  try {
+    // clusterEnabled is also false when the server could not be asked.
+    const { clusterEnabled, clusterProbeFailed } = db.getCapabilities();
+    return clusterEnabled === false && clusterProbeFailed !== true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -234,7 +249,14 @@ export class BulkDeleteService implements OnModuleInit {
         { isCancelled: () => job.cancelRequested },
         job.progress,
       );
-      job.status = job.progress.cancelled ? 'cancelled' : 'completed';
+      // Keys that are still there must not end up behind a "completed" run and audit row.
+      job.error = describeFailures(job.progress);
+      if (job.progress.cancelled) {
+        job.status = 'cancelled';
+      } else {
+        job.status = job.error === null ? 'completed' : 'failed';
+      }
+      if (job.error !== null) this.logger.error(`Bulk delete job ${job.id}: ${job.error}`);
     } catch (err) {
       job.status = 'failed';
       job.error = err instanceof Error ? err.message : String(err);
@@ -253,9 +275,9 @@ export class BulkDeleteService implements OnModuleInit {
 
   /**
    * Build the list of nodes to walk. 'node' scope walks only the connected
-   * node; 'cluster' fans out across every discovered primary (falling back to
-   * the single node when discovery finds no primaries — e.g. standalone).
-   * Unreachable primaries are skipped and reported rather than failing the run.
+   * node; 'cluster' fans out across every discovered primary, which is just the
+   * connected node when the server does not run in cluster mode. Unreachable
+   * primaries are skipped and reported rather than failing the run.
    */
   private async buildTargets(
     connectionId: string,
@@ -263,48 +285,48 @@ export class BulkDeleteService implements OnModuleInit {
   ): Promise<{ targets: ScanTarget[]; skipped: SkippedNode[] }> {
     const db = this.connectionRegistry.get(connectionId);
 
-    if (scope === 'cluster') {
-      const primaries = await this.discoverPrimaries(connectionId);
-      if (primaries.length > 0) {
-        const targets: ScanTarget[] = [];
-        const skipped: SkippedNode[] = [];
-        for (const primary of primaries) {
-          // address is "host:port@busport" — the client port is enough as a label.
-          const label = primary.address.split('@')[0];
-          try {
-            const client = await this.clusterDiscovery.getNodeConnection(primary.id, connectionId);
-            targets.push(createValkeyScanTarget(label, client));
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            this.logger.warn(`Skipping unreachable primary ${label}: ${message}`);
-            skipped.push({ node: label, error: message });
-          }
+    const primaries = scope === 'cluster' ? await this.discoverPrimaries(connectionId, db) : null;
+    if (primaries !== null) {
+      const targets: ScanTarget[] = [];
+      const skipped: SkippedNode[] = [];
+      for (const primary of primaries) {
+        // address is "host:port@busport" — the client port is enough as a label.
+        const label = primary.address.split('@')[0];
+        try {
+          const client = await this.clusterDiscovery.getNodeConnection(primary.id, connectionId);
+          targets.push(createValkeyScanTarget(label, client));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.logger.warn(`Skipping unreachable primary ${label}: ${message}`);
+          skipped.push({ node: label, error: message });
         }
-        return { targets, skipped };
       }
-      this.logger.warn(
-        `Cluster scope for ${connectionId}: no reachable primaries; using the connected node`,
-      );
+      return { targets, skipped };
     }
 
     return { targets: [createValkeyScanTarget('primary', db.getClient())], skipped: [] };
   }
 
   /**
-   * Discover cluster primaries, tolerating a non-cluster connection (CLUSTER
-   * NODES unsupported) or a transient discovery failure by returning none — the
-   * caller then falls back to the single connected node instead of failing.
+   * The primaries of a cluster, or null when the server does not run in cluster
+   * mode and the connected node holds every key. Any other failure ends the run:
+   * walking one node of a cluster would leave most keys behind and still look done.
    */
-  private async discoverPrimaries(connectionId: string) {
+  private async discoverPrimaries(connectionId: string, db: DatabasePort) {
+    let nodes: DiscoveredNode[];
     try {
-      const nodes = await this.clusterDiscovery.discoverNodes(connectionId);
-      return nodes.filter((n) => n.role === 'master');
+      nodes = await this.clusterDiscovery.discoverNodes(connectionId);
     } catch (err) {
-      this.logger.warn(
-        `Cluster discovery failed for ${connectionId}: ${err instanceof Error ? err.message : err}; falling back to single node`,
-      );
-      return [];
+      const message = err instanceof Error ? err.message : String(err);
+      if (isClusterDisabled(db, message)) {
+        this.logger.log(`${connectionId} does not run in cluster mode; using the connected node`);
+        return null;
+      }
+      throw new Error(`Could not list the primaries of the cluster: ${message}`);
     }
+    const primaries = nodes.filter((n) => n.role === 'master');
+    if (primaries.length === 0) throw new Error('The cluster reported no primaries');
+    return primaries;
   }
 
   private async persistAudit(job: BulkDeleteJob): Promise<void> {
@@ -370,6 +392,7 @@ export class BulkDeleteService implements OnModuleInit {
       error: job.error,
       matched: job.progress.matched,
       deleted: job.progress.deleted,
+      failed: job.progress.failed,
       batches: job.progress.batches,
       nodesTotal: job.progress.nodesTotal,
       nodesDone: job.progress.nodesDone,

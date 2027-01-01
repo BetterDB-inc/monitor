@@ -20,8 +20,17 @@ export interface ScanTarget {
   /** Human-readable node label (address for cluster nodes, 'primary' otherwise). */
   readonly name: string;
   scan(cursor: string, opts: ScanOptions): Promise<ScanResult>;
-  /** UNLINK the keys; returns the number the server reports removed. */
-  unlink(keys: string[]): Promise<number>;
+  /** UNLINK the keys, reporting the ones the server refused to remove. */
+  unlink(keys: string[]): Promise<UnlinkResult>;
+}
+
+export interface UnlinkResult {
+  /** Keys the server removed. A key that was already gone counts in neither number. */
+  removed: number;
+  /** Keys whose UNLINK was answered with an error, so they are still there. */
+  failed: number;
+  /** The first of those errors. */
+  error: string | null;
 }
 
 export interface ScanOptions {
@@ -61,6 +70,8 @@ export interface NodeProgress {
   node: string;
   matched: number;
   deleted: number;
+  /** Keys this node refused to delete. */
+  failed: number;
   batches: number;
   /** True once this node's cursor has returned to 0 (walk complete). */
   cursorDone: boolean;
@@ -72,6 +83,10 @@ export interface BulkDeleteProgress {
   matched: number;
   /** Keys actually UNLINKed — always 0 in dry-run. */
   deleted: number;
+  /** Matched keys the server refused to delete, so they are still there. */
+  failed: number;
+  /** The first of those refusals. */
+  failure: string | null;
   batches: number;
   nodesTotal: number;
   nodesDone: number;
