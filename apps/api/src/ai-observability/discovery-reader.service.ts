@@ -54,7 +54,10 @@ export class DiscoveryReaderService {
    * cluster each key is read on the primary that owns its slot; a member a
    * cluster seed registered has none of its own, as the seed reads them.
    */
-  async discover(connectionId?: string): Promise<AiInstance[]> {
+  async discover(requested?: string): Promise<AiInstance[]> {
+    // An empty id (an empty connection header) is the default connection, as
+    // the registry reads it: what is kept for it must be kept under its id.
+    const connectionId = requested || undefined;
     if (this.keys.ownedBySeed(connectionId)) return [];
     const client = this.registry.get(connectionId);
     const id = connectionId ?? this.registry.getDefaultId() ?? '';
