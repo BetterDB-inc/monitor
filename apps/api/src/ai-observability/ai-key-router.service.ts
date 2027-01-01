@@ -378,7 +378,8 @@ export class AiKeyRouter {
       primaries.map(async (primary) => {
         const nodes = String(await primary.call('CLUSTER', 'NODES')).split('\n');
         // id address flags primary ping pong epoch link slots...
-        const own = nodes.map((line) => line.split(' ')).find((f) => f[2]?.includes('myself')) ?? [];
+        const own =
+          nodes.map((line) => line.split(' ')).find((f) => f[2]?.includes('myself')) ?? [];
         return [own[0], own[6], ...own.slice(8)].join(' ');
       }),
     );
