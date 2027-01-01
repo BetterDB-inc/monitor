@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { CacheType } from '@betterdb/shared';
 import { REGISTRY_KEY, heartbeatKeyFor, AGENT_CACHE, SEMANTIC_CACHE } from '@betterdb/shared';
 import { AiKeyRouter } from '@app/ai-observability/ai-key-router.service';
+import { AgentConnectionNotSupportedError } from './errors';
 
 const DEFAULT_TTL_MS = 30_000;
 const DEFAULT_NEGATIVE_TTL_MS = 2_000;
@@ -53,11 +54,16 @@ export class CacheResolverService {
     }
   }
 
-  async resolveCacheByName(connectionId: string, name: string): Promise<ResolvedCache | null> {
+  // `fresh` reads the registry again instead of answering from the kept entry.
+  async resolveCacheByName(
+    connectionId: string,
+    name: string,
+    fresh = false,
+  ): Promise<ResolvedCache | null> {
     const key = `${connectionId}:${name}`;
     const cached = this.cache.get(key);
     const ts = this.now();
-    if (cached !== undefined) {
+    if (cached !== undefined && !fresh) {
       const ttl = cached.resolved === null ? this.negativeTtlMs : this.ttlMs;
       if (ts - cached.fetchedAt < ttl) {
         return cached.resolved;
@@ -86,6 +92,9 @@ export class CacheResolverService {
     connectionId: string,
     name: string,
   ): Promise<ResolvedCache | null> {
+    if (this.keys.throughAgent(connectionId)) {
+      throw new AgentConnectionNotSupportedError();
+    }
     // On a cluster the registry and the heartbeat are on different primaries.
     const client = this.keys.clientFor(connectionId);
 

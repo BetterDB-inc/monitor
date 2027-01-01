@@ -2,6 +2,12 @@ import { MemoryAdapter } from '@app/storage/adapters/memory.adapter';
 import { CacheProposalService } from '../cache-proposal.service';
 import { CacheResolverService, type ResolvedCache } from '../cache-resolver.service';
 import type { ConnectionRegistry } from '@app/connections/connection-registry.service';
+import { AiKeyRouter } from '@app/ai-observability/ai-key-router.service';
+import type { ClusterDiscoveryService } from '@app/cluster/cluster-discovery.service';
+import { CacheApplyDispatcher } from '../cache-apply.dispatcher';
+import { CacheApplyService } from '../cache-apply.service';
+import { CacheReadonlyService } from '../cache-readonly.service';
+import { mapCacheProposalErrorToHttp } from '../errors-http';
 import {
   CacheNotFoundError,
   CacheProposalValidationError,
@@ -169,6 +175,18 @@ describe('CacheProposalService', () => {
           reasoning: VALID_REASON,
         }),
       ).rejects.toBeInstanceOf(DuplicatePendingProposalError);
+    });
+
+    it('stores the key prefix the registry names, not one the caller sends', async () => {
+      const { service, storage } = buildService();
+      const { proposal } = await service.proposeThresholdAdjust(CONNECTION_ID, {
+        cacheName: SEMANTIC_CACHE,
+        newThreshold: 0.5,
+        reasoning: VALID_REASON,
+        cache_prefix: 'another:cache',
+      } as Parameters<typeof service.proposeThresholdAdjust>[1]);
+      const stored = await storage.getCacheProposal(proposal.id);
+      expect(stored?.proposal_payload).toMatchObject({ cache_prefix: SEMANTIC_CACHE });
     });
 
     it('allows duplicate for different category', async () => {
@@ -506,5 +524,64 @@ describe('CacheProposalService — readCurrentThreshold reads dispatcher-written
     });
     if (result.proposal.proposal_type !== 'tool_ttl_adjust') throw new Error('wrong type');
     expect(result.proposal.proposal_payload.current_ttl_seconds).toBe(600);
+  });
+});
+
+describe('cache proposals on a connection through an agent', () => {
+  const MESSAGE = 'AI caches are not supported on a connection through an agent';
+  const registry = {
+    getConfig: () => ({ host: 'agent' }),
+    get: () => ({
+      getCapabilities: () => ({}),
+      getClient: () => {
+        throw new Error('Raw client access not available through agent connections');
+      },
+    }),
+  } as unknown as ConnectionRegistry;
+  const keys = new AiKeyRouter(registry, {} as ClusterDiscoveryService);
+  const resolver = new CacheResolverService(keys);
+
+  it('answers 400 to listing the caches and to a proposal', async () => {
+    const readonly = new CacheReadonlyService(keys, resolver, {} as never, {} as never);
+    const service = new CacheProposalService(new MemoryAdapter(), resolver);
+    const failures = await Promise.all(
+      [
+        readonly.listCaches(CONNECTION_ID),
+        service.proposeInvalidate(CONNECTION_ID, {
+          cacheName: AGENT_CACHE,
+          filterKind: 'tool',
+          filterValue: 'search',
+          estimatedAffected: 1,
+          reasoning: VALID_REASON,
+        }),
+      ].map((call) => call.catch((err: unknown) => mapCacheProposalErrorToHttp(err))),
+    );
+    for (const failure of failures) {
+      expect(failure).toMatchObject({ status: 400, message: MESSAGE });
+    }
+  });
+
+  it('answers 422 to an approval', async () => {
+    const storage = new MemoryAdapter();
+    const stub = new StubResolver();
+    stub.set(AGENT_CACHE, 'agent_cache');
+    const { proposal } = await new CacheProposalService(
+      storage,
+      stub as unknown as CacheResolverService,
+    ).proposeToolTtlAdjust(CONNECTION_ID, {
+      cacheName: AGENT_CACHE,
+      toolName: 'search',
+      newTtlSeconds: 600,
+      reasoning: VALID_REASON,
+    });
+    const service = new CacheProposalService(
+      storage,
+      resolver,
+      new CacheApplyService(storage, new CacheApplyDispatcher(keys, resolver)),
+    );
+    const failure = await service
+      .approve({ proposalId: proposal.id, actor: null, actorSource: 'mcp' })
+      .catch((err: unknown) => mapCacheProposalErrorToHttp(err));
+    expect(failure).toMatchObject({ status: 422, message: MESSAGE });
   });
 });

@@ -22,12 +22,24 @@ const ownerOf = (key: string) =>
     return slot >= RANGES[id][0] && slot <= RANGES[id][1];
   }) as string;
 
+// What each primary says of itself in CLUSTER NODES: its config epoch and its slots.
+type Slots = Record<string, string>;
+const SLOTS: Slots = {
+  n1: '1 connected 0-5460',
+  n2: '2 connected 5461-10922',
+  n3: '3 connected 10923-16383',
+};
+
 function makeCluster(opts: {
   keys?: string[];
   down?: string[];
   coordinator?: boolean;
   search?: string[];
+  // One for each read of a primary's CLUSTER NODES; the last one repeats.
+  topologies?: Array<Slots | Error>;
 }) {
+  const topologies = opts.topologies ?? [SLOTS];
+  const reads: Record<string, number> = {};
   const present = new Set(opts.keys ?? []);
   const writes: Array<{ node: string; command: string; keys: string[] }> = [];
   const raw = (node: string) => ({
@@ -35,6 +47,12 @@ function makeCluster(opts: {
     call: async (command: string, ...args: Array<string | number>) => {
       if (opts.down?.includes(node)) throw new Error('connect ECONNREFUSED');
       if (command === 'PING') return 'PONG';
+      if (command === 'CLUSTER') {
+        reads[node] = (reads[node] ?? 0) + 1;
+        const now = topologies[Math.min(reads[node], topologies.length) - 1];
+        if (now instanceof Error) throw now;
+        return `other 10.0.0.8:6379@16379 slave n1 0 0 1 connected\n${node} 10.0.0.1:6379@16379 myself,master - 0 0 ${now[node]}\n`;
+      }
       if (command === 'FT.INFO') {
         if (opts.coordinator === false) {
           throw new Error('ERR CLUSTER option is not valid in this configuration');
@@ -160,12 +178,57 @@ describe('CacheApplyDispatcher on a cluster', () => {
     const outcome = await dispatcherFor(AGENT).dispatch(invalidateTool);
 
     expect(outcome.actualAffected).toBe(TOOL_KEYS.length);
+    expect(outcome.details).toEqual({ filter_kind: 'tool', tool_name: 'search' });
     expect([...present]).toEqual([other]);
     expect(new Set(writes.map((w) => w.node)).size).toBe(3);
     for (const write of writes) {
       expect(new Set(write.keys.map(calculateSlot)).size).toBe(1);
       expect(write.keys.every((key) => ownerOf(key) === write.node)).toBe(true);
     }
+  });
+
+  it.each<[string, Array<Slots | Error>]>([
+    [
+      'a slot changed owner',
+      [SLOTS, { ...SLOTS, n2: '2 connected 5461-10000', n3: '4 connected 10001-16383' }],
+    ],
+    ['slots moved away and back', [SLOTS, { ...SLOTS, n2: '5 connected 5461-10922' }]],
+    [
+      'two other primaries are moving a slot',
+      [
+        {
+          ...SLOTS,
+          n2: `${SLOTS.n2} [5461->-n3]`,
+          n3: `${SLOTS.n3} [5461-<-n2]`,
+        },
+      ],
+    ],
+    ['the slots cannot be read again', [SLOTS, new Error('connect ECONNREFUSED')]],
+  ])('marks a clear as possibly incomplete when %s during it', async (_case, topologies) => {
+    const { dispatcherFor, present } = makeCluster({ keys: TOOL_KEYS, topologies });
+
+    const outcome = await dispatcherFor(AGENT).dispatch(invalidateTool);
+
+    expect(present.size).toBe(0);
+    expect(outcome.actualAffected).toBe(TOOL_KEYS.length);
+    expect(outcome.details).toMatchObject({
+      possibly_incomplete: true,
+      warning: expect.stringContaining('Cleared 8 keys. Slots moved between primaries'),
+    });
+  });
+
+  it('deletes nothing when the slots cannot be read ahead of the clear', async () => {
+    const { dispatcherFor, writes } = makeCluster({
+      keys: TOOL_KEYS,
+      topologies: [new Error('connect ECONNREFUSED')],
+    });
+
+    const failure = await dispatcherFor(AGENT)
+      .dispatch(invalidateTool)
+      .catch((err) => err);
+
+    expect((failure as ApplyFailedError).details).toMatchObject({ reason: 'cluster_not_covered' });
+    expect(writes).toEqual([]);
   });
 
   it('deletes nothing when a primary does not answer', async () => {

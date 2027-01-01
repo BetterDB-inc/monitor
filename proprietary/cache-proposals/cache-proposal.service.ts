@@ -141,6 +141,7 @@ export class CacheProposalService {
       category,
       current_threshold: currentThreshold,
       new_threshold: input.newThreshold,
+      cache_prefix: cache.prefix,
     });
 
     await this.rejectIfDuplicatePending(connectionId, input.cacheName, 'threshold_adjust', (p) => {
@@ -173,6 +174,7 @@ export class CacheProposalService {
       tool_name: input.toolName,
       current_ttl_seconds: currentTtlSeconds,
       new_ttl_seconds: input.newTtlSeconds,
+      cache_prefix: cache.prefix,
     });
 
     await this.rejectIfDuplicatePending(connectionId, input.cacheName, 'tool_ttl_adjust', (p) => {
@@ -219,6 +221,7 @@ export class CacheProposalService {
         filter_kind: 'valkey_search',
         filter_expression: expression,
         estimated_affected: input.estimatedAffected,
+        cache_prefix: cache.prefix,
       });
       return this.persist(connectionId, {
         cache_type: SEMANTIC_CACHE,
@@ -242,6 +245,7 @@ export class CacheProposalService {
       filter_kind: input.filterKind,
       filter_value: value,
       estimated_affected: input.estimatedAffected,
+      cache_prefix: cache.prefix,
     });
     return this.persist(connectionId, {
       cache_type: AGENT_CACHE,
@@ -639,7 +643,9 @@ export class CacheProposalService {
     if (existing === null) {
       throw new ProposalNotFoundError(input.proposalId);
     }
-    if (existing.status === 'approved' || existing.status === 'applied' || existing.status === 'failed') {
+    // Only the call that takes a proposal from pending to approved applies it:
+    // one already approved is being applied, or its outcome was never stored.
+    if (existing.status === 'applied' || existing.status === 'failed') {
       return existing;
     }
     if (existing.status !== 'pending') {
@@ -659,10 +665,7 @@ export class CacheProposalService {
     });
     if (approved === null) {
       const reread = await this.storage.getCacheProposal(input.proposalId);
-      if (
-        reread !== null &&
-        (reread.status === 'approved' || reread.status === 'applied' || reread.status === 'failed')
-      ) {
+      if (reread !== null && (reread.status === 'applied' || reread.status === 'failed')) {
         return reread;
       }
       throw new ProposalNotPendingError(input.proposalId, reread?.status ?? 'unknown');

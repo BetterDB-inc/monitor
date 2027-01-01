@@ -233,6 +233,11 @@ export class AiKeyRouter {
     return dialsDataNodes(this.registry.getConfig(id)) ? id : null;
   }
 
+  /** Whether the connection goes through an agent, which hands out no raw client. */
+  throughAgent(connectionId?: string): boolean {
+    return this.registry.getConfig(connectionId)?.host === 'agent';
+  }
+
   /**
    * The connection's raw client for single-key reads: the client itself
    * outside cluster mode and through an agent, as readerFor().
@@ -355,6 +360,30 @@ export class AiKeyRouter {
       }
     }
     return primaries;
+  }
+
+  /**
+   * Which slots each of these primaries owns, as each says of itself now,
+   * ahead of and after a change that reads them in turn. The config epochs are
+   * in it, so slots that moved away and back read as changed. `moving` is
+   * whether one of them is migrating or importing a slot. Null outside cluster
+   * mode and through an agent.
+   */
+  async slotOwnership(
+    connectionId: string | undefined,
+    primaries: PrimaryCommands[],
+  ): Promise<{ owners: string; moving: boolean } | null> {
+    if (!this.routedId(connectionId, this.registry.get(connectionId))) return null;
+    const owned = await Promise.all(
+      primaries.map(async (primary) => {
+        const nodes = String(await primary.call('CLUSTER', 'NODES')).split('\n');
+        // id address flags primary ping pong epoch link slots...
+        const own = nodes.map((line) => line.split(' ')).find((f) => f[2]?.includes('myself')) ?? [];
+        return [own[0], own[6], ...own.slice(8)].join(' ');
+      }),
+    );
+    // A slot being moved is listed as [slot->-target] or [slot-<-source].
+    return { owners: owned.join('\n'), moving: owned.some((slots) => slots.includes('[')) };
   }
 
   /**

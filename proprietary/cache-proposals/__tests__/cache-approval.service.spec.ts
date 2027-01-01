@@ -155,6 +155,40 @@ describe('CacheProposalService.approve', () => {
     expect(h.dispatcher.calls.length).toBe(1);
   });
 
+  it('applies once when two approvals race', async () => {
+    const h = buildHarness();
+    const id = await proposeInvalidate(h);
+    const approve = () => h.service.approve({ proposalId: id, actor: 'user-1', actorSource: 'ui' });
+    const [first, second] = await Promise.allSettled([approve(), approve()]);
+    expect(h.dispatcher.calls.length).toBe(1);
+    expect(first.status).toBe('fulfilled');
+    expect(second).toMatchObject({
+      status: 'rejected',
+      reason: expect.any(ProposalNotPendingError),
+    });
+    expect((second as PromiseRejectedResult).reason.message).toContain('It is not applied again');
+  });
+
+  it('does not apply again when the result of the first apply was never stored', async () => {
+    const h = buildHarness();
+    const id = await proposeThreshold(h);
+    const update = h.storage.updateCacheProposalStatus.bind(h.storage);
+    jest.spyOn(h.storage, 'updateCacheProposalStatus').mockImplementation(async (input) => {
+      if (input.status === 'applied') throw new Error('storage is down');
+      return update(input);
+    });
+    const approve = () => h.service.approve({ proposalId: id, actor: 'user-1', actorSource: 'ui' });
+    await expect(approve()).rejects.toThrow('storage is down');
+
+    await expect(approve()).rejects.toThrow(
+      /has no recorded result: it is being applied, or its outcome is unknown.*make a new proposal/,
+    );
+    expect(h.dispatcher.calls.length).toBe(1);
+    expect((await h.storage.getCacheProposal(id))?.status).toBe('approved');
+    // The approved one does not count as a pending duplicate.
+    await expect(proposeThreshold(h)).resolves.toEqual(expect.any(String));
+  });
+
   it('records actor_source = "mcp" on audit', async () => {
     const h = buildHarness();
     const id = await proposeThreshold(h);
@@ -252,9 +286,13 @@ describe('CacheProposalService.editAndApprove', () => {
       actorSource: 'ui',
     });
     expect(result.proposal.status).toBe('applied');
-    if (result.proposal.proposal_type === 'threshold_adjust') {
-      expect(result.proposal.proposal_payload.new_threshold).toBe(0.9);
-    }
+    // The key prefix it was proposed for stays with the edited payload.
+    expect(result.proposal.proposal_payload).toEqual({
+      category: null,
+      current_threshold: 0,
+      new_threshold: 0.9,
+      cache_prefix: SEMANTIC_CACHE_NAME,
+    });
     const audit = await h.storage.getCacheProposalAudit(id);
     expect(audit.some((e) => e.event_type === 'edited_and_approved')).toBe(true);
   });

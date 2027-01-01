@@ -182,6 +182,42 @@ describe('CacheApplyDispatcher', () => {
     expect(out.actualAffected).toBe(3);
   });
 
+  const semanticInvalidate = proposal({
+    proposal_type: 'invalidate',
+    proposal_payload: {
+      filter_kind: 'valkey_search',
+      filter_expression: '@model:{gpt}',
+      estimated_affected: 10,
+    },
+  });
+  const found = (count: number) => Array.from({ length: count }, (_, i) => `sc:prod:k${i}`);
+
+  it('semantic invalidate of exactly the limit is not truncated', async () => {
+    const client = new FakeClient();
+    client.ftSearchResponse = [1000, ...found(1000)];
+    const out = await buildDispatcher(SEMANTIC_CACHE, client).dispatch(semanticInvalidate);
+    expect(out.actualAffected).toBe(1000);
+    expect(out.details).toEqual({ filter_expression: '@model:{gpt}', truncated: false });
+  });
+
+  it('semantic invalidate says more remain when the search matched more than the limit', async () => {
+    const client = new FakeClient();
+    client.ftSearchResponse = [2500, ...found(1000)];
+    const out = await buildDispatcher(SEMANTIC_CACHE, client).dispatch(semanticInvalidate);
+    expect(out.details).toEqual({
+      filter_expression: '@model:{gpt}',
+      truncated: true,
+      warning: 'Cleared 1,000 entries. More remain: propose another clear to remove them.',
+    });
+  });
+
+  it('semantic invalidate without a usable total is truncated at the limit', async () => {
+    const client = new FakeClient();
+    client.ftSearchResponse = ['?', ...found(1000)];
+    const out = await buildDispatcher(SEMANTIC_CACHE, client).dispatch(semanticInvalidate);
+    expect(out.details).toMatchObject({ truncated: true });
+  });
+
   it('agent invalidate by key_prefix scopes the SCAN pattern to the cache namespace', async () => {
     const client = new FakeClient();
     const dispatcher = buildDispatcher(AGENT_CACHE, client);
@@ -254,6 +290,46 @@ describe('CacheApplyDispatcher', () => {
       }),
     );
     expect(client.scanCalls).toEqual(['ac:custom-prefix:tool:search_index:*']);
+  });
+
+  it('refuses when the cache has another key prefix than when it was proposed', async () => {
+    const client = new FakeClient();
+    const dispatcher = buildDispatcher({ ...SEMANTIC_CACHE, prefix: 'sc:new' }, client);
+    const failure = await dispatcher
+      .dispatch(
+        proposal({
+          proposal_payload: {
+            category: null,
+            current_threshold: 0.1,
+            new_threshold: 0.5,
+            cache_prefix: 'sc:prod',
+          },
+        }),
+      )
+      .catch((err) => err);
+    expect(failure).toBeInstanceOf(ApplyFailedError);
+    expect(failure.message).toBe(
+      "Cache 'sc:prod' now has the key prefix 'sc:new', not 'sc:prod' as when this was proposed. Nothing was changed: make a new proposal.",
+    );
+    expect(client.hsets).toEqual([]);
+  });
+
+  it('applies a proposal stored without a key prefix', async () => {
+    const client = new FakeClient();
+    await buildDispatcher({ ...SEMANTIC_CACHE, prefix: 'sc:new' }, client).dispatch(proposal({}));
+    expect(client.hsets.map((h) => h.key)).toEqual(['sc:new:__config']);
+  });
+
+  it('reads the cache from the registry again, not from the kept entry', async () => {
+    const resolveCacheByName = jest.fn(async () => SEMANTIC_CACHE);
+    const registry = {
+      get: () => ({ getClient: () => new FakeClient(), getCapabilities: () => ({}) }),
+      getDefaultId: () => 'c1',
+    } as unknown as ConnectionRegistry;
+    await new CacheApplyDispatcher(new AiKeyRouter(registry, {} as ClusterDiscoveryService), {
+      resolveCacheByName,
+    } as unknown as CacheResolverService).dispatch(proposal({}));
+    expect(resolveCacheByName).toHaveBeenCalledWith('c1', 'sc:prod', true);
   });
 
   it('fails when cache type changed since proposal creation', async () => {

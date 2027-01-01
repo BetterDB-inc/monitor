@@ -56,6 +56,32 @@ describe('Cache proposal storage (SQLite)', () => {
     }
   });
 
+  it('keeps the key prefix of a payload through create, edit and read', async () => {
+    const id = randomUUID();
+    const payload = { category: 'faq', current_threshold: 0.1, new_threshold: 0.05 };
+    const created = await storage.createCacheProposal({
+      id,
+      connection_id: CONNECTION_ID,
+      cache_name: 'sc:default',
+      cache_type: 'semantic_cache',
+      proposal_type: 'threshold_adjust',
+      proposal_payload: { ...payload, cache_prefix: 'sc:v1' },
+    });
+    expect(created.proposal_payload).toEqual({ ...payload, cache_prefix: 'sc:v1' });
+
+    await storage.updateCacheProposalStatus({
+      id,
+      status: 'approved',
+      proposal_payload: { ...payload, new_threshold: 0.07, cache_prefix: 'sc:v1' },
+    });
+
+    expect((await storage.getCacheProposal(id))?.proposal_payload).toEqual({
+      ...payload,
+      new_threshold: 0.07,
+      cache_prefix: 'sc:v1',
+    });
+  });
+
   // NOTE: The four "rejects ..." tests below (1 CHECK + 3 partial-UNIQUE) are
   // skipped because they are flaky ONLY on CI. They pass reliably locally, but
   // on the CI Linux runner the underlying SQLite constraint enforcement is

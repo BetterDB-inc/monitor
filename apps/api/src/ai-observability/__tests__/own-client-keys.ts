@@ -15,5 +15,6 @@ export function ownClientKeys(
     writerFor: own,
     assertPrimariesAnswer: async () => [],
     assertSearchCoversCluster: async () => undefined,
+    throughAgent: () => false,
   } as unknown as AiKeyRouter;
 }

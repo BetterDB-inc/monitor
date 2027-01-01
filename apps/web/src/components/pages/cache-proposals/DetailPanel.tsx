@@ -9,6 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useProposalDetail } from '../../../hooks/useCacheProposals';
 import { formatTimeAgo } from '../../../lib/formatters';
+import { resultWarning } from './result-warning';
 
 interface OutcomeEvaluation {
   verdict: 'improved' | 'degraded' | 'neutral';
@@ -131,6 +132,11 @@ export function DetailPanel({ proposalId, open, onOpenChange }: Props) {
                   })()}
                   <section className="space-y-1">
                     <h3 className="text-sm font-semibold">Apply result</h3>
+                    {resultWarning(data.proposal.applied_result) && (
+                      <p className="text-sm" data-testid="apply-warning">
+                        {resultWarning(data.proposal.applied_result)}
+                      </p>
+                    )}
                     <pre
                       className="font-mono text-xs p-3 rounded border border-border whitespace-pre-wrap break-all bg-muted"
                       data-testid="apply-result"
