@@ -233,9 +233,11 @@ function makeCluster(opts: {
 
   const configs: Record<string, unknown> = {
     seed: { id: 'seed', name: 'prod cluster', host: opts.agent ? 'agent' : '10.0.0.1' },
+    // As auto-registration adds it: always in database 0.
     member: {
       id: 'member',
       host: '10.0.0.2',
+      dbIndex: 0,
       membership: {
         seedId: opts.member === false ? 'gone' : 'seed',
         nodeId: 'n2',
@@ -320,6 +322,20 @@ describe('AiKeyRouter', () => {
     const [instance] = await discovery.discover('seed');
 
     expect(instance.alive).toBe(false);
+    expect(instance.heartbeat).toBe('expired');
+  });
+
+  it('reads a heartbeat on a primary that is down as unknown, not expired', async () => {
+    // The registry is on n2, which answers; the heartbeat is on n1, which does not.
+    const { discovery } = makeCluster({ seed: 'n2', down: ['n1'] });
+    jest.spyOn(loggerOf(discovery), 'log').mockImplementation(() => undefined);
+
+    const [instance] = await discovery.discover('seed');
+
+    expect(instance.field).toBe(FIELD);
+    expect(instance.alive).toBe(false);
+    expect(instance.heartbeat).toBe('unknown');
+    expect(instance.heartbeatUnread).toContain('10.0.0.1:6379');
   });
 
   it('returns nothing, and logs nothing, for an empty registry', async () => {
@@ -386,6 +402,38 @@ describe('AiKeyRouter', () => {
     expect(calls).toEqual([{ node: 'n1', command: 'HGETALL', key: REGISTRY_KEY }]);
   });
 
+  it("names the seed as the owner of a member's registry, and a connection without one as its own", () => {
+    expect(makeCluster({}).keys.registryOwner('member')).toBe('seed');
+    expect(makeCluster({}).keys.registryOwner('seed')).toBe('seed');
+    expect(makeCluster({}).keys.registryOwner(undefined)).toBe('seed');
+    expect(makeCluster({ member: false }).keys.registryOwner('member')).toBe('member');
+  });
+
+  it("names a member in another database than its seed as its own registry's owner", () => {
+    const { keys, registry } = makeCluster({});
+    const getConfig = registry.getConfig as jest.Mock;
+    const configs = new Map(
+      ['seed', 'member'].map((id) => [id, { ...getConfig(id), ...(id === 'seed' && { dbIndex: 2 }) }]),
+    );
+    getConfig.mockImplementation((id?: string) => (id ? (configs.get(id) ?? null) : null));
+
+    expect(keys.registryOwner('member')).toBe('member');
+  });
+
+  it('goes by the database a connection selected, not the one configured', () => {
+    // The seed was saved with database 3, which the cluster refused: it reads 0.
+    const { keys, registry, seedClient } = makeCluster({});
+    const getConfig = registry.getConfig as jest.Mock;
+    const configs = new Map(
+      ['seed', 'member'].map((id) => [id, { ...getConfig(id), ...(id === 'seed' && { dbIndex: 3 }) }]),
+    );
+    getConfig.mockImplementation((id?: string) => (id ? (configs.get(id) ?? null) : null));
+    (seedClient as unknown as { getActiveDbIndex(): number }).getActiveDbIndex = () => 0;
+
+    expect(keys.registryOwner('member')).toBe('seed');
+    expect(keys.ownedBySeed('member')).toBe(true);
+  });
+
   it('hands a standalone connection its own client back', () => {
     const { keys, seedClient, clusterDiscovery } = makeCluster({ clusterEnabled: false });
 
@@ -408,6 +456,55 @@ describe('AiKeyRouter', () => {
     expect(makeCluster({}).keys.ownedBySeed('seed')).toBe(false);
     // A member whose seed was removed is the only one left to read them.
     expect(makeCluster({ member: false }).keys.ownedBySeed('member')).toBe(false);
+  });
+
+  // Each connection with its own client, which selected `active`.
+  function withDatabases(dbs: Record<string, { configured?: number; active: number }>) {
+    const cluster = makeCluster({});
+    const getConfig = cluster.registry.getConfig as jest.Mock;
+    const configs = new Map(
+      Object.entries(dbs).map(([id, db]) => [id, { ...getConfig(id), dbIndex: db.configured }]),
+    );
+    getConfig.mockImplementation((id?: string) => (id ? (configs.get(id) ?? null) : null));
+    (cluster.registry.get as jest.Mock).mockImplementation((id: string) => ({
+      ...cluster.seedClient,
+      isConnected: () => true,
+      getActiveDbIndex: () => dbs[id].active,
+    }));
+    return cluster.keys;
+  }
+
+  it("keeps a member in another database than its seed its own registry's owner, still read by the seed", () => {
+    const keys = withDatabases({ seed: { configured: 2, active: 2 }, member: { configured: 0, active: 0 } });
+
+    expect(keys.registryOwner('member')).toBe('member');
+    expect(keys.databaseOf('member')).toBe(0);
+    expect(keys.databaseOf('seed')).toBe(2);
+    // Which connection reads for a member does not go by the database.
+    expect(keys.ownedBySeed('member')).toBe(true);
+  });
+
+  it("goes by each connection's own selected database, not the seed's for both", () => {
+    // An adopted member saved with database 5, which the cluster refused: it reads 0, as the seed.
+    const keys = withDatabases({ seed: { configured: 0, active: 0 }, member: { configured: 5, active: 0 } });
+    expect(keys.registryOwner('member')).toBe('seed');
+    expect(keys.databaseOf('member')).toBe(0);
+
+    // The other way round: the seed reads 0, the member really reads 5.
+    const apart = withDatabases({ seed: { configured: 0, active: 0 }, member: { configured: 5, active: 5 } });
+    expect(apart.registryOwner('member')).toBe('member');
+    expect(apart.databaseOf('member')).toBe(5);
+  });
+
+  it('falls back to the configured database for a connection without a client', () => {
+    const keys = withDatabases({ seed: { configured: 0, active: 0 }, member: { configured: 4, active: 4 } });
+    const { registry } = (keys as unknown as { registry: ConnectionRegistry });
+    (registry.get as jest.Mock).mockImplementation(() => {
+      throw new Error('Connection not found');
+    });
+
+    expect(keys.databaseOf('member')).toBe(4);
+    expect(keys.databaseOf('gone')).toBe(0);
   });
 });
 

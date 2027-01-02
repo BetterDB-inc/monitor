@@ -25,7 +25,6 @@ class StubResolver {
       prefix: name,
       capabilities: [],
       protocol_version: 1,
-      live: true,
     });
   }
 

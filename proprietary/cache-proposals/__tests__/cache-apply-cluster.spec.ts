@@ -102,7 +102,6 @@ const SEMANTIC: ResolvedCache = {
   prefix: 'sc',
   capabilities: ['threshold_adjust'],
   protocol_version: 1,
-  live: true,
 };
 const AGENT: ResolvedCache = { ...SEMANTIC, name: 'ac', type: 'agent_cache', prefix: 'ac' };
 

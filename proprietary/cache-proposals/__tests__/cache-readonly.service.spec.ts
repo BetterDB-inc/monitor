@@ -51,7 +51,6 @@ class StubResolver {
       prefix,
       capabilities: [],
       protocol_version: 1,
-      live: true,
     });
   }
   async resolveCacheByName(connectionId: string, name: string): Promise<ResolvedCache | null> {

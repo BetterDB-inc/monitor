@@ -17,7 +17,8 @@ import {
   type AiInstanceWithSample,
   type AiInstancesResponse,
 } from '../api/aiObservability';
-import type { AiInstanceKind, StoredAiCacheSample } from '@betterdb/shared';
+import type { AiInstance, AiInstanceKind, StoredAiCacheSample } from '@betterdb/shared';
+import { formatTimeAgo } from '../lib/formatters';
 
 const INSTANCES_POLL_MS = 10_000;
 
@@ -50,6 +51,32 @@ function cumHitRate(s: { hits: number; misses: number }): number | null {
   return total > 0 ? s.hits / total : null;
 }
 
+/**
+ * The liveness pill: unknown is not stale, as nothing showed the heartbeat
+ * expired. `detail` says why it is unknown, shown under the pill.
+ */
+function heartbeatStatus(instance: AiInstance): {
+  label: string;
+  dot: string;
+  title: string;
+  detail?: string;
+} {
+  // An API from before the heartbeat state sends only `alive`.
+  const state = instance.heartbeat ?? (instance.alive ? 'alive' : 'expired');
+  if (state === 'alive') {
+    return { label: 'live', dot: 'bg-green-500', title: 'Heartbeat live' };
+  }
+  if (state === 'unknown') {
+    // The timestamp is the writer's clock, so one a little ahead is not in the future.
+    const seen = Math.min(Date.parse(instance.lastSeenHeartbeat ?? ''), Date.now());
+    const last = Number.isNaN(seen) ? 'Last heartbeat not known.' : `Last heartbeat ${formatTimeAgo(seen)}.`;
+    const reason = (instance.heartbeatUnread ?? 'unknown reason').replace(/\.+$/, '');
+    const detail = `Heartbeat could not be read: ${reason}. ${last}`;
+    return { label: 'unknown', dot: 'bg-amber-500', title: detail, detail };
+  }
+  return { label: 'stale', dot: 'bg-gray-400', title: 'No recent heartbeat' };
+}
+
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div>
@@ -69,6 +96,7 @@ function InstanceCard({
   onSelect: () => void;
 }) {
   const { instance, latest } = row;
+  const status = heartbeatStatus(instance);
   return (
     <Card
       onClick={onSelect}
@@ -84,13 +112,13 @@ function InstanceCard({
             {KIND_LABEL[instance.kind]}
           </span>
         </div>
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <span
-            className={`inline-block w-2 h-2 rounded-full ${instance.alive ? 'bg-green-500' : 'bg-gray-400'}`}
-            title={instance.alive ? 'Heartbeat live' : 'No recent heartbeat'}
-          />
-          {instance.alive ? 'live' : 'stale'} · v{instance.version}
+        <div className="flex items-center gap-1.5 text-xs text-muted-foreground" title={status.title}>
+          <span className={`inline-block w-2 h-2 rounded-full ${status.dot}`} />
+          {status.label} · v{instance.version}
         </div>
+        {status.detail && (
+          <div className="text-xs text-amber-700 dark:text-amber-500 [overflow-wrap:anywhere]">{status.detail}</div>
+        )}
       </CardHeader>
       <CardContent>
         {latest ? (

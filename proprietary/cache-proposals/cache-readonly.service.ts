@@ -100,9 +100,24 @@ export class CacheReadonlyService {
 
     const entries: CacheListEntry[] = [];
     for (const marker of markers) {
-      const stats = await this.readBaseStats(client, marker.prefix);
-      const heartbeat = await client.get(heartbeatKeyFor(marker.name));
-      const status: CacheListEntry['status'] = heartbeat === null ? 'stale' : 'live';
+      const status = await this.heartbeatStatus(client, marker.name);
+      // Stats on a primary that cannot be reached are unknown too, and do
+      // not fail the list of the other caches either.
+      let stats: { hits: number; misses: number; total: number };
+      try {
+        stats = await this.readBaseStats(client, marker.prefix);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.debug(`Stats of cache '${marker.name}' could not be read: ${message}`);
+        entries.push({
+          name: marker.name,
+          type: marker.type,
+          prefix: marker.prefix,
+          status,
+          stats_unread: message,
+        });
+        continue;
+      }
       entries.push({
         name: marker.name,
         type: marker.type,
@@ -1121,6 +1136,19 @@ export class CacheReadonlyService {
       });
     }
     return warnings;
+  }
+
+  // A heartbeat on a primary that cannot be reached is unknown, not stale,
+  // and does not fail the list of the other caches.
+  private async heartbeatStatus(client: AiKeyClient, name: string): Promise<CacheListEntry['status']> {
+    try {
+      return (await client.get(heartbeatKeyFor(name))) === null ? 'stale' : 'live';
+    } catch (err) {
+      this.logger.debug(
+        `Heartbeat of cache '${name}' could not be read: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return 'unknown';
+    }
   }
 
   // Each key on the primary that owns it, on a cluster.
