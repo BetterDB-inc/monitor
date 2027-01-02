@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { CacheType } from '@betterdb/shared';
-import { REGISTRY_KEY, heartbeatKeyFor, AGENT_CACHE, SEMANTIC_CACHE } from '@betterdb/shared';
+import { REGISTRY_KEY, AGENT_CACHE, SEMANTIC_CACHE } from '@betterdb/shared';
 import { AiKeyRouter } from '@app/ai-observability/ai-key-router.service';
 import { AgentConnectionNotSupportedError } from './errors';
 
@@ -13,7 +13,6 @@ export interface ResolvedCache {
   prefix: string;
   capabilities: string[];
   protocol_version: number;
-  live: boolean;
 }
 
 interface CacheEntry {
@@ -95,7 +94,7 @@ export class CacheResolverService {
     if (this.keys.throughAgent(connectionId)) {
       throw new AgentConnectionNotSupportedError();
     }
-    // On a cluster the registry and the heartbeat are on different primaries.
+    // On a cluster the registry is read on the primary that owns its slot.
     const client = this.keys.clientFor(connectionId);
 
     const raw = await client.hget(REGISTRY_KEY, name);
@@ -130,16 +129,12 @@ export class CacheResolverService {
     const protocolVersion =
       typeof parsed.protocol_version === 'number' ? parsed.protocol_version : 1;
 
-    const heartbeat = await client.get(heartbeatKeyFor(name));
-    const live = heartbeat !== null;
-
     return {
       name,
       type: parsed.type,
       prefix: parsed.prefix,
       capabilities,
       protocol_version: protocolVersion,
-      live,
     };
   }
 }

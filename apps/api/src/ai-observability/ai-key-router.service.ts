@@ -180,6 +180,17 @@ export class AiKeyRouter {
     return this.readingSeed(connectionId) !== null;
   }
 
+  /**
+   * The connection whose registry this one reads: the seed that registered
+   * it, for a member reading the seed's database (also while the member reads
+   * for itself), else itself.
+   */
+  registryOwner(connectionId: string | undefined): string | null {
+    const id = connectionId ?? this.registry.getDefaultId();
+    if (!id) return null;
+    return this.sharedSeed(this.registry.getConfig(id))?.id ?? id;
+  }
+
   /** The seed that reads the AI instances for this member, or null when it reads its own. */
   seedOf(connectionId: string | undefined): { connectionId: string; name: string } | null {
     const seed = this.readingSeed(connectionId);
@@ -200,6 +211,33 @@ export class AiKeyRouter {
       return this.registry.get(seed.id).isConnected() ? seed : null;
     } catch {
       return null;
+    }
+  }
+
+  /** The database a connection reads (see databaseIn), 0 for one not known. */
+  databaseOf(connectionId: string): number {
+    const config = this.registry.getConfig(connectionId);
+    return config ? this.databaseIn(config) : 0;
+  }
+
+  // The seed whose registry this member reads: the one that registered it,
+  // when that seed is no member itself and both read the same database. An
+  // auto-registered member reads database 0 while its seed may use another.
+  private sharedSeed(config: DatabaseConnectionConfig | null): DatabaseConnectionConfig | null {
+    if (!isClusterMember(config)) return null;
+    const seed = this.registry.getConfig(config.membership.seedId);
+    if (!seed || isClusterMember(seed)) return null;
+    return this.databaseIn(seed) === this.databaseIn(config) ? seed : null;
+  }
+
+  // The database a connection reads: the one its client selected, which is 0
+  // where the server refused the configured one, or the configured one
+  // before it connected.
+  private databaseIn(config: DatabaseConnectionConfig): number {
+    try {
+      return this.registry.get(config.id).getActiveDbIndex?.() ?? config.dbIndex ?? 0;
+    } catch {
+      return config.dbIndex ?? 0;
     }
   }
 

@@ -276,11 +276,54 @@ denies the read, the API log names the node and the reason, since that is
 not the same as no instance being registered. It says so once for each
 reason, and again only after the registry has been read in between.
 
-Cache proposals, the MCP cache and memory tools and trace correlation read
-their keys the same way, on any connection of the cluster. The other
-primaries are read in the seed's database: when that is not database 0,
-each read there runs as `MULTI`, `SELECT`, the read, `SELECT 0`, `EXEC`, so
-the shared connection is back in database 0 whatever the read answers.
+An instance's heartbeat is treated the same way. When it cannot be read,
+the instance is shown as unknown rather than stale, with the reason. That
+happens when the primary that owns it is down or does not answer in time,
+when the read is denied, when the node answers with an error such as
+`LOADING` or `CLUSTERDOWN`, and when the heartbeat is on a node the
+connection cannot reach at all: through an agent, a heartbeat on another
+node is always unknown. Stale means the heartbeat was read and has expired.
+The API log names each heartbeat and the reason once for each kind of
+failure on another node (one that cannot be reached or does not answer in
+time, or that denies the read) and once for each other error message (an
+error reply, a failure on the connection's own node), and again only after
+that connection has read the heartbeat in between. Each connection logs
+for itself, so a member that takes over from its seed logs what it cannot
+read even if the seed logged it before. Heartbeats on
+nodes the connection cannot read at all, as through an agent, are logged
+once for all of them.
+
+For a heartbeat that cannot be read, the page also shows when it was last
+seen. The monitor keeps that in memory for each registry it reads, by
+connection, so it survives a reconnect. A member reading the same database
+as its seed shares what the seed saw, so it also survives the member
+reading while its seed is not connected. That is the database each
+connection selected, which is 0 where the cluster refused the one
+configured; a connection auto-registration adds is always in database 0. It
+is gone after the monitor restarts, after it read the heartbeat as expired,
+once the instance leaves the registry, when the connection becomes a
+member sharing its seed's, and once the monitor sees that the connection
+whose registry it is was removed. An agent connection whose agent
+reconnects within one poll keeps it.
+
+In `GET /api/ai/instances`, `heartbeat` is `alive`, `expired` or `unknown`.
+For `unknown`, `heartbeatUnread` gives the reason and `lastSeenHeartbeat`
+the last heartbeat seen, if any. `lastHeartbeat` is set only for `alive`.
+`alive` is true only for `alive`, so a false `alive` alone does not mean
+the heartbeat expired.
+
+The MCP `cache_list` tool lists such a cache as `unknown` rather than
+`stale`, and a cache whose stats cannot be read with the reason instead of
+its hit rate and ops. It still fails when the registry itself cannot be
+read, and on an agent connection, which it does not support.
+
+Cache proposals, the MCP cache and memory tools and trace correlation also
+read each key on the primary that owns its slot. The other primaries are
+read in the database of the connection reading: when that is not database
+0, each read there runs as `MULTI`, `SELECT`, the read, `SELECT 0`, `EXEC`,
+so the shared connection is back in database 0 whatever the read answers.
+Through an agent, cache proposals and the MCP cache and memory tools do not
+work, and trace correlation reads only the node the agent is attached to.
 
 Approving a cache or memory proposal writes the same way: each key is
 changed on the primary that owns it, and a `DEL` of keys in several slots

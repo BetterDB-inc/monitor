@@ -24,6 +24,7 @@ describe('AiObservabilityController', () => {
           version: '1',
           capabilities: [],
           alive: true,
+          heartbeat: 'alive',
         },
         latest: null,
       },
