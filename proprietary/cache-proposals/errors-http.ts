@@ -1,5 +1,6 @@
 import { HttpException, HttpStatus } from '@nestjs/common';
 import { ZodError } from 'zod';
+import { ExternalConnectionUnsupportedError } from '@app/external-metrics/external-connection-unsupported.error';
 import {
   ApplyFailedError,
   CacheNotFoundError,
@@ -15,6 +16,10 @@ import {
 } from './errors';
 
 export function mapCacheProposalErrorToHttp(err: unknown): HttpException {
+  // The global filter answers these with a 501.
+  if (err instanceof ExternalConnectionUnsupportedError) {
+    throw err;
+  }
   if (err instanceof HttpException) {
     return err;
   }

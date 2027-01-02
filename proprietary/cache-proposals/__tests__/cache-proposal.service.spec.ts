@@ -8,6 +8,7 @@ import { CacheApplyDispatcher } from '../cache-apply.dispatcher';
 import { CacheApplyService } from '../cache-apply.service';
 import { CacheReadonlyService } from '../cache-readonly.service';
 import { mapCacheProposalErrorToHttp } from '../errors-http';
+import { ExternalConnectionUnsupportedError } from '@app/external-metrics/external-connection-unsupported.error';
 import {
   CacheNotFoundError,
   CacheProposalValidationError,
@@ -582,5 +583,12 @@ describe('cache proposals on a connection through an agent', () => {
       .approve({ proposalId: proposal.id, actor: null, actorSource: 'mcp' })
       .catch((err: unknown) => mapCacheProposalErrorToHttp(err));
     expect(failure).toMatchObject({ status: 422, message: MESSAGE });
+  });
+});
+
+describe('a connection fed by OTLP', () => {
+  it('leaves its error to the global filter, which answers 501', () => {
+    const err = new ExternalConnectionUnsupportedError('getClient');
+    expect(() => mapCacheProposalErrorToHttp(err)).toThrow(err);
   });
 });
