@@ -21,6 +21,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useHistoryProposals } from '../../../hooks/useCacheProposals';
 import { formatTimeAgo } from '../../../lib/formatters';
 import { DetailPanel } from './DetailPanel';
+import { resultWarning } from './result-warning';
 
 const STATUS_OPTIONS: Array<{ value: ProposalStatus | 'all'; label: string }> = [
   { value: 'all', label: 'All statuses' },
@@ -164,6 +165,14 @@ export function HistoryTable() {
                   </TableCell>
                   <TableCell>
                     <Badge variant={statusVariant(proposal.status)}>{proposal.status}</Badge>
+                    {resultWarning(proposal.applied_result) && (
+                      <span
+                        className="ml-2 text-xs text-muted-foreground"
+                        title={resultWarning(proposal.applied_result) ?? undefined}
+                      >
+                        partial
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell>
                     {(() => {

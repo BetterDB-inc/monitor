@@ -335,7 +335,8 @@ checks on Valkey that the search coordinator is on and reaches every node. valke
 the Valkey 8.1 and 9.0 bundles, does not say, so there it is always refused;
 that version has no search by filter alone, so it could not run it either. When a check fails, the proposal fails with the reason and nothing is
 deleted. When a delete fails part-way, the failure says how many keys
-were already deleted.
+were already deleted. When slots changed owner while a tool's entries, a key
+prefix or a session were cleared, the result says that some keys may remain.
 
 On Valkey a search index is in parts, one on each primary for the keys in
 its slots, so an instance's item count and index size are the sum of

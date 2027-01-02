@@ -39,9 +39,11 @@ export class CacheApplyDispatcher {
   ) {}
 
   async dispatch(proposal: StoredCacheProposal): Promise<ApplyOutcome> {
+    // Read from the registry again: the kept entry can be the cache as it was.
     const cache = await this.resolver.resolveCacheByName(
       proposal.connection_id,
       proposal.cache_name,
+      true,
     );
     if (cache === null) {
       throw new ApplyFailedError(
@@ -55,6 +57,14 @@ export class CacheApplyDispatcher {
         proposal.id,
         `Cache type changed since proposal creation (was ${proposal.cache_type}, is ${cache.type})`,
         { reason: 'cache_type_mismatch' },
+      );
+    }
+    const proposedPrefix = proposal.proposal_payload.cache_prefix;
+    if (proposedPrefix !== undefined && proposedPrefix !== cache.prefix) {
+      throw new ApplyFailedError(
+        proposal.id,
+        `Cache '${proposal.cache_name}' now has the key prefix '${cache.prefix}', not '${proposedPrefix}' as when this was proposed. Nothing was changed: make a new proposal.`,
+        { reason: 'cache_prefix_changed' },
       );
     }
 
@@ -278,7 +288,12 @@ export class CacheApplyDispatcher {
         },
       };
     }
-    const truncated = keys.length === FT_SEARCH_LIMIT;
+    // The reply starts with the number of entries that match, past the limit too.
+    const total = Array.isArray(raw) ? raw[0] : undefined;
+    const truncated =
+      typeof total === 'number' && Number.isFinite(total)
+        ? total > keys.length
+        : keys.length === FT_SEARCH_LIMIT;
     let deleted: number;
     try {
       deleted = await client.del(...keys);
@@ -294,6 +309,11 @@ export class CacheApplyDispatcher {
       details: {
         filter_expression: payload.filter_expression,
         truncated,
+        ...(truncated
+          ? {
+              warning: `Cleared ${countOf(deleted)} entries. More remain: propose another clear to remove them.`,
+            }
+          : {}),
       },
     };
   }
@@ -308,8 +328,10 @@ export class CacheApplyDispatcher {
     // The keys are on every primary of a cluster, and SCAN lists one node's:
     // each is scanned, and none unless all of them answer.
     let primaries: PrimaryCommands[];
+    let slotsBefore: SlotOwnership;
     try {
       primaries = await this.keys.assertPrimariesAnswer(connectionId);
+      slotsBefore = await this.keys.slotOwnership(connectionId, primaries);
     } catch (err) {
       throw new ApplyFailedError(proposalId, `Invalidate of ${cache.name} cannot cover the cluster: ${reasonOf(err)}`, {
         reason: 'cluster_not_covered',
@@ -328,36 +350,55 @@ export class CacheApplyDispatcher {
         });
       }
     };
+    let pattern: string;
+    let details: Record<string, unknown>;
     if (payload.filter_kind === 'tool') {
-      const pattern = `${escapeGlob(cache.prefix)}:tool:${escapeGlob(payload.filter_value)}:*`;
-      const deleted = await scanAndDelete(pattern);
-      return {
-        actualAffected: deleted,
-        details: { filter_kind: 'tool', tool_name: payload.filter_value },
+      pattern = `${escapeGlob(cache.prefix)}:tool:${escapeGlob(payload.filter_value)}:*`;
+      details = { filter_kind: 'tool', tool_name: payload.filter_value };
+    } else if (payload.filter_kind === 'key_prefix') {
+      pattern = `${escapeGlob(cache.prefix)}:${escapeGlob(payload.filter_value)}*`;
+      details = { filter_kind: 'key_prefix', prefix: payload.filter_value };
+    } else if (payload.filter_kind === 'session') {
+      pattern = `${escapeGlob(cache.prefix)}:session:${escapeGlob(payload.filter_value)}:*`;
+      details = { filter_kind: 'session', session_id: payload.filter_value };
+    } else {
+      throw new ApplyFailedError(
+        proposalId,
+        `Unknown agent_cache invalidate filter_kind: ${(payload as { filter_kind: string }).filter_kind}`,
+      );
+    }
+    const deleted = await scanAndDelete(pattern);
+    // A key whose slot moved to a primary that was already scanned is still there.
+    if (await this.slotsMoved(connectionId, primaries, slotsBefore)) {
+      details = {
+        ...details,
+        possibly_incomplete: true,
+        warning: `Cleared ${countOf(deleted)} keys. Slots moved between primaries during the clear, or could not be read after it, so some keys may remain: propose another clear to remove them.`,
       };
     }
-    if (payload.filter_kind === 'key_prefix') {
-      const pattern = `${escapeGlob(cache.prefix)}:${escapeGlob(payload.filter_value)}*`;
-      const deleted = await scanAndDelete(pattern);
-      return {
-        actualAffected: deleted,
-        details: { filter_kind: 'key_prefix', prefix: payload.filter_value },
-      };
+    return { actualAffected: deleted, details };
+  }
+
+  private async slotsMoved(
+    connectionId: string,
+    primaries: PrimaryCommands[],
+    before: SlotOwnership,
+  ): Promise<boolean> {
+    if (before === null) {
+      return false;
     }
-    if (payload.filter_kind === 'session') {
-      const pattern = `${escapeGlob(cache.prefix)}:session:${escapeGlob(payload.filter_value)}:*`;
-      const deleted = await scanAndDelete(pattern);
-      return {
-        actualAffected: deleted,
-        details: { filter_kind: 'session', session_id: payload.filter_value },
-      };
+    try {
+      const after = await this.keys.slotOwnership(connectionId, primaries);
+      return before.moving || after === null || after.moving || after.owners !== before.owners;
+    } catch {
+      return true;
     }
-    throw new ApplyFailedError(
-      proposalId,
-      `Unknown agent_cache invalidate filter_kind: ${(payload as { filter_kind: string }).filter_kind}`,
-    );
   }
 }
+
+type SlotOwnership = Awaited<ReturnType<AiKeyRouter['slotOwnership']>>;
+
+const countOf = (n: number) => n.toLocaleString('en-US');
 
 // In the message too: it is all the approver sees on the card and in the MCP tool.
 function reasonOf(err: unknown): string {

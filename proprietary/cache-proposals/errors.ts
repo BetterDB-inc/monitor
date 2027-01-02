@@ -8,6 +8,7 @@ export type CacheProposalErrorCode =
   | 'PROPOSAL_EXPIRED'
   | 'PROPOSAL_NOT_PENDING'
   | 'PROPOSAL_EDIT_NOT_ALLOWED'
+  | 'AGENT_CONNECTION_NOT_SUPPORTED'
   | 'APPLY_FAILED';
 
 export class CacheProposalError extends Error {
@@ -51,6 +52,16 @@ export class CacheNotFoundError extends CacheProposalError {
   }
 }
 
+export class AgentConnectionNotSupportedError extends CacheProposalError {
+  constructor() {
+    super(
+      'AGENT_CONNECTION_NOT_SUPPORTED',
+      'The MCP cache tools and cache proposals do not work on a connection through an agent',
+    );
+    this.name = 'AgentConnectionNotSupportedError';
+  }
+}
+
 export class DuplicatePendingProposalError extends CacheProposalError {
   constructor(cacheName: string, proposalType: string, scope: Record<string, string | null>) {
     super(
@@ -84,7 +95,9 @@ export class ProposalNotPendingError extends CacheProposalError {
   constructor(proposalId: string, currentStatus: string) {
     super(
       'PROPOSAL_NOT_PENDING',
-      `Proposal '${proposalId}' is not pending (current status: '${currentStatus}')`,
+      currentStatus === 'approved'
+        ? `Proposal '${proposalId}' is already approved and has no recorded result: it is being applied, or its outcome is unknown. It is not applied again; if it stays 'approved', make a new proposal.`
+        : `Proposal '${proposalId}' is not pending (current status: '${currentStatus}')`,
       { proposalId, currentStatus },
     );
     this.name = 'ProposalNotPendingError';

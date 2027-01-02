@@ -68,11 +68,31 @@ describe('DetailPanel', () => {
     expect(screen.getByText('faq-cache')).toBeTruthy();
     expect(screen.getByText(/Recent samples cluster tightly/i)).toBeTruthy();
     expect(screen.getByTestId('apply-result').textContent).toContain('previous_value');
+    expect(screen.queryByTestId('apply-warning')).toBeNull();
     expect(screen.getByText('proposed')).toBeTruthy();
     expect(screen.getByText('approved')).toBeTruthy();
     // audit row text combining actor and source
     expect(screen.getByText(/agent-42 · mcp/)).toBeTruthy();
     expect(screen.getByText(/alice · ui/)).toBeTruthy();
+  });
+
+  it('says in one line when the apply left entries behind', () => {
+    const warning = 'Cleared 1,000 entries. More remain: propose another clear to remove them.';
+    useProposalDetailMock.mockReturnValue({
+      data: {
+        proposal: {
+          ...appliedProposal(),
+          applied_result: { success: true, details: { truncated: true, warning } },
+        },
+        audit: [],
+      },
+      isLoading: false,
+      error: null,
+    });
+
+    render(<DetailPanel proposalId="p1" open={true} onOpenChange={() => {}} />);
+
+    expect(screen.getByTestId('apply-warning').textContent).toBe(warning);
   });
 
   it('shows the empty audit message when no events recorded', () => {

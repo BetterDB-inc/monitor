@@ -75,6 +75,23 @@ describe('HistoryTable', () => {
     expect(sources).toContain('ui');
   });
 
+  it('marks an applied proposal whose clear left entries behind', () => {
+    const warning = 'Cleared 1,000 entries. More remain: propose another clear to remove them.';
+    useHistoryProposalsMock.mockReturnValue({
+      data: [
+        appliedThreshold({ applied_result: { success: true, details: { warning } } }),
+        rejectedAgentTtl(),
+      ],
+      isLoading: false,
+      error: null,
+    });
+
+    render(<HistoryTable />);
+
+    expect(screen.getAllByText('partial')).toHaveLength(1);
+    expect(screen.getByTitle(warning)).toBeTruthy();
+  });
+
   it('renders the empty state when no proposals match the filters', () => {
     useHistoryProposalsMock.mockReturnValue({ data: [], isLoading: false, error: null });
 

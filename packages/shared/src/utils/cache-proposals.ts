@@ -34,10 +34,15 @@ export type ProposalAuditEvent = z.infer<typeof ProposalAuditEventSchema>;
 export const ActorSourceSchema = z.enum(['ui', 'mcp', 'system']);
 export type ActorSource = z.infer<typeof ActorSourceSchema>;
 
+// The cache's key prefix when it was proposed. An approval is refused when the
+// registry names another one by then. Absent on proposals stored before it.
+const proposedPrefix = { cache_prefix: z.string().optional() };
+
 export const SemanticThresholdAdjustPayloadSchema = z.object({
   category: z.string().nullable(),
   current_threshold: z.number().min(0).max(2),
   new_threshold: z.number().min(0).max(2),
+  ...proposedPrefix,
 });
 export type SemanticThresholdAdjustPayload = z.infer<typeof SemanticThresholdAdjustPayloadSchema>;
 
@@ -57,6 +62,7 @@ export const AgentToolTtlAdjustPayloadSchema = z.object({
   tool_name: z.string().min(1),
   current_ttl_seconds: z.number().int().min(0),
   new_ttl_seconds: z.number().int().min(TTL_SECONDS_MIN).max(TTL_SECONDS_MAX),
+  ...proposedPrefix,
 });
 export type AgentToolTtlAdjustPayload = z.infer<typeof AgentToolTtlAdjustPayloadSchema>;
 
@@ -64,6 +70,7 @@ export const SemanticInvalidatePayloadSchema = z.object({
   filter_kind: z.literal('valkey_search'),
   filter_expression: z.string().min(1),
   estimated_affected: z.number().int().min(0),
+  ...proposedPrefix,
 });
 export type SemanticInvalidatePayload = z.infer<typeof SemanticInvalidatePayloadSchema>;
 
@@ -71,6 +78,7 @@ export const AgentInvalidatePayloadSchema = z.object({
   filter_kind: z.enum(['tool', 'key_prefix', 'session']),
   filter_value: z.string().min(1),
   estimated_affected: z.number().int().min(0),
+  ...proposedPrefix,
 });
 export type AgentInvalidatePayload = z.infer<typeof AgentInvalidatePayloadSchema>;
 

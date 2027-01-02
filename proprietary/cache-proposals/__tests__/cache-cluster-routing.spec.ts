@@ -102,6 +102,18 @@ describe('cache and memory reads on a cluster', () => {
     expect(cache).toMatchObject({ name: NAME, type: 'agent_cache' });
   });
 
+  it('answers from the kept entry until asked to read the registry again', async () => {
+    const { keys, calls } = makeCluster({ [REGISTRY_KEY]: marker('agent_cache') });
+    const resolver = new CacheResolverService(keys);
+    await resolver.resolveCacheByName('seed', NAME);
+    await resolver.resolveCacheByName('seed', NAME);
+    expect(calls.filter((c) => c.command === 'HGET')).toHaveLength(1);
+
+    await resolver.resolveCacheByName('seed', NAME, true);
+
+    expect(calls.filter((c) => c.command === 'HGET')).toHaveLength(2);
+  });
+
   it('lists the caches with their stats', async () => {
     const { keys } = makeCluster({
       [REGISTRY_KEY]: [NAME, marker('agent_cache')],

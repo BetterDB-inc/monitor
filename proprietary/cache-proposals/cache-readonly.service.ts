@@ -5,7 +5,11 @@ import type { StoragePort } from '@app/common/interfaces/storage-port.interface'
 import { AiKeyRouter, type AiKeyClient } from '@app/ai-observability/ai-key-router.service';
 import { LicenseService, Tier } from '@proprietary/licenses';
 import { CacheResolverService, type ResolvedCache } from './cache-resolver.service';
-import { CacheNotFoundError, InvalidCacheTypeError } from './errors';
+import {
+  AgentConnectionNotSupportedError,
+  CacheNotFoundError,
+  InvalidCacheTypeError,
+} from './errors';
 import { readIntField } from '@app/common/utils/record-fields';
 import {
   THRESHOLD_RECOMMENDATIONS,
@@ -1153,6 +1157,9 @@ export class CacheReadonlyService {
 
   // Each key on the primary that owns it, on a cluster.
   private getClient(connectionId: string): AiKeyClient {
+    if (this.keys.throughAgent(connectionId)) {
+      throw new AgentConnectionNotSupportedError();
+    }
     return this.keys.clientFor(connectionId);
   }
 }
