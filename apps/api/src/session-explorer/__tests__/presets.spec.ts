@@ -192,6 +192,45 @@ describe('session presets against captured fixtures', () => {
     expect(preset.sessionIdOf('app:session::last_intent')).toBeNull();
   });
 
+  it('agent-cache decodes escaped-namespace thread ids and re-encodes them for lookup', () => {
+    const preset = getPreset('agent-cache');
+    expect(preset.sessionIdOf('sxfix:ac:session:@acme%3Abob:last_intent')).toBe('acme:bob');
+    expect(preset.sessionIdOf('sxfix:ac:session:@a%2520b:checkpoint:abc')).toBe('a%20b');
+    expect(preset.sessionIdOf('sxfix:ac:session:acme%3Abob:last_intent')).toBe('acme%3Abob');
+    expect(preset.sessionLookup?.('acme:bob')).toEqual({
+      matches: ['*:session:@acme%3Abob:*', '*:session:acme:bob:*'],
+    });
+    expect(preset.sessionIdOf('sxfix:ac:session:@alice:last_intent')).toBe('@alice');
+    expect(preset.sessionIdOf('sxfix:ac:session:@acme%3abob:last_intent')).toBe('@acme%3abob');
+    expect(preset.sessionIdOf('sxfix:ac:session:@foo%20bar:last_intent')).toBe('@foo%20bar');
+    expect(preset.sessionLookup?.('@alice')).toEqual({ match: '*:session:@alice:*' });
+  });
+
+  it('agent-cache parses checkpoint and writes keys inside escaped thread segments', () => {
+    const preset = getPreset('agent-cache');
+    const cpKey = 'sxfix:ac:session:@acme%3Abob:checkpoint:cp1';
+    const writeKey = 'sxfix:ac:session:@acme%3Abob:writes:cp1%7Ctask1%7Cmessages%7C0';
+    const cpDoc = JSON.stringify({
+      checkpoint: {
+        channel_values: {
+          messages: [
+            { lc: 1, type: 'constructor', id: ['langchain', 'schema', 'HumanMessage'], kwargs: { content: 'hi' } },
+          ],
+        },
+      },
+    });
+    const views = [
+      preset.parseKey({ key: cpKey, type: 'string', pttl: -1, value: cpDoc }),
+      preset.parseKey({ key: writeKey, type: 'string', pttl: -1, value: JSON.stringify([['ai', 'hello']]) }),
+    ];
+    expect(views[0]).toMatchObject({ parsed: true, messages: [{ role: 'human', content: 'hi' }] });
+    expect(views[1]).toMatchObject({ parsed: true, messages: [{ role: 'ai', content: 'hello' }] });
+    expect(preset.mergeSession(views)).toEqual([
+      { role: 'human', content: 'hi' },
+      { role: 'ai', content: 'hello' },
+    ]);
+  });
+
   it('agent-cache takes the namespace prefix from an escaped or narrowed pattern', () => {
     const escaped = getPreset('agent-cache', null, 'tenant\\[1\\]:session:*');
     expect(escaped.sessionIdOf('tenant[1]:session:t1:prefs:lang')).toBe('t1');

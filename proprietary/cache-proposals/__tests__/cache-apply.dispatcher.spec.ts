@@ -217,6 +217,62 @@ describe('CacheApplyDispatcher', () => {
     expect(client.scanCalls).toEqual(['ac:prod:session:user-1:*']);
   });
 
+  it('agent invalidate by session scans encoded and legacy patterns for colon thread ids', async () => {
+    const client = new FakeClient();
+    const dispatcher = buildDispatcher(AGENT_CACHE, client);
+    await dispatcher.dispatch(
+      proposal({
+        cache_name: 'ac:prod',
+        cache_type: 'agent_cache',
+        proposal_type: 'invalidate',
+        proposal_payload: {
+          filter_kind: 'session',
+          filter_value: 'acme:bob',
+          estimated_affected: 5,
+        },
+      }),
+    );
+    expect(client.scanCalls).toEqual([
+      'ac:prod:session:@acme%3Abob:*',
+      'ac:prod:session:acme:bob:*',
+    ]);
+  });
+
+  it('agent invalidate by session includes keys deleted by earlier pattern when a later pattern fails', async () => {
+    const client = new FakeClient();
+    const primary = {
+      call: jest
+        .fn()
+        .mockResolvedValueOnce(['0', ['ac:prod:session:@acme%3Abob:a', 'ac:prod:session:@acme%3Abob:b']])
+        .mockRejectedValueOnce(new Error('SCAN boom')),
+    };
+    const router = {
+      writerFor: () => client,
+      assertPrimariesAnswer: async () => [primary],
+      assertSearchCoversCluster: async () => {},
+    } as unknown as AiKeyRouter;
+    const resolver = {
+      resolveCacheByName: async () => AGENT_CACHE,
+    } as unknown as CacheResolverService;
+    const dispatcher = new CacheApplyDispatcher(router, resolver);
+    client.del = jest.fn().mockResolvedValue(2);
+
+    await expect(
+      dispatcher.dispatch(
+        proposal({
+          cache_name: 'ac:prod',
+          cache_type: 'agent_cache',
+          proposal_type: 'invalidate',
+          proposal_payload: {
+            filter_kind: 'session',
+            filter_value: 'acme:bob',
+            estimated_affected: 5,
+          },
+        }),
+      ),
+    ).rejects.toThrow('2 keys deleted before it');
+  });
+
   it('uses cache.prefix (not cache.name) when constructing Valkey keys', async () => {
     const client = new FakeClient();
     const renamedCache: ResolvedCache = {

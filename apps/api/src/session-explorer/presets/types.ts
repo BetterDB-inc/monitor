@@ -6,7 +6,7 @@ import type {
   PresetId,
 } from '@betterdb/shared';
 
-export type SessionLookup = { key: string } | { match: string };
+export type SessionLookup = { key: string } | { match: string } | { matches: string[] };
 
 export interface PresetDefinition {
   id: PresetId;

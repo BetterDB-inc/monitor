@@ -3,6 +3,17 @@ import type { Telemetry } from '../telemetry';
 import { ValkeyCommandError } from '../errors';
 import { escapeGlobPattern } from '../utils';
 import { clusterScan } from '../cluster';
+import {
+  fieldFromSessionKey,
+  fieldScanPrefixes,
+  keyBelongsToThread,
+  legacyThreadPrefix,
+  nestedLegacyChildSegmentsInBatch,
+  scanPatternsForThread,
+  sessionPrefixForThread,
+  threadIdSegment,
+  threadUsesEscapedSegment,
+} from '../session-thread-encoding';
 
 export interface SessionStoreConfig {
   client: Valkey;
@@ -98,7 +109,11 @@ export class SessionStore {
   }
 
   private buildKey(threadId: string, field: string): string {
-    return `${this.name}:session:${threadId}:${field}`;
+    return `${this.name}:session:${threadIdSegment(threadId)}:${field}`;
+  }
+
+  private legacyBuildKey(threadId: string, field: string): string {
+    return `${legacyThreadPrefix(this.name, threadId)}${field}`;
   }
 
   async get(threadId: string, field: string): Promise<string | null> {
@@ -114,8 +129,16 @@ export class SessionStore {
         span.setAttribute('cache.field', field);
 
         let value: string | null;
+        let hitKey = key;
         try {
           value = await this.client.get(key);
+          if (value === null && threadUsesEscapedSegment(threadId)) {
+            const legacyKey = this.legacyBuildKey(threadId, field);
+            value = await this.client.get(legacyKey);
+            if (value !== null) {
+              hitKey = legacyKey;
+            }
+          }
         } catch (err) {
           throw new ValkeyCommandError('GET', err);
         }
@@ -133,11 +156,10 @@ export class SessionStore {
         }
 
         if (value !== null) {
-          // Refresh TTL (sliding window)
           const ttl = this.tierTtl ?? this.defaultTtl;
           if (ttl !== undefined) {
             try {
-              await this.client.expire(key, ttl);
+              await this.client.expire(hitKey, ttl);
             } catch {
               // TTL refresh failure should not break the read
             }
@@ -175,6 +197,13 @@ export class SessionStore {
             await this.client.set(key, value, 'EX', effectiveTtl);
           } else {
             await this.client.set(key, value);
+          }
+          if (threadUsesEscapedSegment(threadId)) {
+            try {
+              await this.client.del(this.legacyBuildKey(threadId, field));
+            } catch {
+              // Stale legacy removal must not fail the write.
+            }
           }
         } catch (err) {
           throw new ValkeyCommandError('SET', err);
@@ -228,16 +257,39 @@ export class SessionStore {
       try {
         span.setAttribute('cache.thread_id', threadId);
 
-        // Escape glob chars to prevent threadId or cache name from matching unintended keys
-        const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(threadId)}:*`;
         const result: Record<string, string> = {};
         const ttl = this.tierTtl ?? this.defaultTtl;
-        const prefix = `${this.name}:session:${threadId}:`;
+        const scannedEntries: Array<{ key: string; nodeClient: Valkey }> = [];
 
-        await clusterScan(this.client, pattern, async (keys, nodeClient) => {
-          // Pipeline GET — individual commands avoid CROSSSLOT in cluster mode
+        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
+          await clusterScan(this.client, pattern, async (keys, nodeClient) => {
+            for (const key of keys) {
+              scannedEntries.push({ key, nodeClient });
+            }
+          });
+        }
+
+        const nestedChildren = nestedLegacyChildSegmentsInBatch(
+          scannedEntries.map((entry) => entry.key),
+          this.name,
+          threadId,
+        );
+        const byNode = new Map<Valkey, string[]>();
+        for (const { key, nodeClient } of scannedEntries) {
+          if (!keyBelongsToThread(key, this.name, threadId, nestedChildren)) {
+            continue;
+          }
+          const list = byNode.get(nodeClient);
+          if (list) {
+            list.push(key);
+          } else {
+            byNode.set(nodeClient, [key]);
+          }
+        }
+
+        for (const [nodeClient, ownedKeys] of byNode) {
           const getPipeline = nodeClient.pipeline();
-          for (const key of keys) getPipeline.get(key);
+          for (const key of ownedKeys) getPipeline.get(key);
 
           let getResults: Array<[Error | null, string | null]>;
           try {
@@ -247,14 +299,15 @@ export class SessionStore {
           }
 
           const keysToRefresh: string[] = [];
-          for (let i = 0; i < keys.length; i++) {
+          for (let i = 0; i < ownedKeys.length; i++) {
             const [err, value] = getResults[i];
             if (err || value === null) continue;
-            result[keys[i].slice(prefix.length)] = value;
-            keysToRefresh.push(keys[i]);
+            const field = fieldFromSessionKey(ownedKeys[i], this.name, threadId, nestedChildren);
+            if (field === null || Object.hasOwn(result, field)) continue;
+            result[field] = value;
+            keysToRefresh.push(ownedKeys[i]);
           }
 
-          // Refresh TTL per batch on this node (sliding window)
           if (ttl !== undefined && keysToRefresh.length > 0) {
             const expPipeline = nodeClient.pipeline();
             for (const key of keysToRefresh) expPipeline.expire(key, ttl);
@@ -264,7 +317,7 @@ export class SessionStore {
               // TTL refresh failure should not break the read
             }
           }
-        });
+        }
 
         span.setAttribute('cache.field_count', Object.keys(result).length);
         span.end();
@@ -284,14 +337,46 @@ export class SessionStore {
    * Useful when callers only need a subset of fields and don't want to extend TTL on unrelated data.
    */
   async scanFieldsByPrefix(threadId: string, fieldPrefix: string): Promise<Record<string, string>> {
-    const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(threadId)}:${escapeGlobPattern(fieldPrefix)}*`;
     const result: Record<string, string> = {};
-    const keyPrefix = `${this.name}:session:${threadId}:`;
 
-    await clusterScan(this.client, pattern, async (keys, nodeClient) => {
-      // Pipeline GET — individual commands avoid CROSSSLOT in cluster mode
+    const patterns = scanPatternsForThread(this.name, threadId, escapeGlobPattern).map((p) =>
+      p.replace(/:\*$/, () => `:${escapeGlobPattern(fieldPrefix)}*`),
+    );
+    const prefixes = fieldScanPrefixes(this.name, threadId, fieldPrefix);
+    const scannedEntries: Array<{ key: string; nodeClient: Valkey }> = [];
+
+    for (const pattern of patterns) {
+      await clusterScan(this.client, pattern, async (keys, nodeClient) => {
+        for (const key of keys) {
+          scannedEntries.push({ key, nodeClient });
+        }
+      });
+    }
+
+    const nestedChildren = nestedLegacyChildSegmentsInBatch(
+      scannedEntries.map((entry) => entry.key),
+      this.name,
+      threadId,
+    );
+    const byNode = new Map<Valkey, string[]>();
+    for (const { key, nodeClient } of scannedEntries) {
+      if (
+        !prefixes.some((prefix) => key.startsWith(prefix)) ||
+        !keyBelongsToThread(key, this.name, threadId, nestedChildren)
+      ) {
+        continue;
+      }
+      const list = byNode.get(nodeClient);
+      if (list) {
+        list.push(key);
+      } else {
+        byNode.set(nodeClient, [key]);
+      }
+    }
+
+    for (const [nodeClient, ownedKeys] of byNode) {
       const pipeline = nodeClient.pipeline();
-      for (const key of keys) pipeline.get(key);
+      for (const key of ownedKeys) pipeline.get(key);
 
       let getResults: Array<[Error | null, string | null]>;
       try {
@@ -300,12 +385,14 @@ export class SessionStore {
         throw new ValkeyCommandError('GET', err);
       }
 
-      for (let i = 0; i < keys.length; i++) {
+      for (let i = 0; i < ownedKeys.length; i++) {
         const [err, value] = getResults[i];
         if (err || value === null) continue;
-        result[keys[i].slice(keyPrefix.length)] = value;
+        const field = fieldFromSessionKey(ownedKeys[i], this.name, threadId, nestedChildren);
+        if (field === null || !field.startsWith(fieldPrefix) || Object.hasOwn(result, field)) continue;
+        result[field] = value;
       }
-    });
+    }
 
     return result;
   }
@@ -314,7 +401,10 @@ export class SessionStore {
     const key = this.buildKey(threadId, field);
 
     try {
-      const deleted = await this.client.del(key);
+      let deleted = await this.client.del(key);
+      if (threadUsesEscapedSegment(threadId)) {
+        deleted += await this.client.del(this.legacyBuildKey(threadId, field));
+      }
       return deleted > 0;
     } catch (err) {
       throw new ValkeyCommandError('DEL', err);
@@ -326,14 +416,40 @@ export class SessionStore {
       try {
         span.setAttribute('cache.thread_id', threadId);
 
-        // Escape glob chars to match only this thread's keys during SCAN.
-        const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(threadId)}:*`;
         let deletedCount = 0;
+        const scannedEntries: Array<{ key: string; nodeClient: Valkey }> = [];
 
-        await clusterScan(this.client, pattern, async (keys, nodeClient) => {
-          // Pipeline DEL — individual commands avoid CROSSSLOT in cluster mode
+        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
+          await clusterScan(this.client, pattern, async (keys, nodeClient) => {
+            for (const key of keys) {
+              scannedEntries.push({ key, nodeClient });
+            }
+          });
+        }
+
+        const nestedChildren = nestedLegacyChildSegmentsInBatch(
+          scannedEntries.map((entry) => entry.key),
+          this.name,
+          threadId,
+        );
+        const byNode = new Map<Valkey, string[]>();
+        const seen = new Set<string>();
+        for (const { key, nodeClient } of scannedEntries) {
+          if (seen.has(key) || !keyBelongsToThread(key, this.name, threadId, nestedChildren)) {
+            continue;
+          }
+          seen.add(key);
+          const list = byNode.get(nodeClient);
+          if (list) {
+            list.push(key);
+          } else {
+            byNode.set(nodeClient, [key]);
+          }
+        }
+
+        for (const [nodeClient, ownedKeys] of byNode) {
           const pipeline = nodeClient.pipeline();
-          for (const key of keys) pipeline.del(key);
+          for (const key of ownedKeys) pipeline.del(key);
           let delResults: Array<[Error | null, number]>;
           try {
             delResults = await pipeline.exec() as Array<[Error | null, number]>;
@@ -344,7 +460,7 @@ export class SessionStore {
             if (err) throw new ValkeyCommandError('DEL', err);
             deletedCount += count ?? 0;
           }
-        });
+        }
 
         // Decrement active sessions gauge
         if (this.sessionTracker.remove(threadId)) {
@@ -383,8 +499,6 @@ export class SessionStore {
       try {
         span.setAttribute('cache.thread_id', threadId);
 
-        // Escape glob chars to prevent threadId or cache name from matching unintended keys
-        const pattern = `${escapeGlobPattern(this.name)}:session:${escapeGlobPattern(threadId)}:*`;
         const ttl = this.tierTtl ?? this.defaultTtl;
 
         if (ttl === undefined) {
@@ -393,10 +507,39 @@ export class SessionStore {
         }
 
         let touchedCount = 0;
+        const scannedEntries: Array<{ key: string; nodeClient: Valkey }> = [];
 
-        await clusterScan(this.client, pattern, async (keys, nodeClient) => {
+        for (const pattern of scanPatternsForThread(this.name, threadId, escapeGlobPattern)) {
+          await clusterScan(this.client, pattern, async (keys, nodeClient) => {
+            for (const key of keys) {
+              scannedEntries.push({ key, nodeClient });
+            }
+          });
+        }
+
+        const nestedChildren = nestedLegacyChildSegmentsInBatch(
+          scannedEntries.map((entry) => entry.key),
+          this.name,
+          threadId,
+        );
+        const byNode = new Map<Valkey, string[]>();
+        const seen = new Set<string>();
+        for (const { key, nodeClient } of scannedEntries) {
+          if (seen.has(key) || !keyBelongsToThread(key, this.name, threadId, nestedChildren)) {
+            continue;
+          }
+          seen.add(key);
+          const list = byNode.get(nodeClient);
+          if (list) {
+            list.push(key);
+          } else {
+            byNode.set(nodeClient, [key]);
+          }
+        }
+
+        for (const [nodeClient, ownedKeys] of byNode) {
           const pipeline = nodeClient.pipeline();
-          for (const key of keys) pipeline.expire(key, ttl);
+          for (const key of ownedKeys) pipeline.expire(key, ttl);
           try {
             await pipeline.exec();
             // Per-command EXPIRE results are intentionally not inspected here —
@@ -404,11 +547,11 @@ export class SessionStore {
             // (it was already gone). DEL pipelines must inspect results because a
             // failed delete would silently leave a key behind. The _approx suffix
             // on the span attribute documents this over-counting trade-off.
-            touchedCount += keys.length;
+            touchedCount += ownedKeys.length;
           } catch (err) {
             throw new ValkeyCommandError('EXPIRE', err);
           }
-        });
+        }
 
         span.setAttribute('cache.touched_count_approx', touchedCount);
         span.end();

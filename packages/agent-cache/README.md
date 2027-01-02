@@ -231,7 +231,7 @@ const existed = await cache.tool.invalidate('get_weather', { city: 'Sofia' });
 
 Key-value storage for agent session state with sliding window TTL.
 
-**Key format:** `{name}:session:{threadId}:{field}`
+**Key format:** `{name}:session:{threadId}:{field}`. Thread IDs that contain `:` or `%` are stored as `{name}:session:@{encoded}:{field}` (for example `acme:bob` → `@acme%3Abob`) so they do not collide with legacy layout or nested paths under shorter IDs.
 
 **API:**
 

@@ -2,6 +2,9 @@
 
 ### Fixed
 
+- **Session thread IDs with `:` or `%`** use an `@`-prefixed encoded segment in Valkey keys; plain-thread scans keep colon-containing field names while excluding nested legacy threads when encoded or reserved checkpoint keys appear in the scan batch.
+- **Encoded writes** remove matching legacy keys; bulk reads prefer encoded values over legacy fallbacks.
+
 - **OpenAI Agents SDK 0.30 support** (`betterdb_agent_cache.adapters.openai_agents`).
   `CachedModel` forwards the new `Model.get_live_input_mode()` and
   `Model.with_turn_decision()` to the wrapped model; before, the SDK defaults hid

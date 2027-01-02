@@ -20,6 +20,30 @@ import type { TuningMetricsSnapshot } from './cache-readonly.types';
 import { computeMetricsFromSimilarityWindow } from './similarity-metrics.utils';
 
 const FT_SEARCH_LIMIT = 1000;
+const ESCAPED_THREAD_MARKER = '@';
+
+function encodeAgentCacheThreadId(threadId: string): string {
+  return threadId.replace(/%/g, '%25').replace(/:/g, '%3A');
+}
+
+function agentCacheThreadSegment(threadId: string): string {
+  if (!threadId.includes(':') && !threadId.includes('%')) {
+    return threadId;
+  }
+  return `${ESCAPED_THREAD_MARKER}${encodeAgentCacheThreadId(threadId)}`;
+}
+
+function agentCacheSessionInvalidatePatterns(prefix: string, sessionId: string): string[] {
+  const globPrefix = escapeGlob(prefix);
+  const globSession = escapeGlob(sessionId);
+  if (sessionId.includes(':') || sessionId.includes('%')) {
+    return [
+      `${globPrefix}:session:${escapeGlob(agentCacheThreadSegment(sessionId))}:*`,
+      `${globPrefix}:session:${globSession}:*`,
+    ];
+  }
+  return [`${globPrefix}:session:${globSession}:*`];
+}
 const TUNING_HISTORY_KEY_SUFFIX = ':__tuning_history';
 const TUNING_HISTORY_MAX_ENTRIES = 10;
 
@@ -317,9 +341,9 @@ export class CacheApplyDispatcher {
         underlying: err instanceof Error ? err.message : String(err),
       });
     }
-    const scanAndDelete = async (pattern: string): Promise<number> => {
+    const scanAndDelete = async (pattern: string, priorDeleted: number = 0): Promise<number> => {
       try {
-        return await scanAndDeleteOn(primaries, client, pattern);
+        return await scanAndDeleteOn(primaries, client, pattern, priorDeleted);
       } catch (err) {
         throw new ApplyFailedError(proposalId, `SCAN and DEL failed during invalidate: ${reasonOf(err)}`, {
           reason: 'valkey_command_failed',
@@ -345,8 +369,13 @@ export class CacheApplyDispatcher {
       };
     }
     if (payload.filter_kind === 'session') {
-      const pattern = `${escapeGlob(cache.prefix)}:session:${escapeGlob(payload.filter_value)}:*`;
-      const deleted = await scanAndDelete(pattern);
+      let deleted = 0;
+      for (const pattern of agentCacheSessionInvalidatePatterns(
+        cache.prefix,
+        payload.filter_value,
+      )) {
+        deleted += await scanAndDelete(pattern, deleted);
+      }
       return {
         actualAffected: deleted,
         details: { filter_kind: 'session', session_id: payload.filter_value },
@@ -384,6 +413,7 @@ async function scanAndDeleteOn(
   primaries: PrimaryCommands[],
   client: AiKeyWriter,
   pattern: string,
+  priorDeleted: number = 0,
 ): Promise<number> {
   let deleted = 0;
   try {
@@ -407,7 +437,7 @@ async function scanAndDeleteOn(
     }
   } catch (err) {
     throw new Error(
-      `${err instanceof Error ? err.message : err} (${deleted} keys deleted before it)`,
+      `${err instanceof Error ? err.message : err} (${priorDeleted + deleted} keys deleted before it)`,
     );
   }
   return deleted;

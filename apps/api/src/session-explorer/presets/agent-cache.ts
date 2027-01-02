@@ -20,10 +20,52 @@ import {
   toolUseCalls,
 } from './text';
 
+const ESCAPED_THREAD_MARKER = '@';
+
+const encodeThreadId = (threadId: string): string =>
+  threadId.replace(/%/g, '%25').replace(/:/g, '%3A');
+
+const threadUsesEscapedSegment = (threadId: string): boolean =>
+  threadId.includes(':') || threadId.includes('%');
+
+const threadIdSegment = (threadId: string): string =>
+  threadUsesEscapedSegment(threadId)
+    ? `${ESCAPED_THREAD_MARKER}${encodeThreadId(threadId)}`
+    : threadId;
+
+const isCanonicalEscapedThreadSegment = (segment: string): boolean => {
+  if (!segment.startsWith(ESCAPED_THREAD_MARKER)) {
+    return false;
+  }
+  const encoded = segment.slice(ESCAPED_THREAD_MARKER.length);
+  if (!encoded.includes('%')) {
+    return false;
+  }
+  try {
+    const decoded = decodeURIComponent(encoded);
+    return threadUsesEscapedSegment(decoded) && encodeThreadId(decoded) === encoded;
+  } catch {
+    return false;
+  }
+};
+
+const decodeEscapedThreadSegment = (segment: string): string | null => {
+  if (!isCanonicalEscapedThreadSegment(segment)) {
+    return segment.startsWith(ESCAPED_THREAD_MARKER) ? null : segment;
+  }
+  try {
+    return decodeURIComponent(segment.slice(ESCAPED_THREAD_MARKER.length));
+  } catch {
+    return null;
+  }
+};
+
 const SESSION_MARKER = ':session:';
-const CHECKPOINT_MARKER = ':checkpoint:';
+const CHECKPOINT_PREFIX = 'checkpoint:';
+const CHECKPOINT_MARKER = `:${CHECKPOINT_PREFIX}`;
 const LATEST_SUFFIX = ':__checkpoint_latest';
-const WRITES_MARKER = ':writes:';
+const WRITES_PREFIX = 'writes:';
+const WRITES_MARKER = `:${WRITES_PREFIX}`;
 const MESSAGES_CHANNEL = 'messages';
 const INTERRUPT_CHANNEL = '__interrupt__';
 const RESUME_CHANNEL = '__resume__';
@@ -144,24 +186,67 @@ function writeOf(tail: string): WriteKey | null {
   }
 }
 
-function partsOf(rest: string): KeyParts | null {
+function partsOfBody(threadId: string, body: string): KeyParts | null {
+  if (body === LATEST_SUFFIX.slice(1)) {
+    return emptyThreadId({ threadId, kind: 'latest' });
+  }
+  if (body.startsWith(WRITES_PREFIX)) {
+    const write = writeOf(body.slice(WRITES_PREFIX.length));
+    if (write) return emptyThreadId({ threadId, kind: 'write', write });
+  }
+  if (body.startsWith(CHECKPOINT_PREFIX)) {
+    const checkpointId = body.slice(CHECKPOINT_PREFIX.length);
+    if (!checkpointId.includes(':')) {
+      return emptyThreadId({ threadId, kind: 'checkpoint', checkpointId });
+    }
+  }
+  return body.length > 0 ? emptyThreadId({ threadId, kind: 'field' }) : null;
+}
+
+function emptyThreadId(parts: KeyParts): KeyParts | null {
+  return parts.threadId.length > 0 ? parts : null;
+}
+
+function partsOfLegacy(rest: string): KeyParts | null {
   if (rest.endsWith(LATEST_SUFFIX)) {
-    return { threadId: rest.slice(0, -LATEST_SUFFIX.length), kind: 'latest' };
+    return emptyThreadId({ threadId: rest.slice(0, -LATEST_SUFFIX.length), kind: 'latest' });
   }
   const writeAt = rest.lastIndexOf(WRITES_MARKER);
   const checkpointAt = rest.lastIndexOf(CHECKPOINT_MARKER);
   if (writeAt > checkpointAt) {
     const write = writeOf(rest.slice(writeAt + WRITES_MARKER.length));
-    if (write) return { threadId: rest.slice(0, writeAt), kind: 'write', write };
+    if (write) {
+      return emptyThreadId({ threadId: rest.slice(0, writeAt), kind: 'write', write });
+    }
   }
   if (checkpointAt >= 0) {
     const checkpointId = rest.slice(checkpointAt + CHECKPOINT_MARKER.length);
     if (!checkpointId.includes(':')) {
-      return { threadId: rest.slice(0, checkpointAt), kind: 'checkpoint', checkpointId };
+      return emptyThreadId({
+        threadId: rest.slice(0, checkpointAt),
+        kind: 'checkpoint',
+        checkpointId,
+      });
     }
   }
   const at = rest.indexOf(':');
-  return at >= 0 ? { threadId: rest.slice(0, at), kind: 'field' } : null;
+  if (at <= 0) return null;
+  return emptyThreadId({ threadId: rest.slice(0, at), kind: 'field' });
+}
+
+function partsOf(rest: string): KeyParts | null {
+  if (rest.startsWith(ESCAPED_THREAD_MARKER)) {
+    const colon = rest.indexOf(':', ESCAPED_THREAD_MARKER.length);
+    if (colon < 0) return null;
+    const segment = rest.slice(0, colon);
+    if (!isCanonicalEscapedThreadSegment(segment)) {
+      return partsOfLegacy(rest);
+    }
+    const threadId = decodeEscapedThreadSegment(segment);
+    if (threadId === null) return null;
+    return partsOfBody(threadId, rest.slice(colon + 1));
+  }
+  return partsOfLegacy(rest);
 }
 
 function sessionBase(pattern: string | undefined): string | null {
@@ -312,10 +397,19 @@ export function createAgentCachePreset(pattern?: string): PresetDefinition {
   return {
     id: 'agent-cache',
     defaultPattern,
-    sessionIdOf: (key) => partsOfKey(key)?.threadId || null,
-    sessionLookup: (sessionId) => ({
-      match: `${base === null ? `*${SESSION_MARKER}` : escapeGlob(base)}${escapeGlob(sessionId)}:*`,
-    }),
+    sessionIdOf: (key) => partsOfKey(key)?.threadId ?? null,
+    sessionLookup: (sessionId) => {
+      const globBase = base === null ? `*${SESSION_MARKER}` : escapeGlob(base);
+      if (threadUsesEscapedSegment(sessionId)) {
+        return {
+          matches: [
+            `${globBase}${escapeGlob(threadIdSegment(sessionId))}:*`,
+            `${globBase}${escapeGlob(sessionId)}:*`,
+          ],
+        };
+      }
+      return { match: `${globBase}${escapeGlob(sessionId)}:*` };
+    },
     parseKey,
     selectKeys,
     selection: 'latest checkpoint and its pending writes',

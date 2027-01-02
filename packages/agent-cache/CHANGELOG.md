@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Session thread IDs with `:` or `%`** now use an `@`-prefixed encoded segment in Valkey keys so scans and invalidation stay isolated from nested legacy paths and from literal IDs such as `acme%3Abob`.
+- **Plain-thread scans** keep colon-containing field names (for example `msg:1`) while excluding nested legacy threads such as `acme:bob` when encoded or reserved checkpoint keys are present in the scan batch.
+- **Writes to encoded threads** delete the matching legacy key so stale values cannot resurface; bulk reads prefer encoded keys over legacy fallbacks.
+- **Session Explorer / cache invalidation** scan both encoded and legacy session patterns for migrated threads.
+
 ## [0.13.0] - 2026-12-18
 
 ### Added

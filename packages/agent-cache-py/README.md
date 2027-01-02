@@ -243,7 +243,7 @@ existed = await cache.tool.invalidate("get_weather", {"city": "Sofia"})
 
 Key-value storage for agent session state with sliding window TTL.
 
-**Key format:** `{name}:session:{thread_id}:{field}`
+**Key format:** `{name}:session:{thread_id}:{field}`. Thread IDs with `:` or `%` use `{name}:session:@{encoded}:{field}` so they stay isolated from legacy layout and nested paths under shorter IDs.
 
 ```python
 # Get/set individual fields
